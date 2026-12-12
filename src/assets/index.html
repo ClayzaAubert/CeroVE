@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" data-theme="dark">
+<html lang="en" data-theme="light">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -30,9 +30,9 @@
           <label for="login-pass">Password</label>
           <input id="login-pass" name="password" type="password" required placeholder="Root password" />
         </div>
-        <div class="field-group">
-          <label for="login-totp">2FA TOTP Code (optional)</label>
-          <input id="login-totp" name="totp_code" type="text" inputmode="numeric" maxlength="6" placeholder="6-digit code if enabled" />
+        <div class="field-group" id="login-totp-group" hidden>
+          <label for="login-totp">2FA TOTP Code</label>
+          <input id="login-totp" name="totp_code" type="text" inputmode="numeric" maxlength="6" placeholder="6-digit code from Authenticator app" />
         </div>
         <p class="error-inline" id="login-error" hidden></p>
         <button type="submit" class="btn-primary" style="width:100%;">Login</button>
@@ -57,7 +57,7 @@
         <div class="pve-topbar-right">
           <button type="button" class="btn-primary btn-sm" id="open-vm-modal-btn">Create VM</button>
           <button type="button" class="btn-secondary btn-sm" id="open-ct-modal-btn">Create CT</button>
-          <button type="button" class="btn-secondary btn-sm" id="toggle-theme-btn">Light</button>
+          <button type="button" class="btn-secondary btn-sm" id="toggle-theme-btn">Dark</button>
           <span class="user-pill" id="user-pill">root@cerove</span>
           <button type="button" class="btn-secondary btn-sm" id="logout-btn">Logout</button>
         </div>
@@ -177,23 +177,67 @@
       </form>
     </dialog>
 
-    <!-- Create CT Modal -->
-    <dialog class="modal" id="ct-modal" aria-labelledby="ct-modal-title">
+    <!-- Create CT Modal (1:1 Proxmox 7-Tab Wizard) -->
+    <dialog class="modal modal-wizard" id="ct-modal" aria-labelledby="ct-modal-title">
       <form id="create-ct-form" class="modal-card">
         <div class="modal-header">
           <h2 id="ct-modal-title">Create: LXC Container</h2>
           <button type="button" class="icon-btn" data-close-modal="ct-modal" aria-label="Close">&times;</button>
         </div>
-        <div class="field-group"><label for="ct-name">Hostname</label><input id="ct-name" name="name" type="text" required placeholder="e.g. nginx-ct-01" /></div>
-        <div class="field-row">
-          <div class="field-group">
-            <label for="ct-dist">Distribution</label>
-            <select id="ct-dist" name="dist"><option value="debian">Debian</option><option value="ubuntu">Ubuntu</option><option value="alpine">Alpine</option></select>
+        <div class="wizard-tabs" id="ct-wizard-tabs">
+          <button type="button" class="wiz-tab active" data-ctwiz-step="0">General</button>
+          <button type="button" class="wiz-tab" data-ctwiz-step="1">Template</button>
+          <button type="button" class="wiz-tab" data-ctwiz-step="2">CPU</button>
+          <button type="button" class="wiz-tab" data-ctwiz-step="3">Memory</button>
+          <button type="button" class="wiz-tab" data-ctwiz-step="4">Network</button>
+          <button type="button" class="wiz-tab" data-ctwiz-step="5">DNS</button>
+          <button type="button" class="wiz-tab" data-ctwiz-step="6">Confirm</button>
+        </div>
+        <div class="wiz-panel" data-ctwiz-panel="0">
+          <div class="field-row">
+            <div class="field-group"><label for="ct-name">Hostname</label><input id="ct-name" name="name" type="text" required placeholder="e.g. nginx-ct-01" /></div>
+            <div class="field-group"><label for="ct-pass">Root Password (optional)</label><input id="ct-pass" name="password" type="password" placeholder="Set container root password" /></div>
           </div>
-          <div class="field-group"><label for="ct-release">Release</label><input id="ct-release" name="release" type="text" value="trixie" required /></div>
+          <label class="check-row"><input type="checkbox" name="onboot" value="1" /> Start at boot</label>
+        </div>
+        <div class="wiz-panel" data-ctwiz-panel="1" hidden>
+          <div class="field-row">
+            <div class="field-group">
+              <label for="ct-dist">Distribution</label>
+              <select id="ct-dist" name="dist"><option value="debian">Debian</option><option value="ubuntu">Ubuntu</option><option value="alpine">Alpine</option><option value="rockylinux">Rocky Linux</option></select>
+            </div>
+            <div class="field-group"><label for="ct-release">Release</label><input id="ct-release" name="release" type="text" value="trixie" required /></div>
+          </div>
+        </div>
+        <div class="wiz-panel" data-ctwiz-panel="2" hidden>
+          <div class="field-group"><label for="ct-cores">Cores</label><input id="ct-cores" name="cores" type="number" min="1" max="64" value="1" required /></div>
+        </div>
+        <div class="wiz-panel" data-ctwiz-panel="3" hidden>
+          <div class="field-row">
+            <div class="field-group"><label for="ct-mem">Memory (MiB)</label><input id="ct-mem" name="memory_mb" type="number" min="128" step="128" value="512" required /></div>
+            <div class="field-group"><label for="ct-swap">Swap (MiB)</label><input id="ct-swap" name="swap_mb" type="number" min="0" step="128" value="512" required /></div>
+          </div>
+        </div>
+        <div class="wiz-panel" data-ctwiz-panel="4" hidden>
+          <div class="field-row">
+            <div class="field-group"><label for="ct-bridge">Bridge</label><select id="ct-bridge" name="bridge"></select></div>
+            <div class="field-group"><label for="ct-ip">IPv4 / CIDR (blank = DHCP)</label><input id="ct-ip" name="ip_cidr" placeholder="e.g. 192.168.1.60/24" /></div>
+            <div class="field-group"><label for="ct-gw">Gateway (optional)</label><input id="ct-gw" name="gateway" placeholder="e.g. 192.168.1.1" /></div>
+          </div>
+        </div>
+        <div class="wiz-panel" data-ctwiz-panel="5" hidden>
+          <div class="field-group"><label for="ct-dns">DNS Server (optional)</label><input id="ct-dns" name="dns" placeholder="e.g. 1.1.1.1" /></div>
+        </div>
+        <div class="wiz-panel" data-ctwiz-panel="6" hidden>
+          <div id="ct-confirm-summary" class="table-wrap"></div>
         </div>
         <p class="error-inline" id="ct-error" hidden></p>
-        <div class="modal-footer"><div class="spacer"></div><button type="submit" class="btn-primary">Create</button></div>
+        <div class="modal-footer">
+          <button type="button" class="btn-secondary" id="ctwiz-back-btn" disabled>Back</button>
+          <div class="spacer"></div>
+          <button type="button" class="btn-secondary" id="ctwiz-next-btn">Next</button>
+          <button type="submit" class="btn-primary" id="ctwiz-finish-btn" hidden>Finish</button>
+        </div>
       </form>
     </dialog>
 

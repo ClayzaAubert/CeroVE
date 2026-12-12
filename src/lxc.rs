@@ -28,6 +28,15 @@ pub struct CreateContainerRequest {
     pub dist: String,
     pub release: String,
     pub arch: Option<String>,
+    pub cores: Option<u32>,
+    pub memory_mb: Option<u64>,
+    pub swap_mb: Option<u64>,
+    pub bridge: Option<String>,
+    pub ip_cidr: Option<String>,
+    pub gateway: Option<String>,
+    pub dns: Option<String>,
+    pub password: Option<String>,
+    pub onboot: Option<bool>,
 }
 
 pub fn list_containers() -> Result<Vec<ContainerView>, String> {
@@ -80,6 +89,41 @@ pub fn create_container(req: CreateContainerRequest) -> Result<(), String> {
 
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+
+    // Apply Proxmox-style CT resource, network, autostart, and DNS settings to LXC config
+    let cfg_path = format!("/var/lib/lxc/{name}/config");
+    if let Ok(mut cfg) = fs::read_to_string(&cfg_path) {
+        if let Some(mem) = req.memory_mb {
+            cfg.push_str(&format!("\nlxc.cgroup2.memory.max = {}M\n", mem.max(128)));
+        }
+        if let Some(swap) = req.swap_mb {
+            cfg.push_str(&format!("lxc.cgroup2.memory.swap.max = {}M\n", swap));
+        }
+        if let Some(cores) = req.cores {
+            cfg.push_str(&format!("lxc.cgroup2.cpu.max = {}00000 100000\n", cores.clamp(1, 64)));
+        }
+        if let Some(br) = req.bridge.as_deref().and_then(|b| sanitize_tag(b).ok()) {
+            cfg.push_str(&format!("lxc.net.0.link = {br}\n"));
+        }
+        if let Some(ip) = req.ip_cidr.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.contains('\n')) {
+            cfg.push_str(&format!("lxc.net.0.ipv4.address = {ip}\n"));
+        }
+        if let Some(gw) = req.gateway.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.contains('\n')) {
+            cfg.push_str(&format!("lxc.net.0.ipv4.gateway = {gw}\n"));
+        }
+        if req.onboot.unwrap_or(false) {
+            cfg.push_str("lxc.start.auto = 1\n");
+        }
+        let _ = fs::write(&cfg_path, cfg);
+    }
+    if let Some(dns) = req.dns.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.contains('\n')) {
+        let _ = fs::write(format!("/var/lib/lxc/{name}/rootfs/etc/resolv.conf"), format!("nameserver {dns}\n"));
+    }
+    if let Some(pw) = req.password.as_deref().filter(|p| !p.is_empty() && !p.contains('\n')) {
+        let _ = Command::new("chroot")
+            .args([&format!("/var/lib/lxc/{name}/rootfs"), "/bin/sh", "-c", &format!("echo 'root:{pw}' | chpasswd")])
+            .status();
     }
     Ok(())
 }

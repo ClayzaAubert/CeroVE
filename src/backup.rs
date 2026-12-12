@@ -13,14 +13,21 @@ pub struct BackupSchedule {
     pub id: u64,
     pub vmid: Option<u32>,
     pub interval_hours: u64,
+    #[serde(default = "default_keep_last")]
+    pub keep_last: usize,
     pub enabled: bool,
     pub last_run: u64,
+}
+
+fn default_keep_last() -> usize {
+    5
 }
 
 #[derive(Debug, Deserialize)]
 pub struct AddScheduleRequest {
     pub vmid: Option<u32>,
     pub interval_hours: u64,
+    pub keep_last: Option<usize>,
     pub enabled: Option<bool>,
 }
 
@@ -156,6 +163,7 @@ pub fn add_schedule(req: AddScheduleRequest) -> Result<BackupSchedule, String> {
         id,
         vmid: req.vmid,
         interval_hours: req.interval_hours.clamp(1, 720),
+        keep_last: req.keep_last.unwrap_or(5).clamp(1, 100),
         enabled: req.enabled.unwrap_or(true),
         last_run: 0,
     };
@@ -192,6 +200,13 @@ pub async fn run_due_schedules() {
         };
         for vmid in targets {
             let _ = create_vm_backup(vmid).await;
+            if let Ok(all) = list_backups() {
+                let prefix = format!("cero-backup-vm-{vmid}-");
+                let matching: Vec<_> = all.into_iter().filter(|b| b.name.starts_with(&prefix)).collect();
+                for old in matching.into_iter().skip(sched.keep_last.max(1)) {
+                    let _ = delete_backup(&old.name);
+                }
+            }
         }
         sched.last_run = now;
         changed = true;

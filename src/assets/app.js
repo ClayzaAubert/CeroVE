@@ -10,6 +10,11 @@ const state = {
   dockTab: "tasks",
   dockCollapsed: false,
   wizStep: 0,
+  ctWizStep: 0,
+  services: [],
+  syslog: [],
+  updates: [],
+  notifications: { webhook_url: "", notify_on_backup: true, notify_on_ha: true },
   telemetry: null,
   disks: [],
   vms: [],
@@ -93,19 +98,24 @@ async function api(path, method = "GET", body = null) {
     opts.body = JSON.stringify(body);
   }
   const res = await fetch(`/api/v1${path}`, opts);
-  if (res.status === 401) {
-    state.authed = false;
-    renderAuth();
-    throw new Error("AUTH_REQUIRED");
-  }
   const json = await res.json().catch(() => ({}));
+  if (res.status === 401) {
+    if (path !== "/auth/login") {
+      state.authed = false;
+      renderAuth();
+      throw new Error("AUTH_REQUIRED");
+    }
+    const err = new Error(json.error || "Invalid credentials");
+    if (json.totp_required) err.totpRequired = true;
+    throw err;
+  }
   if (!res.ok) throw new Error(json.error || `HTTP ${res.status}`);
   return json;
 }
 
 async function refreshAll(silent = false) {
   try {
-    const [node, vms, cts, isos, backups, tasks, cluster, ha, fw, hist, nets, scheds, users, tokens, pools, zfs, lxcTpls, sdn, reps, pcis] = await Promise.all([
+    const [node, vms, cts, isos, backups, tasks, cluster, ha, fw, hist, nets, scheds, users, tokens, pools, zfs, lxcTpls, sdn, reps, pcis, svcs, notif] = await Promise.all([
       api("/node/telemetry"),
       api("/vms"),
       api("/containers"),
@@ -126,6 +136,8 @@ async function refreshAll(silent = false) {
       api("/sdn").catch(() => ({ data: [] })),
       api("/replication").catch(() => ({ data: [] })),
       api("/node/pci").catch(() => ({ data: [] })),
+      api("/node/services").catch(() => ({ data: [] })),
+      api("/notifications").catch(() => ({ data: {} })),
     ]);
     state.authed = true;
     state.telemetry = node.telemetry;
@@ -149,6 +161,16 @@ async function refreshAll(silent = false) {
     state.sdn = sdn.data || [];
     state.replications = reps.data || [];
     state.pciDevices = pcis.data || [];
+    state.services = svcs.data || [];
+    state.notifications = notif.data || state.notifications;
+    if (state.scopeType === "node" && state.tab === "syslog") {
+      const logRes = await api("/node/syslog").catch(() => ({ data: [] }));
+      state.syslog = logRes.data || [];
+    }
+    if (state.scopeType === "node" && state.tab === "updates") {
+      const updRes = await api("/node/updates").catch(() => ({ data: [] }));
+      state.updates = updRes.data || [];
+    }
     if (state.scopeType === "vm" && state.tab === "snapshots") {
       const snaps = await api(`/vms/${state.scopeId}/snapshots`).catch(() => ({ data: [] }));
       state.snapshots = snaps.data || [];
@@ -204,6 +226,13 @@ const ICONS = {
   isos: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2.5"/>',
   cttemplates: '<path d="M12 3v12m0 0-4-4m4 4 4-4M4 19h16"/>',
   backups: '<path d="M4 6h16v12H4zM4 10h16"/>',
+  services: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.09a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.09a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>',
+  syslog: '<path d="M4 6h16M4 12h16M4 18h10"/>',
+  updates: '<path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M21 21v-5h-5"/>',
+  notifications: '<path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/>',
+  metrics: '<path d="M3 3v18h18"/><path d="m7 14 4-4 4 3 5-6"/>',
+  console: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 10 3 2-3 2M12 14h5"/>',
+  options: '<path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/>',
 };
 
 function ico(name, cls = "") {
@@ -303,13 +332,18 @@ function getContextTabs() {
       ["firewall", "Firewall"],
       ["permissions", "Permissions"],
       ["storage", "Storage"],
+      ["notifications", "Notifications"],
+      ["metrics", "Metric Server"],
     ];
   }
   if (state.scopeType === "node") {
     return [
       ["summary", "Summary"],
       ["shell", "Shell"],
+      ["services", "System / Services"],
       ["network", "Network"],
+      ["syslog", "System Log"],
+      ["updates", "Updates"],
       ["pci", "PCIe / GPU"],
       ["disks", "Disks"],
     ];
@@ -317,8 +351,10 @@ function getContextTabs() {
   if (state.scopeType === "vm") {
     return [
       ["summary", "Summary"],
+      ["console", "Console"],
       ["hardware", "Hardware"],
       ["cloudinit", "Cloud-Init"],
+      ["options", "Options"],
       ["snapshots", "Snapshots"],
       ["backup", "Backup"],
     ];
@@ -327,6 +363,7 @@ function getContextTabs() {
     return [
       ["summary", "Summary"],
       ["shell", "Console"],
+      ["options", "Options"],
     ];
   }
   return [
@@ -496,10 +533,11 @@ function renderMain() {
           <form id="sched-form" class="field-row" style="margin-bottom:12px;align-items:end;">
             <div class="field-group" style="margin:0;"><label>Target VM</label><select name="vmid"><option value="">All VMs</option>${state.vms.map((v) => `<option value="${v.id}">${v.id} (${esc(v.name)})</option>`).join("")}</select></div>
             <div class="field-group" style="margin:0;"><label>Interval</label><select name="interval_hours"><option value="1">Hourly (1h)</option><option value="6">Every 6h</option><option value="12">Every 12h</option><option value="24" selected>Daily (24h)</option><option value="168">Weekly (7d)</option></select></div>
+            <div class="field-group" style="margin:0;"><label>Keep Last (Prune)</label><input name="keep_last" type="number" min="1" max="100" value="5" /></div>
             <button type="submit" class="btn-primary">Add Schedule</button>
           </form>
-          <div class="table-wrap"><table><thead><tr><th>ID</th><th>Target</th><th>Interval</th><th>Last Run</th><th>Remove</th></tr></thead>
-          <tbody>${state.schedules.map((s) => `<tr><td>${s.id}</td><td>${s.vmid ? `VM ${s.vmid}` : "All VMs"}</td><td>Every ${s.interval_hours}h</td><td>${s.last_run ? formatTime(s.last_run) : "Pending"}</td><td><button type="button" class="btn-danger btn-xs" data-sched-del="${s.id}">Delete</button></td></tr>`).join("") || `<tr><td colspan="5">No backup schedules configured.</td></tr>`}</tbody></table></div>
+          <div class="table-wrap"><table><thead><tr><th>ID</th><th>Target</th><th>Interval</th><th>Retention</th><th>Last Run</th><th>Remove</th></tr></thead>
+          <tbody>${state.schedules.map((s) => `<tr><td>${s.id}</td><td>${s.vmid ? `VM ${s.vmid}` : "All VMs"}</td><td>Every ${s.interval_hours}h</td><td>Keep last ${s.keep_last || 5}</td><td>${s.last_run ? formatTime(s.last_run) : "Pending"}</td><td><button type="button" class="btn-danger btn-xs" data-sched-del="${s.id}">Delete</button></td></tr>`).join("") || `<tr><td colspan="6">No backup schedules configured.</td></tr>`}</tbody></table></div>
         </section>`;
     } else if (state.tab === "replication") {
       html = `
@@ -555,6 +593,20 @@ function renderMain() {
           <div class="table-wrap"><table><thead><tr><th>Token ID</th><th>Role</th><th>Created</th><th>Action</th></tr></thead>
           <tbody>${state.tokens.map((tk) => `<tr><td><code>${esc(tk.id)}</code></td><td>${esc(tk.role)}</td><td>${formatTime(tk.created_at)}</td><td><button type="button" class="btn-danger btn-xs" data-token-del="${esc(tk.id)}">Revoke</button></td></tr>`).join("") || `<tr><td colspan="4">No API tokens created.</td></tr>`}</tbody></table></div>
         </section>`;
+    } else if (state.tab === "notifications") {
+      const n = state.notifications || {};
+      html = `<section class="panel"><div class="panel-head"><h2>Notifications (Webhook / Alerting)</h2></div>
+        <form id="notif-form">
+          <div class="field-group"><label>Webhook URL (Slack / Discord / Gotify / ntfy)</label><input name="webhook_url" type="url" value="${esc(n.webhook_url || "")}" placeholder="https://hooks.example.com/cero" /></div>
+          <label class="check-row"><input type="checkbox" name="notify_on_backup" value="1" ${n.notify_on_backup !== false ? "checked" : ""} /> Notify on scheduled backup events</label><br/>
+          <label class="check-row" style="margin-bottom:12px;"><input type="checkbox" name="notify_on_ha" value="1" ${n.notify_on_ha !== false ? "checked" : ""} /> Notify on HA auto-recovery events</label><br/>
+          <button type="submit" class="btn-primary">Save Notification Settings</button>
+        </form></section>`;
+    } else if (state.tab === "metrics") {
+      html = `<section class="panel"><div class="panel-head"><h2>Metric Server (Prometheus Scrape Endpoint)</h2></div>
+        <p class="helper-text">Cero VE exposes native Prometheus metrics directly from <code>cero-proxy</code> with zero extra agent overhead:</p>
+        <p><code>${esc(window.location.origin)}/metrics</code></p>
+        <a class="btn-secondary btn-sm" href="/metrics" target="_blank" rel="noopener">Open /metrics</a></section>`;
     } else {
       html = `<section class="panel"><div class="panel-head"><h2>Storage Pools (Dir / NFS / SMB / ZFS / LVM-Thin)</h2></div>
         <form id="pool-form" class="field-row" style="margin-bottom:12px;align-items:end;">
@@ -624,6 +676,17 @@ function renderMain() {
         </section>`;
     } else if (state.tab === "shell") {
       html = renderShellPane("host");
+    } else if (state.tab === "services") {
+      html = `<section class="panel"><div class="panel-head"><h2>System Services</h2></div>
+        <div class="table-wrap"><table><thead><tr><th>Service</th><th>Status</th><th>Boot</th><th>Description</th><th>Actions</th></tr></thead>
+        <tbody>${state.services.map((s) => `<tr><td><code>${esc(s.name)}</code></td><td><span class="status-tag status-${s.active === "active" ? "running" : "stopped"}">${esc(s.active)}</span></td><td>${esc(s.enabled)}</td><td>${esc(s.description)}</td><td><div class="action-row"><button type="button" class="btn-secondary btn-xs" data-svc-act="restart" data-svc-name="${esc(s.name)}">Restart</button><button type="button" class="btn-secondary btn-xs" data-svc-act="start" data-svc-name="${esc(s.name)}">Start</button><button type="button" class="btn-danger btn-xs" data-svc-act="stop" data-svc-name="${esc(s.name)}">Stop</button></div></td></tr>`).join("") || `<tr><td colspan="5">No services reported.</td></tr>`}</tbody></table></div></section>`;
+    } else if (state.tab === "syslog") {
+      html = `<section class="panel"><div class="panel-head"><h2>System Log (journalctl)</h2><button type="button" class="btn-secondary btn-sm" id="refresh-syslog-btn">Refresh</button></div>
+        <div class="shell-box" style="height:420px;">${esc((state.syslog || []).join("\n") || "Click Refresh to load journalctl entries.")}</div></section>`;
+    } else if (state.tab === "updates") {
+      html = `<section class="panel"><div class="panel-head"><h2>APT Package Updates</h2><button type="button" class="btn-primary btn-sm" id="refresh-apt-btn">Refresh (apt-get update)</button></div>
+        <div class="table-wrap"><table><thead><tr><th>Upgradable Packages (${state.updates.length})</th></tr></thead>
+        <tbody>${state.updates.map((u) => `<tr><td><code>${esc(u)}</code></td></tr>`).join("") || `<tr><td>System is up to date.</td></tr>`}</tbody></table></div></section>`;
     } else if (state.tab === "pci") {
       html = `<section class="panel"><div class="panel-head"><h2>Host PCIe / GPU Devices (VFIO Passthrough)</h2></div>
         <div class="table-wrap"><table><thead><tr><th>BDF Address</th><th>Device</th></tr></thead>
@@ -656,7 +719,20 @@ function renderMain() {
             <div class="metric-block"><div class="metric-label"><span>Memory</span><span>Allocated</span></div><div class="metric-value">${vm.memory_mb} MiB</div></div>
             <div class="metric-block"><div class="metric-label"><span>Bootdisk</span><span>${esc(vm.disk_bus)}</span></div><div class="metric-value">${vm.disk_gb} GiB</div></div>
             <div class="metric-block"><div class="metric-label"><span>Network / BIOS</span><span>${esc(vm.bios)}</span></div><div class="metric-value">${esc(vm.bridge)}</div></div>
-          </div></section>`;
+          </div></section>
+          ${renderNotesPanel()}`;
+      } else if (state.tab === "console") {
+        html = `<section class="panel"><div class="panel-head"><h2>VM ${vm.id} Console (noVNC)</h2>
+          <button type="button" class="btn-primary btn-sm" data-vm-vnc="${vm.id}" data-vm-name="${esc(vm.name)}">Launch VNC Console</button></div>
+          <p class="helper-text">${vm.status === "running" ? `VM ${vm.id} is running on VNC port ${vm.vnc_port}. Click 'Launch VNC Console' to connect.` : `Start VM ${vm.id} first to open the VNC console.`}</p></section>`;
+      } else if (state.tab === "options") {
+        html = `<section class="panel"><div class="panel-head"><h2>VM Options</h2></div>
+          <form id="vm-options-form" class="field-row" style="align-items:end;">
+            <div class="field-group" style="margin:0;"><label>Name</label><input name="name" value="${esc(vm.name)}" required /></div>
+            <div class="field-group" style="margin:0;"><label>CPU Type</label><select name="cpu_type"><option value="host" ${vm.cpu_type === "host" ? "selected" : ""}>host</option><option value="qemu64" ${vm.cpu_type === "qemu64" ? "selected" : ""}>qemu64</option></select></div>
+            <div class="field-group" style="margin:0;"><label>Start at Boot</label><select name="onboot"><option value="1" ${vm.onboot ? "selected" : ""}>Yes</option><option value="0" ${!vm.onboot ? "selected" : ""}>No</option></select></div>
+            <button type="submit" class="btn-primary">Save Options</button>
+          </form></section>`;
       } else if (state.tab === "hardware") {
         const bridges = t?.bridges || ["vmbr0"];
         html = `<section class="panel"><div class="panel-head"><h2>Hardware Configuration</h2></div>
@@ -673,6 +749,10 @@ function renderMain() {
           <form id="add-disk-form" class="field-row" style="margin-top:12px;align-items:end;">
             <div class="field-group" style="margin:0;"><label>Attach Extra Disk (GiB) — current extra: ${(vm.extra_disks || []).length}</label><input name="size_gb" type="number" min="1" value="20" /></div>
             <button type="submit" class="btn-secondary">Add Disk</button>
+          </form>
+          <form id="resize-disk-form" class="field-row" style="margin-top:10px;align-items:end;">
+            <div class="field-group" style="margin:0;"><label>Grow Primary Bootdisk (+GiB) — current: ${vm.disk_gb} GiB</label><input name="size_gb" type="number" min="1" value="10" /></div>
+            <button type="submit" class="btn-secondary">Resize Disk</button>
           </form></section>`;
       } else if (state.tab === "cloudinit") {
         const ci = vm.cloudinit || {};
@@ -710,9 +790,23 @@ function renderMain() {
         : `<button type="button" class="btn-primary btn-sm" data-ct-act="start" data-ct-name="${esc(ct.name)}">Start</button>
            <button type="button" class="btn-danger btn-sm" data-ct-act="destroy" data-ct-name="${esc(ct.name)}">Remove</button>`;
     }
-    html = state.tab === "shell"
-      ? renderShellPane(`lxc:${state.scopeId}`)
-      : `<section class="panel"><div class="panel-head"><h2>Container Status</h2><span class="status-tag status-${ct?.state === "running" ? "running" : "stopped"}">${esc(ct?.state || "unknown")}</span></div><p class="helper-text">IPv4: <code>${esc(ct?.ipv4 || "-")}</code></p></section>`;
+    if (state.tab === "shell") {
+      html = renderShellPane(`lxc:${state.scopeId}`);
+    } else if (state.tab === "options") {
+      html = `<section class="panel"><div class="panel-head"><h2>Container Options</h2></div>
+        <table class="kv-table"><tbody>
+          <tr><td>Hostname</td><td><strong>${esc(ct?.name || state.scopeId)}</strong></td></tr>
+          <tr><td>Start at Boot</td><td>${ct?.autostart ? "Yes" : "No"}</td></tr>
+          <tr><td>IPv4 Address</td><td><code>${esc(ct?.ipv4 || "DHCP / Stopped")}</code></td></tr>
+          <tr><td>Config Path</td><td><code>/var/lib/lxc/${esc(state.scopeId)}/config</code></td></tr>
+        </tbody></table></section>`;
+    } else {
+      html = `<section class="panel"><div class="panel-head"><h2>Container Status</h2><span class="status-tag status-${ct?.state === "running" ? "running" : "stopped"}">${esc(ct?.state || "unknown")}</span></div>
+        <div class="metric-grid">
+          <div class="metric-block"><div class="metric-label"><span>IPv4</span><span>Network</span></div><div class="metric-value">${esc(ct?.ipv4 || "-")}</div></div>
+          <div class="metric-block"><div class="metric-label"><span>Start at Boot</span><span>LXC</span></div><div class="metric-value">${ct?.autostart ? "Enabled" : "Disabled"}</div></div>
+        </div></section>${renderNotesPanel()}`;
+    }
   } else {
     heading = `Storage 'local' - ${state.tab[0].toUpperCase() + state.tab.slice(1)}`;
     if (state.tab === "isos") {
@@ -831,9 +925,14 @@ function bindEvents() {
         password: String(fd.get("password")),
         totp_code: String(fd.get("totp_code") || ""),
       });
+      $("#login-totp-group").hidden = true;
       e.target.reset();
       await refreshAll();
     } catch (err) {
+      if (err.totpRequired) {
+        $("#login-totp-group").hidden = false;
+        $("#login-totp")?.focus();
+      }
       $("#login-error").textContent = err.message;
       $("#login-error").hidden = false;
     }
@@ -879,7 +978,41 @@ function bindEvents() {
     setWizStep(0);
     $("#vm-modal").showModal();
   });
-  $("#open-ct-modal-btn").addEventListener("click", () => { $("#ct-error").hidden = true; $("#ct-modal").showModal(); });
+  $("#open-ct-modal-btn").addEventListener("click", () => {
+    const bridges = state.telemetry?.bridges || ["vmbr0"];
+    $("#ct-bridge").innerHTML = bridges.map((b) => `<option value="${esc(b)}">${esc(b)}</option>`).join("");
+    $("#ct-error").hidden = true;
+    setCtWizStep(0);
+    $("#ct-modal").showModal();
+  });
+
+  function setCtWizStep(step) {
+    state.ctWizStep = Math.max(0, Math.min(6, step));
+    document.querySelectorAll("[data-ctwiz-step]").forEach((b) => b.classList.toggle("active", Number(b.dataset.ctwizStep) === state.ctWizStep));
+    document.querySelectorAll("[data-ctwiz-panel]").forEach((p) => { p.hidden = Number(p.dataset.ctwizPanel) !== state.ctWizStep; });
+    $("#ctwiz-back-btn").disabled = state.ctWizStep === 0;
+    $("#ctwiz-next-btn").hidden = state.ctWizStep === 6;
+    $("#ctwiz-finish-btn").hidden = state.ctWizStep !== 6;
+    if (state.ctWizStep === 6) {
+      const fd = new FormData($("#create-ct-form"));
+      const rows = [
+        ["Hostname", fd.get("name") || "-"],
+        ["Template", `${fd.get("dist")} / ${fd.get("release")}`],
+        ["CPU", `${fd.get("cores")} core(s)`],
+        ["Memory / Swap", `${fd.get("memory_mb")} MiB / ${fd.get("swap_mb")} MiB`],
+        ["Network", `${fd.get("bridge")} (${fd.get("ip_cidr") || "DHCP"})`],
+        ["DNS", fd.get("dns") || "Host default"],
+        ["Start at Boot", fd.get("onboot") === "1" ? "Yes" : "No"],
+      ];
+      $("#ct-confirm-summary").innerHTML = `<table class="kv-table"><tbody>${rows.map(([k, v]) => `<tr><td>${esc(k)}</td><td><strong>${esc(String(v))}</strong></td></tr>`).join("")}</tbody></table>`;
+    }
+  }
+  $("#ctwiz-back-btn").addEventListener("click", () => setCtWizStep(state.ctWizStep - 1));
+  $("#ctwiz-next-btn").addEventListener("click", () => setCtWizStep(state.ctWizStep + 1));
+  $("#ct-wizard-tabs").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-ctwiz-step]");
+    if (b) setCtWizStep(Number(b.dataset.ctwizStep));
+  });
 
   function setWizStep(step) {
     state.wizStep = Math.max(0, Math.min(7, step));
@@ -988,7 +1121,20 @@ function bindEvents() {
     const fd = new FormData(e.target);
     try {
       const name = String(fd.get("name"));
-      await api("/containers", "POST", { name, dist: String(fd.get("dist")), release: String(fd.get("release")) });
+      await api("/containers", "POST", {
+        name,
+        dist: String(fd.get("dist")),
+        release: String(fd.get("release")),
+        cores: Number(fd.get("cores") || 1),
+        memory_mb: Number(fd.get("memory_mb") || 512),
+        swap_mb: Number(fd.get("swap_mb") || 512),
+        bridge: String(fd.get("bridge") || "vmbr0"),
+        ip_cidr: String(fd.get("ip_cidr") || "") || null,
+        gateway: String(fd.get("gateway") || "") || null,
+        dns: String(fd.get("dns") || "") || null,
+        password: String(fd.get("password") || "") || null,
+        onboot: fd.get("onboot") === "1",
+      });
       $("#ct-modal").close();
       e.target.reset();
       state.scopeType = "ct";
@@ -1120,6 +1266,27 @@ function bindEvents() {
       return;
     }
 
+    const svcAct = e.target.closest("[data-svc-act]");
+    if (svcAct) {
+      try { await api(`/node/services/${encodeURIComponent(svcAct.dataset.svcName)}/${svcAct.dataset.svcAct}`, "POST"); flash(`Service ${svcAct.dataset.svcName}: ${svcAct.dataset.svcAct}`); await refreshAll(); }
+      catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+
+    if (e.target.id === "refresh-syslog-btn") {
+      const r = await api("/node/syslog").catch(() => ({ data: [] }));
+      state.syslog = r.data || [];
+      renderMain();
+      return;
+    }
+
+    if (e.target.id === "refresh-apt-btn") {
+      flash("Running apt-get update...");
+      try { const r = await api("/node/updates/refresh", "POST"); flash(`APT refreshed: ${r.upgradable || 0} upgradable.`); await refreshAll(); }
+      catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+
     const poolDel = e.target.closest("[data-pool-del]");
     if (poolDel && confirm(`Remove storage pool ${poolDel.dataset.poolDel}?`)) {
       try { await api(`/storage/pools/${encodeURIComponent(poolDel.dataset.poolDel)}`, "DELETE"); await refreshAll(); }
@@ -1224,8 +1391,21 @@ function bindEvents() {
       e.preventDefault();
       const fd = new FormData(e.target);
       const vmidRaw = String(fd.get("vmid") || "");
-      await api("/schedules", "POST", { vmid: vmidRaw ? Number(vmidRaw) : null, interval_hours: Number(fd.get("interval_hours") || 24), enabled: true });
+      await api("/schedules", "POST", { vmid: vmidRaw ? Number(vmidRaw) : null, interval_hours: Number(fd.get("interval_hours") || 24), keep_last: Number(fd.get("keep_last") || 5), enabled: true });
       flash("Backup schedule created."); await refreshAll(); return;
+    }
+    if (e.target.id === "notif-form") {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      try {
+        await api("/notifications", "PUT", {
+          webhook_url: String(fd.get("webhook_url") || ""),
+          notify_on_backup: fd.get("notify_on_backup") === "1",
+          notify_on_ha: fd.get("notify_on_ha") === "1",
+        });
+        flash("Notification settings saved."); await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return;
     }
     if (e.target.id === "user-form") {
       e.preventDefault();
@@ -1336,6 +1516,30 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
+    if (e.target.id === "resize-disk-form") {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      try {
+        await api(`/vms/${state.scopeId}/resize`, "POST", { size_gb: Number(fd.get("size_gb") || 10) });
+        flash("Primary disk resized.");
+        await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+    if (e.target.id === "vm-options-form") {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      try {
+        await api(`/vms/${state.scopeId}`, "PUT", {
+          name: String(fd.get("name")),
+          cpu_type: String(fd.get("cpu_type")),
+          onboot: String(fd.get("onboot")) === "1",
+        });
+        flash("VM options saved.");
+        await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
     if (e.target.id === "snap-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
@@ -1379,7 +1583,7 @@ function bindEvents() {
 }
 
 async function boot() {
-  const saved = localStorage.getItem("cero-native-theme") || "dark";
+  const saved = localStorage.getItem("cero-native-theme") || "light";
   document.documentElement.setAttribute("data-theme", saved);
   $("#toggle-theme-btn").textContent = saved === "dark" ? "Light" : "Dark";
   bindEvents();

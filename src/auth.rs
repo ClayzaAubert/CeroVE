@@ -112,6 +112,12 @@ impl AuthStore {
         }
     }
 
+    pub fn user_requires_totp(&self, user: &str) -> bool {
+        load_users()
+            .into_iter()
+            .any(|u| u.enabled && u.username == user && u.totp_secret.is_some())
+    }
+
     pub fn verify_credentials(
         &self,
         user: &str,

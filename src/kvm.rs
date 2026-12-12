@@ -697,6 +697,26 @@ pub fn add_vm_disk(id: u32, size_gb: u64) -> Result<VmConfig, String> {
     Ok(cfg)
 }
 
+pub fn resize_vm_disk(id: u32, add_gb: u64) -> Result<VmConfig, String> {
+    let add = add_gb.clamp(1, 10240);
+    let mut cfg = get_vm_config(id)?;
+    let disk = vm_disk_path(id);
+    if !disk.exists() {
+        return Err(format!("Disk for VM {id} not found"));
+    }
+    let out = Command::new("qemu-img")
+        .args(["resize", &disk.to_string_lossy(), &format!("+{add}G")])
+        .output()
+        .map_err(|e| format!("qemu-img resize failed: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    cfg.disk_gb = cfg.disk_gb.saturating_add(add);
+    let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
+    fs::write(vm_config_path(id), json).map_err(|e| e.to_string())?;
+    Ok(cfg)
+}
+
 pub fn list_pci_devices() -> Vec<PciDeviceView> {
     let Ok(out) = Command::new("lspci").args(["-D", "-nn"]).output() else {
         return Vec::new();

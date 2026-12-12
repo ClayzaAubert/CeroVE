@@ -8,5 +8,6 @@ pub mod network;
 pub mod sdn;
 pub mod storage;
 pub mod storage_pools;
+pub mod system;
 pub mod tasks;
 pub mod telemetry;

@@ -1,0 +1,189 @@
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::process::Command;
+
+use crate::kvm::list_vms;
+use crate::lxc::list_containers;
+use crate::telemetry::collect_telemetry;
+
+const NOTIFY_FILE: &str = "/etc/cero-ve/notifications.json";
+const ALLOWED_SERVICES: &[&str] = &[
+    "cero-proxy",
+    "cero-daemon",
+    "cero-statd",
+    "cero-ha",
+    "ssh",
+    "nftables",
+    "networking",
+];
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ServiceStatus {
+    pub name: String,
+    pub active: String,
+    pub enabled: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotificationConfig {
+    #[serde(default)]
+    pub webhook_url: String,
+    #[serde(default)]
+    pub notify_on_backup: bool,
+    #[serde(default)]
+    pub notify_on_ha: bool,
+}
+
+pub fn list_services() -> Vec<ServiceStatus> {
+    ALLOWED_SERVICES
+        .iter()
+        .map(|&name| {
+            let active = Command::new("systemctl")
+                .args(["is-active", name])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .unwrap_or_else(|_| "unknown".into());
+            let enabled = Command::new("systemctl")
+                .args(["is-enabled", name])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .unwrap_or_else(|_| "unknown".into());
+            let desc = match name {
+                "cero-proxy" => "Cero VE API & Web UI Proxy (:8006)",
+                "cero-daemon" => "Cero VE Core Hypervisor Daemon (127.0.0.1:85)",
+                "cero-statd" => "Cero VE Telemetry Collector",
+                "cero-ha" => "Cero VE HA Watchdog & Scheduler",
+                "ssh" => "OpenSSH Server",
+                "nftables" => "Netfilter Firewall",
+                _ => "Debian Network Interfaces",
+            };
+            ServiceStatus {
+                name: name.into(),
+                active: if active.is_empty() { "inactive".into() } else { active },
+                enabled: if enabled.is_empty() { "disabled".into() } else { enabled },
+                description: desc.into(),
+            }
+        })
+        .collect()
+}
+
+pub fn service_action(name: &str, action: &str) -> Result<(), String> {
+    if !ALLOWED_SERVICES.contains(&name) {
+        return Err(format!("Service '{name}' is not managed"));
+    }
+    if !matches!(action, "start" | "stop" | "restart" | "reload") {
+        return Err("Unsupported service action".into());
+    }
+    let out = Command::new("systemctl")
+        .args([action, name])
+        .output()
+        .map_err(|e| format!("systemctl failed: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(())
+}
+
+pub fn read_syslog(lines: u32) -> Vec<String> {
+    let n = lines.clamp(10, 500).to_string();
+    let Ok(out) = Command::new("journalctl")
+        .args(["-n", &n, "--no-pager", "-o", "short-iso"])
+        .output()
+    else {
+        return vec!["journalctl not available on this host".into()];
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(String::from)
+        .collect()
+}
+
+pub fn list_apt_updates() -> Vec<String> {
+    let Ok(out) = Command::new("apt")
+        .args(["list", "--upgradable"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .skip(1)
+        .filter(|l| !l.trim().is_empty())
+        .map(String::from)
+        .collect()
+}
+
+pub async fn refresh_apt_updates() -> Result<usize, String> {
+    let out = tokio::process::Command::new("apt-get")
+        .args(["update", "-q"])
+        .output()
+        .await
+        .map_err(|e| format!("apt-get update failed: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(list_apt_updates().len())
+}
+
+pub fn get_notification_config() -> NotificationConfig {
+    fs::read_to_string(NOTIFY_FILE)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(NotificationConfig {
+            webhook_url: String::new(),
+            notify_on_backup: true,
+            notify_on_ha: true,
+        })
+}
+
+pub fn save_notification_config(cfg: NotificationConfig) -> Result<NotificationConfig, String> {
+    if !cfg.webhook_url.is_empty()
+        && !cfg.webhook_url.starts_with("http://")
+        && !cfg.webhook_url.starts_with("https://")
+    {
+        return Err("Webhook URL must start with http:// or https://".into());
+    }
+    let _ = fs::create_dir_all("/etc/cero-ve");
+    let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
+    fs::write(NOTIFY_FILE, json).map_err(|e| e.to_string())?;
+    Ok(cfg)
+}
+
+pub fn render_prometheus_metrics() -> String {
+    let t = collect_telemetry();
+    let vms = list_vms().unwrap_or_default();
+    let cts = list_containers().unwrap_or_default();
+    let vms_running = vms.iter().filter(|v| v.status == "running").count();
+    let cts_running = cts.iter().filter(|c| c.state == "running").count();
+    format!(
+        "# HELP cero_cpu_usage_percent Host CPU usage percentage\n\
+         # TYPE cero_cpu_usage_percent gauge\n\
+         cero_cpu_usage_percent {}\n\
+         # HELP cero_memory_used_bytes Host used memory in bytes\n\
+         # TYPE cero_memory_used_bytes gauge\n\
+         cero_memory_used_bytes {}\n\
+         # HELP cero_memory_total_bytes Host total memory in bytes\n\
+         # TYPE cero_memory_total_bytes gauge\n\
+         cero_memory_total_bytes {}\n\
+         # HELP cero_vms_total Total configured KVM VMs\n\
+         # TYPE cero_vms_total gauge\n\
+         cero_vms_total {}\n\
+         # HELP cero_vms_running Running KVM VMs\n\
+         # TYPE cero_vms_running gauge\n\
+         cero_vms_running {}\n\
+         # HELP cero_containers_total Total LXC containers\n\
+         # TYPE cero_containers_total gauge\n\
+         cero_containers_total {}\n\
+         # HELP cero_containers_running Running LXC containers\n\
+         # TYPE cero_containers_running gauge\n\
+         cero_containers_running {}\n",
+        t.cpu_usage_pct,
+        t.mem_used_bytes,
+        t.mem_total_bytes,
+        vms.len(),
+        vms_running,
+        cts.len(),
+        cts_running
+    )
+}

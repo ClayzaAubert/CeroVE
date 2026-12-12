@@ -36,8 +36,8 @@ use cero_core::firewall::{add_rule, apply_nftables, delete_rule, list_rules, Add
 use cero_core::kvm::{
     add_vm_disk, clone_vm, convert_to_template, create_snapshot, create_vm, delete_snapshot,
     delete_vm, ensure_dirs, generate_cloudinit_iso, get_vm_config, isos_dir, list_pci_devices,
-    list_snapshots, list_vms, qmp_shutdown, rollback_snapshot, sanitize_tag, start_vm, stop_vm,
-    update_vm, CloudInitConfig, CreateVmRequest, UpdateVmRequest,
+    list_snapshots, list_vms, qmp_shutdown, resize_vm_disk, rollback_snapshot, sanitize_tag,
+    start_vm, stop_vm, update_vm, CloudInitConfig, CreateVmRequest, UpdateVmRequest,
 };
 use cero_core::lxc::{
     container_action, create_container, download_lxc_template, list_containers, list_lxc_templates,
@@ -53,6 +53,10 @@ use cero_core::storage::{
 };
 use cero_core::storage_pools::{
     add_pool, delete_pool, list_pools, list_zfs_pools, AddPoolRequest,
+};
+use cero_core::system::{
+    get_notification_config, list_apt_updates, list_services, read_syslog, refresh_apt_updates,
+    render_prometheus_metrics, save_notification_config, service_action, NotificationConfig,
 };
 use cero_core::tasks::TaskStore;
 use cero_core::telemetry::{
@@ -118,12 +122,19 @@ async fn main() {
     };
 
     let app = Router::new()
+        .route("/metrics", get(api_prometheus_metrics))
         .route("/api/v1/health", get(api_health))
         .route("/api/v1/auth/login", post(api_login))
         .route("/api/v1/auth/logout", post(api_logout))
         .route("/api/v1/node/telemetry", get(api_telemetry))
         .route("/api/v1/node/history", get(api_history))
         .route("/api/v1/node/pci", get(api_list_pci))
+        .route("/api/v1/node/services", get(api_list_services))
+        .route("/api/v1/node/services/{unit}/{action}", post(api_service_action))
+        .route("/api/v1/node/syslog", get(api_syslog))
+        .route("/api/v1/node/updates", get(api_list_updates))
+        .route("/api/v1/node/updates/refresh", post(api_refresh_updates))
+        .route("/api/v1/notifications", get(api_get_notifications).put(api_save_notifications))
         .route("/api/v1/network", get(api_list_network))
         .route("/api/v1/network/bridge", post(api_add_bridge))
         .route("/api/v1/network/apply", post(api_apply_network))
@@ -155,6 +166,7 @@ async fn main() {
         .route("/api/v1/vms/{id}/clone", post(api_clone_vm))
         .route("/api/v1/vms/{id}/template", post(api_template_vm))
         .route("/api/v1/vms/{id}/disks", post(api_add_vm_disk))
+        .route("/api/v1/vms/{id}/resize", post(api_resize_vm_disk))
         .route("/api/v1/vms/{id}/migrate", post(api_migrate_vm))
         .route("/api/v1/vms/{id}/cloudinit", post(api_vm_cloudinit))
         .route("/api/v1/vms/{id}/vnc", get(ws_vnc_proxy))
@@ -238,8 +250,16 @@ async fn api_health() -> impl IntoResponse {
 }
 
 async fn api_login(State(state): State<AppState>, Json(req): Json<LoginRequest>) -> impl IntoResponse {
+    let missing_totp = req.totp_code.as_deref().map(str::trim).unwrap_or("").is_empty();
     let Some(role) = state.auth.verify_credentials(&req.username, &req.password, req.totp_code.as_deref()) else {
-        return (StatusCode::UNAUTHORIZED, HeaderMap::new(), Json(json!({ "error": "Invalid credentials or 2FA code" })));
+        if missing_totp && state.auth.user_requires_totp(&req.username) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                HeaderMap::new(),
+                Json(json!({ "error": "Enter your 6-digit 2FA TOTP code", "totp_required": true })),
+            );
+        }
+        return (StatusCode::UNAUTHORIZED, HeaderMap::new(), Json(json!({ "error": "Invalid username or password" })));
     };
     let token = state.auth.create_session(&req.username, &role).await;
     let mut headers = HeaderMap::new();
@@ -1026,6 +1046,91 @@ async fn api_delete_rep(
     if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
     match delete_replication_job(id) {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_prometheus_metrics() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")],
+        render_prometheus_metrics(),
+    )
+}
+
+async fn api_list_services(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": list_services() })).into_response()
+}
+
+async fn api_service_action(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((unit, action)): Path<(String, String)>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    let res = service_action(&unit, &action);
+    state.tasks.record_instant(&format!("svc-{action}"), &unit, &res).await;
+    match res {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_syslog(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": read_syslog(120) })).into_response()
+}
+
+async fn api_list_updates(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": list_apt_updates() })).into_response()
+}
+
+async fn api_refresh_updates(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match refresh_apt_updates().await {
+        Ok(n) => {
+            state.tasks.record_instant("apt-update", &format!("{n} upgradable"), &Ok(())).await;
+            Json(json!({ "ok": true, "upgradable": n })).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_get_notifications(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": get_notification_config() })).into_response()
+}
+
+async fn api_save_notifications(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<NotificationConfig>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match save_notification_config(req) {
+        Ok(cfg) => {
+            state.tasks.record_instant("notifications-save", "datacenter", &Ok(())).await;
+            Json(json!({ "data": cfg })).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_resize_vm_disk(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<u32>,
+    Json(req): Json<AddDiskRequest>,
+) -> impl IntoResponse {
+    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    let res = resize_vm_disk(id, req.size_gb);
+    state
+        .tasks
+        .record_instant("vm-disk-resize", &format!("vm/{id} +{}G", req.size_gb), &res.as_ref().map(|_| ()).map_err(|e| e.clone()))
+        .await;
+    match res {
+        Ok(cfg) => Json(json!({ "data": cfg })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
 }
