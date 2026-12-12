@@ -126,6 +126,8 @@ struct SnapshotRequest {
 #[derive(Deserialize)]
 struct ShellQuery {
     target: Option<String>,
+    cols: Option<u16>,
+    rows: Option<u16>,
 }
 
 #[tokio::main]
@@ -383,15 +385,17 @@ async fn ws_shell(
 ) -> impl IntoResponse {
     if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
     let target = q.target.unwrap_or_else(|| "host".into());
-    ws.on_upgrade(move |socket| handle_shell_socket(socket, target)).into_response()
+    let cols = q.cols.unwrap_or(100).clamp(40, 240);
+    let rows = q.rows.unwrap_or(28).clamp(12, 100);
+    ws.on_upgrade(move |socket| handle_shell_socket(socket, target, cols, rows)).into_response()
 }
 
-async fn handle_shell_socket(ws: WebSocket, target: String) {
+async fn handle_shell_socket(ws: WebSocket, target: String, cols: u16, rows: u16) {
     let shell_cmd = if let Some(ct) = target.strip_prefix("lxc:") {
         let Ok(clean) = sanitize_tag(ct) else { return };
-        format!("lxc-attach -n {clean}")
+        format!("stty cols {cols} rows {rows} 2>/dev/null; exec lxc-attach -n {clean}")
     } else {
-        "/bin/bash -l".into()
+        format!("stty cols {cols} rows {rows} 2>/dev/null; exec /bin/bash -l")
     };
     let mut cmd = tokio::process::Command::new("script");
     cmd.args(["-qfc", &shell_cmd, "/dev/null"]);
@@ -399,8 +403,8 @@ async fn handle_shell_socket(ws: WebSocket, target: String) {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env("TERM", "xterm-256color")
-        .env("COLUMNS", "120")
-        .env("LINES", "32");
+        .env("COLUMNS", cols.to_string())
+        .env("LINES", rows.to_string());
     let Ok(mut child) = cmd.spawn() else { return };
     let Some(mut stdin) = child.stdin.take() else { return };
     let Some(mut stdout) = child.stdout.take() else { return };

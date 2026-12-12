@@ -1028,8 +1028,10 @@ async function connectShell(target) {
   const fallbackForm = $("#shell-input-form");
   if (!box) return;
 
+  const fitCols = Math.max(52, Math.floor(((box.clientWidth || 720) - 24) / 8.2));
+  const fitRows = Math.max(18, Math.floor(((box.clientHeight || 420) - 16) / 17.5));
   const proto = window.location.protocol === "https:" ? "wss" : "ws";
-  shellWs = new WebSocket(`${proto}://${window.location.host}/api/v1/shell/ws?target=${encodeURIComponent(target)}`);
+  shellWs = new WebSocket(`${proto}://${window.location.host}/api/v1/shell/ws?target=${encodeURIComponent(target)}&cols=${fitCols}&rows=${fitRows}`);
 
   // Try loading full xterm.js ANSI terminal when online; fall back to built-in shell box when offline
   let usingXterm = false;
@@ -1046,8 +1048,6 @@ async function connectShell(target) {
       box.innerHTML = "";
       box.className = "xterm-host";
       if (fallbackForm) fallbackForm.hidden = true;
-      const fitCols = Math.max(52, Math.floor(((box.clientWidth || 720) - 24) / 8));
-      const fitRows = Math.max(18, Math.floor(((box.clientHeight || 420) - 16) / 17));
       xtermTerm = new mod.Terminal({
         cursorBlink: true,
         fontFamily: "IBM Plex Mono, monospace",
