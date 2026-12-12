@@ -760,6 +760,7 @@ function renderMain() {
     } else if (state.tab === "updates") {
       html = `<section class="panel"><div class="panel-head"><h2>APT Package Updates</h2>
         <div class="action-row"><button type="button" class="btn-secondary btn-sm" id="refresh-apt-btn">Refresh (apt-get update)</button><button type="button" class="btn-primary btn-sm" id="upgrade-apt-btn">Upgrade All</button></div></div>
+        <p class="helper-text">Cero VE Repository: <code>deb [trusted=yes] https://cerosphere.github.io/Cero-VE/apt ./</code> (No-Subscription, Free Forever)</p>
         <div class="table-wrap"><table><thead><tr><th>Upgradable Packages (${state.updates.length})</th></tr></thead>
         <tbody>${state.updates.map((u) => `<tr><td><code>${esc(u)}</code></td></tr>`).join("") || `<tr><td>System is up to date.</td></tr>`}</tbody></table></div></section>`;
     } else if (state.tab === "ceph") {

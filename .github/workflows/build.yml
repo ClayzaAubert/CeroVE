@@ -109,3 +109,52 @@ jobs:
             build/*.deb
             build/*.iso
             build/SHA256SUMS
+
+  publish-apt-repo:
+    needs: build-deb
+    if: github.ref == 'refs/heads/native-rust' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download built .deb package
+        uses: actions/download-artifact@v4
+        with:
+          name: cero-ve-native-artifacts
+          path: build
+
+      - name: Build Debian APT repository index (flat repo)
+        shell: bash
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y dpkg-dev apt-utils
+          mkdir -p apt-site/apt
+          cp build/cero-ve-native_*_amd64.deb apt-site/apt/
+          (
+            cd apt-site/apt
+            dpkg-scanpackages -m . /dev/null > Packages
+            gzip -k -f Packages
+            apt-ftparchive \
+              -o APT::FTPArchive::Release::Origin="CeroSphere" \
+              -o APT::FTPArchive::Release::Label="Cero VE" \
+              -o APT::FTPArchive::Release::Codename="trixie" \
+              -o APT::FTPArchive::Release::Architectures="amd64" \
+              release . > Release
+          )
+          cat <<'EOF' > apt-site/index.html
+          <!doctype html>
+          <meta charset="utf-8" />
+          <title>Cero VE Official APT Repository</title>
+          <body style="font-family:monospace;padding:32px;background:#090d16;color:#f5f7fa;">
+            <h1>Cero VE Native APT Repository (Debian 13 Trixie)</h1>
+            <p>Add repository:</p>
+            <pre>echo "deb [trusted=yes] https://cerosphere.github.io/Cero-VE/apt ./" | sudo tee /etc/apt/sources.list.d/cero-ve.list
+          sudo apt-get update &amp;&amp; sudo apt-get upgrade -y</pre>
+          </body>
+          EOF
+
+      - name: Publish APT repository to GitHub Pages (gh-pages)
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: ./apt-site
+          publish_branch: gh-pages
+          force_orphan: true

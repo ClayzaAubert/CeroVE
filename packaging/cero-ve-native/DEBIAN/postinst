@@ -24,6 +24,12 @@ if ! grep -q '^allow all' /etc/qemu/bridge.conf 2>/dev/null; then
 fi
 chmod 0644 /etc/qemu/bridge.conf
 
+# Configure Cero VE official APT repository for 1:1 Proxmox-style apt updates (no subscription)
+# shortcut: trusted=yes avoids GPG private key management in CI; upgrade to Signed-By keyring for public mirrors
+if [ -d /etc/apt/sources.list.d ]; then
+  echo "deb [trusted=yes] https://cerosphere.github.io/Cero-VE/apt ./" > /etc/apt/sources.list.d/cero-ve.list
+fi
+
 cat <<'EOF' > /etc/issue
 
 ------------------------------------------------------------------------------
