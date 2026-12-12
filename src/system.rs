@@ -129,6 +129,11 @@ pub async fn refresh_apt_updates() -> Result<usize, String> {
 }
 
 pub async fn upgrade_apt_packages() -> Result<String, String> {
+    let _ = tokio::process::Command::new("dpkg")
+        .env("DEBIAN_FRONTEND", "noninteractive")
+        .args(["--configure", "-a"])
+        .status()
+        .await;
     let out = tokio::process::Command::new("apt-get")
         .env("DEBIAN_FRONTEND", "noninteractive")
         .args(["upgrade", "-y"])
