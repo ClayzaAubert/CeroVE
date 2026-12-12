@@ -322,9 +322,9 @@ function renderTree() {
 
   const isActive = (t, id) => state.scopeType === t && String(state.scopeId) === String(id);
   const items = [
-    `<button type="button" class="tree-item ${isActive("datacenter", "datacenter") ? "active" : ""}" data-scope="datacenter" data-id="datacenter">
-       ${ico("datacenter", "ico-indigo")}<span>Datacenter</span>
-     </button>`,
+    `<div class="tree-item ${isActive("datacenter", "datacenter") ? "active" : ""}" data-scope="datacenter" data-id="datacenter" role="button" tabindex="0">
+       <span class="tree-caret">▾</span>${ico("datacenter", "ico-indigo")}<span>Datacenter</span>
+     </div>`,
   ];
 
   if (state.treeView === "storage") {

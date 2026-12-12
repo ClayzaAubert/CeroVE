@@ -164,8 +164,9 @@ button:disabled { cursor: not-allowed; opacity: 0.55; }
 
 .tree-item:hover, .ctx-item:hover { background: var(--surface-alt); }
 .tree-item.active, .ctx-item.active { background: rgba(91, 110, 245, 0.16); border-color: var(--indigo); font-weight: 600; }
-.tree-indent-1 { padding-left: 14px; }
-.tree-indent-2 { padding-left: 28px; }
+.tree-caret { width: 14px; text-align: center; flex-shrink: 0; }
+.tree-indent-1 { padding-left: 22px; }
+.tree-indent-2 { padding-left: 44px; }
 
 .dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
 .dot-online { background: var(--ok); }
