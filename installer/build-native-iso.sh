@@ -123,7 +123,7 @@ export LANG=C.UTF-8
 apt-get update
 apt-get install -y --no-install-recommends \
   zstd busybox e2fsprogs initramfs-tools parted dosfstools \
-  squashfs-tools util-linux iproute2 kbd ncurses-term \
+  squashfs-tools util-linux eject iproute2 kbd ncurses-term \
   linux-image-amd64 live-boot \
   xserver-xorg-core xserver-xorg-video-fbdev xserver-xorg-video-vesa \
   xserver-xorg-input-libinput xinit openbox chromium fonts-dejavu-core

@@ -500,6 +500,8 @@ async fn web_api_install(
 }
 
 async fn web_api_reboot() -> impl IntoResponse {
+    // Eject virtual/physical optical install media so BIOS/UEFI boots straight into installed disk
+    let _ = Command::new("eject").args(["-f", "/dev/sr0"]).status();
     let _ = Command::new("systemctl").arg("reboot").spawn();
     Json(json!({ "ok": true }))
 }
@@ -749,6 +751,7 @@ fn run_tui_installer() -> io::Result<()> {
                     },
                     Step::Done => {
                         if key.code == KeyCode::Enter {
+                            let _ = Command::new("eject").args(["-f", "/dev/sr0"]).status();
                             let _ = Command::new("systemctl").arg("reboot").status();
                             break;
                         }

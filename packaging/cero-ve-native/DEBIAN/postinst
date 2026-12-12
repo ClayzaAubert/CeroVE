@@ -24,7 +24,7 @@ Manage this node via http://<node-ip>:8006
 EOF
 
 if command -v systemctl >/dev/null 2>&1; then
-  systemctl enable cero-daemon.service cero-proxy.service cero-statd.service cero-ha.service || true
+  systemctl enable cero-daemon.service cero-proxy.service cero-statd.service cero-ha.service cero-guests.service || true
   if [ -d /run/systemd/system ]; then
     systemctl disable --now cero-ve.service 2>/dev/null || true
     rm -f /lib/systemd/system/cero-ve.service /usr/bin/cero-ve

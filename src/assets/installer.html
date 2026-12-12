@@ -416,7 +416,7 @@
           if (st.status === "done") {
             clearInterval(poll);
             $("#install-title").textContent = "Installation Complete!";
-            $("#install-sub").textContent = "Remove installation media and reboot into Cero VE Native.";
+            $("#install-sub").textContent = "Please remove USB/ISO installation media (optical media will auto-eject on Reboot).";
             $("#reboot-btn").hidden = false;
           } else if (st.status === "error") {
             clearInterval(poll);

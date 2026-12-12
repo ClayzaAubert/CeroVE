@@ -26,6 +26,10 @@ name = "cero-ha"
 path = "src/bin/cero_ha.rs"
 
 [[bin]]
+name = "cero-guests"
+path = "src/bin/cero_guests.rs"
+
+[[bin]]
 name = "cero-installer"
 path = "src/bin/cero_installer.rs"
 
