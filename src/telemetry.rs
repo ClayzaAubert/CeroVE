@@ -145,7 +145,7 @@ fn detect_bridges() -> Vec<String> {
     if bridges.is_empty() {
         bridges.push("vmbr0".into());
     }
-    bridges.sort();
+    bridges.sort_by_key(|b| (!b.starts_with("vmbr"), b.clone()));
     bridges
 }
 

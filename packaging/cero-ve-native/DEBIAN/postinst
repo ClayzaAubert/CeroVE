@@ -19,8 +19,8 @@ if [ ! -f /etc/cero-ve/tls/cert.pem ] && command -v openssl >/dev/null 2>&1; the
   chmod 0644 /etc/cero-ve/tls/cert.pem || true
 fi
 
-if ! grep -q '^allow vmbr0' /etc/qemu/bridge.conf 2>/dev/null; then
-  echo "allow vmbr0" >> /etc/qemu/bridge.conf
+if ! grep -q '^allow all' /etc/qemu/bridge.conf 2>/dev/null; then
+  echo "allow all" > /etc/qemu/bridge.conf
 fi
 chmod 0644 /etc/qemu/bridge.conf
 

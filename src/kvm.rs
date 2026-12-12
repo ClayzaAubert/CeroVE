@@ -381,6 +381,11 @@ pub fn start_vm(id: u32) -> Result<(), String> {
     if Path::new("/usr/lib/qemu/qemu-bridge-helper").exists()
         && Path::new(&format!("/sys/class/net/{}", cfg.bridge)).exists()
     {
+        let _ = fs::create_dir_all("/etc/qemu");
+        let acl = fs::read_to_string("/etc/qemu/bridge.conf").unwrap_or_default();
+        if !acl.contains("allow all") && !acl.contains(&format!("allow {}", cfg.bridge)) {
+            let _ = fs::write("/etc/qemu/bridge.conf", format!("{acl}\nallow all\n"));
+        }
         cmd.args([
             "-netdev", &format!("bridge,id=net0,br={}", cfg.bridge),
             "-device", "virtio-net-pci,netdev=net0",

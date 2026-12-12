@@ -140,6 +140,11 @@ async fn main() {
     };
 
     let app = Router::new()
+        .route("/", get(|| async { ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], include_bytes!("../assets/index.html").as_slice()) }))
+        .route("/index.html", get(|| async { ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], include_bytes!("../assets/index.html").as_slice()) }))
+        .route("/assets/app.css", get(|| async { ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], include_bytes!("../assets/app.css").as_slice()) }))
+        .route("/assets/app.js", get(|| async { ([(header::CONTENT_TYPE, "application/javascript; charset=utf-8")], include_bytes!("../assets/app.js").as_slice()) }))
+        .route("/assets/logo.png", get(|| async { ([(header::CONTENT_TYPE, "image/png")], include_bytes!("../assets/logo.png").as_slice()) }))
         .route("/metrics", get(api_prometheus_metrics))
         .route("/api/v1/health", get(api_health))
         .route("/api/v1/auth/login", post(api_login))
