@@ -58,16 +58,19 @@ button:disabled { cursor: not-allowed; opacity: 0.55; }
 .login-card { width: 100%; max-width: 380px; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 24px; }
 .login-card h1 { margin: 0 0 4px; font-size: 1.2rem; }
 
-/* 1:1 Proxmox 3-Pane Shell */
+/* 1:1 Proxmox 3-Pane Shell with Drag-Resizable Splitters */
 .pve-shell {
+  --tree-w: 230px;
+  --ctx-w: 180px;
+  --dock-h: 130px;
   display: grid;
-  grid-template-rows: 46px 1fr 120px;
+  grid-template-rows: 46px 1fr 4px var(--dock-h);
   height: 100vh;
   width: 100vw;
 }
 
 .pve-shell.dock-collapsed {
-  grid-template-rows: 46px 1fr 30px;
+  grid-template-rows: 46px 1fr 0px 30px;
 }
 
 .pve-topbar {
@@ -101,10 +104,16 @@ button:disabled { cursor: not-allowed; opacity: 0.55; }
 
 .pve-body {
   display: grid;
-  grid-template-columns: 230px 175px 1fr;
+  grid-template-columns: var(--tree-w) 4px var(--ctx-w) 4px 1fr;
   min-height: 0;
   overflow: hidden;
 }
+
+.splitter-v { background: var(--border); cursor: col-resize; transition: background 0.12s; }
+.splitter-h { background: var(--border); cursor: row-resize; transition: background 0.12s; }
+.splitter-v:hover, .splitter-h:hover { background: var(--indigo); }
+.drawer-form { background: var(--bg); border: 1px solid var(--border); border-radius: 5px; padding: 12px; margin-bottom: 12px; }
+.xterm-host { background: #060911; border: 1px solid var(--border); border-radius: 5px; height: 360px; overflow: hidden; margin-bottom: 8px; }
 
 .pve-tree-pane, .pve-context-pane {
   background: var(--surface);
@@ -326,6 +335,7 @@ th { font-family: var(--font-mono); font-size: 0.72rem; text-transform: uppercas
   body { overflow: auto; }
   .pve-shell { height: auto; min-height: 100vh; grid-template-rows: auto 1fr auto; }
   .pve-body { grid-template-columns: 1fr; }
+  .splitter-v, .splitter-h { display: none; }
   .mobile-only { display: inline-flex; align-items: center; justify-content: center; }
   .pve-search { display: none; }
   .pve-tree-pane {

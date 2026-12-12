@@ -75,6 +75,7 @@
           </div>
           <div class="tree-scroll" id="server-tree"></div>
         </aside>
+        <div class="splitter-v" id="split-tree" role="separator" aria-orientation="vertical" title="Drag to resize"></div>
         <div class="tree-backdrop" id="tree-backdrop" hidden></div>
 
         <!-- Pane 2: Middle Context Menu (Datacenter / Node / VM / CT / Storage) -->
@@ -82,6 +83,7 @@
           <div class="pane-header" id="context-header">Datacenter</div>
           <nav class="context-nav" id="context-nav"></nav>
         </aside>
+        <div class="splitter-v" id="split-ctx" role="separator" aria-orientation="vertical" title="Drag to resize"></div>
 
         <!-- Pane 3: Main Workspace -->
         <main class="pve-main-pane">
@@ -92,6 +94,8 @@
           <div class="main-scroll" id="main-content"></div>
         </main>
       </div>
+
+      <div class="splitter-h" id="split-dock" role="separator" aria-orientation="horizontal" title="Drag to resize"></div>
 
       <!-- Bottom Collapsible Tasks Dock (Proxmox style) -->
       <footer class="pve-tasks-dock" id="pve-tasks-dock">

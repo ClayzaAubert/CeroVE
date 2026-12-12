@@ -9,6 +9,7 @@ const state = {
   nodeCollapsed: false,
   dockTab: "tasks",
   dockCollapsed: false,
+  openDrawer: "",
   wizStep: 0,
   ctWizStep: 0,
   services: [],
@@ -53,7 +54,9 @@ const state = {
 };
 
 let activeRfb = null;
+let inlineRfb = null;
 let shellWs = null;
+let xtermTerm = null;
 const $ = (sel) => document.querySelector(sel);
 
 function formatBytes(b = 0) {
@@ -226,7 +229,7 @@ function renderAll(silent = false) {
   renderTree();
   renderContextNav();
   renderTasksDock();
-  if (!(silent && state.tab === "shell")) {
+  if (!(silent && (state.tab === "shell" || state.tab === "console" || state.openDrawer))) {
     renderMain();
   }
 }
@@ -788,37 +791,67 @@ function renderMain() {
           ${renderNotesPanel()}`;
       } else if (state.tab === "console") {
         html = `<section class="panel"><div class="panel-head"><h2>VM ${vm.id} Console (noVNC)</h2>
-          <button type="button" class="btn-primary btn-sm" data-vm-vnc="${vm.id}" data-vm-name="${esc(vm.name)}">Launch VNC Console</button></div>
-          <p class="helper-text">${vm.status === "running" ? `VM ${vm.id} is running on VNC port ${vm.vnc_port}. Click 'Launch VNC Console' to connect.` : `Start VM ${vm.id} first to open the VNC console.`}</p></section>`;
+          <div class="action-row">
+            <button type="button" class="btn-primary btn-sm" data-inline-vnc="${vm.id}">Connect Inline</button>
+            <button type="button" class="btn-secondary btn-sm" id="inline-vnc-cad">Ctrl+Alt+Del</button>
+            <button type="button" class="btn-secondary btn-sm" data-vm-vnc="${vm.id}" data-vm-name="${esc(vm.name)}">Pop-out Modal</button>
+          </div></div>
+          <div id="inline-vnc-screen" class="vnc-screen" style="height:460px;"></div>
+          <p class="helper-text" id="inline-vnc-status" style="margin-top:8px;">${vm.status === "running" ? `Ready on VNC port ${vm.vnc_port}. Click 'Connect Inline' to view screen.` : `Start VM ${vm.id} first to open console.`}</p></section>`;
       } else if (state.tab === "options") {
-        html = `<section class="panel"><div class="panel-head"><h2>VM Options</h2></div>
-          <form id="vm-options-form" class="field-row" style="align-items:end;">
+        html = `<section class="panel"><div class="panel-head"><h2>VM Options</h2>
+          <button type="button" class="btn-secondary btn-sm" data-toggle-drawer="vm-opt">Edit</button></div>
+          ${state.openDrawer === "vm-opt" ? `<form id="vm-options-form" class="drawer-form field-row" style="align-items:end;">
             <div class="field-group" style="margin:0;"><label>Name</label><input name="name" value="${esc(vm.name)}" required /></div>
             <div class="field-group" style="margin:0;"><label>CPU Type</label><select name="cpu_type"><option value="host" ${vm.cpu_type === "host" ? "selected" : ""}>host</option><option value="qemu64" ${vm.cpu_type === "qemu64" ? "selected" : ""}>qemu64</option></select></div>
             <div class="field-group" style="margin:0;"><label>Start at Boot</label><select name="onboot"><option value="1" ${vm.onboot ? "selected" : ""}>Yes</option><option value="0" ${!vm.onboot ? "selected" : ""}>No</option></select></div>
-            <button type="submit" class="btn-primary">Save Options</button>
-          </form></section>`;
+            <button type="submit" class="btn-primary">Save</button>
+          </form>` : ""}
+          <div class="table-wrap"><table class="kv-table"><tbody>
+            <tr><td>Name</td><td><strong>${esc(vm.name)}</strong></td></tr>
+            <tr><td>Start at boot</td><td>${vm.onboot ? "Yes" : "No"}</td></tr>
+            <tr><td>CPU Type</td><td><code>${esc(vm.cpu_type)}</code></td></tr>
+            <tr><td>Machine / BIOS</td><td><code>${esc(vm.machine)} / ${esc(vm.bios)}</code></td></tr>
+            <tr><td>Template</td><td>${vm.is_template ? "Yes (Read-Only)" : "No"}</td></tr>
+          </tbody></table></div></section>`;
       } else if (state.tab === "hardware") {
         const bridges = t?.bridges || ["vmbr0"];
-        html = `<section class="panel"><div class="panel-head"><h2>Hardware Configuration</h2></div>
-          <form id="edit-vm-form" class="field-row" style="align-items:end;">
+        html = `<section class="panel"><div class="panel-head"><h2>Hardware</h2>
+          <div class="action-row">
+            <button type="button" class="btn-primary btn-sm" data-toggle-drawer="vm-hw">Edit</button>
+            <button type="button" class="btn-secondary btn-sm" data-toggle-drawer="vm-disk">Add Disk</button>
+            <button type="button" class="btn-secondary btn-sm" data-toggle-drawer="vm-resize">Resize Disk</button>
+          </div></div>
+          ${state.openDrawer === "vm-hw" ? `<form id="edit-vm-form" class="drawer-form field-row" style="align-items:end;">
             <div class="field-group" style="margin:0;"><label>Cores</label><input name="cores" type="number" min="1" max="128" value="${vm.cores}" /></div>
             <div class="field-group" style="margin:0;"><label>Memory (MiB)</label><input name="memory_mb" type="number" min="256" step="256" value="${vm.memory_mb}" /></div>
             <div class="field-group" style="margin:0;"><label>BIOS</label><select name="bios"><option value="seabios" ${vm.bios === "seabios" ? "selected" : ""}>SeaBIOS</option><option value="ovmf" ${vm.bios === "ovmf" ? "selected" : ""}>OVMF (UEFI)</option></select></div>
             <div class="field-group" style="margin:0;"><label>Bridge</label><select name="bridge">${bridges.map((b) => `<option value="${esc(b)}" ${vm.bridge === b ? "selected" : ""}>${esc(b)}</option>`).join("")}</select></div>
             <div class="field-group" style="margin:0;"><label>CD/DVD (ISO)</label><select name="iso"><option value="">None</option>${state.isos.map((i) => `<option value="${esc(i.name)}" ${vm.iso === i.name ? "selected" : ""}>${esc(i.name)}</option>`).join("")}</select></div>
-            <div class="field-group" style="margin:0;"><label>Extra NIC Bridges (comma)</label><input name="extra_nics" value="${esc((vm.extra_nics || []).join(","))}" placeholder="vmbr1,vnet100" /></div>
-            <div class="field-group" style="margin:0;"><label>PCIe Passthrough BDF (comma)</label><input name="pci_devices" value="${esc((vm.pci_devices || []).join(","))}" placeholder="0000:01:00.0" /></div>
+            <div class="field-group" style="margin:0;"><label>Extra NICs (comma)</label><input name="extra_nics" value="${esc((vm.extra_nics || []).join(","))}" placeholder="vmbr1,vnet100" /></div>
+            <div class="field-group" style="margin:0;"><label>PCIe BDF (comma)</label><input name="pci_devices" value="${esc((vm.pci_devices || []).join(","))}" placeholder="0000:01:00.0" /></div>
             <button type="submit" class="btn-primary">Apply</button>
-          </form>
-          <form id="add-disk-form" class="field-row" style="margin-top:12px;align-items:end;">
-            <div class="field-group" style="margin:0;"><label>Attach Extra Disk (GiB) — current extra: ${(vm.extra_disks || []).length}</label><input name="size_gb" type="number" min="1" value="20" /></div>
-            <button type="submit" class="btn-secondary">Add Disk</button>
-          </form>
-          <form id="resize-disk-form" class="field-row" style="margin-top:10px;align-items:end;">
-            <div class="field-group" style="margin:0;"><label>Grow Primary Bootdisk (+GiB) — current: ${vm.disk_gb} GiB</label><input name="size_gb" type="number" min="1" value="10" /></div>
-            <button type="submit" class="btn-secondary">Resize Disk</button>
-          </form></section>`;
+          </form>` : ""}
+          ${state.openDrawer === "vm-disk" ? `<form id="add-disk-form" class="drawer-form field-row" style="align-items:end;">
+            <div class="field-group" style="margin:0;"><label>Extra Disk Size (GiB)</label><input name="size_gb" type="number" min="1" value="20" /></div>
+            <button type="submit" class="btn-primary">Attach Disk</button>
+          </form>` : ""}
+          ${state.openDrawer === "vm-resize" ? `<form id="resize-disk-form" class="drawer-form field-row" style="align-items:end;">
+            <div class="field-group" style="margin:0;"><label>Increment Primary Disk (+GiB)</label><input name="size_gb" type="number" min="1" value="10" /></div>
+            <button type="submit" class="btn-primary">Resize</button>
+          </form>` : ""}
+          <div class="table-wrap"><table class="kv-table"><tbody>
+            <tr><td>Memory</td><td><strong>${vm.memory_mb} MiB</strong></td></tr>
+            <tr><td>Processors</td><td>${(vm.sockets || 1) * vm.cores} (${vm.sockets || 1} sockets, ${vm.cores} cores) [<code>${esc(vm.cpu_type)}</code>]</td></tr>
+            <tr><td>BIOS</td><td>${vm.bios === "ovmf" ? "OVMF (UEFI)" : "Default (SeaBIOS)"}</td></tr>
+            <tr><td>Machine</td><td><code>${esc(vm.machine)}</code></td></tr>
+            <tr><td>CD/DVD Drive (ide2)</td><td><code>${esc(vm.iso || "none")}</code></td></tr>
+            <tr><td>Hard Disk (${esc(vm.disk_bus)}0)</td><td><code>local:vm-${vm.id}.qcow2,size=${vm.disk_gb}G</code></td></tr>
+            ${(vm.extra_disks || []).map((sz, i) => `<tr><td>Hard Disk (${esc(vm.disk_bus)}${i + 1})</td><td><code>local:vm-${vm.id}-disk-${i + 1}.qcow2,size=${sz}G</code></td></tr>`).join("")}
+            <tr><td>Network Device (net0)</td><td><code>virtio,bridge=${esc(vm.bridge)}${vm.vlan ? `,tag=${vm.vlan}` : ""}</code></td></tr>
+            ${(vm.extra_nics || []).map((br, i) => `<tr><td>Network Device (net${i + 1})</td><td><code>virtio,bridge=${esc(br)}</code></td></tr>`).join("")}
+            ${(vm.pci_devices || []).map((bdf, i) => `<tr><td>PCI Device (hostpci${i})</td><td><code>vfio-pci,host=${esc(bdf)}</code></td></tr>`).join("")}
+          </tbody></table></div></section>`;
       } else if (state.tab === "cloudinit") {
         const ci = vm.cloudinit || {};
         html = `<section class="panel"><div class="panel-head"><h2>Cloud-Init Configuration (NoCloud ISO)</h2></div>
@@ -947,16 +980,93 @@ function renderShellPane(target) {
     </section>`;
 }
 
-function connectShell(target) {
+async function connectShell(target) {
   if (shellWs) { try { shellWs.close(); } catch {} shellWs = null; }
+  if (xtermTerm) { try { xtermTerm.dispose(); } catch {} xtermTerm = null; }
   state.shellTarget = target;
   state.shellOutput = `[Connecting to ${target}...]\n`;
   renderMain();
   const proto = window.location.protocol === "https:" ? "wss" : "ws";
   shellWs = new WebSocket(`${proto}://${window.location.host}/api/v1/shell/ws?target=${encodeURIComponent(target)}`);
-  shellWs.onopen = () => appendShell(`[Connected to ${target}]\n`);
-  shellWs.onmessage = (ev) => appendShell(ev.data);
-  shellWs.onclose = () => appendShell("\n[Disconnected]\n");
+
+  // Try loading full xterm.js ANSI terminal when online; seamlessly fall back to built-in shell box when offline
+  let usingXterm = false;
+  try {
+    if (!document.getElementById("xterm-css")) {
+      const link = document.createElement("link");
+      link.id = "xterm-css";
+      link.rel = "stylesheet";
+      link.href = "https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/css/xterm.css";
+      document.head.appendChild(link);
+    }
+    const mod = await import("https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/+esm");
+    const box = $("#shell-output-box");
+    if (box && mod.Terminal) {
+      box.innerHTML = "";
+      box.className = "xterm-host";
+      xtermTerm = new mod.Terminal({ cursorBlink: true, fontFamily: "IBM Plex Mono, monospace", fontSize: 13, theme: { background: "#060911", foreground: "#f5f7fa" } });
+      xtermTerm.open(box);
+      xtermTerm.onData((d) => { if (shellWs && shellWs.readyState === WebSocket.OPEN) shellWs.send(d); });
+      usingXterm = true;
+    }
+  } catch {}
+
+  shellWs.onopen = () => usingXterm ? xtermTerm.writeln(`\x1b[36m[Connected to ${target}]\x1b[0m`) : appendShell(`[Connected to ${target}]\n`);
+  shellWs.onmessage = (ev) => usingXterm ? xtermTerm.write(ev.data) : appendShell(ev.data);
+  shellWs.onclose = () => usingXterm ? xtermTerm.writeln("\r\n\x1b[33m[Disconnected]\x1b[0m") : appendShell("\n[Disconnected]\n");
+}
+
+async function connectInlineVnc(vmId) {
+  const screen = $("#inline-vnc-screen");
+  const status = $("#inline-vnc-status");
+  if (!screen) return;
+  if (inlineRfb) { try { inlineRfb.disconnect(); } catch {} inlineRfb = null; }
+  screen.innerHTML = "";
+  if (status) status.textContent = "Connecting to inline noVNC...";
+  try {
+    const mod = await import("https://cdn.jsdelivr.net/npm/@novnc/novnc@1.5.0/lib/rfb.js");
+    const RFB = mod.default;
+    const proto = window.location.protocol === "https:" ? "wss" : "ws";
+    inlineRfb = new RFB(screen, `${proto}://${window.location.host}/api/v1/vms/${vmId}/vnc`);
+    inlineRfb.scaleViewport = true;
+    inlineRfb.addEventListener("connect", () => { if (status) status.textContent = `Connected inline to VM ${vmId}`; });
+    inlineRfb.addEventListener("disconnect", () => { if (status) status.textContent = "Disconnected."; });
+  } catch (err) {
+    if (status) status.textContent = `noVNC unavailable (${err.message}).`;
+  }
+}
+
+function initSplitters() {
+  const shell = $("#app-shell");
+  if (!shell) return;
+  const savedTree = localStorage.getItem("cero-w-tree");
+  const savedCtx = localStorage.getItem("cero-w-ctx");
+  const savedDock = localStorage.getItem("cero-h-dock");
+  if (savedTree) shell.style.setProperty("--tree-w", savedTree);
+  if (savedCtx) shell.style.setProperty("--ctx-w", savedCtx);
+  if (savedDock) shell.style.setProperty("--dock-h", savedDock);
+
+  const wireDrag = (el, axis, prop, storageKey, min, max, compute) => {
+    if (!el) return;
+    el.addEventListener("pointerdown", (e) => {
+      e.preventDefault();
+      el.setPointerCapture(e.pointerId);
+      const onMove = (ev) => {
+        const val = Math.max(min, Math.min(max, Math.round(compute(ev))));
+        shell.style.setProperty(prop, `${val}px`);
+        localStorage.setItem(storageKey, `${val}px`);
+      };
+      const onUp = () => {
+        el.removeEventListener("pointermove", onMove);
+        el.removeEventListener("pointerup", onUp);
+      };
+      el.addEventListener("pointermove", onMove);
+      el.addEventListener("pointerup", onUp);
+    });
+  };
+  wireDrag($("#split-tree"), "x", "--tree-w", "cero-w-tree", 160, 420, (e) => e.clientX);
+  wireDrag($("#split-ctx"), "x", "--ctx-w", "cero-w-ctx", 140, 320, (e) => e.clientX - parseInt(getComputedStyle(shell).getPropertyValue("--tree-w"), 10) - 4);
+  wireDrag($("#split-dock"), "y", "--dock-h", "cero-h-dock", 70, 360, (e) => window.innerHeight - e.clientY);
 }
 
 function appendShell(txt) {
@@ -1239,6 +1349,7 @@ function bindEvents() {
       state.scopeType = scopeBtn.dataset.scope;
       state.scopeId = scopeBtn.dataset.id;
       state.tab = "summary";
+      state.openDrawer = "";
       closeTree();
       renderAll();
       await refreshAll(true);
@@ -1247,6 +1358,7 @@ function bindEvents() {
     const tabBtn = e.target.closest("[data-tab]");
     if (tabBtn) {
       state.tab = tabBtn.dataset.tab;
+      state.openDrawer = "";
       renderAll();
       await refreshAll(true);
       return;
@@ -1257,6 +1369,18 @@ function bindEvents() {
 
     const vncBtn = e.target.closest("[data-vm-vnc]");
     if (vncBtn) { openVncConsole(Number(vncBtn.dataset.vmVnc), vncBtn.dataset.vmName || ""); return; }
+
+    const inlineVncBtn = e.target.closest("[data-inline-vnc]");
+    if (inlineVncBtn) { connectInlineVnc(Number(inlineVncBtn.dataset.inlineVnc)); return; }
+    if (e.target.id === "inline-vnc-cad") { if (inlineRfb) inlineRfb.sendCtrlAltDel(); return; }
+
+    const drawerBtn = e.target.closest("[data-toggle-drawer]");
+    if (drawerBtn) {
+      const name = drawerBtn.dataset.toggleDrawer;
+      state.openDrawer = state.openDrawer === name ? "" : name;
+      renderMain();
+      return;
+    }
 
     const vmAct = e.target.closest("[data-vm-act]");
     if (vmAct) { await api(`/vms/${vmAct.dataset.vmId}/${vmAct.dataset.vmAct}`, "POST"); flash(`VM ${vmAct.dataset.vmId}: ${vmAct.dataset.vmAct}`); await refreshAll(); return; }
@@ -1757,6 +1881,7 @@ async function boot() {
   document.documentElement.setAttribute("data-theme", saved);
   $("#toggle-theme-btn").textContent = saved === "dark" ? "Light" : "Dark";
   bindEvents();
+  initSplitters();
   await refreshAll();
   setInterval(() => {
     if (!state.authed || document.hidden || state.uploading || document.querySelector("dialog[open]")) return;
