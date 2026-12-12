@@ -26,6 +26,7 @@ jobs:
         run: cargo build --release
 
       - name: Package cero-ve .deb
+        shell: bash
         run: |
           mkdir -p build packaging/cero-ve/usr/bin
           cp target/release/cero-ve packaging/cero-ve/usr/bin/cero-ve
@@ -33,7 +34,7 @@ jobs:
           chmod 0755 packaging/cero-ve/DEBIAN/postinst
 
           VERSION="${GITHUB_REF_NAME#v}"
-          if [[ "$GITHUB_REF_TYPE" != "tag" ]]; then
+          if [ "$GITHUB_REF_TYPE" != "tag" ]; then
             VERSION="0.1.0+${GITHUB_RUN_NUMBER}"
           fi
           sed -i "s/^Version:.*/Version: ${VERSION}/" packaging/cero-ve/DEBIAN/control
