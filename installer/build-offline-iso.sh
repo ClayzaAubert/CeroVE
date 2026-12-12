@@ -26,7 +26,7 @@ LIVE_ROOT="${WORK_DIR}/live-rootfs"
 
 cleanup() {
   for root in "$BASE_ROOT" "$LIVE_ROOT"; do
-    for m in dev/pts dev proc sys; do
+    for m in dev/pts dev proc sys run; do
       umount -lf "${root}/${m}" 2>/dev/null || true
     done
   done
@@ -38,10 +38,13 @@ mkdir -p "${ISO_ROOT}/live" "${ISO_ROOT}/boot/grub" "$OUT_DIR"
 
 mount_chroot() {
   local root="$1"
+  chmod 1777 "${root}/tmp"
+  mkdir -p "${root}/run"
   mount --bind /dev "${root}/dev"
   mount --bind /dev/pts "${root}/dev/pts"
   mount -t proc proc "${root}/proc"
   mount -t sysfs sysfs "${root}/sys"
+  mount -t tmpfs tmpfs "${root}/run"
   cat <<'EOF' > "${root}/usr/sbin/policy-rc.d"
 #!/bin/sh
 exit 101
@@ -52,7 +55,7 @@ EOF
 umount_chroot() {
   local root="$1"
   rm -f "${root}/usr/sbin/policy-rc.d"
-  for m in dev/pts dev proc sys; do
+  for m in dev/pts dev proc sys run; do
     umount -lf "${root}/${m}" 2>/dev/null || true
   done
 }
@@ -77,7 +80,10 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get update
 apt-get install -y --no-install-recommends \
   ca-certificates curl gnupg systemd-sysv openssh-server sudo jq \
-  iproute2 ifupdown2 chrony locales grub-common grub-pc-bin grub-efi-amd64-bin
+  iproute2 ifupdown2 chrony locales grub-common grub-pc-bin grub-efi-amd64-bin \
+  debconf-utils zstd busybox udev kmod cpio initramfs-tools
+
+echo "postfix postfix/main_mailer_type select No configuration" | debconf-set-selections
 
 curl -fsSL https://enterprise.proxmox.com/debian/proxmox-archive-keyring-trixie.gpg \
   -o /usr/share/keyrings/proxmox-archive-keyring.gpg
@@ -91,8 +97,7 @@ Signed-By: /usr/share/keyrings/proxmox-archive-keyring.gpg
 SRC
 
 apt-get update
-apt-get install -y --no-install-recommends \
-  proxmox-default-kernel proxmox-ve postfix open-iscsi
+apt-get install -y proxmox-default-kernel proxmox-ve postfix open-iscsi
 
 apt-get remove -y os-prober || true
 CHROOT_BASE
@@ -123,8 +128,9 @@ chroot "$LIVE_ROOT" /bin/bash -e <<'CHROOT_LIVE'
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
 apt-get install -y --no-install-recommends \
-  linux-image-amd64 live-boot systemd-sysv parted dosfstools e2fsprogs \
-  squashfs-tools util-linux iproute2 kbd ncurses-term
+  zstd busybox udev kmod cpio initramfs-tools systemd-sysv \
+  parted dosfstools e2fsprogs squashfs-tools util-linux iproute2 kbd ncurses-term
+apt-get install -y linux-image-amd64 live-boot
 apt-get clean
 rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
 CHROOT_LIVE
