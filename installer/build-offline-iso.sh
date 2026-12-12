@@ -29,6 +29,7 @@ cleanup() {
     for m in dev/shm dev/pts dev proc sys run; do
       umount -lf "${root}/${m}" 2>/dev/null || true
     done
+    umount -lf "$root" 2>/dev/null || true
   done
   rm -rf "$WORK_DIR"
 }
@@ -38,6 +39,9 @@ mkdir -p "${ISO_ROOT}/live" "${ISO_ROOT}/boot/grub" "$OUT_DIR"
 
 mount_chroot() {
   local root="$1"
+  # Bind-mount root onto itself so unshare --propagation private (zz-proxmox-boot) works in chroot
+  mount --bind "$root" "$root"
+  mount --make-rprivate "$root"
   chmod 1777 "${root}/tmp"
   mkdir -p "${root}/run" "${root}/dev/shm" "${root}/etc/initramfs-tools/conf.d"
   touch "${root}/etc/fstab"
@@ -62,6 +66,7 @@ umount_chroot() {
   for m in dev/shm dev/pts dev proc sys run; do
     umount -lf "${root}/${m}" 2>/dev/null || true
   done
+  umount -lf "$root" 2>/dev/null || true
 }
 
 echo "=== [1/4] Bootstrapping Cero VE Base OS (Debian 13 Trixie + PVE 9) ==="
