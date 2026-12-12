@@ -26,7 +26,7 @@ LIVE_ROOT="${WORK_DIR}/live-rootfs"
 
 cleanup() {
   for root in "$BASE_ROOT" "$LIVE_ROOT"; do
-    for m in dev/pts dev proc sys run; do
+    for m in dev/shm dev/pts dev proc sys run; do
       umount -lf "${root}/${m}" 2>/dev/null || true
     done
   done
@@ -39,9 +39,13 @@ mkdir -p "${ISO_ROOT}/live" "${ISO_ROOT}/boot/grub" "$OUT_DIR"
 mount_chroot() {
   local root="$1"
   chmod 1777 "${root}/tmp"
-  mkdir -p "${root}/run"
+  mkdir -p "${root}/run" "${root}/dev/shm" "${root}/etc/initramfs-tools/conf.d"
+  touch "${root}/etc/fstab"
+  ln -sf /proc/self/mounts "${root}/etc/mtab"
+  echo "RESUME=none" > "${root}/etc/initramfs-tools/conf.d/resume"
   mount --bind /dev "${root}/dev"
   mount --bind /dev/pts "${root}/dev/pts"
+  mount -t tmpfs tmpfs "${root}/dev/shm"
   mount -t proc proc "${root}/proc"
   mount -t sysfs sysfs "${root}/sys"
   mount -t tmpfs tmpfs "${root}/run"
@@ -55,7 +59,7 @@ EOF
 umount_chroot() {
   local root="$1"
   rm -f "${root}/usr/sbin/policy-rc.d"
-  for m in dev/pts dev proc sys run; do
+  for m in dev/shm dev/pts dev proc sys run; do
     umount -lf "${root}/${m}" 2>/dev/null || true
   done
 }
@@ -77,6 +81,9 @@ mount_chroot "$BASE_ROOT"
 
 chroot "$BASE_ROOT" /bin/bash -e <<'CHROOT_BASE'
 export DEBIAN_FRONTEND=noninteractive
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C.UTF-8
+export LANG=C.UTF-8
 apt-get update
 apt-get install -y --no-install-recommends \
   ca-certificates curl gnupg systemd-sysv openssh-server sudo jq \
@@ -126,6 +133,9 @@ mount_chroot "$LIVE_ROOT"
 
 chroot "$LIVE_ROOT" /bin/bash -e <<'CHROOT_LIVE'
 export DEBIAN_FRONTEND=noninteractive
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C.UTF-8
+export LANG=C.UTF-8
 apt-get update
 apt-get install -y --no-install-recommends \
   zstd busybox udev kmod cpio initramfs-tools systemd-sysv \
