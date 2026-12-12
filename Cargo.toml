@@ -3,24 +3,15 @@ name = "cero-ve"
 version = "0.1.0"
 edition = "2021"
 license = "AGPL-3.0-or-later"
-description = "Lightweight Rust server, simplified Web UI, and offline TUI installer for Cero VE (Debian 13 / PVE 9)"
-
-[[bin]]
-name = "cero-ve"
-path = "src/main.rs"
+description = "Rust TUI offline installer for Cero VE (Debian 13 / PVE 9)"
 
 [[bin]]
 name = "cero-installer"
 path = "src/bin/cero_installer.rs"
 
 [dependencies]
-axum = "0.8"
 crossterm = "0.28"
 ratatui = "0.29"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "signal"] }
 
 [profile.release]
 opt-level = "z"

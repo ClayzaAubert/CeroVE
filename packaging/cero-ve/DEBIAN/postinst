@@ -1,32 +1,15 @@
 #!/bin/bash
 set -euo pipefail
 
-# Disable Proxmox enterprise repositories cleanly (both legacy .list and Trixie deb822 .sources)
-for f in \
-  /etc/apt/sources.list.d/pve-enterprise.list \
-  /etc/apt/sources.list.d/ceph.list \
-  /etc/apt/sources.list.d/pve-enterprise.sources \
-  /etc/apt/sources.list.d/ceph.sources; do
-  if [ -f "$f" ]; then
-    mv -f "$f" "${f}.disabled"
-  fi
-done
-
-cat <<'EOF' > /etc/issue
-
-------------------------------------------------------------------------------
-Welcome to Cero VE (Debian 13 Trixie / Rust Engine)
-Manage this node via http://<node-ip>:8080 (PVE API on https://<node-ip>:8006).
-------------------------------------------------------------------------------
-
-EOF
-
-if command -v systemctl >/dev/null 2>&1; then
-  systemctl enable cero-ve.service || true
-  if [ -d /run/systemd/system ]; then
-    systemctl daemon-reload || true
-    systemctl restart cero-ve.service || true
-  fi
+# Clean up legacy port 8080 cero-ve.service if upgrading from an earlier build
+if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+  systemctl disable --now cero-ve.service 2>/dev/null || true
+  systemctl enable pve-cluster pvedaemon pveproxy pvestatd 2>/dev/null || true
 fi
+rm -f /lib/systemd/system/cero-ve.service /etc/default/cero-ve /usr/bin/cero-ve
+
+# Apply Cero VE branding, theme, and subscription-free config
+chmod 0755 /usr/sbin/cero-ve-apply-brand
+/usr/sbin/cero-ve-apply-brand
 
 exit 0

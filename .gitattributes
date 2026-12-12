@@ -1,6 +1,7 @@
 * text=auto eol=lf
 *.sh text eol=lf
 postinst text eol=lf
+cero-ve-apply-brand text eol=lf
 control text eol=lf
 *.sources text eol=lf
 *.conf text eol=lf

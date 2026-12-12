@@ -1,0 +1,197 @@
+/* Cero VE Theme Overlay for Proxmox VE 9 (CeroSphere Brand Guidelines v1.1)
+ * Palette:
+ *   Deep Navy : #090D16
+ *   Surface   : #101624
+ *   Surface 2 : #172034
+ *   Border    : #232E47
+ *   Indigo    : #5B6EF5
+ *   Teal      : #17E8C4
+ *   Paper     : #F5F7FA
+ *   Slate     : #8B96AF
+ */
+
+:root {
+  --cero-bg: #090d16;
+  --cero-surface: #101624;
+  --cero-surface-alt: #172034;
+  --cero-border: #232e47;
+  --cero-indigo: #5b6ef5;
+  --cero-teal: #17e8c4;
+  --cero-paper: #f5f7fa;
+  --cero-slate: #8b96af;
+  --cero-font-display: "Space Grotesk", "Segoe UI", system-ui, sans-serif;
+  --cero-font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+body.x-body,
+.x-viewport,
+.x-border-layout-ct {
+  background-color: var(--cero-bg) !important;
+  color: var(--cero-paper) !important;
+  font-family: var(--cero-font-display) !important;
+}
+
+/* Panels, toolbars, headers, sidebars */
+.x-panel-body-default,
+.x-panel-default,
+.x-grid-view,
+.x-tree-view,
+.x-window-body-default,
+.x-menu-body {
+  background-color: var(--cero-surface) !important;
+  color: var(--cero-paper) !important;
+  border-color: var(--cero-border) !important;
+}
+
+.x-toolbar-default,
+.x-panel-header-default,
+.x-window-header-default,
+.x-tab-bar-default,
+.x-column-header {
+  background-color: var(--cero-bg) !important;
+  background-image: none !important;
+  border-color: var(--cero-border) !important;
+  color: var(--cero-paper) !important;
+}
+
+.x-panel-header-title-default,
+.x-window-header-title-default,
+.x-column-header-text-inner,
+.x-form-item-label-default,
+.x-toolbar-text-default {
+  color: var(--cero-paper) !important;
+}
+
+/* Grid & Tree rows */
+.x-grid-item {
+  background-color: var(--cero-surface) !important;
+  color: var(--cero-paper) !important;
+}
+
+.x-grid-item-alt {
+  background-color: #0d1320 !important;
+}
+
+.x-grid-item-over {
+  background-color: var(--cero-surface-alt) !important;
+}
+
+.x-grid-item-selected {
+  background-color: rgba(91, 110, 245, 0.24) !important;
+  color: var(--cero-paper) !important;
+}
+
+.x-grid-cell-inner {
+  color: var(--cero-paper) !important;
+}
+
+/* Tabs */
+.x-tab-default {
+  background-color: var(--cero-surface) !important;
+  border-color: var(--cero-border) !important;
+}
+
+.x-tab-default .x-tab-inner-default {
+  color: var(--cero-slate) !important;
+}
+
+.x-tab-default.x-tab-active {
+  background-color: var(--cero-surface-alt) !important;
+  border-bottom: 2px solid var(--cero-teal) !important;
+}
+
+.x-tab-default.x-tab-active .x-tab-inner-default {
+  color: var(--cero-paper) !important;
+  font-weight: 600 !important;
+}
+
+/* Buttons */
+.x-btn-default-small,
+.x-btn-default-toolbar-small {
+  background-color: var(--cero-surface-alt) !important;
+  background-image: none !important;
+  border-color: var(--cero-border) !important;
+  border-radius: 5px !important;
+}
+
+.x-btn-default-small .x-btn-inner,
+.x-btn-default-toolbar-small .x-btn-inner {
+  color: var(--cero-paper) !important;
+}
+
+.x-btn-default-small.x-btn-over,
+.x-btn-default-toolbar-small.x-btn-over {
+  background-color: #1f2b44 !important;
+  border-color: var(--cero-indigo) !important;
+}
+
+/* Primary Create VM / Create CT & Submit buttons */
+.x-btn-default-toolbar-small.x-btn-focus,
+.x-window .x-btn-default-small:first-of-type {
+  border-color: var(--cero-teal) !important;
+}
+
+/* Inputs & Selects */
+.x-form-text-default,
+.x-form-trigger-wrap-default {
+  background-color: var(--cero-bg) !important;
+  color: var(--cero-paper) !important;
+  border-color: var(--cero-border) !important;
+}
+
+.x-form-trigger-default {
+  background-color: var(--cero-surface-alt) !important;
+  color: var(--cero-paper) !important;
+}
+
+.x-boundlist,
+.x-boundlist-item {
+  background-color: var(--cero-surface) !important;
+  color: var(--cero-paper) !important;
+  border-color: var(--cero-border) !important;
+}
+
+.x-boundlist-item-over,
+.x-boundlist-selected {
+  background-color: var(--cero-surface-alt) !important;
+  color: var(--cero-teal) !important;
+}
+
+/* Progress bars */
+.x-progress-default {
+  background-color: var(--cero-bg) !important;
+  border-color: var(--cero-border) !important;
+}
+
+.x-progress-default .x-progress-bar-default {
+  background-color: var(--cero-indigo) !important;
+  background-image: none !important;
+}
+
+/* Cero VE top-left logo lockup */
+.cero-brand-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--cero-font-display);
+  font-size: 16px;
+  letter-spacing: -0.02em;
+  color: var(--cero-paper);
+  padding: 0 6px;
+}
+
+.cero-brand-badge img {
+  height: 24px;
+  width: auto;
+  display: block;
+}
+
+.cero-brand-badge .cero-ve-accent {
+  color: var(--cero-teal);
+  font-weight: 500;
+}
+
+/* Hide subscription menu rows cleanly */
+.cero-hide-sub {
+  display: none !important;
+}

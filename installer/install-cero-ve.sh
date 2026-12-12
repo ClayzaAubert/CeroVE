@@ -45,7 +45,7 @@ RELEASE_JSON=$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest"
 TMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-URL=$(echo "$RELEASE_JSON" | jq -r '.assets[] | select(.name | startswith("cero-ve_") and endswith("_amd64.deb")) | .browser_download_url' | head -n1)
+URL=$(echo "$RELEASE_JSON" | jq -r '.assets[] | select(.name | startswith("cero-ve_") and endswith(".deb")) | .browser_download_url' | sort -V | tail -n1)
 if [ -n "$URL" ] && [ "$URL" != "null" ]; then
   curl -fsSL "$URL" -o "${TMP_DIR}/cero-ve.deb"
   apt-get install -y "${TMP_DIR}/cero-ve.deb"
@@ -60,4 +60,4 @@ apt-get remove -y os-prober || true
 echo ""
 echo "Cero VE installation complete. Reboot into the Proxmox/Cero VE kernel:"
 echo "  systemctl reboot"
-echo "After reboot, open http://$(hostname -I | awk '{print $1}'):8080"
+echo "After reboot, open https://$(hostname -I | awk '{print $1}'):8006"

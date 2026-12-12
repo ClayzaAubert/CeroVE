@@ -1,4 +1,4 @@
-name: Build Cero VE (Rust .deb + Pro Offline ISO)
+name: Build Cero VE (.deb + Pro Offline ISO)
 
 on:
   push:
@@ -21,21 +21,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Run Rust unit tests (server + installer)
+      - name: Run Rust unit tests (cero-installer)
         run: cargo test
 
-      - name: Build optimized release binaries
+      - name: Build optimized cero-installer binary
         run: cargo build --release
 
       - name: Package cero-ve .deb and stage cero-installer
         id: pkg
         shell: bash
         run: |
-          mkdir -p build packaging/cero-ve/usr/bin
-          cp target/release/cero-ve packaging/cero-ve/usr/bin/cero-ve
+          mkdir -p build
           cp target/release/cero-installer build/cero-installer
-          chmod 0755 packaging/cero-ve/usr/bin/cero-ve build/cero-installer
+          chmod 0755 build/cero-installer
           chmod 0755 packaging/cero-ve/DEBIAN/postinst
+          chmod 0755 packaging/cero-ve/usr/sbin/cero-ve-apply-brand
 
           VERSION="${GITHUB_REF_NAME#v}"
           if [ "$GITHUB_REF_TYPE" != "tag" ]; then
@@ -44,9 +44,9 @@ jobs:
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           sed -i "s/^Version:.*/Version: ${VERSION}/" packaging/cero-ve/DEBIAN/control
 
-          dpkg-deb --build --root-owner-group packaging/cero-ve "build/cero-ve_${VERSION}_amd64.deb"
-          dpkg-deb --info "build/cero-ve_${VERSION}_amd64.deb"
-          ls -lh target/release/cero-ve target/release/cero-installer "build/cero-ve_${VERSION}_amd64.deb"
+          dpkg-deb --build --root-owner-group packaging/cero-ve "build/cero-ve_${VERSION}_all.deb"
+          dpkg-deb --info "build/cero-ve_${VERSION}_all.deb"
+          ls -lh target/release/cero-installer "build/cero-ve_${VERSION}_all.deb"
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
@@ -75,7 +75,7 @@ jobs:
             grub-common grub-pc-bin grub-efi-amd64-bin \
             curl ca-certificates
 
-      - name: Download Rust binaries & .deb
+      - name: Download cero-installer & cero-ve .deb
         uses: actions/download-artifact@v4
         with:
           name: cero-ve-amd64-artifacts
@@ -85,7 +85,7 @@ jobs:
         shell: bash
         run: |
           VERSION="${{ needs.build-deb.outputs.version }}"
-          DEB_FILE=$(ls build/cero-ve_*_amd64.deb | head -n1)
+          DEB_FILE=$(ls build/cero-ve_*.deb | head -n1)
           chmod +x installer/build-offline-iso.sh build/cero-installer
           sudo bash installer/build-offline-iso.sh "$VERSION" "$DEB_FILE" build/cero-installer build
           sudo chown -R "$(id -u):$(id -g)" build
@@ -114,7 +114,7 @@ jobs:
         with:
           tag_name: latest
           name: Cero VE Latest (${{ needs.build-deb.outputs.version }})
-          body: Automated Pro Offline ISO build from `main` (Debian 13 Trixie + PVE 9 + Rust TUI Installer, fixed hostname `cerove`).
+          body: Automated Pro Offline ISO build from `main` (Debian 13 Trixie + PVE 9 full UI rebranded to Cero VE on `:8006` + Rust TUI Installer, fixed hostname `cerove`).
           make_latest: true
           files: |
             build/*.deb

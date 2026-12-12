@@ -2,10 +2,11 @@ Package: cero-ve
 Version: 0.1.0
 Section: admin
 Priority: optional
-Architecture: amd64
+Architecture: all
 Maintainer: CeroSphere <cerosphere@gmail.com>
 Depends: ca-certificates
 Recommends: proxmox-ve
-Description: Cero VE lightweight Rust management server and Web UI
- Single-binary Rust server with embedded simplified Web UI for Debian 13
- (Trixie) and Proxmox VE 9, without subscription nags or Nginx overhead.
+Description: Cero VE branding, CeroSphere v1.1 theme, and subscription-free PVE 9 setup
+ Rebrands the full Proxmox VE 9 Web UI (:8006) to Cero VE using the official
+ CeroSphere Brand Guidelines v1.1 palette and logo, removes subscription nags,
+ disables enterprise repositories, and preserves branding across apt upgrades.
