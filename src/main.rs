@@ -23,6 +23,7 @@ use crate::pve::{
 const INDEX_HTML: &str = include_str!("assets/index.html");
 const APP_CSS: &str = include_str!("assets/app.css");
 const APP_JS: &str = include_str!("assets/app.js");
+const LOGO_PNG: &[u8] = include_bytes!("assets/logo.png");
 
 #[derive(Clone)]
 struct AppState {
@@ -65,6 +66,7 @@ async fn main() {
         .route("/", get(serve_index))
         .route("/assets/app.css", get(serve_css))
         .route("/assets/app.js", get(serve_js))
+        .route("/assets/logo.png", get(serve_logo))
         .route("/cero/health", get(health_check))
         .route("/cero/demo/resources", get(demo_list))
         .route("/cero/demo/action", post(demo_action))
@@ -104,6 +106,10 @@ async fn serve_js() -> impl IntoResponse {
         )],
         APP_JS,
     )
+}
+
+async fn serve_logo() -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, "image/png")], LOGO_PNG)
 }
 
 async fn health_check(State(state): State<AppState>) -> impl IntoResponse {

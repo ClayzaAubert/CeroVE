@@ -432,7 +432,7 @@ function setSidebarOpen(open) {
 }
 
 function initTheme() {
-  const saved = localStorage.getItem("cero-theme") || "light";
+  const saved = localStorage.getItem("cero-theme") || "dark";
   document.documentElement.setAttribute("data-theme", saved);
   $("#toggle-theme-btn").textContent = saved === "dark" ? "Tema Terang" : "Tema Gelap";
 }

@@ -1,9 +1,16 @@
 <!doctype html>
-<html lang="id" data-theme="light">
+<html lang="id" data-theme="dark">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Cero VE</title>
+    <link rel="icon" type="image/png" href="/assets/logo.png" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&display=swap"
+      rel="stylesheet"
+    />
     <link rel="stylesheet" href="/assets/app.css" />
   </head>
   <body>
@@ -11,8 +18,15 @@
       <aside class="sidebar" id="sidebar" aria-label="Navigasi Cluster">
         <div class="sidebar-header">
           <div class="brand">
-            <span class="brand-mark" aria-hidden="true">CV</span>
-            <span class="brand-name">Cero VE</span>
+            <img
+              src="/assets/logo.png"
+              alt="CeroSphere"
+              width="34"
+              height="28"
+              class="brand-logo"
+              fetchpriority="high"
+            />
+            <span class="brand-name"><strong>cero</strong><span>ve</span></span>
           </div>
           <button
             type="button"
@@ -96,7 +110,7 @@
               id="toggle-theme-btn"
               aria-label="Ganti tema terang atau gelap"
             >
-              Tema Gelap
+              Tema Terang
             </button>
 
             <button type="button" class="btn-primary" id="open-create-btn">

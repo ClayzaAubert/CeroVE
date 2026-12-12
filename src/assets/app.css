@@ -1,41 +1,48 @@
 :root {
-  --bg: #f6f7f9;
+  --font-display: "Space Grotesk", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* CeroSphere Brand Guidelines v1.1 - Dark (Deep Navy default) */
+  --bg: #090d16;
+  --surface: #101624;
+  --surface-alt: #172034;
+  --border: #232e47;
+  --text: #f5f7fa;
+  --text-muted: #8b96af;
+  --accent: #17e8c4;
+  --accent-hover: #3cf0d2;
+  --accent-text: #090d16;
+  --indigo: #5b6ef5;
+  --ok: #17e8c4;
+  --ok-bg: rgba(23, 232, 196, 0.14);
+  --warn: #fbbf24;
+  --warn-bg: rgba(251, 191, 36, 0.14);
+  --danger: #f87171;
+  --danger-bg: rgba(248, 113, 113, 0.14);
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --focus: 2px solid #17e8c4;
+}
+
+[data-theme="light"] {
+  /* CeroSphere Brand Guidelines v1.1 - Light (Paper surface) */
+  --bg: #f5f7fa;
   --surface: #ffffff;
-  --surface-alt: #eef1f5;
-  --border: #d7dde5;
-  --text: #161c24;
-  --text-muted: #526071;
-  --accent: #0f62fe;
-  --accent-hover: #0043ce;
+  --surface-alt: #e9eef5;
+  --border: #d2dbe8;
+  --text: #090d16;
+  --text-muted: #4e5a70;
+  --accent: #0c7a68;
+  --accent-hover: #095e50;
   --accent-text: #ffffff;
-  --ok: #137333;
-  --ok-bg: #e6f4ea;
-  --warn: #a15c07;
+  --indigo: #4658d9;
+  --ok: #0c7a68;
+  --ok-bg: #e1f7f3;
+  --warn: #92400e;
   --warn-bg: #fef3c7;
   --danger: #b42318;
   --danger-bg: #fee4e2;
-  --radius-sm: 6px;
-  --radius-md: 10px;
-  --focus: 2px solid #0f62fe;
-}
-
-[data-theme="dark"] {
-  --bg: #11151c;
-  --surface: #181e27;
-  --surface-alt: #212936;
-  --border: #2d3748;
-  --text: #f1f5f9;
-  --text-muted: #9aa7b8;
-  --accent: #4d8dff;
-  --accent-hover: #74a6ff;
-  --accent-text: #0b1220;
-  --ok: #4ade80;
-  --ok-bg: #122b1d;
-  --warn: #fbbf24;
-  --warn-bg: #2e220c;
-  --danger: #f87171;
-  --danger-bg: #351518;
-  --focus: 2px solid #74a6ff;
+  --focus: 2px solid #4658d9;
 }
 
 * {
@@ -44,7 +51,7 @@
 
 body {
   margin: 0;
-  font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+  font-family: var(--font-display);
   background: var(--bg);
   color: var(--text);
   line-height: 1.5;
@@ -110,25 +117,31 @@ button:disabled {
   display: flex;
   align-items: center;
   gap: 10px;
+  padding: 4px 2px;
 }
 
-.brand-mark {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 32px;
-  height: 32px;
-  border-radius: var(--radius-sm);
-  background: var(--accent);
-  color: var(--accent-text);
-  font-weight: 700;
-  font-size: 0.85rem;
+.brand-logo {
+  display: block;
+  width: 34px;
+  height: 28px;
+  object-fit: contain;
 }
 
 .brand-name {
+  font-family: var(--font-display);
+  font-size: 1.2rem;
+  letter-spacing: -0.02em;
+  line-height: 1;
+}
+
+.brand-name strong {
   font-weight: 700;
-  font-size: 1.05rem;
-  letter-spacing: -0.01em;
+}
+
+.brand-name span {
+  font-weight: 500;
+  color: var(--accent);
+  margin-left: 2px;
 }
 
 .sidebar-nav {
@@ -147,8 +160,11 @@ button:disabled {
 
 .nav-label {
   margin: 0 0 4px 8px;
-  font-size: 0.78rem;
-  font-weight: 600;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 500;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
   color: var(--text-muted);
 }
 
@@ -179,7 +195,7 @@ button:disabled {
 
 .nav-item.active {
   background: var(--surface-alt);
-  border-color: var(--border);
+  border-color: var(--indigo);
   font-weight: 600;
 }
 
@@ -361,8 +377,9 @@ button:disabled {
 }
 
 .metric-value {
+  font-family: var(--font-mono);
   font-size: 1.15rem;
-  font-weight: 650;
+  font-weight: 600;
   color: var(--text);
 }
 
@@ -376,7 +393,7 @@ button:disabled {
 
 .bar-fill {
   height: 100%;
-  background: var(--accent);
+  background: var(--indigo);
 }
 
 .table-wrap {
@@ -398,9 +415,12 @@ td {
 }
 
 th {
-  font-size: 0.8rem;
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
   color: var(--text-muted);
-  font-weight: 600;
+  font-weight: 500;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
 }
 
 .status-tag {
