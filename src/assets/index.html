@@ -45,7 +45,7 @@
               Summary &amp; Guests
             </button>
             <button type="button" class="nav-item" data-view="cluster">
-              Cluster &amp; Nodes
+              Cluster &amp; Services
             </button>
             <button type="button" class="nav-item" data-view="storage">
               Storage &amp; ISOs
@@ -107,23 +107,18 @@
             <button
               type="button"
               class="btn-secondary"
-              id="toggle-advanced-btn"
-              aria-pressed="false"
-            >
-              Mode: Simple
-            </button>
-
-            <button
-              type="button"
-              class="btn-secondary"
               id="toggle-theme-btn"
               aria-label="Switch light or dark theme"
             >
               Light Theme
             </button>
 
-            <button type="button" class="btn-primary" id="open-create-btn">
-              Create VM / CT
+            <button type="button" class="btn-primary" id="open-create-vm-btn">
+              Create VM
+            </button>
+
+            <button type="button" class="btn-secondary" id="open-create-ct-btn">
+              Create CT
             </button>
           </div>
         </header>
@@ -145,112 +140,349 @@
       </div>
     </div>
 
-    <dialog class="modal" id="create-modal" aria-labelledby="create-modal-title">
-      <form id="create-form" class="modal-card">
+    <!-- 8-Tab Proxmox-Parity Create VM Wizard -->
+    <dialog class="modal modal-wide" id="create-vm-modal" aria-labelledby="create-vm-title">
+      <form id="create-vm-form" class="modal-card">
         <div class="modal-header">
-          <h2 id="create-modal-title">Create Virtual Machine or Container</h2>
-          <button type="button" class="icon-btn" data-close-modal="create-modal" aria-label="Close">
-            &times;
-          </button>
+          <h2 id="create-vm-title">Create: Virtual Machine</h2>
+          <button type="button" class="icon-btn" data-close-modal="create-vm-modal" aria-label="Close">&times;</button>
         </div>
 
-        <div class="wizard-steps" aria-label="Creation steps">
-          <span class="step-chip active" data-step-chip="1">1. General</span>
-          <span class="step-chip" data-step-chip="2">2. Resources</span>
-          <span class="step-chip" data-step-chip="3">3. Confirm</span>
+        <div class="wizard-steps" id="vm-wizard-tabs">
+          <button type="button" class="step-chip active" data-vm-step="1">1. General</button>
+          <button type="button" class="step-chip" data-vm-step="2">2. OS</button>
+          <button type="button" class="step-chip" data-vm-step="3">3. System</button>
+          <button type="button" class="step-chip" data-vm-step="4">4. Disks</button>
+          <button type="button" class="step-chip" data-vm-step="5">5. CPU</button>
+          <button type="button" class="step-chip" data-vm-step="6">6. Memory</button>
+          <button type="button" class="step-chip" data-vm-step="7">7. Network</button>
+          <button type="button" class="step-chip" data-vm-step="8">8. Confirm</button>
         </div>
 
-        <div class="wizard-pane" data-step-pane="1">
+        <div class="wizard-pane" data-vm-pane="1">
+          <div class="field-row">
+            <div class="field-group">
+              <label for="vm-node">Node</label>
+              <select id="vm-node" name="node"></select>
+            </div>
+            <div class="field-group">
+              <label for="vm-id">VM ID</label>
+              <input id="vm-id" name="vmid" type="number" min="100" max="999999" required />
+            </div>
+          </div>
           <div class="field-group">
-            <label for="workload-type">Type</label>
-            <select id="workload-type" name="type">
-              <option value="qemu">Virtual Machine (KVM, full OS)</option>
-              <option value="lxc">Container (LXC, lightweight Linux)</option>
+            <label for="vm-name">Name</label>
+            <input id="vm-name" name="name" type="text" required placeholder="e.g. ubuntu-srv-01" />
+          </div>
+          <label class="check-row"><input type="checkbox" name="onboot" value="1" /> Start at boot</label>
+        </div>
+
+        <div class="wizard-pane" data-vm-pane="2" hidden>
+          <div class="field-group">
+            <label for="vm-iso">ISO Image</label>
+            <select id="vm-iso" name="iso"></select>
+          </div>
+          <div class="field-group">
+            <label for="vm-ostype">Guest OS Type</label>
+            <select id="vm-ostype" name="ostype">
+              <option value="l26">Linux 6.x - 2.6 Kernel (l26)</option>
+              <option value="win11">Microsoft Windows 11 / 2022 / 2025 (win11)</option>
+              <option value="win10">Microsoft Windows 10 / 2016 / 2019 (win10)</option>
+              <option value="other">Other</option>
             </select>
           </div>
+        </div>
 
-          <div class="field-group">
-            <label for="workload-name">Name / Hostname</label>
-            <input
-              id="workload-name"
-              name="name"
-              type="text"
-              required
-              placeholder="e.g. web-server-01"
-            />
-          </div>
-
+        <div class="wizard-pane" data-vm-pane="3" hidden>
           <div class="field-row">
             <div class="field-group">
-              <label for="workload-vmid">VM ID</label>
-              <input id="workload-vmid" name="vmid" type="number" min="100" max="999999" required />
+              <label for="vm-machine">Machine</label>
+              <select id="vm-machine" name="machine">
+                <option value="">Default (i440fx)</option>
+                <option value="q35">q35</option>
+              </select>
             </div>
             <div class="field-group">
-              <label for="workload-node">Target Node</label>
-              <select id="workload-node" name="node"></select>
+              <label for="vm-bios">BIOS</label>
+              <select id="vm-bios" name="bios">
+                <option value="seabios">Default (SeaBIOS)</option>
+                <option value="ovmf">OVMF (UEFI)</option>
+              </select>
             </div>
           </div>
-
           <div class="field-row">
             <div class="field-group">
-              <label for="workload-storage">Disk Storage</label>
-              <select id="workload-storage" name="storage"></select>
+              <label for="vm-scsihw">SCSI Controller</label>
+              <select id="vm-scsihw" name="scsihw">
+                <option value="virtio-scsi-single">VirtIO SCSI single</option>
+                <option value="virtio-scsi-pci">VirtIO SCSI</option>
+                <option value="lsi">LSI 53C895A</option>
+              </select>
             </div>
             <div class="field-group">
-              <label for="workload-bridge">Network Bridge</label>
-              <select id="workload-bridge" name="bridge"></select>
+              <label for="vm-vga">Graphic card</label>
+              <select id="vm-vga" name="vga">
+                <option value="">Default</option>
+                <option value="std">Standard VGA</option>
+                <option value="virtio">VirtIO-GPU</option>
+                <option value="serial0">Serial terminal</option>
+              </select>
             </div>
           </div>
+          <label class="check-row"><input type="checkbox" name="agent" value="1" checked /> QEMU Guest Agent</label>
+        </div>
 
-          <div class="field-group">
-            <label for="workload-media" id="workload-media-label">ISO Image (optional)</label>
-            <select id="workload-media" name="media"></select>
+        <div class="wizard-pane" data-vm-pane="4" hidden>
+          <div class="field-row">
+            <div class="field-group">
+              <label for="vm-bus">Bus/Device</label>
+              <select id="vm-bus" name="bus">
+                <option value="scsi0">SCSI (scsi0)</option>
+                <option value="virtio0">VirtIO Block (virtio0)</option>
+                <option value="sata0">SATA (sata0)</option>
+              </select>
+            </div>
+            <div class="field-group">
+              <label for="vm-storage">Storage</label>
+              <select id="vm-storage" name="storage"></select>
+            </div>
+          </div>
+          <div class="field-row">
+            <div class="field-group">
+              <label for="vm-disk-size">Disk size (GiB)</label>
+              <input id="vm-disk-size" name="disk_gb" type="number" min="1" value="32" required />
+            </div>
+            <div class="field-group">
+              <label for="vm-cache">Cache</label>
+              <select id="vm-cache" name="cache">
+                <option value="none">Default (No cache)</option>
+                <option value="writeback">Write back</option>
+                <option value="writethrough">Write through</option>
+              </select>
+            </div>
+          </div>
+          <div class="field-row">
+            <label class="check-row"><input type="checkbox" name="discard" value="1" checked /> Discard (TRIM)</label>
+            <label class="check-row"><input type="checkbox" name="ssd" value="1" /> SSD emulation</label>
           </div>
         </div>
 
-        <div class="wizard-pane" data-step-pane="2" hidden>
-          <p class="helper-text">Choose a quick profile or customize CPU, memory, and disk below:</p>
-          <div class="preset-grid">
-            <button type="button" class="preset-btn" data-preset="light">
-              <strong>Small</strong>
-              <span>1 vCPU, 1 GB RAM, 16 GB Disk</span>
-            </button>
-            <button type="button" class="preset-btn active" data-preset="standard">
-              <strong>Standard</strong>
-              <span>2 vCPU, 4 GB RAM, 40 GB Disk</span>
-            </button>
-            <button type="button" class="preset-btn" data-preset="heavy">
-              <strong>Performance</strong>
-              <span>4 vCPU, 8 GB RAM, 100 GB Disk</span>
-            </button>
-          </div>
-
+        <div class="wizard-pane" data-vm-pane="5" hidden>
           <div class="field-row">
             <div class="field-group">
-              <label for="workload-cores">CPU (Cores)</label>
-              <input id="workload-cores" name="cores" type="number" min="1" max="64" value="2" required />
+              <label for="vm-sockets">Sockets</label>
+              <input id="vm-sockets" name="sockets" type="number" min="1" max="4" value="1" required />
             </div>
             <div class="field-group">
-              <label for="workload-mem">Memory (MiB)</label>
-              <input id="workload-mem" name="memory_mb" type="number" min="256" step="256" value="4096" required />
+              <label for="vm-cores">Cores</label>
+              <input id="vm-cores" name="cores" type="number" min="1" max="128" value="2" required />
             </div>
             <div class="field-group">
-              <label for="workload-disk">Disk (GiB)</label>
-              <input id="workload-disk" name="disk_gb" type="number" min="4" value="40" required />
+              <label for="vm-cputype">Type</label>
+              <select id="vm-cputype" name="cpu">
+                <option value="x86-64-v2-AES">x86-64-v2-AES (Default)</option>
+                <option value="host">host</option>
+                <option value="kvm64">kvm64</option>
+              </select>
             </div>
           </div>
         </div>
 
-        <div class="wizard-pane" data-step-pane="3" hidden>
-          <dl class="summary-list" id="create-summary"></dl>
-          <p class="error-inline" id="create-error" hidden></p>
+        <div class="wizard-pane" data-vm-pane="6" hidden>
+          <div class="field-group">
+            <label for="vm-memory">Memory (MiB)</label>
+            <input id="vm-memory" name="memory" type="number" min="256" step="256" value="2048" required />
+          </div>
+          <label class="check-row"><input type="checkbox" name="balloon" value="1" checked /> Ballooning Device</label>
+        </div>
+
+        <div class="wizard-pane" data-vm-pane="7" hidden>
+          <div class="field-row">
+            <div class="field-group">
+              <label for="vm-bridge">Bridge</label>
+              <select id="vm-bridge" name="bridge"></select>
+            </div>
+            <div class="field-group">
+              <label for="vm-vlan">VLAN Tag (optional)</label>
+              <input id="vm-vlan" name="vlan" type="number" min="1" max="4094" placeholder="no VLAN" />
+            </div>
+          </div>
+          <div class="field-group">
+            <label for="vm-netmodel">Model</label>
+            <select id="vm-netmodel" name="netmodel">
+              <option value="virtio">VirtIO (paravirtualized)</option>
+              <option value="e1000">Intel E1000</option>
+              <option value="rtl8139">Realtek RTL8139</option>
+            </select>
+          </div>
+          <label class="check-row"><input type="checkbox" name="firewall" value="1" checked /> Firewall</label>
+        </div>
+
+        <div class="wizard-pane" data-vm-pane="8" hidden>
+          <dl class="summary-list" id="vm-summary"></dl>
+          <label class="check-row" style="margin-top:10px;"><input type="checkbox" name="start" value="1" /> Start after created</label>
+          <p class="error-inline" id="vm-error" hidden></p>
         </div>
 
         <div class="modal-footer">
-          <button type="button" class="btn-secondary" id="wizard-prev-btn" hidden>Back</button>
+          <button type="button" class="btn-secondary" id="vm-prev-btn" hidden>Back</button>
           <div class="spacer"></div>
-          <button type="button" class="btn-primary" id="wizard-next-btn">Next</button>
-          <button type="submit" class="btn-primary" id="wizard-submit-btn" hidden>Finish</button>
+          <button type="button" class="btn-primary" id="vm-next-btn">Next</button>
+          <button type="submit" class="btn-primary" id="vm-submit-btn" hidden>Finish</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- 8-Tab Proxmox-Parity Create CT (LXC) Wizard -->
+    <dialog class="modal modal-wide" id="create-ct-modal" aria-labelledby="create-ct-title">
+      <form id="create-ct-form" class="modal-card">
+        <div class="modal-header">
+          <h2 id="create-ct-title">Create: LXC Container</h2>
+          <button type="button" class="icon-btn" data-close-modal="create-ct-modal" aria-label="Close">&times;</button>
+        </div>
+
+        <div class="wizard-steps" id="ct-wizard-tabs">
+          <button type="button" class="step-chip active" data-ct-step="1">1. General</button>
+          <button type="button" class="step-chip" data-ct-step="2">2. Template</button>
+          <button type="button" class="step-chip" data-ct-step="3">3. Disks</button>
+          <button type="button" class="step-chip" data-ct-step="4">4. CPU</button>
+          <button type="button" class="step-chip" data-ct-step="5">5. Memory</button>
+          <button type="button" class="step-chip" data-ct-step="6">6. Network</button>
+          <button type="button" class="step-chip" data-ct-step="7">7. DNS</button>
+          <button type="button" class="step-chip" data-ct-step="8">8. Confirm</button>
+        </div>
+
+        <div class="wizard-pane" data-ct-pane="1">
+          <div class="field-row">
+            <div class="field-group">
+              <label for="ct-node">Node</label>
+              <select id="ct-node" name="node"></select>
+            </div>
+            <div class="field-group">
+              <label for="ct-id">CT ID</label>
+              <input id="ct-id" name="vmid" type="number" min="100" max="999999" required />
+            </div>
+          </div>
+          <div class="field-group">
+            <label for="ct-hostname">Hostname</label>
+            <input id="ct-hostname" name="hostname" type="text" required placeholder="e.g. nginx-ct-01" />
+          </div>
+          <div class="field-row">
+            <div class="field-group">
+              <label for="ct-pass">Root Password</label>
+              <input id="ct-pass" name="password" type="password" required minlength="5" />
+            </div>
+            <div class="field-group">
+              <label for="ct-pass2">Confirm Password</label>
+              <input id="ct-pass2" name="password2" type="password" required minlength="5" />
+            </div>
+          </div>
+          <div class="field-row">
+            <label class="check-row"><input type="checkbox" name="unprivileged" value="1" checked /> Unprivileged container</label>
+            <label class="check-row"><input type="checkbox" name="nesting" value="1" checked /> Nesting (Docker/systemd)</label>
+          </div>
+        </div>
+
+        <div class="wizard-pane" data-ct-pane="2" hidden>
+          <div class="field-group">
+            <label for="ct-template">Template (vztmpl)</label>
+            <select id="ct-template" name="ostemplate" required></select>
+          </div>
+          <p class="helper-text">No templates? Open <strong>Storage &amp; ISOs</strong> to download official LXC templates directly.</p>
+        </div>
+
+        <div class="wizard-pane" data-ct-pane="3" hidden>
+          <div class="field-row">
+            <div class="field-group">
+              <label for="ct-storage">Storage</label>
+              <select id="ct-storage" name="storage"></select>
+            </div>
+            <div class="field-group">
+              <label for="ct-disk">Disk size (GiB)</label>
+              <input id="ct-disk" name="disk_gb" type="number" min="1" value="8" required />
+            </div>
+          </div>
+        </div>
+
+        <div class="wizard-pane" data-ct-pane="4" hidden>
+          <div class="field-group">
+            <label for="ct-cores">Cores</label>
+            <input id="ct-cores" name="cores" type="number" min="1" max="128" value="1" required />
+          </div>
+        </div>
+
+        <div class="wizard-pane" data-ct-pane="5" hidden>
+          <div class="field-row">
+            <div class="field-group">
+              <label for="ct-memory">Memory (MiB)</label>
+              <input id="ct-memory" name="memory" type="number" min="128" step="128" value="512" required />
+            </div>
+            <div class="field-group">
+              <label for="ct-swap">Swap (MiB)</label>
+              <input id="ct-swap" name="swap" type="number" min="0" step="128" value="512" required />
+            </div>
+          </div>
+        </div>
+
+        <div class="wizard-pane" data-ct-pane="6" hidden>
+          <div class="field-row">
+            <div class="field-group">
+              <label for="ct-netname">Name</label>
+              <input id="ct-netname" name="netname" type="text" value="eth0" required />
+            </div>
+            <div class="field-group">
+              <label for="ct-bridge">Bridge</label>
+              <select id="ct-bridge" name="bridge"></select>
+            </div>
+            <div class="field-group">
+              <label for="ct-vlan">VLAN Tag</label>
+              <input id="ct-vlan" name="vlan" type="number" min="1" max="4094" placeholder="no VLAN" />
+            </div>
+          </div>
+          <div class="field-row">
+            <div class="field-group">
+              <label for="ct-ipmode">IPv4</label>
+              <select id="ct-ipmode" name="ipmode">
+                <option value="dhcp">DHCP</option>
+                <option value="static">Static</option>
+              </select>
+            </div>
+            <div class="field-group">
+              <label for="ct-ip">IPv4 / CIDR (if Static)</label>
+              <input id="ct-ip" name="ip" type="text" placeholder="192.168.1.200/24" />
+            </div>
+            <div class="field-group">
+              <label for="ct-gw">Gateway (if Static)</label>
+              <input id="ct-gw" name="gw" type="text" placeholder="192.168.1.1" />
+            </div>
+          </div>
+          <label class="check-row"><input type="checkbox" name="firewall" value="1" checked /> Firewall</label>
+        </div>
+
+        <div class="wizard-pane" data-ct-pane="7" hidden>
+          <div class="field-row">
+            <div class="field-group">
+              <label for="ct-dns-domain">DNS domain (optional)</label>
+              <input id="ct-dns-domain" name="searchdomain" type="text" placeholder="use host settings" />
+            </div>
+            <div class="field-group">
+              <label for="ct-dns-server">DNS servers (optional)</label>
+              <input id="ct-dns-server" name="nameserver" type="text" placeholder="e.g. 1.1.1.1" />
+            </div>
+          </div>
+        </div>
+
+        <div class="wizard-pane" data-ct-pane="8" hidden>
+          <dl class="summary-list" id="ct-summary"></dl>
+          <label class="check-row" style="margin-top:10px;"><input type="checkbox" name="start" value="1" checked /> Start after created</label>
+          <p class="error-inline" id="ct-error" hidden></p>
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn-secondary" id="ct-prev-btn" hidden>Back</button>
+          <div class="spacer"></div>
+          <button type="button" class="btn-primary" id="ct-next-btn">Next</button>
+          <button type="submit" class="btn-primary" id="ct-submit-btn" hidden>Finish</button>
         </div>
       </form>
     </dialog>

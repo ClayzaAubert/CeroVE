@@ -4,16 +4,15 @@ const state = {
   selectedId: null,
   detailTab: "summary",
   search: "",
-  advanced: false,
   demoMode: false,
   needsLogin: false,
   csrfToken: sessionStorage.getItem("cero-csrf") || "",
   username: sessionStorage.getItem("cero-user") || "",
-  wizardStep: 1,
+  vmStep: 1,
+  ctStep: 1,
   error: "",
   notice: "",
   loading: true,
-  // Live secondary data fetched per view
   clusterStatus: [],
   tasks: [],
   taskLog: "",
@@ -22,15 +21,12 @@ const state = {
   services: [],
   selectedStorage: "",
   storageContent: [],
+  aplTemplates: [],
+  aplFilter: "",
   guestConfig: null,
   guestSnapshots: [],
   guestBackups: [],
-};
-
-const PRESETS = {
-  light: { cores: 1, memory_mb: 1024, disk_gb: 16 },
-  standard: { cores: 2, memory_mb: 4096, disk_gb: 40 },
-  heavy: { cores: 4, memory_mb: 8192, disk_gb: 100 },
+  guestFirewall: [],
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -87,7 +83,7 @@ function flashNotice(msg) {
   }, 5000);
 }
 
-async function fetchWithTimeout(url, options = {}, timeoutMs = 12000) {
+async function fetchWithTimeout(url, options = {}, timeoutMs = 15000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -190,10 +186,12 @@ async function loadViewData() {
       if (state.selectedStorage) {
         const stObj = storages.find((s) => s.storage === state.selectedStorage);
         const stNode = stObj ? stObj.node : node;
-        const content = await pveApi(
-          `/nodes/${encodeURIComponent(stNode)}/storage/${encodeURIComponent(state.selectedStorage)}/content`
-        ).catch(() => []);
+        const [content, apl] = await Promise.all([
+          pveApi(`/nodes/${encodeURIComponent(stNode)}/storage/${encodeURIComponent(state.selectedStorage)}/content`).catch(() => []),
+          state.aplTemplates.length ? Promise.resolve(state.aplTemplates) : pveApi(`/nodes/${encodeURIComponent(stNode)}/aplinfo`).catch(() => []),
+        ]);
         state.storageContent = Array.isArray(content) ? content : [];
+        if (Array.isArray(apl)) state.aplTemplates = apl;
       }
     } else if (state.view === "detail" && state.selectedId) {
       const item = state.resources.find((r) => r.id === state.selectedId);
@@ -207,6 +205,11 @@ async function loadViewData() {
             `/nodes/${encodeURIComponent(item.node)}/${item.type}/${item.vmid}/snapshot`
           ).catch(() => []);
           state.guestSnapshots = Array.isArray(snaps) ? snaps : [];
+        } else if (state.detailTab === "firewall") {
+          const rules = await pveApi(
+            `/nodes/${encodeURIComponent(item.node)}/${item.type}/${item.vmid}/firewall/rules`
+          ).catch(() => []);
+          state.guestFirewall = Array.isArray(rules) ? rules : [];
         } else if (state.detailTab === "backups") {
           const backupStores = state.resources.filter(
             (r) => r.type === "storage" && r.node === item.node && String(r.content || "").includes("backup")
@@ -263,7 +266,7 @@ function renderSidebar() {
         .map(
           (r) => `
       <button type="button" class="nav-item ${state.view === "detail" && state.selectedId === r.id ? "active" : ""}" data-detail="${escapeHtml(r.id)}">
-        <span>${escapeHtml(r.name || `VM ${r.vmid}`)}</span>
+        <span>${escapeHtml(r.vmid)} (${escapeHtml(r.name || "vm")})</span>
         <span class="status-tag status-${escapeHtml(r.status)}">${r.status === "running" ? "Running" : "Stopped"}</span>
       </button>`
         )
@@ -275,7 +278,7 @@ function renderSidebar() {
         .map(
           (r) => `
       <button type="button" class="nav-item ${state.view === "detail" && state.selectedId === r.id ? "active" : ""}" data-detail="${escapeHtml(r.id)}">
-        <span>${escapeHtml(r.name || `CT ${r.vmid}`)}</span>
+        <span>${escapeHtml(r.vmid)} (${escapeHtml(r.name || "ct")})</span>
         <span class="status-tag status-${escapeHtml(r.status)}">${r.status === "running" ? "Running" : "Stopped"}</span>
       </button>`
         )
@@ -350,11 +353,11 @@ function renderOverview() {
       <tr>
         <td>
           <button type="button" class="btn-secondary btn-sm" data-detail="${escapeHtml(w.id)}">
-            ${escapeHtml(w.name || `${w.type.toUpperCase()} ${w.vmid}`)}
+            ${escapeHtml(w.vmid)} - ${escapeHtml(w.name || w.type.toUpperCase())}
           </button>
         </td>
         <td>${w.type === "qemu" ? "VM" : "LXC"}</td>
-        ${state.advanced ? `<td>${escapeHtml(w.vmid)}</td><td>${escapeHtml(w.node)}</td>` : ""}
+        <td>${escapeHtml(w.node)}</td>
         <td><span class="status-tag status-${escapeHtml(w.status)}">${w.status === "running" ? "Running" : "Stopped"}</span></td>
         <td>${Math.round((w.cpu || 0) * 100)}% (${w.maxcpu || 0}c)</td>
         <td>${formatBytes(w.mem)} / ${formatBytes(w.maxmem)}</td>
@@ -373,7 +376,7 @@ function renderOverview() {
       </tr>`
         )
         .join("")
-    : `<tr><td colspan="${state.advanced ? 8 : 6}">No virtual machines or containers found. Click "Create VM / CT" to add one.</td></tr>`;
+    : `<tr><td colspan="8">No virtual machines or containers found. Click "Create VM" or "Create CT" above.</td></tr>`;
 
   return `
     ${nodeCards}
@@ -386,9 +389,9 @@ function renderOverview() {
         <table>
           <thead>
             <tr>
-              <th>Name</th>
+              <th>VMID / Name</th>
               <th>Type</th>
-              ${state.advanced ? "<th>VMID</th><th>Node</th>" : ""}
+              <th>Node</th>
               <th>Status</th>
               <th>CPU</th>
               <th>Memory</th>
@@ -420,7 +423,7 @@ function renderCluster() {
 
   const svcRows = state.services.length
     ? state.services
-        .slice(0, 15)
+        .slice(0, 18)
         .map(
           (s) => `
       <tr>
@@ -473,6 +476,10 @@ function renderStorage() {
     return `<div class="state-box"><p>No storage pools detected on this node.</p></div>`;
   }
 
+  const stObj = storages.find((s) => s.storage === state.selectedStorage) || storages[0];
+  const supportsIso = String(stObj?.content || "").includes("iso");
+  const supportsTmpl = String(stObj?.content || "").includes("vztmpl");
+
   const contentRows = state.storageContent.length
     ? state.storageContent
         .map(
@@ -489,6 +496,14 @@ function renderStorage() {
         )
         .join("")
     : `<tr><td colspan="5">${state.demoMode ? "Storage content browser requires a live PVE 9 node." : "No ISOs, templates, disk images, or backups in this storage."}</td></tr>`;
+
+  const filteredApl = state.aplTemplates
+    .filter((t) => {
+      if (!state.aplFilter) return true;
+      const q = state.aplFilter.toLowerCase();
+      return String(t.template || "").toLowerCase().includes(q) || String(t.headline || "").toLowerCase().includes(q);
+    })
+    .slice(0, 12);
 
   return `
     <section class="panel">
@@ -520,13 +535,57 @@ function renderStorage() {
       <div class="panel-head">
         <h2>Storage Content: ${escapeHtml(state.selectedStorage || "-")}</h2>
       </div>
+      ${
+        !state.demoMode && supportsIso
+          ? `<form id="download-iso-form" class="field-row" style="margin-bottom:14px;align-items:end;">
+               <div class="field-group" style="margin:0;">
+                 <label for="iso-url">Download ISO from URL</label>
+                 <input id="iso-url" name="url" type="url" required placeholder="https://releases.ubuntu.com/.../ubuntu-24.04-live-server-amd64.iso" />
+               </div>
+               <div class="field-group" style="margin:0;">
+                 <label for="iso-filename">File name (.iso)</label>
+                 <input id="iso-filename" name="filename" type="text" required placeholder="ubuntu-24.04.iso" />
+               </div>
+               <button type="submit" class="btn-primary">Download ISO</button>
+             </form>`
+          : ""
+      }
       <div class="table-wrap">
         <table>
           <thead><tr><th>Volume ID</th><th>Content</th><th>Format</th><th>Size</th><th>Action</th></tr></thead>
           <tbody>${contentRows}</tbody>
         </table>
       </div>
-    </section>`;
+    </section>
+
+    ${
+      !state.demoMode && supportsTmpl && state.aplTemplates.length
+        ? `<section class="panel">
+             <div class="panel-head">
+               <h2>Download Official LXC Templates</h2>
+               <input type="search" id="apl-filter-input" value="${escapeHtml(state.aplFilter)}" placeholder="Filter (e.g. debian, ubuntu, alpine)..." style="min-height:34px;padding:4px 10px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg);" />
+             </div>
+             <div class="table-wrap">
+               <table>
+                 <thead><tr><th>Template</th><th>OS / Description</th><th>Section</th><th>Action</th></tr></thead>
+                 <tbody>
+                   ${filteredApl
+                     .map(
+                       (t) => `
+                     <tr>
+                       <td><code>${escapeHtml(t.template)}</code></td>
+                       <td>${escapeHtml(t.headline || t.package)}</td>
+                       <td>${escapeHtml(t.section || "-")}</td>
+                       <td><button type="button" class="btn-primary btn-sm" data-download-apl="${escapeHtml(t.template)}">Download</button></td>
+                     </tr>`
+                     )
+                     .join("")}
+                 </tbody>
+               </table>
+             </div>
+           </section>`
+        : ""
+    }`;
 }
 
 function renderNetwork() {
@@ -602,13 +661,15 @@ function renderDetail() {
   const cpuPct = Math.round((item.cpu || 0) * 100);
   const memPct = pct(item.mem, item.maxmem);
   const diskPct = pct(item.disk, item.maxdisk);
+  const otherNodes = state.resources.filter((r) => r.type === "node" && r.node !== item.node);
 
   const tabs = `
     <div class="tab-bar" role="tablist">
       <button type="button" class="tab-btn ${state.detailTab === "summary" ? "active" : ""}" data-detail-tab="summary">Summary</button>
-      <button type="button" class="tab-btn ${state.detailTab === "hardware" ? "active" : ""}" data-detail-tab="hardware">Hardware &amp; Config</button>
+      <button type="button" class="tab-btn ${state.detailTab === "hardware" ? "active" : ""}" data-detail-tab="hardware">Hardware / Resources</button>
       <button type="button" class="tab-btn ${state.detailTab === "snapshots" ? "active" : ""}" data-detail-tab="snapshots">Snapshots</button>
       <button type="button" class="tab-btn ${state.detailTab === "backups" ? "active" : ""}" data-detail-tab="backups">Backup</button>
+      <button type="button" class="tab-btn ${state.detailTab === "firewall" ? "active" : ""}" data-detail-tab="firewall">Firewall</button>
     </div>`;
 
   let bodyHtml = "";
@@ -634,7 +695,18 @@ function renderDetail() {
           <div class="metric-value">${diskPct}%</div>
           <div class="bar"><div class="bar-fill" style="width:${diskPct}%"></div></div>
         </div>
-      </div>`;
+      </div>
+      ${
+        !state.demoMode && otherNodes.length
+          ? `<form id="migrate-guest-form" class="action-row" style="margin-top:16px;padding-top:14px;border-top:1px solid var(--border);">
+               <select name="target" style="min-height:36px;padding:4px 10px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg);">
+                 ${otherNodes.map((n) => `<option value="${escapeHtml(n.node)}">Migrate to: ${escapeHtml(n.node)}</option>`).join("")}
+               </select>
+               <label class="check-row"><input type="checkbox" name="online" value="1" checked /> Online (Live Migration)</label>
+               <button type="submit" class="btn-secondary btn-sm">Migrate</button>
+             </form>`
+          : ""
+      }`;
   } else if (state.detailTab === "hardware") {
     const cfg = state.guestConfig;
     const entries = cfg
@@ -656,11 +728,11 @@ function renderDetail() {
           ? `<form id="edit-hw-form" class="field-row" style="margin-bottom:16px;align-items:end;">
                <div class="field-group" style="margin:0;">
                  <label for="hw-cores">CPU Cores</label>
-                 <input id="hw-cores" name="cores" type="number" min="1" max="64" value="${escapeHtml(cfg.cores || item.maxcpu || 1)}" />
+                 <input id="hw-cores" name="cores" type="number" min="1" max="128" value="${escapeHtml(cfg.cores || item.maxcpu || 1)}" />
                </div>
                <div class="field-group" style="margin:0;">
                  <label for="hw-memory">Memory (MiB)</label>
-                 <input id="hw-memory" name="memory" type="number" min="256" step="256" value="${escapeHtml(cfg.memory || Math.round((item.maxmem || 0) / (1024 * 1024)) || 1024)}" />
+                 <input id="hw-memory" name="memory" type="number" min="128" step="128" value="${escapeHtml(cfg.memory || Math.round((item.maxmem || 0) / (1024 * 1024)) || 1024)}" />
                </div>
                <button type="submit" class="btn-primary">Save Hardware</button>
              </form>`
@@ -729,15 +801,51 @@ function renderDetail() {
           <tbody>${bRows}</tbody>
         </table>
       </div>`;
+  } else if (state.detailTab === "firewall") {
+    const fwRows = state.guestFirewall.length
+      ? state.guestFirewall
+          .map(
+            (r) => `
+        <tr>
+          <td>${escapeHtml(r.pos)}</td>
+          <td>${escapeHtml(r.type)}</td>
+          <td><strong>${escapeHtml(r.action)}</strong></td>
+          <td>${escapeHtml(r.proto || "any")}</td>
+          <td>${escapeHtml(r.dport || "any")}</td>
+          <td>${escapeHtml(r.comment || "-")}</td>
+          <td><button type="button" class="btn-danger btn-sm" data-fw-del="${escapeHtml(r.pos)}">Delete</button></td>
+        </tr>`
+          )
+          .join("")
+      : `<tr><td colspan="7">${state.demoMode ? "Firewall rules require a live PVE 9 node." : "No firewall rules configured."}</td></tr>`;
+
+    bodyHtml = `
+      ${
+        !state.demoMode
+          ? `<form id="add-fw-form" class="field-row" style="margin-bottom:14px;align-items:end;">
+               <div class="field-group" style="margin:0;"><label>Direction</label><select name="type"><option value="in">IN</option><option value="out">OUT</option></select></div>
+               <div class="field-group" style="margin:0;"><label>Action</label><select name="action"><option value="ACCEPT">ACCEPT</option><option value="DROP">DROP</option><option value="REJECT">REJECT</option></select></div>
+               <div class="field-group" style="margin:0;"><label>Protocol</label><select name="proto"><option value="tcp">TCP</option><option value="udp">UDP</option><option value="icmp">ICMP</option></select></div>
+               <div class="field-group" style="margin:0;"><label>Dest. Port</label><input name="dport" type="text" placeholder="e.g. 22, 80, 443" /></div>
+               <button type="submit" class="btn-primary">Add Rule</button>
+             </form>`
+          : ""
+      }
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>#</th><th>Dir</th><th>Action</th><th>Proto</th><th>Port</th><th>Comment</th><th>Remove</th></tr></thead>
+          <tbody>${fwRows}</tbody>
+        </table>
+      </div>`;
   }
 
   return `
     <section class="panel">
       <div class="panel-head">
         <div>
-          <h2>${escapeHtml(item.name || item.id)}</h2>
+          <h2>${escapeHtml(item.vmid)} (${escapeHtml(item.name || item.type)})</h2>
           <p class="helper-text" style="margin:4px 0 0;">
-            ${item.type === "qemu" ? "Virtual Machine (KVM)" : "Container (LXC)"} on node ${escapeHtml(item.node)} (VMID: ${escapeHtml(item.vmid)})
+            ${item.type === "qemu" ? "Virtual Machine (KVM)" : "Container (LXC)"} on node ${escapeHtml(item.node)}
           </p>
         </div>
         <div class="action-row">
@@ -770,7 +878,7 @@ function render() {
   };
   if (state.view === "detail") {
     const item = state.resources.find((r) => r.id === state.selectedId);
-    titleEl.textContent = item ? item.name || item.id : "Guest Summary";
+    titleEl.textContent = item ? `${item.vmid} (${item.name || item.type})` : "Guest Summary";
   } else {
     titleEl.textContent = titles[state.view] || "Cero VE";
   }
@@ -801,9 +909,7 @@ function render() {
   }
 
   const noticeHtml = state.notice ? `<div class="toast">${escapeHtml(state.notice)}</div>` : "";
-  const errHtml = state.error
-    ? `<div class="error-inline">${escapeHtml(state.error)}</div>`
-    : "";
+  const errHtml = state.error ? `<div class="error-inline">${escapeHtml(state.error)}</div>` : "";
 
   let content = "";
   if (state.view === "overview") content = renderOverview();
@@ -816,45 +922,63 @@ function render() {
   main.innerHTML = `${noticeHtml}${errHtml}${content}`;
 }
 
-function setWizardStep(step) {
-  state.wizardStep = step;
-  document.querySelectorAll("[data-step-pane]").forEach((el) => {
-    el.hidden = Number(el.dataset.stepPane) !== step;
+function setVmStep(step) {
+  state.vmStep = Math.max(1, Math.min(8, step));
+  document.querySelectorAll("[data-vm-pane]").forEach((el) => {
+    el.hidden = Number(el.dataset.vmPane) !== state.vmStep;
   });
-  document.querySelectorAll("[data-step-chip]").forEach((el) => {
-    el.classList.toggle("active", Number(el.dataset.stepChip) === step);
+  document.querySelectorAll("[data-vm-step]").forEach((el) => {
+    el.classList.toggle("active", Number(el.dataset.vmStep) === state.vmStep);
   });
-  $("#wizard-prev-btn").hidden = step === 1;
-  $("#wizard-next-btn").hidden = step === 3;
-  $("#wizard-submit-btn").hidden = step !== 3;
+  $("#vm-prev-btn").hidden = state.vmStep === 1;
+  $("#vm-next-btn").hidden = state.vmStep === 8;
+  $("#vm-submit-btn").hidden = state.vmStep !== 8;
 
-  if (step === 3) {
-    const fd = new FormData($("#create-form"));
-    $("#create-summary").innerHTML = `
-      <dt>Type</dt><dd>${fd.get("type") === "qemu" ? "Virtual Machine (KVM)" : "Container (LXC)"}</dd>
+  if (state.vmStep === 8) {
+    const fd = new FormData($("#create-vm-form"));
+    $("#vm-summary").innerHTML = `
+      <dt>Node / VMID</dt><dd>${escapeHtml(fd.get("node"))} / ${escapeHtml(fd.get("vmid"))}</dd>
       <dt>Name</dt><dd>${escapeHtml(fd.get("name"))}</dd>
-      <dt>VM ID</dt><dd>${escapeHtml(fd.get("vmid"))}</dd>
-      <dt>Node</dt><dd>${escapeHtml(fd.get("node"))}</dd>
-      <dt>Storage / Net</dt><dd>${escapeHtml(fd.get("storage"))} / ${escapeHtml(fd.get("bridge"))}</dd>
-      <dt>Media</dt><dd>${escapeHtml(fd.get("media") || "None")}</dd>
-      <dt>Resources</dt><dd>${escapeHtml(fd.get("cores"))} Cores / ${escapeHtml(fd.get("memory_mb"))} MiB / ${escapeHtml(fd.get("disk_gb"))} GiB</dd>
+      <dt>OS / ISO</dt><dd>${escapeHtml(fd.get("ostype"))} | ${escapeHtml(fd.get("iso") || "none")}</dd>
+      <dt>System</dt><dd>${escapeHtml(fd.get("machine") || "i440fx")} / ${escapeHtml(fd.get("bios"))} / ${escapeHtml(fd.get("scsihw"))}</dd>
+      <dt>Disk</dt><dd>${escapeHtml(fd.get("bus"))}: ${escapeHtml(fd.get("storage"))}:${escapeHtml(fd.get("disk_gb"))} GiB (${escapeHtml(fd.get("cache"))})</dd>
+      <dt>CPU / RAM</dt><dd>${escapeHtml(fd.get("sockets"))}x${escapeHtml(fd.get("cores"))} (${escapeHtml(fd.get("cpu"))}) / ${escapeHtml(fd.get("memory"))} MiB</dd>
+      <dt>Network</dt><dd>${escapeHtml(fd.get("netmodel"))}, bridge=${escapeHtml(fd.get("bridge"))}${fd.get("vlan") ? `, tag=${escapeHtml(fd.get("vlan"))}` : ""}</dd>
     `;
   }
 }
 
-async function populateWizardOptions() {
-  const node = $("#workload-node").value || primaryNode();
-  const type = $("#workload-type").value;
-  $("#workload-media-label").textContent =
-    type === "qemu" ? "ISO Image (optional)" : "Container Template (vztmpl)";
+function setCtStep(step) {
+  state.ctStep = Math.max(1, Math.min(8, step));
+  document.querySelectorAll("[data-ct-pane]").forEach((el) => {
+    el.hidden = Number(el.dataset.ctPane) !== state.ctStep;
+  });
+  document.querySelectorAll("[data-ct-step]").forEach((el) => {
+    el.classList.toggle("active", Number(el.dataset.ctStep) === state.ctStep);
+  });
+  $("#ct-prev-btn").hidden = state.ctStep === 1;
+  $("#ct-next-btn").hidden = state.ctStep === 8;
+  $("#ct-submit-btn").hidden = state.ctStep !== 8;
 
+  if (state.ctStep === 8) {
+    const fd = new FormData($("#create-ct-form"));
+    $("#ct-summary").innerHTML = `
+      <dt>Node / CT ID</dt><dd>${escapeHtml(fd.get("node"))} / ${escapeHtml(fd.get("vmid"))}</dd>
+      <dt>Hostname</dt><dd>${escapeHtml(fd.get("hostname"))} (${fd.get("unprivileged") ? "unprivileged" : "privileged"})</dd>
+      <dt>Template</dt><dd>${escapeHtml(fd.get("ostemplate") || "none")}</dd>
+      <dt>Root Disk</dt><dd>${escapeHtml(fd.get("storage"))}:${escapeHtml(fd.get("disk_gb"))} GiB</dd>
+      <dt>CPU / RAM / Swap</dt><dd>${escapeHtml(fd.get("cores"))} Cores / ${escapeHtml(fd.get("memory"))} MiB / ${escapeHtml(fd.get("swap"))} MiB</dd>
+      <dt>Network</dt><dd>${escapeHtml(fd.get("netname"))} on ${escapeHtml(fd.get("bridge"))} (${fd.get("ipmode") === "static" ? escapeHtml(fd.get("ip")) : "DHCP"})</dd>
+      <dt>DNS</dt><dd>${escapeHtml(fd.get("nameserver") || "host settings")}</dd>
+    `;
+  }
+}
+
+async function loadNodeOptions(node, kind) {
   const diskStores = state.resources.filter(
-    (r) =>
-      r.type === "storage" &&
-      r.node === node &&
-      String(r.content || "").includes(type === "qemu" ? "images" : "rootdir")
+    (r) => r.type === "storage" && r.node === node && String(r.content || "").includes(kind === "vm" ? "images" : "rootdir")
   );
-  $("#workload-storage").innerHTML = (diskStores.length ? diskStores : [{ storage: "local-lvm" }, { storage: "local" }])
+  const storeOptions = (diskStores.length ? diskStores : [{ storage: "local-lvm" }, { storage: "local" }])
     .map((s) => `<option value="${escapeHtml(s.storage)}">${escapeHtml(s.storage)}</option>`)
     .join("");
 
@@ -862,10 +986,8 @@ async function populateWizardOptions() {
   const mediaList = [];
   if (!state.demoMode) {
     const nets = await pveApi(`/nodes/${encodeURIComponent(node)}/network?type=bridge`).catch(() => []);
-    if (Array.isArray(nets) && nets.length) {
-      bridges = nets.map((n) => n.iface);
-    }
-    const contentKey = type === "qemu" ? "iso" : "vztmpl";
+    if (Array.isArray(nets) && nets.length) bridges = nets.map((n) => n.iface);
+    const contentKey = kind === "vm" ? "iso" : "vztmpl";
     const mediaStores = state.resources.filter(
       (r) => r.type === "storage" && r.node === node && String(r.content || "").includes(contentKey)
     );
@@ -877,29 +999,50 @@ async function populateWizardOptions() {
     }
   }
 
-  $("#workload-bridge").innerHTML = bridges
-    .map((b) => `<option value="${escapeHtml(b)}">${escapeHtml(b)}</option>`)
-    .join("");
+  const bridgeOptions = bridges.map((b) => `<option value="${escapeHtml(b)}">${escapeHtml(b)}</option>`).join("");
 
-  const emptyLabel = type === "qemu" ? "No ISO (attach later)" : "No templates found (upload to local storage)";
-  $("#workload-media").innerHTML = [
-    `<option value="">${emptyLabel}</option>`,
-    ...mediaList.map((m) => `<option value="${escapeHtml(m.volid)}">${escapeHtml(m.volid)}</option>`),
-  ].join("");
+  if (kind === "vm") {
+    $("#vm-storage").innerHTML = storeOptions;
+    $("#vm-bridge").innerHTML = bridgeOptions;
+    $("#vm-iso").innerHTML = [
+      `<option value="">Do not use any media</option>`,
+      ...mediaList.map((m) => `<option value="${escapeHtml(m.volid)}">${escapeHtml(m.volid)}</option>`),
+    ].join("");
+  } else {
+    $("#ct-storage").innerHTML = storeOptions;
+    $("#ct-bridge").innerHTML = bridgeOptions;
+    $("#ct-template").innerHTML = mediaList.length
+      ? mediaList.map((m) => `<option value="${escapeHtml(m.volid)}">${escapeHtml(m.volid)}</option>`).join("")
+      : `<option value="">No templates found (download in Storage &amp; ISOs)</option>`;
+  }
 }
 
-async function openCreateModal() {
+async function openCreateVmModal() {
   const nodes = state.resources.filter((r) => r.type === "node");
-  $("#workload-node").innerHTML = (nodes.length ? nodes : [{ node: "cerove" }])
+  const nodeOpts = (nodes.length ? nodes : [{ node: "cerove" }])
     .map((n) => `<option value="${escapeHtml(n.node)}">${escapeHtml(n.node)}</option>`)
     .join("");
+  $("#vm-node").innerHTML = nodeOpts;
+  const nextId = Math.max(99, ...state.resources.map((r) => r.vmid || 0)) + 1;
+  $("#vm-id").value = String(nextId);
+  $("#vm-error").hidden = true;
+  setVmStep(1);
+  $("#create-vm-modal").showModal();
+  await loadNodeOptions($("#vm-node").value, "vm");
+}
 
-  const usedIds = state.resources.map((r) => r.vmid || 0);
-  $("#workload-vmid").value = String(Math.max(100, ...usedIds) + 1);
-  $("#create-error").hidden = true;
-  setWizardStep(1);
-  $("#create-modal").showModal();
-  await populateWizardOptions();
+async function openCreateCtModal() {
+  const nodes = state.resources.filter((r) => r.type === "node");
+  const nodeOpts = (nodes.length ? nodes : [{ node: "cerove" }])
+    .map((n) => `<option value="${escapeHtml(n.node)}">${escapeHtml(n.node)}</option>`)
+    .join("");
+  $("#ct-node").innerHTML = nodeOpts;
+  const nextId = Math.max(99, ...state.resources.map((r) => r.vmid || 0)) + 1;
+  $("#ct-id").value = String(nextId);
+  $("#ct-error").hidden = true;
+  setCtStep(1);
+  $("#create-ct-modal").showModal();
+  await loadNodeOptions($("#ct-node").value, "ct");
 }
 
 function setSidebarOpen(open) {
@@ -947,6 +1090,18 @@ function bindEvents() {
       return;
     }
 
+    const vmStepBtn = e.target.closest("[data-vm-step]");
+    if (vmStepBtn) {
+      setVmStep(Number(vmStepBtn.dataset.vmStep));
+      return;
+    }
+
+    const ctStepBtn = e.target.closest("[data-ct-step]");
+    if (ctStepBtn) {
+      setCtStep(Number(ctStepBtn.dataset.ctStep));
+      return;
+    }
+
     const consoleBtn = e.target.closest("[data-console]");
     if (consoleBtn) {
       const item = state.resources.find((r) => r.id === consoleBtn.dataset.console);
@@ -967,24 +1122,26 @@ function bindEvents() {
       return;
     }
 
-    const presetBtn = e.target.closest("[data-preset]");
-    if (presetBtn) {
-      const p = PRESETS[presetBtn.dataset.preset];
-      if (p) {
-        $("#workload-cores").value = String(p.cores);
-        $("#workload-mem").value = String(p.memory_mb);
-        $("#workload-disk").value = String(p.disk_gb);
-        document.querySelectorAll("[data-preset]").forEach((b) => b.classList.remove("active"));
-        presetBtn.classList.add("active");
-      }
-      return;
-    }
-
     const storageBtn = e.target.closest("[data-select-storage]");
     if (storageBtn) {
       state.selectedStorage = storageBtn.dataset.selectStorage;
       render();
       await loadViewData();
+      return;
+    }
+
+    const aplBtn = e.target.closest("[data-download-apl]");
+    if (aplBtn) {
+      try {
+        await pveApi(`/nodes/${encodeURIComponent(primaryNode())}/aplinfo`, "POST", {
+          storage: state.selectedStorage || "local",
+          template: aplBtn.dataset.downloadApl,
+        });
+        flashNotice(`Downloading template ${aplBtn.dataset.downloadApl}. Check Task History for progress.`);
+      } catch (err) {
+        state.error = err.message;
+        render();
+      }
       return;
     }
 
@@ -1052,12 +1209,12 @@ function bindEvents() {
 
     if (e.target.id === "delete-guest-btn") {
       const item = state.resources.find((r) => r.id === state.selectedId);
-      if (item && confirm(`Permanently destroy ${item.name || item.vmid}?`)) {
+      if (item && confirm(`Permanently destroy ${item.vmid} (${item.name || item.type})?`)) {
         try {
           await pveApi(`/nodes/${encodeURIComponent(item.node)}/${item.type}/${item.vmid}`, "DELETE");
           state.view = "overview";
           state.selectedId = null;
-          flashNotice(`Destroyed ${item.name || item.vmid}.`);
+          flashNotice(`Destroyed VMID ${item.vmid}.`);
           await loadResources();
         } catch (err) {
           state.error = err.message;
@@ -1077,7 +1234,7 @@ function bindEvents() {
             mode: "snapshot",
             compress: "zstd",
           });
-          flashNotice(`Backup job started for VMID ${item.vmid}. Check Task History for progress.`);
+          flashNotice(`Backup started for VMID ${item.vmid}. Check Task History for progress.`);
           await loadViewData();
         } catch (err) {
           state.error = err.message;
@@ -1121,10 +1278,63 @@ function bindEvents() {
           render();
         }
       }
+      return;
+    }
+
+    const fwDelBtn = e.target.closest("[data-fw-del]");
+    if (fwDelBtn) {
+      const item = state.resources.find((r) => r.id === state.selectedId);
+      if (item) {
+        try {
+          await pveApi(
+            `/nodes/${encodeURIComponent(item.node)}/${item.type}/${item.vmid}/firewall/rules/${fwDelBtn.dataset.fwDel}`,
+            "DELETE"
+          );
+          flashNotice("Firewall rule removed.");
+          await loadViewData();
+        } catch (err) {
+          state.error = err.message;
+          render();
+        }
+      }
+    }
+  });
+
+  document.addEventListener("input", (e) => {
+    if (e.target.id === "apl-filter-input") {
+      state.aplFilter = e.target.value;
+      render();
+      const el = $("#apl-filter-input");
+      if (el) {
+        el.focus();
+        el.setSelectionRange(el.value.length, el.value.length);
+      }
     }
   });
 
   document.addEventListener("submit", async (e) => {
+    if (e.target.id === "download-iso-form") {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      try {
+        await pveApi(
+          `/nodes/${encodeURIComponent(primaryNode())}/storage/${encodeURIComponent(state.selectedStorage || "local")}/download-url`,
+          "POST",
+          {
+            content: "iso",
+            url: String(fd.get("url")).trim(),
+            filename: String(fd.get("filename")).trim(),
+          }
+        );
+        e.target.reset();
+        flashNotice("ISO download started on server. Check Task History for progress.");
+      } catch (err) {
+        state.error = err.message;
+        render();
+      }
+      return;
+    }
+
     if (e.target.id === "create-cluster-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
@@ -1139,18 +1349,35 @@ function bindEvents() {
       return;
     }
 
+    if (e.target.id === "migrate-guest-form") {
+      e.preventDefault();
+      const item = state.resources.find((r) => r.id === state.selectedId);
+      if (!item) return;
+      const fd = new FormData(e.target);
+      try {
+        await pveApi(`/nodes/${encodeURIComponent(item.node)}/${item.type}/${item.vmid}/migrate`, "POST", {
+          target: String(fd.get("target")),
+          ...(fd.get("online") ? { online: "1" } : {}),
+        });
+        flashNotice(`Migration of VMID ${item.vmid} started.`);
+      } catch (err) {
+        state.error = err.message;
+        render();
+      }
+      return;
+    }
+
     if (e.target.id === "edit-hw-form") {
       e.preventDefault();
       const item = state.resources.find((r) => r.id === state.selectedId);
       if (!item) return;
       const fd = new FormData(e.target);
       try {
-        await pveApi(
-          `/nodes/${encodeURIComponent(item.node)}/${item.type}/${item.vmid}/config`,
-          "PUT",
-          { cores: String(fd.get("cores")), memory: String(fd.get("memory")) }
-        );
-        flashNotice("Hardware updated (reboot guest if running for full effect).");
+        await pveApi(`/nodes/${encodeURIComponent(item.node)}/${item.type}/${item.vmid}/config`, "PUT", {
+          cores: String(fd.get("cores")),
+          memory: String(fd.get("memory")),
+        });
+        flashNotice("Hardware updated.");
         await loadViewData();
       } catch (err) {
         state.error = err.message;
@@ -1165,15 +1392,34 @@ function bindEvents() {
       if (!item) return;
       const fd = new FormData(e.target);
       try {
-        await pveApi(
-          `/nodes/${encodeURIComponent(item.node)}/${item.type}/${item.vmid}/snapshot`,
-          "POST",
-          {
-            snapname: String(fd.get("snapname")).trim(),
-            description: String(fd.get("description") || "").trim(),
-          }
-        );
+        await pveApi(`/nodes/${encodeURIComponent(item.node)}/${item.type}/${item.vmid}/snapshot`, "POST", {
+          snapname: String(fd.get("snapname")).trim(),
+          description: String(fd.get("description") || "").trim(),
+        });
         flashNotice("Snapshot creation started.");
+        await loadViewData();
+      } catch (err) {
+        state.error = err.message;
+        render();
+      }
+      return;
+    }
+
+    if (e.target.id === "add-fw-form") {
+      e.preventDefault();
+      const item = state.resources.find((r) => r.id === state.selectedId);
+      if (!item) return;
+      const fd = new FormData(e.target);
+      const params = {
+        type: String(fd.get("type")),
+        action: String(fd.get("action")),
+        proto: String(fd.get("proto")),
+        enable: "1",
+      };
+      if (String(fd.get("dport") || "").trim()) params.dport = String(fd.get("dport")).trim();
+      try {
+        await pveApi(`/nodes/${encodeURIComponent(item.node)}/${item.type}/${item.vmid}/firewall/rules`, "POST", params);
+        flashNotice("Firewall rule added.");
         await loadViewData();
       } catch (err) {
         state.error = err.message;
@@ -1182,18 +1428,11 @@ function bindEvents() {
     }
   });
 
-  $("#workload-type").addEventListener("change", populateWizardOptions);
-  $("#workload-node").addEventListener("change", populateWizardOptions);
+  $("#vm-node").addEventListener("change", () => loadNodeOptions($("#vm-node").value, "vm"));
+  $("#ct-node").addEventListener("change", () => loadNodeOptions($("#ct-node").value, "ct"));
 
   $("#search-input").addEventListener("input", (e) => {
     state.search = e.target.value;
-    render();
-  });
-
-  $("#toggle-advanced-btn").addEventListener("click", (e) => {
-    state.advanced = !state.advanced;
-    e.target.textContent = state.advanced ? "Mode: Advanced" : "Mode: Simple";
-    e.target.setAttribute("aria-pressed", String(state.advanced));
     render();
   });
 
@@ -1209,74 +1448,150 @@ function bindEvents() {
   $("#close-sidebar-btn").addEventListener("click", () => setSidebarOpen(false));
   $("#sidebar-backdrop").addEventListener("click", () => setSidebarOpen(false));
 
-  $("#open-create-btn").addEventListener("click", openCreateModal);
+  $("#open-create-vm-btn").addEventListener("click", openCreateVmModal);
+  $("#open-create-ct-btn").addEventListener("click", openCreateCtModal);
   $("#open-login-btn").addEventListener("click", () => $("#login-modal").showModal());
   $("#banner-login-btn").addEventListener("click", () => $("#login-modal").showModal());
 
-  $("#wizard-prev-btn").addEventListener("click", () => setWizardStep(state.wizardStep - 1));
-  $("#wizard-next-btn").addEventListener("click", () => {
-    if (state.wizardStep === 1 && !$("#workload-name").value.trim()) {
-      $("#workload-name").focus();
-      return;
-    }
-    setWizardStep(state.wizardStep + 1);
-  });
+  $("#vm-prev-btn").addEventListener("click", () => setVmStep(state.vmStep - 1));
+  $("#vm-next-btn").addEventListener("click", () => setVmStep(state.vmStep + 1));
+  $("#ct-prev-btn").addEventListener("click", () => setCtStep(state.ctStep - 1));
+  $("#ct-next-btn").addEventListener("click", () => setCtStep(state.ctStep + 1));
 
-  $("#create-form").addEventListener("submit", async (e) => {
+  $("#create-vm-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
-    const errEl = $("#create-error");
+    const errEl = $("#vm-error");
     errEl.hidden = true;
 
-    const payload = {
-      type: String(fd.get("type")),
-      node: String(fd.get("node")),
-      vmid: Number(fd.get("vmid")),
-      name: String(fd.get("name")).trim(),
-      storage: String(fd.get("storage") || "local-lvm"),
-      bridge: String(fd.get("bridge") || "vmbr0"),
-      media: String(fd.get("media") || ""),
-      cores: Number(fd.get("cores")),
-      memory_mb: Number(fd.get("memory_mb")),
-      disk_gb: Number(fd.get("disk_gb")),
-    };
-
     try {
+      const node = String(fd.get("node"));
+      const vmid = String(fd.get("vmid"));
+      const bus = String(fd.get("bus") || "scsi0");
+      let diskSpec = `${fd.get("storage")}:${fd.get("disk_gb")}`;
+      if (fd.get("cache") && fd.get("cache") !== "none") diskSpec += `,cache=${fd.get("cache")}`;
+      if (fd.get("discard")) diskSpec += ",discard=on";
+      if (fd.get("ssd")) diskSpec += ",ssd=1";
+
+      let netSpec = `${fd.get("netmodel")},bridge=${fd.get("bridge")}`;
+      if (String(fd.get("vlan") || "").trim()) netSpec += `,tag=${String(fd.get("vlan")).trim()}`;
+      if (fd.get("firewall")) netSpec += ",firewall=1";
+
+      const params = {
+        vmid,
+        name: String(fd.get("name")).trim(),
+        ostype: String(fd.get("ostype") || "l26"),
+        bios: String(fd.get("bios") || "seabios"),
+        scsihw: String(fd.get("scsihw") || "virtio-scsi-single"),
+        sockets: String(fd.get("sockets") || "1"),
+        cores: String(fd.get("cores") || "2"),
+        cpu: String(fd.get("cpu") || "x86-64-v2-AES"),
+        memory: String(fd.get("memory") || "2048"),
+        net0: netSpec,
+        [bus]: diskSpec,
+      };
+      if (fd.get("machine")) params.machine = String(fd.get("machine"));
+      if (fd.get("vga")) params.vga = String(fd.get("vga"));
+      if (fd.get("iso")) params.ide2 = `${fd.get("iso")},media=cdrom`;
+      if (fd.get("agent")) params.agent = "1";
+      if (fd.get("onboot")) params.onboot = "1";
+      if (!fd.get("balloon")) params.balloon = "0";
+      if (fd.get("start")) params.start = "1";
+
       if (state.demoMode) {
-        const res = await fetchWithTimeout("/cero/demo/create", {
+        await fetchWithTimeout("/cero/demo/create", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
+          body: JSON.stringify({
+            type: "qemu",
+            node,
+            vmid: Number(vmid),
+            name: params.name,
+            cores: Number(params.cores),
+            memory_mb: Number(params.memory),
+            disk_gb: Number(fd.get("disk_gb")),
+          }),
         });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
       } else {
-        const params = {
-          vmid: String(payload.vmid),
-          cores: String(payload.cores),
-          memory: String(payload.memory_mb),
-        };
-        if (payload.type === "qemu") {
-          params.name = payload.name;
-          params.ostype = "l26";
-          params.scsihw = "virtio-scsi-single";
-          params.scsi0 = `${payload.storage}:${payload.disk_gb}`;
-          params.net0 = `virtio,bridge=${payload.bridge}`;
-          if (payload.media) params.ide2 = `${payload.media},media=cdrom`;
-        } else {
-          if (!payload.media) {
-            throw new Error("Please select an LXC Container Template first.");
-          }
-          params.hostname = payload.name;
-          params.ostemplate = payload.media;
-          params.rootfs = `${payload.storage}:${payload.disk_gb}`;
-          params.net0 = `name=eth0,bridge=${payload.bridge},ip=dhcp`;
-        }
-        await pveApi(`/nodes/${encodeURIComponent(payload.node)}/${payload.type}`, "POST", params);
+        await pveApi(`/nodes/${encodeURIComponent(node)}/qemu`, "POST", params);
       }
-      $("#create-modal").close();
+      $("#create-vm-modal").close();
       e.target.reset();
-      flashNotice(`Created ${payload.name} (VMID ${payload.vmid}).`);
+      flashNotice(`Virtual Machine ${params.name} (VMID ${vmid}) created.`);
+      await loadResources();
+    } catch (err) {
+      errEl.textContent = err.message;
+      errEl.hidden = false;
+    }
+  });
+
+  $("#create-ct-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const errEl = $("#ct-error");
+    errEl.hidden = true;
+
+    if (fd.get("password") !== fd.get("password2")) {
+      errEl.textContent = "Password confirmation does not match.";
+      errEl.hidden = false;
+      return;
+    }
+
+    try {
+      const node = String(fd.get("node"));
+      const vmid = String(fd.get("vmid"));
+      const template = String(fd.get("ostemplate") || "");
+      if (!state.demoMode && !template) {
+        throw new Error("Please select an LXC template first (download one in Storage & ISOs).");
+      }
+
+      let netSpec = `name=${fd.get("netname") || "eth0"},bridge=${fd.get("bridge") || "vmbr0"}`;
+      if (String(fd.get("vlan") || "").trim()) netSpec += `,tag=${String(fd.get("vlan")).trim()}`;
+      if (fd.get("ipmode") === "static") {
+        netSpec += `,ip=${String(fd.get("ip") || "").trim()}`;
+        if (String(fd.get("gw") || "").trim()) netSpec += `,gw=${String(fd.get("gw")).trim()}`;
+      } else {
+        netSpec += ",ip=dhcp";
+      }
+      if (fd.get("firewall")) netSpec += ",firewall=1";
+
+      const params = {
+        vmid,
+        hostname: String(fd.get("hostname")).trim(),
+        password: String(fd.get("password")),
+        ostemplate: template,
+        rootfs: `${fd.get("storage")}:${fd.get("disk_gb")}`,
+        cores: String(fd.get("cores") || "1"),
+        memory: String(fd.get("memory") || "512"),
+        swap: String(fd.get("swap") || "512"),
+        net0: netSpec,
+        unprivileged: fd.get("unprivileged") ? "1" : "0",
+      };
+      if (fd.get("nesting")) params.features = "nesting=1";
+      if (String(fd.get("searchdomain") || "").trim()) params.searchdomain = String(fd.get("searchdomain")).trim();
+      if (String(fd.get("nameserver") || "").trim()) params.nameserver = String(fd.get("nameserver")).trim();
+      if (fd.get("start")) params.start = "1";
+
+      if (state.demoMode) {
+        await fetchWithTimeout("/cero/demo/create", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            type: "lxc",
+            node,
+            vmid: Number(vmid),
+            name: params.hostname,
+            cores: Number(params.cores),
+            memory_mb: Number(params.memory),
+            disk_gb: Number(fd.get("disk_gb")),
+          }),
+        });
+      } else {
+        await pveApi(`/nodes/${encodeURIComponent(node)}/lxc`, "POST", params);
+      }
+      $("#create-ct-modal").close();
+      e.target.reset();
+      flashNotice(`LXC Container ${params.hostname} (CT ${vmid}) created.`);
       await loadResources();
     } catch (err) {
       errEl.textContent = err.message;

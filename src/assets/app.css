@@ -468,8 +468,29 @@ th {
   border: none;
   padding: 0;
   background: transparent;
-  max-width: 520px;
+  max-width: 540px;
   width: calc(100% - 24px);
+}
+
+.modal-wide {
+  max-width: 720px;
+}
+
+.check-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.9rem;
+  min-height: 36px;
+}
+
+.step-chip {
+  font-size: 0.78rem;
+  padding: 5px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  color: var(--text-muted);
 }
 
 .modal::backdrop {
