@@ -43,35 +43,31 @@ cp installer/preseed.cfg "${ISO_ROOT}/cero-ve/preseed.cfg"
 cp installer/post-install.sh "${ISO_ROOT}/cero-ve/post-install.sh"
 chmod 0755 "${ISO_ROOT}/cero-ve/post-install.sh"
 
-# Update UEFI GRUB menu to boot Cero VE installer by default
+# Update UEFI GRUB menu to boot Cero VE headless installer by default
 if [ -f "${ISO_ROOT}/boot/grub/grub.cfg" ]; then
   cat <<'EOF' > "${ISO_ROOT}/boot/grub/grub.cfg"
 set default=0
-set timeout=5
+set timeout=3
 
-menuentry 'Install Cero VE (Debian 13 / PVE 9 - Automated)' {
+menuentry 'Install Cero VE (Headless Server - Debian 13 / PVE 9)' {
     set background_color=black
-    linux    /install.amd/vmlinuz vga=788 auto=true priority=high file=/cdrom/cero-ve/preseed.cfg --- quiet
+    linux    /install.amd/vmlinuz vga=788 auto=true priority=high preseed/file=/cdrom/cero-ve/preseed.cfg --- quiet
     initrd   /install.amd/initrd.gz
-}
-
-menuentry 'Install Cero VE (Graphical Guided)' {
-    set background_color=black
-    linux    /install.amd/vmlinuz vga=788 file=/cdrom/cero-ve/preseed.cfg --- quiet
-    initrd   /install.amd/gtk/initrd.gz
 }
 EOF
 fi
 
-# Update Legacy BIOS ISOLINUX menu
-if [ -f "${ISO_ROOT}/isolinux/txt.cfg" ]; then
-  cat <<'EOF' > "${ISO_ROOT}/isolinux/txt.cfg"
+# Update Legacy BIOS ISOLINUX (replace isolinux.cfg directly so Debian's default GNOME gtk.cfg is bypassed)
+if [ -d "${ISO_ROOT}/isolinux" ]; then
+  cat <<'EOF' > "${ISO_ROOT}/isolinux/isolinux.cfg"
+prompt 0
+timeout 30
 default cero
+
 label cero
-	menu label ^Install Cero VE (Debian 13 / PVE 9)
-	menu default
-	kernel /install.amd/vmlinuz
-	append vga=788 initrd=/install.amd/initrd.gz auto=true priority=high file=/cdrom/cero-ve/preseed.cfg --- quiet
+    menu label ^Install Cero VE (Headless Server - Debian 13 / PVE 9)
+    kernel /install.amd/vmlinuz
+    append vga=788 initrd=/install.amd/initrd.gz auto=true priority=high preseed/file=/cdrom/cero-ve/preseed.cfg --- quiet
 EOF
 fi
 
