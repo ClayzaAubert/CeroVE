@@ -42,10 +42,19 @@
           <div class="nav-group">
             <p class="nav-label">Datacenter</p>
             <button type="button" class="nav-item active" data-view="overview">
+              Summary &amp; Guests
+            </button>
+            <button type="button" class="nav-item" data-view="cluster">
               Cluster &amp; Nodes
             </button>
             <button type="button" class="nav-item" data-view="storage">
-              Storage
+              Storage &amp; ISOs
+            </button>
+            <button type="button" class="nav-item" data-view="network">
+              Network (Bridges)
+            </button>
+            <button type="button" class="nav-item" data-view="tasks">
+              Task History
             </button>
           </div>
 
@@ -180,6 +189,22 @@
               <label for="workload-node">Target Node</label>
               <select id="workload-node" name="node"></select>
             </div>
+          </div>
+
+          <div class="field-row">
+            <div class="field-group">
+              <label for="workload-storage">Disk Storage</label>
+              <select id="workload-storage" name="storage"></select>
+            </div>
+            <div class="field-group">
+              <label for="workload-bridge">Network Bridge</label>
+              <select id="workload-bridge" name="bridge"></select>
+            </div>
+          </div>
+
+          <div class="field-group">
+            <label for="workload-media" id="workload-media-label">ISO Image (optional)</label>
+            <select id="workload-media" name="media"></select>
           </div>
         </div>
 
