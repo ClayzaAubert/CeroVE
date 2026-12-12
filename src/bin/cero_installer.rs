@@ -499,11 +499,34 @@ async fn web_api_install(
     (StatusCode::ACCEPTED, Json(json!({ "ok": true })))
 }
 
-async fn web_api_reboot() -> impl IntoResponse {
-    // Eject virtual/physical optical install media so BIOS/UEFI boots straight into installed disk
+fn is_iso_media_present() -> bool {
+    fs::read_to_string("/sys/block/sr0/size")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|sz| sz > 0)
+        .unwrap_or(false)
+}
+
+fn try_eject_media() {
+    let _ = Command::new("umount").args(["-lf", "/run/live/medium"]).status();
+    let _ = Command::new("umount").args(["-lf", "/lib/live/mount/medium"]).status();
     let _ = Command::new("eject").args(["-f", "/dev/sr0"]).status();
+}
+
+async fn web_api_reboot(
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> impl IntoResponse {
+    try_eject_media();
+    let force = q.get("force").map(|v| v == "1").unwrap_or(false);
+    if !force && is_iso_media_present() {
+        return Json(json!({
+            "ok": false,
+            "media_present": true,
+            "message": "Installation ISO is still attached (/dev/sr0). Remove it first (VirtualBox: Devices -> Optical Drives -> Remove disk from virtual drive), then click Reboot again."
+        }));
+    }
     let _ = Command::new("systemctl").arg("reboot").spawn();
-    Json(json!({ "ok": true }))
+    Json(json!({ "ok": true, "media_present": false }))
 }
 
 // --- Terminal TUI Mode (Default / Fallback) ---
@@ -751,9 +774,15 @@ fn run_tui_installer() -> io::Result<()> {
                     },
                     Step::Done => {
                         if key.code == KeyCode::Enter {
-                            let _ = Command::new("eject").args(["-f", "/dev/sr0"]).status();
-                            let _ = Command::new("systemctl").arg("reboot").status();
-                            break;
+                            try_eject_media();
+                            if is_iso_media_present() && app.validation_error.is_none() {
+                                app.validation_error = Some(
+                                    "ISO still attached (/dev/sr0)! Remove disk from VirtualBox Optical Drive, then press [Enter] again.".into(),
+                                );
+                            } else {
+                                let _ = Command::new("systemctl").arg("reboot").status();
+                                break;
+                            }
                         }
                     }
                     Step::Failed(_) => match key.code {

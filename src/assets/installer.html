@@ -428,8 +428,15 @@
         }, 500);
       });
 
+      let forceReboot = false;
       $("#reboot-btn").addEventListener("click", async () => {
-        await fetch("/api/reboot", { method: "POST" });
+        const res = await fetch(forceReboot ? "/api/reboot?force=1" : "/api/reboot", { method: "POST" }).then((r) => r.json()).catch(() => ({ ok: true }));
+        if (res.media_present) {
+          $("#install-err").textContent = res.message;
+          $("#install-err").hidden = false;
+          $("#reboot-btn").textContent = "Remove ISO & Click Again (or Force Reboot)";
+          forceReboot = true;
+        }
       });
 
       loadInfo();
