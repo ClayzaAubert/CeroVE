@@ -490,6 +490,18 @@ fn render_step_panel(f: &mut ratatui::Frame, area: Rect, app: &mut InstallerApp)
     }
 }
 
+fn report_progress(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    app: &mut InstallerApp,
+    pct: u16,
+    msg: &str,
+) {
+    app.progress_pct = pct;
+    app.progress_msg = msg.to_string();
+    app.logs.push(format!("[{pct}%] {msg}"));
+    draw_ui(terminal, app);
+}
+
 fn perform_install(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut InstallerApp,
@@ -504,17 +516,10 @@ fn perform_install(
         return Err(format!("Image offline tidak ditemukan di {SQUASHFS_PATH}"));
     }
 
-    let mut update = |pct: u16, msg: &str| {
-        app.progress_pct = pct;
-        app.progress_msg = msg.to_string();
-        app.logs.push(format!("[{pct}%] {msg}"));
-        draw_ui(terminal, app);
-    };
-
     let efi_part = partition_suffix(&disk, 2);
     let root_part = partition_suffix(&disk, 3);
 
-    update(10, &format!("Mempartisi disk GPT {disk}..."));
+    report_progress(terminal, app, 10, &format!("Mempartisi disk GPT {disk}..."));
     run_cmd("wipefs", &["-af", &disk])?;
     run_cmd("parted", &["-s", &disk, "mklabel", "gpt"])?;
     run_cmd("parted", &["-s", &disk, "mkpart", "bios", "1MiB", "3MiB"])?;
@@ -525,20 +530,20 @@ fn perform_install(
     let _ = run_cmd("partprobe", &[&disk]);
     std::thread::sleep(Duration::from_secs(2));
 
-    update(25, "Memformat partisi EFI & Root (ext4)...");
+    report_progress(terminal, app, 25, "Memformat partisi EFI & Root (ext4)...");
     run_cmd("mkfs.vfat", &["-F32", &efi_part])?;
     run_cmd("mkfs.ext4", &["-F", "-L", "cerove-root", &root_part])?;
 
-    update(35, "Mount target filesystem...");
+    report_progress(terminal, app, 35, "Mount target filesystem...");
     fs::create_dir_all("/target").map_err(|e| e.to_string())?;
     run_cmd("mount", &[&root_part, "/target"])?;
     fs::create_dir_all("/target/boot/efi").map_err(|e| e.to_string())?;
     run_cmd("mount", &[&efi_part, "/target/boot/efi"])?;
 
-    update(45, "Mengekstrak image offline Cero VE (Debian 13 + PVE 9)...");
+    report_progress(terminal, app, 45, "Mengekstrak image offline Cero VE (Debian 13 + PVE 9)...");
     run_cmd("unsquashfs", &["-f", "-d", "/target", SQUASHFS_PATH])?;
 
-    update(75, "Mengonfigurasi hostname cerove, fstab, jaringan vmbr0 & root...");
+    report_progress(terminal, app, 75, "Mengonfigurasi hostname cerove, fstab, jaringan vmbr0 & root...");
     fs::write("/target/etc/hostname", format!("{}\n", app.hostname)).map_err(|e| e.to_string())?;
 
     let ip_for_hosts = if app.net_mode == NetMode::Static {
@@ -585,7 +590,7 @@ fn perform_install(
         return Err("Gagal mengatur password root".into());
     }
 
-    update(88, "Memasang bootloader GRUB (BIOS + UEFI)...");
+    report_progress(terminal, app, 88, "Memasang bootloader GRUB (BIOS + UEFI)...");
     for bind in ["dev", "proc", "sys", "run"] {
         let _ = run_cmd("mount", &["--bind", &format!("/{bind}"), &format!("/target/{bind}")]);
     }
@@ -607,7 +612,7 @@ fn perform_install(
     }
     run_cmd("chroot", &["/target", "update-grub"])?;
 
-    update(98, "Melepas mount & sinkronisasi disk...");
+    report_progress(terminal, app, 98, "Melepas mount & sinkronisasi disk...");
     for bind in ["run", "sys", "proc", "dev"] {
         let _ = run_cmd("umount", &["-lf", &format!("/target/{bind}")]);
     }
@@ -615,7 +620,7 @@ fn perform_install(
     let _ = run_cmd("umount", &["-lf", "/target"]);
     let _ = run_cmd("sync", &[]);
 
-    update(100, "Selesai!");
+    report_progress(terminal, app, 100, "Selesai!");
     Ok(())
 }
 
