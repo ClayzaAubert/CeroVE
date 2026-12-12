@@ -353,7 +353,7 @@ function renderTree() {
       }
       for (const p of state.pools) {
         items.push(`<button type="button" class="tree-item tree-indent-2 ${isActive("storage", p.id) ? "active" : ""}" data-scope="storage" data-id="${esc(p.id)}">
-          ${ico("storage", "ico-indigo")}<span>${esc(p.id)} (${esc(p.kind)})</span>
+          ${ico("storage", "ico-indigo")}<span>${esc(p.id)} (${esc(host)})</span>
         </button>`);
       }
     }

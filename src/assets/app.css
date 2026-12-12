@@ -150,22 +150,22 @@ button:disabled { cursor: not-allowed; opacity: 0.55; }
 
 .tree-item, .ctx-item {
   width: 100%;
-  min-height: 30px;
-  padding: 5px 8px;
+  min-height: 26px;
+  padding: 3px 8px;
   border: 1px solid transparent;
-  border-radius: 4px;
+  border-radius: 3px;
   background: transparent;
   text-align: left;
   display: flex;
   align-items: center;
-  gap: 7px;
-  font-size: 0.86rem;
+  gap: 6px;
+  font-size: 0.83rem;
 }
 
 .tree-item:hover, .ctx-item:hover { background: var(--surface-alt); }
-.tree-item.active, .ctx-item.active { background: rgba(91, 110, 245, 0.22); border-color: var(--indigo); font-weight: 600; }
-.tree-indent-1 { padding-left: 18px; }
-.tree-indent-2 { padding-left: 30px; }
+.tree-item.active, .ctx-item.active { background: rgba(91, 110, 245, 0.16); border-color: var(--indigo); font-weight: 600; }
+.tree-indent-1 { padding-left: 14px; }
+.tree-indent-2 { padding-left: 28px; }
 
 .dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
 .dot-online { background: var(--ok); }
