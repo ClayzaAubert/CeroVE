@@ -4,3 +4,4 @@ postinst text eol=lf
 control text eol=lf
 *.sources text eol=lf
 *.conf text eol=lf
+*.cfg text eol=lf

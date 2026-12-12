@@ -9,7 +9,12 @@ Lightweight, subscription-free virtualization platform built on **Debian 13 (Tri
 - **No Subscription Nags**: Automatically disables Proxmox enterprise `.sources` and enables Debian 13 Trixie `pve-no-subscription`.
 - **Beginner-Friendly UI**: Familiar Proxmox-like resource tree with **Simple vs Advanced** mode and a 3-step VM/Container creation wizard.
 
-## Quick Install (Debian 13 Trixie)
+## Quick Install
+
+### Option 1: Bootable ISO (Bare-Metal / VM)
+Download `cero-ve-<version>-amd64.iso` from **GitHub Actions Artifacts** or **GitHub Releases**, flash to USB (Rufus / Ventoy / `dd`) or attach to a VM, and boot. On first boot after Debian 13 installs, Cero VE automatically installs the PVE 9 kernel, disables enterprise repos, and starts the Rust Web UI on port `8080`.
+
+### Option 2: Existing Debian 13 (Trixie) Server
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/cerosphere/Cero-VE/main/installer/install-cero-ve.sh | sudo bash

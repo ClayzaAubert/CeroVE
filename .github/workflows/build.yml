@@ -1,4 +1,4 @@
-name: Build Cero VE (Rust + Debian 13 .deb)
+name: Build Cero VE (Rust .deb + Bootable ISO)
 
 on:
   push:
@@ -16,6 +16,8 @@ jobs:
     runs-on: ubuntu-latest
     container:
       image: rust:latest
+    outputs:
+      version: ${{ steps.pkg.outputs.version }}
     steps:
       - uses: actions/checkout@v4
 
@@ -26,6 +28,7 @@ jobs:
         run: cargo build --release
 
       - name: Package cero-ve .deb
+        id: pkg
         shell: bash
         run: |
           mkdir -p build packaging/cero-ve/usr/bin
@@ -37,6 +40,7 @@ jobs:
           if [ "$GITHUB_REF_TYPE" != "tag" ]; then
             VERSION="0.1.0+${GITHUB_RUN_NUMBER}"
           fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           sed -i "s/^Version:.*/Version: ${VERSION}/" packaging/cero-ve/DEBIAN/control
 
           dpkg-deb --build --root-owner-group packaging/cero-ve "build/cero-ve_${VERSION}_amd64.deb"
@@ -50,9 +54,45 @@ jobs:
           name: cero-ve-amd64-deb
           path: build/*.deb
 
+  build-iso:
+    needs: build-deb
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ISO repack tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xorriso curl ca-certificates
+
+      - name: Download cero-ve .deb artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: cero-ve-amd64-deb
+          path: build
+
+      - name: Build bootable Cero VE ISO (Debian 13 Trixie)
+        shell: bash
+        run: |
+          VERSION="${{ needs.build-deb.outputs.version }}"
+          DEB_FILE=$(ls build/cero-ve_*_amd64.deb | head -n1)
+          chmod +x installer/build-iso.sh installer/post-install.sh
+          bash installer/build-iso.sh "$VERSION" "$DEB_FILE" build
+
+      - name: Upload ISO artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cero-ve-amd64-iso
+          path: |
+            build/*.iso
+            build/SHA256SUMS
+
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: build/*.deb
+          files: |
+            build/*.deb
+            build/*.iso
+            build/SHA256SUMS
           generate_release_notes: true
