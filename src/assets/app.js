@@ -16,6 +16,8 @@ const state = {
   cluster: null,
   ha: [],
   firewall: [],
+  history: [],
+  interfaces: [],
   snapshots: [],
   shellTarget: "host",
   shellOutput: "",
@@ -88,7 +90,7 @@ async function api(path, method = "GET", body = null) {
 
 async function refreshAll(silent = false) {
   try {
-    const [node, vms, cts, isos, backups, tasks, cluster, ha, fw] = await Promise.all([
+    const [node, vms, cts, isos, backups, tasks, cluster, ha, fw, hist, nets] = await Promise.all([
       api("/node/telemetry"),
       api("/vms"),
       api("/containers"),
@@ -98,6 +100,8 @@ async function refreshAll(silent = false) {
       api("/cluster"),
       api("/ha"),
       api("/firewall"),
+      api("/node/history").catch(() => ({ data: [] })),
+      api("/network").catch(() => ({ data: [] })),
     ]);
     state.authed = true;
     state.telemetry = node.telemetry;
@@ -110,6 +114,8 @@ async function refreshAll(silent = false) {
     state.cluster = cluster.data || null;
     state.ha = ha.data || [];
     state.firewall = fw.data || [];
+    state.history = hist.data || [];
+    state.interfaces = nets.data || [];
     if (state.scopeType === "vm" && state.tab === "snapshots") {
       const snaps = await api(`/vms/${state.scopeId}/snapshots`).catch(() => ({ data: [] }));
       state.snapshots = snaps.data || [];
@@ -187,6 +193,7 @@ function getContextTabs() {
     return [
       ["summary", "Summary"],
       ["shell", "Shell"],
+      ["network", "Network"],
       ["disks", "Disks"],
     ];
   }
@@ -327,7 +334,11 @@ function renderMain() {
     } else if (state.tab === "firewall") {
       html = `
         <section class="panel">
-          <div class="panel-head"><h2>Datacenter Firewall Rules</h2></div>
+          <div class="panel-head">
+            <h2>Datacenter Firewall Rules (nftables)</h2>
+            <button type="button" class="btn-primary btn-sm" id="apply-fw-btn">Apply to nftables</button>
+          </div>
+          <p class="helper-text">Ports 22 (SSH) and 8006 (Cero VE UI) are always protected from lockout.</p>
           <form id="fw-form" class="field-row" style="margin-bottom:12px;align-items:end;">
             <div class="field-group" style="margin:0;"><label>Direction</label><select name="direction"><option value="IN">IN</option><option value="OUT">OUT</option></select></div>
             <div class="field-group" style="margin:0;"><label>Action</label><select name="action"><option value="ACCEPT">ACCEPT</option><option value="DROP">DROP</option><option value="REJECT">REJECT</option></select></div>
@@ -357,6 +368,31 @@ function renderMain() {
             <div class="metric-block"><div class="metric-label"><span>HD Space</span><span>${formatBytes(t?.disk_used_bytes)} / ${formatBytes(t?.disk_total_bytes)}</span></div><div class="metric-value">${diskPct}%</div><div class="bar"><div class="bar-fill" style="width:${diskPct}%"></div></div></div>
             <div class="metric-block"><div class="metric-label"><span>Uptime</span><span>${esc(t?.kernel || "")}</span></div><div class="metric-value">${formatUptime(t?.uptime_secs)}</div></div>
           </div>
+        </section>
+        <section class="panel">
+          <div class="panel-head"><h2>Real-Time Performance (Last 2 Minutes)</h2></div>
+          <div class="metric-grid">
+            ${renderSvgChart("CPU Usage (%)", state.history.map((p) => p.cpu_pct), 100, "#17e8c4", "%")}
+            ${renderSvgChart("Memory Usage (%)", state.history.map((p) => p.mem_pct), 100, "#5b6ef5", "%")}
+            ${renderSvgChart("Network RX (KB/s)", state.history.map((p) => p.net_rx_kbs), null, "#17e8c4", " KB/s")}
+          </div>
+        </section>`;
+    } else if (state.tab === "network") {
+      html = `
+        <section class="panel">
+          <div class="panel-head">
+            <h2>Network Interfaces &amp; Linux Bridges</h2>
+            <button type="button" class="btn-primary btn-sm" id="apply-net-btn">Apply Configuration (ifreload)</button>
+          </div>
+          <form id="add-bridge-form" class="field-row" style="margin-bottom:12px;align-items:end;">
+            <div class="field-group" style="margin:0;"><label>Bridge Name</label><input name="name" required placeholder="vmbr1" /></div>
+            <div class="field-group" style="margin:0;"><label>Bridge Ports (optional)</label><input name="ports" placeholder="none or enp0s8" /></div>
+            <div class="field-group" style="margin:0;"><label>IPv4 / CIDR (optional)</label><input name="cidr" placeholder="10.10.0.1/24" /></div>
+            <div class="field-group" style="margin:0;"><label>Gateway (optional)</label><input name="gateway" placeholder="10.10.0.254" /></div>
+            <button type="submit" class="btn-secondary">Create Bridge</button>
+          </form>
+          <div class="table-wrap"><table><thead><tr><th>Name</th><th>Type</th><th>State</th><th>MAC</th><th>IPv4</th></tr></thead>
+          <tbody>${state.interfaces.map((n) => `<tr><td><strong>${esc(n.name)}</strong></td><td>${esc(n.kind)}</td><td><span class="status-tag status-${n.state === "UP" ? "running" : "stopped"}">${esc(n.state)}</span></td><td><code>${esc(n.mac)}</code></td><td><code>${esc((n.ipv4 || []).join(", ") || "-")}</code></td></tr>`).join("") || `<tr><td colspan="5">No interfaces detected.</td></tr>`}</tbody></table></div>
         </section>`;
     } else if (state.tab === "shell") {
       html = renderShellPane("host");
@@ -440,6 +476,30 @@ function renderMain() {
   const notice = state.notice ? `<div class="toast">${esc(state.notice)}</div>` : "";
   const err = state.error ? `<div class="error-inline">${esc(state.error)}</div>` : "";
   $("#main-content").innerHTML = `${notice}${err}${html}`;
+}
+
+function renderSvgChart(title, values, fixedMax, strokeColor, unit) {
+  const w = 280;
+  const h = 76;
+  const latest = values.length ? values[values.length - 1] : 0;
+  const maxVal = fixedMax || Math.max(10, ...values);
+  const pts = values.length > 1
+    ? values
+        .map((v, idx) => {
+          const x = (idx / (values.length - 1)) * w;
+          const y = h - Math.min(1, Math.max(0, v / maxVal)) * (h - 8) - 4;
+          return `${x.toFixed(1)},${y.toFixed(1)}`;
+        })
+        .join(" ")
+    : `0,${h - 4} ${w},${h - 4}`;
+
+  return `
+    <div class="metric-block">
+      <div class="metric-label"><span>${esc(title)}</span><strong>${latest}${unit}</strong></div>
+      <svg viewBox="0 0 ${w} ${h}" width="100%" height="${h}" style="display:block;">
+        <polyline fill="none" stroke="${strokeColor}" stroke-width="2" points="${pts}" />
+      </svg>
+    </div>`;
 }
 
 function renderShellPane(target) {
@@ -653,7 +713,18 @@ function bindEvents() {
     if (haDel) { await api(`/ha/${haDel.dataset.haDel}`, "DELETE"); await refreshAll(); return; }
 
     const fwDel = e.target.closest("[data-fw-del]");
-    if (fwDel) { await api(`/firewall/${fwDel.dataset.fwDel}`, "DELETE"); await refreshAll(); }
+    if (fwDel) { await api(`/firewall/${fwDel.dataset.fwDel}`, "DELETE"); await refreshAll(); return; }
+
+    if (e.target.id === "apply-fw-btn") {
+      try { await api("/firewall/apply", "POST"); flash("Firewall rules applied to nftables."); await refreshAll(); }
+      catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+
+    if (e.target.id === "apply-net-btn") {
+      try { await api("/network/apply", "POST"); flash("Network configuration applied (ifreload -a)."); await refreshAll(); }
+      catch (err) { state.error = err.message; renderMain(); }
+    }
   });
 
   document.addEventListener("submit", async (e) => {
@@ -683,6 +754,22 @@ function bindEvents() {
       const fd = new FormData(e.target);
       await api("/ha", "POST", { vmid: Number(fd.get("vmid")), desired_state: String(fd.get("desired_state")) });
       flash("HA policy saved."); await refreshAll(); return;
+    }
+    if (e.target.id === "add-bridge-form") {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      try {
+        await api("/network/bridge", "POST", {
+          name: String(fd.get("name")),
+          ports: String(fd.get("ports") || ""),
+          cidr: String(fd.get("cidr") || ""),
+          gateway: String(fd.get("gateway") || ""),
+        });
+        e.target.reset();
+        flash("Bridge written to /etc/network/interfaces. Click 'Apply Configuration' to activate.");
+        await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return;
     }
     if (e.target.id === "fw-form") {
       e.preventDefault();

@@ -4,6 +4,16 @@ use std::path::Path;
 use std::process::Command;
 
 pub const TELEMETRY_CACHE_PATH: &str = "/run/cero-ve/telemetry.json";
+pub const HISTORY_CACHE_PATH: &str = "/run/cero-ve/history.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistoryPoint {
+    pub ts: u64,
+    pub cpu_pct: f64,
+    pub mem_pct: f64,
+    pub net_rx_kbs: f64,
+    pub net_tx_kbs: f64,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeTelemetry {
@@ -137,6 +147,30 @@ fn detect_bridges() -> Vec<String> {
     }
     bridges.sort();
     bridges
+}
+
+pub fn read_net_totals() -> (u64, u64) {
+    let Ok(content) = fs::read_to_string("/proc/net/dev") else {
+        return (0, 0);
+    };
+    let mut rx_total = 0u64;
+    let mut tx_total = 0u64;
+    for line in content.lines().skip(2) {
+        let Some((iface, rest)) = line.split_once(':') else { continue };
+        let name = iface.trim();
+        if name == "lo" || name.starts_with("lxcbr") {
+            continue;
+        }
+        let cols: Vec<u64> = rest
+            .split_whitespace()
+            .filter_map(|p| p.parse().ok())
+            .collect();
+        if cols.len() >= 9 {
+            rx_total = rx_total.saturating_add(cols[0]);
+            tx_total = tx_total.saturating_add(cols[8]);
+        }
+    }
+    (rx_total, tx_total)
 }
 
 #[cfg(test)]

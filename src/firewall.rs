@@ -72,3 +72,70 @@ pub fn delete_rule(id: u32) -> Result<Vec<FirewallRule>, String> {
     fs::write(fw_path(), json).map_err(|e| e.to_string())?;
     Ok(rules)
 }
+
+pub fn render_nftables_ruleset(rules: &[FirewallRule]) -> String {
+    let mut out = String::from(
+        "table inet cero_fw\ndelete table inet cero_fw\ntable inet cero_fw {\n  chain input {\n    type filter hook input priority 0; policy accept;\n    iif \"lo\" accept\n    ct state established,related accept\n    tcp dport { 22, 8006 } accept\n",
+    );
+    for r in rules.iter().filter(|r| r.enabled && r.direction == "IN") {
+        out.push_str(&format_nft_rule(r));
+    }
+    out.push_str("  }\n  chain output {\n    type filter hook output priority 0; policy accept;\n");
+    for r in rules.iter().filter(|r| r.enabled && r.direction == "OUT") {
+        out.push_str(&format_nft_rule(r));
+    }
+    out.push_str("  }\n}\n");
+    out
+}
+
+fn format_nft_rule(r: &FirewallRule) -> String {
+    let verdict = r.action.to_lowercase();
+    let port = r.port.trim();
+    if (r.protocol == "tcp" || r.protocol == "udp")
+        && !port.is_empty()
+        && port != "any"
+        && port.chars().all(|c| c.is_ascii_digit() || c == ',' || c == '-')
+    {
+        format!("    {} dport {{ {} }} {}\n", r.protocol, port, verdict)
+    } else if r.protocol == "icmp" {
+        format!("    ip protocol icmp {}\n", verdict)
+    } else {
+        format!("    meta l4proto {} {}\n", r.protocol, verdict)
+    }
+}
+
+pub fn apply_nftables() -> Result<(), String> {
+    let rules = list_rules();
+    let nft_text = render_nftables_ruleset(&rules);
+    let nft_file = "/etc/cero-ve/firewall.nft";
+    let _ = fs::create_dir_all("/etc/cero-ve");
+    fs::write(nft_file, nft_text).map_err(|e| e.to_string())?;
+    let out = std::process::Command::new("nft")
+        .args(["-f", nft_file])
+        .output()
+        .map_err(|e| format!("nft failed: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nftables_always_protects_ssh_and_ui_ports() {
+        let txt = render_nftables_ruleset(&[FirewallRule {
+            id: 1,
+            direction: "IN".into(),
+            action: "DROP".into(),
+            protocol: "tcp".into(),
+            port: "8080".into(),
+            comment: "".into(),
+            enabled: true,
+        }]);
+        assert!(txt.contains("tcp dport { 22, 8006 } accept"));
+        assert!(txt.contains("tcp dport { 8080 } drop"));
+    }
+}

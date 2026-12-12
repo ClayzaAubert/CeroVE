@@ -26,18 +26,21 @@ use cero_core::cluster::{
     remove_cluster_node, upsert_ha_resource, CreateClusterRequest, JoinNodeRequest,
     UpsertHaRequest,
 };
-use cero_core::firewall::{add_rule, delete_rule, list_rules, AddFirewallRuleRequest};
+use cero_core::firewall::{add_rule, apply_nftables, delete_rule, list_rules, AddFirewallRuleRequest};
 use cero_core::kvm::{
     create_snapshot, create_vm, delete_snapshot, delete_vm, ensure_dirs, get_vm_config, isos_dir,
     list_snapshots, list_vms, qmp_shutdown, rollback_snapshot, sanitize_tag, start_vm, stop_vm,
     update_vm, CreateVmRequest, UpdateVmRequest,
 };
 use cero_core::lxc::{container_action, create_container, list_containers, CreateContainerRequest};
+use cero_core::network::{add_bridge, apply_network, list_interfaces, CreateBridgeRequest};
 use cero_core::storage::{
     delete_iso, download_iso, list_block_disks, list_isos, sanitize_filename, DownloadIsoRequest,
 };
 use cero_core::tasks::TaskStore;
-use cero_core::telemetry::{collect_telemetry, NodeTelemetry, TELEMETRY_CACHE_PATH};
+use cero_core::telemetry::{
+    collect_telemetry, HistoryPoint, NodeTelemetry, HISTORY_CACHE_PATH, TELEMETRY_CACHE_PATH,
+};
 
 #[derive(Clone)]
 struct AppState {
@@ -78,6 +81,10 @@ async fn main() {
         .route("/api/v1/auth/login", post(api_login))
         .route("/api/v1/auth/logout", post(api_logout))
         .route("/api/v1/node/telemetry", get(api_telemetry))
+        .route("/api/v1/node/history", get(api_history))
+        .route("/api/v1/network", get(api_list_network))
+        .route("/api/v1/network/bridge", post(api_add_bridge))
+        .route("/api/v1/network/apply", post(api_apply_network))
         .route("/api/v1/tasks", get(api_list_tasks))
         .route("/api/v1/cluster", get(api_get_cluster))
         .route("/api/v1/cluster/create", post(api_create_cluster))
@@ -86,6 +93,7 @@ async fn main() {
         .route("/api/v1/ha", get(api_list_ha).post(api_upsert_ha))
         .route("/api/v1/ha/{vmid}", delete(api_delete_ha))
         .route("/api/v1/firewall", get(api_list_fw).post(api_add_fw))
+        .route("/api/v1/firewall/apply", post(api_apply_fw))
         .route("/api/v1/firewall/{id}", delete(api_delete_fw))
         .route("/api/v1/shell/ws", get(ws_shell))
         .route("/api/v1/vms", get(api_list_vms).post(api_create_vm))
@@ -554,6 +562,51 @@ async fn api_delete_fw(State(state): State<AppState>, headers: HeaderMap, Path(i
     if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
     match delete_rule(id) {
         Ok(rules) => Json(json!({ "data": rules })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_apply_fw(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    let res = apply_nftables();
+    state.tasks.record_instant("firewall-apply", "nftables", &res).await;
+    match res {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_history(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    let points: Vec<HistoryPoint> = fs::read_to_string(HISTORY_CACHE_PATH)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    Json(json!({ "data": points })).into_response()
+}
+
+async fn api_list_network(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": list_interfaces() })).into_response()
+}
+
+async fn api_add_bridge(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<CreateBridgeRequest>) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    let name = req.name.clone();
+    let res = add_bridge(req);
+    state.tasks.record_instant("network-bridge", &name, &res).await;
+    match res {
+        Ok(()) => (StatusCode::CREATED, Json(json!({ "ok": true }))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_apply_network(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    let res = apply_network();
+    state.tasks.record_instant("network-apply", "ifreload", &res).await;
+    match res {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
 }
