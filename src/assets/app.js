@@ -128,11 +128,13 @@ function openConsole(item) {
   window.open(url, "_blank", "noopener");
 }
 
-async function loadResources() {
-  state.loading = true;
-  state.error = "";
-  state.needsLogin = false;
-  render();
+async function loadResources(silent = false) {
+  if (!silent) {
+    state.loading = true;
+    state.error = "";
+    state.needsLogin = false;
+    render();
+  }
 
   try {
     if (state.demoMode) {
@@ -143,6 +145,10 @@ async function loadResources() {
       const data = await pveApi("/cluster/resources");
       state.resources = Array.isArray(data) ? data : [];
     }
+    if (silent && state.view === "tasks" && !state.demoMode) {
+      const tasks = await pveApi("/cluster/tasks").catch(() => null);
+      if (Array.isArray(tasks)) state.tasks = tasks.slice(0, 40);
+    }
   } catch (err) {
     if (err.message === "AUTH_REQUIRED") {
       state.resources = [];
@@ -150,15 +156,34 @@ async function loadResources() {
       render();
       return;
     }
-    const msg = err.name === "AbortError" ? "Request timed out" : err.message;
-    state.error = state.demoMode
-      ? `Failed to load preview data (${msg}).`
-      : `Failed to reach PVE API (${msg}). Check that pveproxy is running on port 8006, or switch to Preview Mode.`;
-    state.resources = [];
+    if (!silent) {
+      const msg = err.name === "AbortError" ? "Request timed out" : err.message;
+      state.error = state.demoMode
+        ? `Failed to load preview data (${msg}).`
+        : `Failed to reach PVE API (${msg}). Check that pveproxy is running on port 8006, or switch to Preview Mode.`;
+      state.resources = [];
+    }
   } finally {
-    state.loading = false;
+    if (!silent) state.loading = false;
     render();
   }
+}
+
+function isUserInteracting() {
+  if (document.querySelector("dialog[open]")) return true;
+  const active = document.activeElement;
+  if (!active) return false;
+  const tag = active.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+}
+
+function startRealtimePolling() {
+  setInterval(() => {
+    if (document.hidden || state.needsLogin || state.loading || isUserInteracting()) {
+      return;
+    }
+    loadResources(true);
+  }, 3000);
 }
 
 async function loadViewData() {
@@ -1736,6 +1761,7 @@ async function boot() {
     state.demoMode = false;
   }
   await loadResources();
+  startRealtimePolling();
 }
 
 boot();
