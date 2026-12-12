@@ -68,7 +68,7 @@ echo "=== [1/4] Bootstrapping Cero VE Base OS (Debian 13 Trixie + PVE 9) ==="
 if [ ! -f /usr/share/debootstrap/scripts/trixie ]; then
   ln -sf /usr/share/debootstrap/scripts/sid /usr/share/debootstrap/scripts/trixie
 fi
-debootstrap --arch=amd64 --variant=minbase trixie "$BASE_ROOT" http://deb.debian.org/debian
+debootstrap --arch=amd64 trixie "$BASE_ROOT" http://deb.debian.org/debian
 
 echo 'Acquire::ForceIPv4 "true";' > "${BASE_ROOT}/etc/apt/apt.conf.d/99force-ipv4"
 echo "cerove" > "${BASE_ROOT}/etc/hostname"
@@ -85,10 +85,10 @@ export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export LC_ALL=C.UTF-8
 export LANG=C.UTF-8
 apt-get update
-apt-get install -y --no-install-recommends \
-  ca-certificates curl gnupg systemd-sysv openssh-server sudo jq \
-  iproute2 ifupdown2 chrony locales grub-common grub-pc-bin grub-efi-amd64-bin \
-  debconf-utils zstd busybox udev kmod cpio initramfs-tools
+apt-get install -y \
+  ca-certificates curl gnupg openssh-server sudo jq \
+  ifupdown2 chrony locales grub-common grub-pc-bin grub-efi-amd64-bin \
+  debconf-utils zstd busybox e2fsprogs initramfs-tools
 
 echo "postfix postfix/main_mailer_type select No configuration" | debconf-set-selections
 
@@ -104,7 +104,8 @@ Signed-By: /usr/share/keyrings/proxmox-archive-keyring.gpg
 SRC
 
 apt-get update
-apt-get install -y proxmox-default-kernel proxmox-ve postfix open-iscsi
+apt-get install -y proxmox-default-kernel
+apt-get install -y proxmox-ve postfix open-iscsi
 
 apt-get remove -y os-prober || true
 CHROOT_BASE
@@ -125,7 +126,7 @@ mksquashfs "$BASE_ROOT" "${ISO_ROOT}/live/cero-ve-base.squashfs" -comp zstd -b 1
 rm -rf "$BASE_ROOT"
 
 echo "=== [3/4] Bootstrapping Live Installer Environment (Rust TUI) ==="
-debootstrap --arch=amd64 --variant=minbase trixie "$LIVE_ROOT" http://deb.debian.org/debian
+debootstrap --arch=amd64 trixie "$LIVE_ROOT" http://deb.debian.org/debian
 echo 'Acquire::ForceIPv4 "true";' > "${LIVE_ROOT}/etc/apt/apt.conf.d/99force-ipv4"
 echo "cero-installer" > "${LIVE_ROOT}/etc/hostname"
 
@@ -137,10 +138,10 @@ export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export LC_ALL=C.UTF-8
 export LANG=C.UTF-8
 apt-get update
-apt-get install -y --no-install-recommends \
-  zstd busybox udev kmod cpio initramfs-tools systemd-sysv \
-  parted dosfstools e2fsprogs squashfs-tools util-linux iproute2 kbd ncurses-term
-apt-get install -y linux-image-amd64 live-boot
+apt-get install -y \
+  zstd busybox e2fsprogs initramfs-tools parted dosfstools \
+  squashfs-tools util-linux iproute2 kbd ncurses-term \
+  linux-image-amd64 live-boot
 apt-get clean
 rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
 CHROOT_LIVE
