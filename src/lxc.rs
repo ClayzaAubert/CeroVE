@@ -1,7 +1,18 @@
 use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::Path;
 use std::process::Command;
 
-use crate::kvm::sanitize_tag;
+use crate::kvm::{sanitize_tag, DATA_ROOT};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LxcTemplateView {
+    pub id: String,
+    pub dist: String,
+    pub release: String,
+    pub arch: String,
+    pub cached: bool,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ContainerView {
@@ -73,6 +84,72 @@ pub fn create_container(req: CreateContainerRequest) -> Result<(), String> {
     Ok(())
 }
 
+pub fn list_lxc_templates() -> Vec<LxcTemplateView> {
+    let cache_dir = Path::new(DATA_ROOT).join("template/cache");
+    let catalog = [
+        ("debian", "trixie"),
+        ("debian", "bookworm"),
+        ("ubuntu", "noble"),
+        ("ubuntu", "jammy"),
+        ("alpine", "3.21"),
+        ("rockylinux", "9"),
+    ];
+    catalog
+        .iter()
+        .map(|(dist, rel)| {
+            let id = format!("{dist}-{rel}-amd64");
+            let cached = cache_dir.join(format!("{id}.tar.xz")).exists();
+            LxcTemplateView {
+                id,
+                dist: (*dist).into(),
+                release: (*rel).into(),
+                arch: "amd64".into(),
+                cached,
+            }
+        })
+        .collect()
+}
+
+pub async fn download_lxc_template(dist: &str, release: &str) -> Result<String, String> {
+    let d = sanitize_tag(dist)?;
+    let r = release.trim();
+    if r.is_empty() || !r.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_') {
+        return Err("Invalid release name".into());
+    }
+    let cache_dir = Path::new(DATA_ROOT).join("template/cache");
+    fs::create_dir_all(&cache_dir).map_err(|e| e.to_string())?;
+    let dest = cache_dir.join(format!("{d}-{r}-amd64.tar.xz"));
+    // Fetch latest build path from images.linuxcontainers.org meta index
+    let meta_url = format!("https://images.linuxcontainers.org/images/{d}/{r}/amd64/default/");
+    let index_out = tokio::process::Command::new("curl")
+        .args(["-fsSL", &meta_url])
+        .output()
+        .await
+        .map_err(|e| format!("curl index failed: {e}"))?;
+    if !index_out.status.success() {
+        return Err(format!("Template {d}/{r} not found on images.linuxcontainers.org"));
+    }
+    let html = String::from_utf8_lossy(&index_out.stdout);
+    let latest = html
+        .split("href=\"")
+        .skip(1)
+        .filter_map(|s| s.split('"').next())
+        .filter(|s| s.ends_with('/') && s.starts_with("20"))
+        .last()
+        .ok_or_else(|| "Could not resolve latest template build directory".to_string())?;
+    let tar_url = format!("{meta_url}{latest}rootfs.tar.xz");
+    let dl = tokio::process::Command::new("curl")
+        .args(["-fsSL", "-o", &dest.to_string_lossy(), &tar_url])
+        .output()
+        .await
+        .map_err(|e| format!("curl download failed: {e}"))?;
+    if !dl.status.success() {
+        let _ = fs::remove_file(&dest);
+        return Err(String::from_utf8_lossy(&dl.stderr).trim().to_string());
+    }
+    Ok(dest.to_string_lossy().to_string())
+}
+
 pub fn container_action(name: &str, action: &str) -> Result<(), String> {
     let clean = sanitize_tag(name)?;
     let (bin, args): (&str, Vec<&str>) = match action {
@@ -91,6 +168,72 @@ pub fn container_action(name: &str, action: &str) -> Result<(), String> {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
     Ok(())
+}
+
+pub fn list_lxc_templates() -> Vec<LxcTemplateView> {
+    let cache_dir = Path::new(DATA_ROOT).join("template/cache");
+    let catalog = [
+        ("debian", "trixie"),
+        ("debian", "bookworm"),
+        ("ubuntu", "noble"),
+        ("ubuntu", "jammy"),
+        ("alpine", "3.21"),
+        ("rockylinux", "9"),
+    ];
+    catalog
+        .iter()
+        .map(|(dist, rel)| {
+            let id = format!("{dist}-{rel}-amd64");
+            let cached = cache_dir.join(format!("{id}.tar.xz")).exists();
+            LxcTemplateView {
+                id,
+                dist: (*dist).into(),
+                release: (*rel).into(),
+                arch: "amd64".into(),
+                cached,
+            }
+        })
+        .collect()
+}
+
+pub async fn download_lxc_template(dist: &str, release: &str) -> Result<String, String> {
+    let d = sanitize_tag(dist)?;
+    let r = release.trim();
+    if r.is_empty() || !r.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_') {
+        return Err("Invalid release name".into());
+    }
+    let cache_dir = Path::new(DATA_ROOT).join("template/cache");
+    fs::create_dir_all(&cache_dir).map_err(|e| e.to_string())?;
+    let dest = cache_dir.join(format!("{d}-{r}-amd64.tar.xz"));
+    // Fetch latest build path from images.linuxcontainers.org meta index
+    let meta_url = format!("https://images.linuxcontainers.org/images/{d}/{r}/amd64/default/");
+    let index_out = tokio::process::Command::new("curl")
+        .args(["-fsSL", &meta_url])
+        .output()
+        .await
+        .map_err(|e| format!("curl index failed: {e}"))?;
+    if !index_out.status.success() {
+        return Err(format!("Template {d}/{r} not found on images.linuxcontainers.org"));
+    }
+    let html = String::from_utf8_lossy(&index_out.stdout);
+    let latest = html
+        .split("href=\"")
+        .skip(1)
+        .filter_map(|s| s.split('"').next())
+        .filter(|s| s.ends_with('/') && s.starts_with("20"))
+        .last()
+        .ok_or_else(|| "Could not resolve latest template build directory".to_string())?;
+    let tar_url = format!("{meta_url}{latest}rootfs.tar.xz");
+    let dl = tokio::process::Command::new("curl")
+        .args(["-fsSL", "-o", &dest.to_string_lossy(), &tar_url])
+        .output()
+        .await
+        .map_err(|e| format!("curl download failed: {e}"))?;
+    if !dl.status.success() {
+        let _ = fs::remove_file(&dest);
+        return Err(String::from_utf8_lossy(&dl.stderr).trim().to_string());
+    }
+    Ok(dest.to_string_lossy().to_string())
 }
 
 #[cfg(test)]

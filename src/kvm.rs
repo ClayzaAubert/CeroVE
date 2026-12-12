@@ -48,6 +48,20 @@ pub struct VmConfig {
     pub vnc_port: u16,
     #[serde(default)]
     pub cloudinit: Option<CloudInitConfig>,
+    #[serde(default)]
+    pub is_template: bool,
+    #[serde(default)]
+    pub extra_disks: Vec<u64>,
+    #[serde(default)]
+    pub extra_nics: Vec<String>,
+    #[serde(default)]
+    pub pci_devices: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PciDeviceView {
+    pub bdf: String,
+    pub description: String,
 }
 
 fn default_sockets() -> u32 {
@@ -97,6 +111,8 @@ pub struct UpdateVmRequest {
     pub bridge: Option<String>,
     pub bios: Option<String>,
     pub onboot: Option<bool>,
+    pub extra_nics: Option<Vec<String>>,
+    pub pci_devices: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -240,6 +256,10 @@ pub fn create_vm(req: CreateVmRequest) -> Result<VmView, String> {
         onboot: req.onboot.unwrap_or(false),
         vnc_port,
         cloudinit: None,
+        is_template: false,
+        extra_disks: Vec::new(),
+        extra_nics: Vec::new(),
+        pci_devices: Vec::new(),
     };
 
     let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
@@ -284,6 +304,23 @@ pub fn update_vm(id: u32, req: UpdateVmRequest) -> Result<VmConfig, String> {
     if let Some(onboot) = req.onboot {
         cfg.onboot = onboot;
     }
+    if let Some(nics) = req.extra_nics {
+        cfg.extra_nics = nics
+            .into_iter()
+            .filter_map(|n| sanitize_tag(&n).ok())
+            .collect();
+    }
+    if let Some(pcis) = req.pci_devices {
+        cfg.pci_devices = pcis
+            .into_iter()
+            .map(|p| p.trim().to_string())
+            .filter(|p| {
+                !p.is_empty()
+                    && p.chars()
+                        .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
+            })
+            .collect();
+    }
 
     let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
     fs::write(vm_config_path(id), json).map_err(|e| e.to_string())?;
@@ -296,6 +333,9 @@ pub fn start_vm(id: u32) -> Result<(), String> {
         return Ok(());
     }
     let cfg = get_vm_config(id)?;
+    if cfg.is_template {
+        return Err(format!("VM {id} is a template; clone it before starting"));
+    }
     let total_vcpus = cfg.sockets.saturating_mul(cfg.cores).max(1);
     let drive_if = match cfg.disk_bus.as_str() {
         "scsi" | "sata" => "ide",
@@ -350,6 +390,32 @@ pub fn start_vm(id: u32) -> Result<(), String> {
             "-netdev", "user,id=net0",
             "-device", "virtio-net-pci,netdev=net0",
         ]);
+    }
+
+    for (idx, _size) in cfg.extra_disks.iter().enumerate() {
+        let extra = images_dir().join(format!("vm-{id}-disk-{}.qcow2", idx + 1));
+        if extra.exists() {
+            cmd.args([
+                "-drive",
+                &format!("file={},format=qcow2,if={drive_if}", extra.display()),
+            ]);
+        }
+    }
+
+    for (idx, br) in cfg.extra_nics.iter().enumerate() {
+        let net_id = format!("net{}", idx + 1);
+        if Path::new("/usr/lib/qemu/qemu-bridge-helper").exists()
+            && Path::new(&format!("/sys/class/net/{br}")).exists()
+        {
+            cmd.args([
+                "-netdev", &format!("bridge,id={net_id},br={br}"),
+                "-device", &format!("virtio-net-pci,netdev={net_id}"),
+            ]);
+        }
+    }
+
+    for bdf in &cfg.pci_devices {
+        cmd.args(["-device", &format!("vfio-pci,host={bdf}")]);
     }
 
     let out = cmd
@@ -549,6 +615,102 @@ pub fn generate_cloudinit_iso(id: u32, ci: CloudInitConfig) -> Result<String, St
     let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
     fs::write(vm_config_path(id), json).map_err(|e| e.to_string())?;
     Ok(iso_path.to_string_lossy().to_string())
+}
+
+pub fn convert_to_template(id: u32) -> Result<VmConfig, String> {
+    if read_running_pid(id).is_some() {
+        return Err("Stop the VM before converting to template".into());
+    }
+    let mut cfg = get_vm_config(id)?;
+    cfg.is_template = true;
+    let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
+    fs::write(vm_config_path(id), json).map_err(|e| e.to_string())?;
+    Ok(cfg)
+}
+
+pub fn clone_vm(source_id: u32, new_name: &str, target_id: Option<u32>) -> Result<VmView, String> {
+    ensure_dirs()?;
+    let src = get_vm_config(source_id)?;
+    let existing = list_vms()?;
+    let new_id = target_id.unwrap_or_else(|| next_vm_id(&existing));
+    if vm_config_path(new_id).exists() {
+        return Err(format!("VM ID {new_id} already exists"));
+    }
+    let src_disk = vm_disk_path(source_id);
+    let dst_disk = vm_disk_path(new_id);
+    if !src_disk.exists() {
+        return Err(format!("Source disk for VM {source_id} not found"));
+    }
+    let out = Command::new("qemu-img")
+        .args([
+            "convert",
+            "-O",
+            "qcow2",
+            &src_disk.to_string_lossy(),
+            &dst_disk.to_string_lossy(),
+        ])
+        .output()
+        .map_err(|e| format!("qemu-img convert failed: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    let mut cloned = src;
+    cloned.id = new_id;
+    cloned.name = if new_name.trim().is_empty() {
+        format!("{}-clone", cloned.name)
+    } else {
+        new_name.trim().to_string()
+    };
+    cloned.is_template = false;
+    cloned.vnc_port = 5900 + ((new_id % 900) as u16);
+    cloned.extra_disks.clear();
+    let json = serde_json::to_string_pretty(&cloned).map_err(|e| e.to_string())?;
+    fs::write(vm_config_path(new_id), json).map_err(|e| e.to_string())?;
+    Ok(VmView {
+        config: cloned,
+        status: "stopped".into(),
+        pid: None,
+    })
+}
+
+pub fn add_vm_disk(id: u32, size_gb: u64) -> Result<VmConfig, String> {
+    ensure_dirs()?;
+    let mut cfg = get_vm_config(id)?;
+    let idx = cfg.extra_disks.len() + 1;
+    let disk = images_dir().join(format!("vm-{id}-disk-{idx}.qcow2"));
+    let out = Command::new("qemu-img")
+        .args([
+            "create",
+            "-f",
+            "qcow2",
+            &disk.to_string_lossy(),
+            &format!("{}G", size_gb.max(1)),
+        ])
+        .output()
+        .map_err(|e| format!("qemu-img create failed: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    cfg.extra_disks.push(size_gb.max(1));
+    let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
+    fs::write(vm_config_path(id), json).map_err(|e| e.to_string())?;
+    Ok(cfg)
+}
+
+pub fn list_pci_devices() -> Vec<PciDeviceView> {
+    let Ok(out) = Command::new("lspci").args(["-D", "-nn"]).output() else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let (bdf, desc) = line.split_once(' ')?;
+            Some(PciDeviceView {
+                bdf: bdf.trim().to_string(),
+                description: desc.trim().to_string(),
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]

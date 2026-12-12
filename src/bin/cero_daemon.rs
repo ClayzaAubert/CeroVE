@@ -29,19 +29,30 @@ use cero_core::backup::{
 };
 use cero_core::cluster::{
     add_cluster_node, create_cluster, delete_ha_resource, list_ha_resources, load_cluster,
-    remove_cluster_node, upsert_ha_resource, CreateClusterRequest, JoinNodeRequest,
-    UpsertHaRequest,
+    migrate_vm_to_peer, remove_cluster_node, sync_cluster_configs, upsert_ha_resource,
+    CreateClusterRequest, JoinNodeRequest, UpsertHaRequest,
 };
 use cero_core::firewall::{add_rule, apply_nftables, delete_rule, list_rules, AddFirewallRuleRequest};
 use cero_core::kvm::{
-    create_snapshot, create_vm, delete_snapshot, delete_vm, ensure_dirs, generate_cloudinit_iso,
-    get_vm_config, isos_dir, list_snapshots, list_vms, qmp_shutdown, rollback_snapshot,
-    sanitize_tag, start_vm, stop_vm, update_vm, CloudInitConfig, CreateVmRequest, UpdateVmRequest,
+    add_vm_disk, clone_vm, convert_to_template, create_snapshot, create_vm, delete_snapshot,
+    delete_vm, ensure_dirs, generate_cloudinit_iso, get_vm_config, isos_dir, list_pci_devices,
+    list_snapshots, list_vms, qmp_shutdown, rollback_snapshot, sanitize_tag, start_vm, stop_vm,
+    update_vm, CloudInitConfig, CreateVmRequest, UpdateVmRequest,
 };
-use cero_core::lxc::{container_action, create_container, list_containers, CreateContainerRequest};
+use cero_core::lxc::{
+    container_action, create_container, download_lxc_template, list_containers, list_lxc_templates,
+    CreateContainerRequest,
+};
 use cero_core::network::{add_bridge, apply_network, list_interfaces, CreateBridgeRequest};
+use cero_core::sdn::{
+    add_replication_job, add_vnet, apply_sdn, delete_replication_job, delete_vnet,
+    list_replication_jobs, list_vnets, AddReplicationRequest, AddVnetRequest,
+};
 use cero_core::storage::{
     delete_iso, download_iso, list_block_disks, list_isos, sanitize_filename, DownloadIsoRequest,
+};
+use cero_core::storage_pools::{
+    add_pool, delete_pool, list_pools, list_zfs_pools, AddPoolRequest,
 };
 use cero_core::tasks::TaskStore;
 use cero_core::telemetry::{
@@ -58,6 +69,30 @@ struct AppState {
 struct LoginRequest {
     username: String,
     password: String,
+    totp_code: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CloneVmRequest {
+    name: String,
+    target_id: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct AddDiskRequest {
+    size_gb: u64,
+}
+
+#[derive(Deserialize)]
+struct MigrateVmRequest {
+    target_node: String,
+    online: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct DownloadTemplateRequest {
+    dist: String,
+    release: String,
 }
 
 #[derive(Deserialize)]
@@ -88,6 +123,7 @@ async fn main() {
         .route("/api/v1/auth/logout", post(api_logout))
         .route("/api/v1/node/telemetry", get(api_telemetry))
         .route("/api/v1/node/history", get(api_history))
+        .route("/api/v1/node/pci", get(api_list_pci))
         .route("/api/v1/network", get(api_list_network))
         .route("/api/v1/network/bridge", post(api_add_bridge))
         .route("/api/v1/network/apply", post(api_apply_network))
@@ -95,12 +131,18 @@ async fn main() {
         .route("/api/v1/cluster", get(api_get_cluster))
         .route("/api/v1/cluster/create", post(api_create_cluster))
         .route("/api/v1/cluster/join", post(api_join_cluster))
+        .route("/api/v1/cluster/sync", post(api_sync_cluster))
         .route("/api/v1/cluster/nodes/{name}", delete(api_remove_cluster_node))
         .route("/api/v1/ha", get(api_list_ha).post(api_upsert_ha))
         .route("/api/v1/ha/{vmid}", delete(api_delete_ha))
         .route("/api/v1/firewall", get(api_list_fw).post(api_add_fw))
         .route("/api/v1/firewall/apply", post(api_apply_fw))
         .route("/api/v1/firewall/{id}", delete(api_delete_fw))
+        .route("/api/v1/sdn", get(api_list_sdn).post(api_add_sdn))
+        .route("/api/v1/sdn/apply", post(api_apply_sdn))
+        .route("/api/v1/sdn/{name}", delete(api_delete_sdn))
+        .route("/api/v1/replication", get(api_list_rep).post(api_add_rep))
+        .route("/api/v1/replication/{id}", delete(api_delete_rep))
         .route("/api/v1/schedules", get(api_list_schedules).post(api_add_schedule))
         .route("/api/v1/schedules/{id}", delete(api_delete_schedule))
         .route("/api/v1/users", get(api_list_users).post(api_create_user))
@@ -110,6 +152,10 @@ async fn main() {
         .route("/api/v1/shell/ws", get(ws_shell))
         .route("/api/v1/vms", get(api_list_vms).post(api_create_vm))
         .route("/api/v1/vms/{id}", put(api_update_vm).delete(api_delete_vm))
+        .route("/api/v1/vms/{id}/clone", post(api_clone_vm))
+        .route("/api/v1/vms/{id}/template", post(api_template_vm))
+        .route("/api/v1/vms/{id}/disks", post(api_add_vm_disk))
+        .route("/api/v1/vms/{id}/migrate", post(api_migrate_vm))
         .route("/api/v1/vms/{id}/cloudinit", post(api_vm_cloudinit))
         .route("/api/v1/vms/{id}/vnc", get(ws_vnc_proxy))
         .route("/api/v1/vms/{id}/backup", post(api_backup_vm))
@@ -122,6 +168,11 @@ async fn main() {
         .route("/api/v1/backups", get(api_list_backups))
         .route("/api/v1/backups/{name}", delete(api_delete_backup))
         .route("/api/v1/backups/{name}/restore", post(api_restore_backup))
+        .route("/api/v1/storage/pools", get(api_list_pools).post(api_add_pool))
+        .route("/api/v1/storage/pools/{id}", delete(api_delete_pool))
+        .route("/api/v1/storage/zfs", get(api_list_zfs))
+        .route("/api/v1/storage/lxc-templates", get(api_list_lxc_templates))
+        .route("/api/v1/storage/lxc-templates/download", post(api_download_lxc_template))
         .route("/api/v1/storage/isos", get(api_list_isos))
         .route("/api/v1/storage/isos/download", post(api_download_iso))
         .route("/api/v1/storage/isos/upload", post(api_upload_iso).layer(DefaultBodyLimit::disable()))
@@ -187,8 +238,8 @@ async fn api_health() -> impl IntoResponse {
 }
 
 async fn api_login(State(state): State<AppState>, Json(req): Json<LoginRequest>) -> impl IntoResponse {
-    let Some(role) = state.auth.verify_credentials(&req.username, &req.password) else {
-        return (StatusCode::UNAUTHORIZED, HeaderMap::new(), Json(json!({ "error": "Invalid username or password" })));
+    let Some(role) = state.auth.verify_credentials(&req.username, &req.password, req.totp_code.as_deref()) else {
+        return (StatusCode::UNAUTHORIZED, HeaderMap::new(), Json(json!({ "error": "Invalid credentials or 2FA code" })));
     };
     let token = state.auth.create_session(&req.username, &role).await;
     let mut headers = HeaderMap::new();
@@ -707,9 +758,9 @@ async fn api_create_user(
 ) -> impl IntoResponse {
     if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
     match create_user(req) {
-        Ok(user) => {
+        Ok((user, totp_secret)) => {
             state.tasks.record_instant("user-create", &user.username, &Ok(())).await;
-            (StatusCode::CREATED, Json(json!({ "data": user }))).into_response()
+            (StatusCode::CREATED, Json(json!({ "data": user, "totp_secret": totp_secret }))).into_response()
         }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
@@ -754,6 +805,226 @@ async fn api_delete_token(
 ) -> impl IntoResponse {
     if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
     match delete_token(&id) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_list_pci(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": list_pci_devices() })).into_response()
+}
+
+async fn api_clone_vm(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<u32>,
+    Json(req): Json<CloneVmRequest>,
+) -> impl IntoResponse {
+    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    let res = clone_vm(id, &req.name, req.target_id);
+    state
+        .tasks
+        .record_instant("vm-clone", &format!("vm/{id}"), &res.as_ref().map(|_| ()).map_err(|e| e.clone()))
+        .await;
+    match res {
+        Ok(vm) => (StatusCode::CREATED, Json(json!({ "data": vm }))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_template_vm(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<u32>,
+) -> impl IntoResponse {
+    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    let res = convert_to_template(id);
+    state
+        .tasks
+        .record_instant("vm-template", &format!("vm/{id}"), &res.as_ref().map(|_| ()).map_err(|e| e.clone()))
+        .await;
+    match res {
+        Ok(cfg) => Json(json!({ "data": cfg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_add_vm_disk(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<u32>,
+    Json(req): Json<AddDiskRequest>,
+) -> impl IntoResponse {
+    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    let res = add_vm_disk(id, req.size_gb);
+    state
+        .tasks
+        .record_instant("vm-add-disk", &format!("vm/{id}"), &res.as_ref().map(|_| ()).map_err(|e| e.clone()))
+        .await;
+    match res {
+        Ok(cfg) => (StatusCode::CREATED, Json(json!({ "data": cfg }))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_migrate_vm(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<u32>,
+    Json(req): Json<MigrateVmRequest>,
+) -> impl IntoResponse {
+    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    let res = migrate_vm_to_peer(id, &req.target_node, req.online.unwrap_or(false)).await;
+    state
+        .tasks
+        .record_instant("vm-migrate", &format!("vm/{id}->{}", req.target_node), &res.as_ref().map(|_| ()).map_err(|e| e.clone()))
+        .await;
+    match res {
+        Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_sync_cluster(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match sync_cluster_configs().await {
+        Ok(n) => {
+            state.tasks.record_instant("cluster-sync", &format!("{n} peers"), &Ok(())).await;
+            Json(json!({ "ok": true, "synced": n })).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_list_pools(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": list_pools() })).into_response()
+}
+
+async fn api_add_pool(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AddPoolRequest>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match add_pool(req) {
+        Ok(p) => {
+            state.tasks.record_instant("storage-add", &p.id, &Ok(())).await;
+            (StatusCode::CREATED, Json(json!({ "data": p }))).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_delete_pool(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match delete_pool(&id) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_list_zfs(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": list_zfs_pools() })).into_response()
+}
+
+async fn api_list_lxc_templates(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": list_lxc_templates() })).into_response()
+}
+
+async fn api_download_lxc_template(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<DownloadTemplateRequest>,
+) -> impl IntoResponse {
+    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    let res = download_lxc_template(&req.dist, &req.release).await;
+    state
+        .tasks
+        .record_instant("lxc-template-dl", &format!("{}/{}", req.dist, req.release), &res.as_ref().map(|_| ()).map_err(|e| e.clone()))
+        .await;
+    match res {
+        Ok(path) => Json(json!({ "ok": true, "path": path })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_list_sdn(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": list_vnets() })).into_response()
+}
+
+async fn api_add_sdn(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AddVnetRequest>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match add_vnet(req) {
+        Ok(v) => {
+            state.tasks.record_instant("sdn-add", &v.name, &Ok(())).await;
+            (StatusCode::CREATED, Json(json!({ "data": v }))).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_delete_sdn(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match delete_vnet(&name) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_apply_sdn(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    let res = apply_sdn();
+    state.tasks.record_instant("sdn-apply", "vxlan", &res).await;
+    match res {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_list_rep(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": list_replication_jobs() })).into_response()
+}
+
+async fn api_add_rep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AddReplicationRequest>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match add_replication_job(req) {
+        Ok(j) => {
+            state.tasks.record_instant("replication-add", &j.dataset, &Ok(())).await;
+            (StatusCode::CREATED, Json(json!({ "data": j }))).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_delete_rep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<u64>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match delete_replication_job(id) {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }

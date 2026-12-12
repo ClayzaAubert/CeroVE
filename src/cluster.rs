@@ -3,7 +3,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::kvm::{ensure_dirs, list_vms, sanitize_tag, start_vm, DATA_ROOT};
+use crate::kvm::{
+    ensure_dirs, list_vms, sanitize_tag, start_vm, vm_config_path, vm_disk_path, DATA_ROOT,
+    RUN_ROOT,
+};
+use tokio::io::AsyncWriteExt;
+use tokio::net::UnixStream;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClusterNode {
@@ -181,4 +186,107 @@ pub async fn run_ha_watchdog() {
             }
         }
     }
+}
+
+fn extract_host(endpoint: &str) -> String {
+    let stripped = endpoint
+        .trim_start_matches("https://")
+        .trim_start_matches("http://");
+    stripped
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Migrate a VM (offline disk+config transfer via SSH/SCP, or QMP live TCP migration if online=true).
+pub async fn migrate_vm_to_peer(vmid: u32, target_node: &str, online: bool) -> Result<String, String> {
+    let state = load_cluster().ok_or_else(|| "Cluster not configured".to_string())?;
+    let peer = state
+        .nodes
+        .iter()
+        .find(|n| n.name == target_node)
+        .ok_or_else(|| format!("Peer node '{target_node}' not found in cluster"))?;
+    let host = extract_host(&peer.endpoint);
+    if host.is_empty() {
+        return Err("Invalid peer endpoint".into());
+    }
+
+    let cfg = vm_config_path(vmid);
+    let disk = vm_disk_path(vmid);
+    if !cfg.exists() || !disk.exists() {
+        return Err(format!("VM {vmid} files not found"));
+    }
+
+    let scp_cfg = tokio::process::Command::new("scp")
+        .args([
+            "-o", "BatchMode=yes",
+            "-o", "StrictHostKeyChecking=accept-new",
+            &cfg.to_string_lossy(),
+            &format!("root@{host}:/var/lib/cero-ve/vms/{vmid}.json"),
+        ])
+        .output()
+        .await
+        .map_err(|e| format!("scp config failed: {e}"))?;
+    if !scp_cfg.status.success() {
+        return Err(format!(
+            "SSH key-based access to root@{host} required: {}",
+            String::from_utf8_lossy(&scp_cfg.stderr).trim()
+        ));
+    }
+
+    if online {
+        let qmp = Path::new(RUN_ROOT).join(format!("vm-{vmid}.qmp"));
+        if let Ok(mut stream) = UnixStream::connect(&qmp).await {
+            let cmd = format!(
+                "{{\"execute\":\"qmp_capabilities\"}}\n{{\"execute\":\"migrate\",\"arguments\":{{\"uri\":\"tcp:{host}:49152\"}}}}\n"
+            );
+            let _ = stream.write_all(cmd.as_bytes()).await;
+            return Ok(format!("Live migration initiated to {target_node} ({host}:49152)"));
+        }
+    }
+
+    let scp_disk = tokio::process::Command::new("scp")
+        .args([
+            "-o", "BatchMode=yes",
+            "-o", "StrictHostKeyChecking=accept-new",
+            &disk.to_string_lossy(),
+            &format!("root@{host}:/var/lib/cero-ve/images/vm-{vmid}.qcow2"),
+        ])
+        .output()
+        .await
+        .map_err(|e| format!("scp disk failed: {e}"))?;
+    if !scp_disk.status.success() {
+        return Err(String::from_utf8_lossy(&scp_disk.stderr).trim().to_string());
+    }
+    Ok(format!("VM {vmid} migrated to {target_node} ({host})"))
+}
+
+pub async fn sync_cluster_configs() -> Result<usize, String> {
+    let state = load_cluster().ok_or_else(|| "Cluster not configured".to_string())?;
+    let mut synced = 0usize;
+    for node in state.nodes.iter().filter(|n| n.role != "primary") {
+        let host = extract_host(&node.endpoint);
+        if host.is_empty() {
+            continue;
+        }
+        let ok = tokio::process::Command::new("scp")
+            .args([
+                "-o", "BatchMode=yes",
+                "-o", "StrictHostKeyChecking=accept-new",
+                &cluster_path().to_string_lossy(),
+                &format!("root@{host}:/var/lib/cero-ve/cluster.json"),
+            ])
+            .status()
+            .await
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok {
+            synced += 1;
+        }
+    }
+    Ok(synced)
 }

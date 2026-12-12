@@ -1,11 +1,22 @@
 #!/bin/bash
 set -euo pipefail
 
-mkdir -p /var/lib/cero-ve/vms /var/lib/cero-ve/images /var/lib/cero-ve/isos /var/lib/cero-ve/backups /etc/cero-ve /etc/qemu /run/cero-ve
+mkdir -p /var/lib/cero-ve/vms /var/lib/cero-ve/images /var/lib/cero-ve/isos /var/lib/cero-ve/backups /var/lib/cero-ve/template/cache /etc/cero-ve/tls /etc/qemu /run/cero-ve
 
 # Create dedicated unprivileged user for cero-proxy (1:1 isolation like Proxmox www-data)
 if ! id -u cero >/dev/null 2>&1; then
   useradd --system --no-create-home --shell /usr/sbin/nologin cero || true
+fi
+
+# Generate self-signed TLS certificate for native HTTPS on :8006
+if [ ! -f /etc/cero-ve/tls/cert.pem ] && command -v openssl >/dev/null 2>&1; then
+  openssl req -x509 -newkey rsa:2048 -nodes \
+    -keyout /etc/cero-ve/tls/key.pem \
+    -out /etc/cero-ve/tls/cert.pem \
+    -days 3650 -subj "/CN=cerove/O=CeroSphere/OU=Cero VE" >/dev/null 2>&1 || true
+  chown -R cero:cero /etc/cero-ve/tls || true
+  chmod 0600 /etc/cero-ve/tls/key.pem || true
+  chmod 0644 /etc/cero-ve/tls/cert.pem || true
 fi
 
 if ! grep -q '^allow vmbr0' /etc/qemu/bridge.conf 2>/dev/null; then
@@ -18,7 +29,7 @@ cat <<'EOF' > /etc/issue
 ------------------------------------------------------------------------------
 Welcome to Cero VE Native (100% Rust Multi-Daemon Hypervisor - Debian 13)
 Daemons: cero-proxy (:8006), cero-daemon (127.0.0.1:85), cero-statd, cero-ha
-Manage this node via http://<node-ip>:8006
+Manage this node via https://<node-ip>:8006 (or http://<node-ip>:8006)
 ------------------------------------------------------------------------------
 
 EOF

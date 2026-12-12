@@ -5,6 +5,8 @@ pub mod firewall;
 pub mod kvm;
 pub mod lxc;
 pub mod network;
+pub mod sdn;
 pub mod storage;
+pub mod storage_pools;
 pub mod tasks;
 pub mod telemetry;

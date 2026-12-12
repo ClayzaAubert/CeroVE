@@ -1,3 +1,7 @@
+use argon2::{
+    password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
+    Argon2,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::env;
@@ -38,6 +42,8 @@ struct UserRecord {
     pub enabled: bool,
     #[serde(default)]
     pub comment: String,
+    #[serde(default)]
+    pub totp_secret: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -50,6 +56,7 @@ pub struct UserView {
     pub role: String,
     pub enabled: bool,
     pub comment: String,
+    pub totp_enabled: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -58,6 +65,7 @@ pub struct CreateUserRequest {
     pub password: String,
     pub role: String,
     pub comment: Option<String>,
+    pub enable_totp: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -104,13 +112,26 @@ impl AuthStore {
         }
     }
 
-    pub fn verify_credentials(&self, user: &str, pass: &str) -> Option<String> {
+    pub fn verify_credentials(
+        &self,
+        user: &str,
+        pass: &str,
+        totp_code: Option<&str>,
+    ) -> Option<String> {
         let (expected_user, expected_pass) = load_admin_credentials();
-        if user == expected_user && pass == expected_pass {
+        if user == expected_user && verify_password(pass, &expected_pass) {
             return Some("Administrator".into());
         }
         for u in load_users() {
-            if u.enabled && u.username == user && u.password == pass {
+            if u.enabled && u.username == user && verify_password(pass, &u.password) {
+                if let Some(ref secret) = u.totp_secret {
+                    let Some(code) = totp_code.map(str::trim).filter(|c| !c.is_empty()) else {
+                        return None;
+                    };
+                    if !verify_totp(secret, code) {
+                        return None;
+                    }
+                }
                 return Some(u.role);
             }
         }
@@ -161,8 +182,31 @@ impl AuthStore {
     }
 }
 
-fn random_hex(bytes: usize) -> String {
-    let mut buf = vec![0u8; bytes];
+pub fn hash_password(plain: &str) -> Result<String, String> {
+    let salt_bytes = random_bytes(16);
+    let salt = SaltString::encode_b64(&salt_bytes).map_err(|e| e.to_string())?;
+    Argon2::default()
+        .hash_password(plain.as_bytes(), &salt)
+        .map(|h| h.to_string())
+        .map_err(|e| e.to_string())
+}
+
+pub fn verify_password(plain: &str, stored: &str) -> bool {
+    if stored.starts_with("$argon2") {
+        let Ok(parsed) = PasswordHash::new(stored) else {
+            return false;
+        };
+        Argon2::default()
+            .verify_password(plain.as_bytes(), &parsed)
+            .is_ok()
+    } else {
+        // Backward compatibility for initial admin.conf written by installer
+        plain == stored
+    }
+}
+
+fn random_bytes(len: usize) -> Vec<u8> {
+    let mut buf = vec![0u8; len];
     if let Ok(mut f) = File::open("/dev/urandom") {
         let _ = f.read_exact(&mut buf);
     } else {
@@ -174,7 +218,11 @@ fn random_hex(bytes: usize) -> String {
             *b = ((nanos >> ((i % 16) * 4)) & 0xff) as u8;
         }
     }
-    buf.iter().map(|b| format!("{b:02x}")).collect()
+    buf
+}
+
+fn random_hex(bytes: usize) -> String {
+    random_bytes(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn normalize_role(raw: &str) -> Result<String, String> {
@@ -226,6 +274,7 @@ pub fn list_users() -> Vec<UserView> {
         role: "Administrator".into(),
         enabled: true,
         comment: "Built-in system administrator".into(),
+        totp_enabled: false,
     }];
     for u in load_users() {
         out.push(UserView {
@@ -233,12 +282,13 @@ pub fn list_users() -> Vec<UserView> {
             role: u.role,
             enabled: u.enabled,
             comment: u.comment,
+            totp_enabled: u.totp_secret.is_some(),
         });
     }
     out
 }
 
-pub fn create_user(req: CreateUserRequest) -> Result<UserView, String> {
+pub fn create_user(req: CreateUserRequest) -> Result<(UserView, Option<String>), String> {
     let username = sanitize_tag(&req.username)?;
     if username == "root" {
         return Err("Cannot overwrite built-in root user".into());
@@ -251,21 +301,32 @@ pub fn create_user(req: CreateUserRequest) -> Result<UserView, String> {
     if list.iter().any(|u| u.username == username) {
         return Err(format!("User {username} already exists"));
     }
+    let hashed = hash_password(&req.password)?;
+    let totp_secret = if req.enable_totp.unwrap_or(false) {
+        Some(base32_encode(&random_bytes(20)))
+    } else {
+        None
+    };
     let rec = UserRecord {
         username: username.clone(),
-        password: req.password,
+        password: hashed,
         role: role.clone(),
         enabled: true,
         comment: req.comment.unwrap_or_default(),
+        totp_secret: totp_secret.clone(),
     };
     list.push(rec.clone());
     save_users(&list)?;
-    Ok(UserView {
-        username,
-        role,
-        enabled: true,
-        comment: rec.comment,
-    })
+    Ok((
+        UserView {
+            username,
+            role,
+            enabled: true,
+            comment: rec.comment,
+            totp_enabled: totp_secret.is_some(),
+        },
+        totp_secret,
+    ))
 }
 
 pub fn delete_user(username: &str) -> Result<(), String> {
@@ -358,15 +419,174 @@ pub fn extract_api_token(auth_header: Option<&str>) -> Option<(String, String)> 
     Some((id.to_string(), secret.to_string()))
 }
 
+// Minimal RFC 6238 TOTP (HMAC-SHA1, 30s step, 6 digits, +-1 window)
+const B32: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+pub fn base32_encode(data: &[u8]) -> String {
+    let mut out = String::new();
+    let mut acc: u32 = 0;
+    let mut bits = 0;
+    for &b in data {
+        acc = (acc << 8) | b as u32;
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            out.push(B32[((acc >> bits) & 31) as usize] as char);
+        }
+    }
+    if bits > 0 {
+        out.push(B32[((acc << (5 - bits)) & 31) as usize] as char);
+    }
+    out
+}
+
+pub fn base32_decode(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut acc: u32 = 0;
+    let mut bits = 0;
+    for c in s.trim().to_ascii_uppercase().bytes() {
+        if c == b'=' || c == b' ' || c == b'-' {
+            continue;
+        }
+        let val = B32.iter().position(|&x| x == c)? as u32;
+        acc = (acc << 5) | val;
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((acc >> bits) & 0xff) as u8);
+        }
+    }
+    Some(out)
+}
+
+fn sha1(msg: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+    let bit_len = (msg.len() as u64) * 8;
+    let mut data = msg.to_vec();
+    data.push(0x80);
+    while (data.len() % 64) != 56 {
+        data.push(0);
+    }
+    data.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in data.chunks_exact(64) {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32),
+                _ => (b ^ c ^ d, 0xCA62C1D6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+    let mut out = [0u8; 20];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+fn hmac_sha1(key: &[u8], msg: &[u8]) -> [u8; 20] {
+    let mut k = [0u8; 64];
+    if key.len() > 64 {
+        k[..20].copy_from_slice(&sha1(key));
+    } else {
+        k[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= k[i];
+        opad[i] ^= k[i];
+    }
+    let mut inner = Vec::with_capacity(64 + msg.len());
+    inner.extend_from_slice(&ipad);
+    inner.extend_from_slice(msg);
+    let inner_hash = sha1(&inner);
+    let mut outer = Vec::with_capacity(84);
+    outer.extend_from_slice(&opad);
+    outer.extend_from_slice(&inner_hash);
+    sha1(&outer)
+}
+
+pub fn totp_at(secret_b32: &str, unix_secs: u64) -> Option<String> {
+    let key = base32_decode(secret_b32)?;
+    let counter = (unix_secs / 30).to_be_bytes();
+    let digest = hmac_sha1(&key, &counter);
+    let offset = (digest[19] & 0x0f) as usize;
+    let bin = ((digest[offset] as u32 & 0x7f) << 24)
+        | ((digest[offset + 1] as u32) << 16)
+        | ((digest[offset + 2] as u32) << 8)
+        | (digest[offset + 3] as u32);
+    Some(format!("{:06}", bin % 1_000_000))
+}
+
+pub fn verify_totp(secret_b32: &str, code: &str) -> bool {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    for delta in [-30i64, 0, 30] {
+        let ts = now.saturating_add_signed(delta);
+        if totp_at(secret_b32, ts).as_deref() == Some(code) {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hashes_and_verifies_argon2_password() {
+        let h = hash_password("s3cret-cero").expect("hash");
+        assert!(h.starts_with("$argon2"));
+        assert!(verify_password("s3cret-cero", &h));
+        assert!(!verify_password("wrong", &h));
+    }
 
     #[test]
     fn parses_cero_api_token_header() {
         let parsed = extract_api_token(Some("CeroAPIToken=root!ci-bot=deadbeef1234"));
         assert_eq!(parsed, Some(("root!ci-bot".into(), "deadbeef1234".into())));
         assert_eq!(extract_api_token(Some("Bearer xyz")), None);
+    }
+
+    #[test]
+    fn verifies_rfc6238_totp_vector() {
+        // RFC 6238 SHA1 test secret "12345678901234567890" -> Base32 GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ
+        let secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+        assert_eq!(totp_at(secret, 59), Some("287082".into()));
     }
 
     #[test]

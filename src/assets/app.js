@@ -21,7 +21,14 @@ const state = {
   schedules: [],
   users: [],
   tokens: [],
+  pools: [],
+  zfsPools: [],
+  lxcTemplates: [],
+  sdn: [],
+  replications: [],
+  pciDevices: [],
   lastCreatedToken: "",
+  lastTotpSecret: "",
   snapshots: [],
   shellTarget: "host",
   shellOutput: "",
@@ -94,7 +101,7 @@ async function api(path, method = "GET", body = null) {
 
 async function refreshAll(silent = false) {
   try {
-    const [node, vms, cts, isos, backups, tasks, cluster, ha, fw, hist, nets, scheds, users, tokens] = await Promise.all([
+    const [node, vms, cts, isos, backups, tasks, cluster, ha, fw, hist, nets, scheds, users, tokens, pools, zfs, lxcTpls, sdn, reps, pcis] = await Promise.all([
       api("/node/telemetry"),
       api("/vms"),
       api("/containers"),
@@ -109,6 +116,12 @@ async function refreshAll(silent = false) {
       api("/schedules").catch(() => ({ data: [] })),
       api("/users").catch(() => ({ data: [] })),
       api("/tokens").catch(() => ({ data: [] })),
+      api("/storage/pools").catch(() => ({ data: [] })),
+      api("/storage/zfs").catch(() => ({ data: [] })),
+      api("/storage/lxc-templates").catch(() => ({ data: [] })),
+      api("/sdn").catch(() => ({ data: [] })),
+      api("/replication").catch(() => ({ data: [] })),
+      api("/node/pci").catch(() => ({ data: [] })),
     ]);
     state.authed = true;
     state.telemetry = node.telemetry;
@@ -126,6 +139,12 @@ async function refreshAll(silent = false) {
     state.schedules = scheds.data || [];
     state.users = users.data || [];
     state.tokens = tokens.data || [];
+    state.pools = pools.data || [];
+    state.zfsPools = zfs.data || [];
+    state.lxcTemplates = lxcTpls.data || [];
+    state.sdn = sdn.data || [];
+    state.replications = reps.data || [];
+    state.pciDevices = pcis.data || [];
     if (state.scopeType === "vm" && state.tab === "snapshots") {
       const snaps = await api(`/vms/${state.scopeId}/snapshots`).catch(() => ({ data: [] }));
       state.snapshots = snaps.data || [];
@@ -196,6 +215,8 @@ function getContextTabs() {
       ["cluster", "Cluster"],
       ["ha", "HA"],
       ["backup", "Backup"],
+      ["replication", "Replication"],
+      ["sdn", "SDN"],
       ["firewall", "Firewall"],
       ["permissions", "Permissions"],
       ["storage", "Storage"],
@@ -206,6 +227,7 @@ function getContextTabs() {
       ["summary", "Summary"],
       ["shell", "Shell"],
       ["network", "Network"],
+      ["pci", "PCIe / GPU"],
       ["disks", "Disks"],
     ];
   }
@@ -227,6 +249,7 @@ function getContextTabs() {
   return [
     ["summary", "Summary"],
     ["isos", "ISO Images"],
+    ["cttemplates", "CT Templates"],
     ["backups", "Backups"],
   ];
 }
@@ -311,7 +334,7 @@ function renderMain() {
                      <input name="cluster_name" required placeholder="Cluster name (e.g. cero-prod)" style="min-height:30px;padding:0 8px;border:1px solid var(--border);border-radius:4px;background:var(--bg);" />
                      <button type="submit" class="btn-primary btn-sm">Create Cluster</button>
                    </form>`
-                : `<span class="helper-text" style="margin:0;">Join Token: <code>${esc(c.join_token)}</code></span>`
+                : `<div class="action-row"><span class="helper-text" style="margin:0;">Join Token: <code>${esc(c.join_token)}</code></span><button type="button" class="btn-secondary btn-sm" id="sync-cluster-btn">Sync Configs</button></div>`
             }
           </div>
           ${
@@ -374,19 +397,48 @@ function renderMain() {
           <div class="table-wrap"><table><thead><tr><th>ID</th><th>Target</th><th>Interval</th><th>Last Run</th><th>Remove</th></tr></thead>
           <tbody>${state.schedules.map((s) => `<tr><td>${s.id}</td><td>${s.vmid ? `VM ${s.vmid}` : "All VMs"}</td><td>Every ${s.interval_hours}h</td><td>${s.last_run ? formatTime(s.last_run) : "Pending"}</td><td><button type="button" class="btn-danger btn-xs" data-sched-del="${s.id}">Delete</button></td></tr>`).join("") || `<tr><td colspan="5">No backup schedules configured.</td></tr>`}</tbody></table></div>
         </section>`;
+    } else if (state.tab === "replication") {
+      html = `
+        <section class="panel">
+          <div class="panel-head"><h2>ZFS Storage Replication</h2></div>
+          <form id="rep-form" class="field-row" style="margin-bottom:12px;align-items:end;">
+            <div class="field-group" style="margin:0;"><label>Source ZFS Dataset</label><input name="dataset" required placeholder="rpool/data" /></div>
+            <div class="field-group" style="margin:0;"><label>Target Host</label><input name="target_host" required placeholder="root@192.168.1.51" /></div>
+            <div class="field-group" style="margin:0;"><label>Target Dataset</label><input name="target_dataset" required placeholder="rpool/replica" /></div>
+            <div class="field-group" style="margin:0;"><label>Interval (min)</label><input name="interval_mins" type="number" min="5" value="15" /></div>
+            <button type="submit" class="btn-primary">Add Job</button>
+          </form>
+          <div class="table-wrap"><table><thead><tr><th>ID</th><th>Source</th><th>Target</th><th>Interval</th><th>Status</th><th>Action</th></tr></thead>
+          <tbody>${state.replications.map((r) => `<tr><td>${r.id}</td><td><code>${esc(r.dataset)}</code></td><td><code>${esc(r.target_host)}:${esc(r.target_dataset)}</code></td><td>${r.interval_mins}m</td><td>${esc(r.last_status || "pending")}</td><td><button type="button" class="btn-danger btn-xs" data-rep-del="${r.id}">Delete</button></td></tr>`).join("") || `<tr><td colspan="6">No ZFS replication jobs configured.</td></tr>`}</tbody></table></div>
+        </section>`;
+    } else if (state.tab === "sdn") {
+      html = `
+        <section class="panel">
+          <div class="panel-head"><h2>SDN VXLAN Overlay VNets</h2><button type="button" class="btn-primary btn-sm" id="apply-sdn-btn">Apply SDN (VXLAN)</button></div>
+          <form id="sdn-form" class="field-row" style="margin-bottom:12px;align-items:end;">
+            <div class="field-group" style="margin:0;"><label>VNet Name</label><input name="name" required placeholder="vnet100" /></div>
+            <div class="field-group" style="margin:0;"><label>VNI (1-16777215)</label><input name="vni" type="number" min="1" max="16777215" value="100" required /></div>
+            <div class="field-group" style="margin:0;"><label>Peer IPs (comma)</label><input name="peers" placeholder="192.168.1.51,192.168.1.52" /></div>
+            <div class="field-group" style="margin:0;"><label>CIDR (optional)</label><input name="cidr" placeholder="10.100.0.1/24" /></div>
+            <button type="submit" class="btn-secondary">Add VNet</button>
+          </form>
+          <div class="table-wrap"><table><thead><tr><th>VNet</th><th>Zone</th><th>VNI</th><th>Peers</th><th>CIDR</th><th>Action</th></tr></thead>
+          <tbody>${state.sdn.map((v) => `<tr><td><strong>${esc(v.name)}</strong></td><td>${esc(v.zone)}</td><td><code>${v.vni}</code></td><td><code>${esc(v.peers || "-")}</code></td><td><code>${esc(v.cidr || "-")}</code></td><td><button type="button" class="btn-danger btn-xs" data-sdn-del="${esc(v.name)}">Delete</button></td></tr>`).join("") || `<tr><td colspan="6">No SDN VNets configured.</td></tr>`}</tbody></table></div>
+        </section>`;
     } else if (state.tab === "permissions") {
       html = `
         <section class="panel">
-          <div class="panel-head"><h2>Users (RBAC)</h2></div>
+          <div class="panel-head"><h2>Users (RBAC + Argon2id + 2FA TOTP)</h2></div>
+          ${state.lastTotpSecret ? `<div class="notice" style="margin-bottom:10px;">Save 2FA TOTP Base32 Secret now (Authenticator App): <code>${esc(state.lastTotpSecret)}</code></div>` : ""}
           <form id="user-form" class="field-row" style="margin-bottom:12px;align-items:end;">
             <div class="field-group" style="margin:0;"><label>Username</label><input name="username" required placeholder="ops" /></div>
             <div class="field-group" style="margin:0;"><label>Password</label><input name="password" type="password" required minlength="4" /></div>
             <div class="field-group" style="margin:0;"><label>Role</label><select name="role"><option value="Administrator">Administrator</option><option value="PVEAdmin" selected>PVEAdmin</option><option value="PVEAuditor">PVEAuditor (Read-Only)</option></select></div>
-            <div class="field-group" style="margin:0;"><label>Comment</label><input name="comment" placeholder="Optional" /></div>
+            <div class="field-group" style="margin:0;"><label>2FA TOTP</label><select name="enable_totp"><option value="0" selected>Disabled</option><option value="1">Enable TOTP</option></select></div>
             <button type="submit" class="btn-primary">Add User</button>
           </form>
-          <div class="table-wrap"><table><thead><tr><th>Username</th><th>Role</th><th>Comment</th><th>Action</th></tr></thead>
-          <tbody>${state.users.map((u) => `<tr><td><strong>${esc(u.username)}</strong></td><td><code>${esc(u.role)}</code></td><td>${esc(u.comment || "-")}</td><td>${u.username === "root" ? "-" : `<button type="button" class="btn-danger btn-xs" data-user-del="${esc(u.username)}">Remove</button>`}</td></tr>`).join("")}</tbody></table></div>
+          <div class="table-wrap"><table><thead><tr><th>Username</th><th>Role</th><th>2FA</th><th>Comment</th><th>Action</th></tr></thead>
+          <tbody>${state.users.map((u) => `<tr><td><strong>${esc(u.username)}</strong></td><td><code>${esc(u.role)}</code></td><td>${u.totp_enabled ? "TOTP" : "-"}</td><td>${esc(u.comment || "-")}</td><td>${u.username === "root" ? "-" : `<button type="button" class="btn-danger btn-xs" data-user-del="${esc(u.username)}">Remove</button>`}</td></tr>`).join("")}</tbody></table></div>
         </section>
         <section class="panel">
           <div class="panel-head"><h2>API Tokens</h2></div>
@@ -400,9 +452,19 @@ function renderMain() {
           <tbody>${state.tokens.map((tk) => `<tr><td><code>${esc(tk.id)}</code></td><td>${esc(tk.role)}</td><td>${formatTime(tk.created_at)}</td><td><button type="button" class="btn-danger btn-xs" data-token-del="${esc(tk.id)}">Revoke</button></td></tr>`).join("") || `<tr><td colspan="4">No API tokens created.</td></tr>`}</tbody></table></div>
         </section>`;
     } else {
-      html = `<section class="panel"><div class="panel-head"><h2>Storage Pools</h2></div>
-        <div class="table-wrap"><table><thead><tr><th>ID</th><th>Path</th><th>Content</th><th>Used / Total</th></tr></thead>
-        <tbody><tr><td><strong>local</strong></td><td><code>/var/lib/cero-ve</code></td><td>images, isos, backups</td><td>${formatBytes(t?.disk_used_bytes)} / ${formatBytes(t?.disk_total_bytes)}</td></tr></tbody></table></div></section>`;
+      html = `<section class="panel"><div class="panel-head"><h2>Storage Pools (Dir / NFS / SMB / ZFS / LVM-Thin)</h2></div>
+        <form id="pool-form" class="field-row" style="margin-bottom:12px;align-items:end;">
+          <div class="field-group" style="margin:0;"><label>Pool ID</label><input name="id" required placeholder="nas-nfs" /></div>
+          <div class="field-group" style="margin:0;"><label>Type</label><select name="kind"><option value="dir">Directory</option><option value="nfs">NFS</option><option value="cifs">SMB / CIFS</option><option value="zfs">ZFS Pool</option><option value="lvmthin">LVM-Thin</option></select></div>
+          <div class="field-group" style="margin:0;"><label>Target / Export</label><input name="target" required placeholder="192.168.1.10:/export or rpool" /></div>
+          <div class="field-group" style="margin:0;"><label>Content</label><input name="content" value="images, backups" /></div>
+          <button type="submit" class="btn-primary">Add Storage</button>
+        </form>
+        <div class="table-wrap"><table><thead><tr><th>ID</th><th>Type</th><th>Target</th><th>Mountpoint</th><th>Content</th><th>Action</th></tr></thead>
+        <tbody>${state.pools.map((p) => `<tr><td><strong>${esc(p.id)}</strong></td><td><code>${esc(p.kind)}</code></td><td><code>${esc(p.target)}</code></td><td><code>${esc(p.mountpoint)}</code></td><td>${esc(p.content)}</td><td>${p.id === "local" ? "-" : `<button type="button" class="btn-danger btn-xs" data-pool-del="${esc(p.id)}">Remove</button>`}</td></tr>`).join("")}</tbody></table></div></section>
+        <section class="panel"><div class="panel-head"><h2>Detected ZFS Pools (zpool list)</h2></div>
+        <div class="table-wrap"><table><thead><tr><th>Name</th><th>Size</th><th>Alloc</th><th>Free</th><th>Health</th></tr></thead>
+        <tbody>${state.zfsPools.map((z) => `<tr><td><strong>${esc(z.name)}</strong></td><td>${esc(z.size)}</td><td>${esc(z.alloc)}</td><td>${esc(z.free)}</td><td><span class="status-tag status-running">${esc(z.health)}</span></td></tr>`).join("") || `<tr><td colspan="5">No ZFS pools detected on host.</td></tr>`}</tbody></table></div></section>`;
     }
   } else if (state.scopeType === "node") {
     heading = `Node '${host}' - ${state.tab[0].toUpperCase() + state.tab.slice(1)}`;
@@ -446,6 +508,10 @@ function renderMain() {
         </section>`;
     } else if (state.tab === "shell") {
       html = renderShellPane("host");
+    } else if (state.tab === "pci") {
+      html = `<section class="panel"><div class="panel-head"><h2>Host PCIe / GPU Devices (VFIO Passthrough)</h2></div>
+        <div class="table-wrap"><table><thead><tr><th>BDF Address</th><th>Device</th></tr></thead>
+        <tbody>${state.pciDevices.map((d) => `<tr><td><code>${esc(d.bdf)}</code></td><td>${esc(d.description)}</td></tr>`).join("") || `<tr><td colspan="2">No PCI devices reported (lspci).</td></tr>`}</tbody></table></div></section>`;
     } else {
       html = `<section class="panel"><div class="panel-head"><h2>Host Disks</h2></div>
         <ul style="margin:0;padding-left:18px;font-family:var(--font-mono);font-size:0.84rem;">${state.disks.map((d) => `<li>${esc(d)}</li>`).join("") || "<li>No block disks</li>"}</ul></section>`;
@@ -458,9 +524,13 @@ function renderMain() {
       heading = `VM ${vm.id} (${vm.name}) - ${state.tab[0].toUpperCase() + state.tab.slice(1)}`;
       toolbar.innerHTML = vm.status === "running"
         ? `<button type="button" class="btn-primary btn-sm" data-vm-vnc="${vm.id}" data-vm-name="${esc(vm.name)}">Console</button>
+           <button type="button" class="btn-secondary btn-sm" data-vm-migrate="${vm.id}" data-vm-online="1">Migrate</button>
            <button type="button" class="btn-danger btn-sm" data-vm-act="shutdown" data-vm-id="${vm.id}">Shutdown</button>
            <button type="button" class="btn-danger btn-sm" data-vm-act="stop" data-vm-id="${vm.id}">Stop</button>`
-        : `<button type="button" class="btn-primary btn-sm" data-vm-act="start" data-vm-id="${vm.id}">Start</button>
+        : `${vm.is_template ? "" : `<button type="button" class="btn-primary btn-sm" data-vm-act="start" data-vm-id="${vm.id}">Start</button>`}
+           <button type="button" class="btn-secondary btn-sm" data-vm-clone="${vm.id}">Clone</button>
+           ${vm.is_template ? `<span class="status-tag status-running">Template</span>` : `<button type="button" class="btn-secondary btn-sm" data-vm-tpl="${vm.id}">Convert to Template</button>`}
+           <button type="button" class="btn-secondary btn-sm" data-vm-migrate="${vm.id}" data-vm-online="0">Migrate</button>
            <button type="button" class="btn-danger btn-sm" data-vm-del="${vm.id}">Remove</button>`;
 
       if (state.tab === "summary") {
@@ -480,7 +550,13 @@ function renderMain() {
             <div class="field-group" style="margin:0;"><label>BIOS</label><select name="bios"><option value="seabios" ${vm.bios === "seabios" ? "selected" : ""}>SeaBIOS</option><option value="ovmf" ${vm.bios === "ovmf" ? "selected" : ""}>OVMF (UEFI)</option></select></div>
             <div class="field-group" style="margin:0;"><label>Bridge</label><select name="bridge">${bridges.map((b) => `<option value="${esc(b)}" ${vm.bridge === b ? "selected" : ""}>${esc(b)}</option>`).join("")}</select></div>
             <div class="field-group" style="margin:0;"><label>CD/DVD (ISO)</label><select name="iso"><option value="">None</option>${state.isos.map((i) => `<option value="${esc(i.name)}" ${vm.iso === i.name ? "selected" : ""}>${esc(i.name)}</option>`).join("")}</select></div>
+            <div class="field-group" style="margin:0;"><label>Extra NIC Bridges (comma)</label><input name="extra_nics" value="${esc((vm.extra_nics || []).join(","))}" placeholder="vmbr1,vnet100" /></div>
+            <div class="field-group" style="margin:0;"><label>PCIe Passthrough BDF (comma)</label><input name="pci_devices" value="${esc((vm.pci_devices || []).join(","))}" placeholder="0000:01:00.0" /></div>
             <button type="submit" class="btn-primary">Apply</button>
+          </form>
+          <form id="add-disk-form" class="field-row" style="margin-top:12px;align-items:end;">
+            <div class="field-group" style="margin:0;"><label>Attach Extra Disk (GiB) — current extra: ${(vm.extra_disks || []).length}</label><input name="size_gb" type="number" min="1" value="20" /></div>
+            <button type="submit" class="btn-secondary">Add Disk</button>
           </form></section>`;
       } else if (state.tab === "cloudinit") {
         const ci = vm.cloudinit || {};
@@ -529,6 +605,10 @@ function renderMain() {
         <div id="upload-bar-wrap" hidden style="margin-bottom:10px;"><div class="metric-label"><span>Uploading...</span><span id="upload-bar-pct">0%</span></div><div class="bar"><div class="bar-fill" id="upload-bar-fill" style="width:0%"></div></div></div>
         <form id="download-iso-form" class="field-row" style="margin-bottom:12px;align-items:end;"><div class="field-group" style="margin:0;"><label>Download from URL</label><input name="url" type="url" required placeholder="https://..." /></div><div class="field-group" style="margin:0;"><label>Filename</label><input name="filename" required placeholder="ubuntu.iso" /></div><button type="submit" class="btn-secondary">Download</button></form>
         <div class="table-wrap"><table><thead><tr><th>Name</th><th>Size</th><th>Action</th></tr></thead><tbody>${state.isos.map((i) => `<tr><td><code>${esc(i.name)}</code></td><td>${formatBytes(i.size_bytes)}</td><td><button type="button" class="btn-danger btn-xs" data-iso-del="${esc(i.name)}">Remove</button></td></tr>`).join("") || `<tr><td colspan="3">No ISOs.</td></tr>`}</tbody></table></div></section>`;
+    } else if (state.tab === "cttemplates") {
+      html = `<section class="panel"><div class="panel-head"><h2>LXC Container Templates (images.linuxcontainers.org)</h2></div>
+        <div class="table-wrap"><table><thead><tr><th>Template</th><th>Dist</th><th>Release</th><th>Status</th><th>Action</th></tr></thead>
+        <tbody>${state.lxcTemplates.map((tpl) => `<tr><td><code>${esc(tpl.id)}</code></td><td>${esc(tpl.dist)}</td><td>${esc(tpl.release)}</td><td><span class="status-tag status-${tpl.cached ? "running" : "stopped"}">${tpl.cached ? "Cached" : "Remote"}</span></td><td><button type="button" class="btn-primary btn-xs" data-tpl-dl="${esc(tpl.dist)}|${esc(tpl.release)}">Download</button></td></tr>`).join("")}</tbody></table></div></section>`;
     } else if (state.tab === "backups") {
       html = `<section class="panel"><div class="panel-head"><h2>All Backups</h2></div>
         <div class="table-wrap"><table><thead><tr><th>Archive</th><th>Size</th><th>Actions</th></tr></thead><tbody>${state.backups.map((b) => `<tr><td><code>${esc(b.name)}</code></td><td>${formatBytes(b.size_bytes)}</td><td><div class="action-row"><button type="button" class="btn-primary btn-xs" data-bak-restore="${esc(b.name)}">Restore</button><button type="button" class="btn-danger btn-xs" data-bak-del="${esc(b.name)}">Remove</button></div></td></tr>`).join("") || `<tr><td colspan="3">No backups.</td></tr>`}</tbody></table></div></section>`;
@@ -630,7 +710,11 @@ function bindEvents() {
     const fd = new FormData(e.target);
     $("#login-error").hidden = true;
     try {
-      await api("/auth/login", "POST", { username: String(fd.get("username")), password: String(fd.get("password")) });
+      await api("/auth/login", "POST", {
+        username: String(fd.get("username")),
+        password: String(fd.get("password")),
+        totp_code: String(fd.get("totp_code") || ""),
+      });
       e.target.reset();
       await refreshAll();
     } catch (err) {
@@ -807,6 +891,68 @@ function bindEvents() {
     if (e.target.id === "apply-net-btn") {
       try { await api("/network/apply", "POST"); flash("Network configuration applied (ifreload -a)."); await refreshAll(); }
       catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+
+    if (e.target.id === "apply-sdn-btn") {
+      try { await api("/sdn/apply", "POST"); flash("SDN VXLAN VNets applied."); await refreshAll(); }
+      catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+
+    if (e.target.id === "sync-cluster-btn") {
+      try { const r = await api("/cluster/sync", "POST"); flash(`Cluster synced to ${r.synced || 0} peer(s).`); await refreshAll(); }
+      catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+
+    const poolDel = e.target.closest("[data-pool-del]");
+    if (poolDel && confirm(`Remove storage pool ${poolDel.dataset.poolDel}?`)) {
+      try { await api(`/storage/pools/${encodeURIComponent(poolDel.dataset.poolDel)}`, "DELETE"); await refreshAll(); }
+      catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+
+    const sdnDel = e.target.closest("[data-sdn-del]");
+    if (sdnDel) { await api(`/sdn/${encodeURIComponent(sdnDel.dataset.sdnDel)}`, "DELETE"); await refreshAll(); return; }
+
+    const repDel = e.target.closest("[data-rep-del]");
+    if (repDel) { await api(`/replication/${repDel.dataset.repDel}`, "DELETE"); await refreshAll(); return; }
+
+    const tplDl = e.target.closest("[data-tpl-dl]");
+    if (tplDl) {
+      const [dist, release] = tplDl.dataset.tplDl.split("|");
+      flash(`Downloading LXC template ${dist}/${release}...`);
+      try { await api("/storage/lxc-templates/download", "POST", { dist, release }); flash(`Downloaded ${dist}/${release}.`); await refreshAll(); }
+      catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+
+    const vmClone = e.target.closest("[data-vm-clone]");
+    if (vmClone) {
+      const name = prompt("New cloned VM name:", `vm-${vmClone.dataset.vmClone}-clone`);
+      if (!name) return;
+      try { await api(`/vms/${vmClone.dataset.vmClone}/clone`, "POST", { name }); flash(`Cloned VM ${vmClone.dataset.vmClone}.`); await refreshAll(); }
+      catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+
+    const vmTpl = e.target.closest("[data-vm-tpl]");
+    if (vmTpl && confirm(`Convert VM ${vmTpl.dataset.vmTpl} to a read-only template?`)) {
+      try { await api(`/vms/${vmTpl.dataset.vmTpl}/template`, "POST"); flash(`VM ${vmTpl.dataset.vmTpl} converted to template.`); await refreshAll(); }
+      catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+
+    const vmMig = e.target.closest("[data-vm-migrate]");
+    if (vmMig) {
+      const target = prompt("Target cluster peer node name:");
+      if (!target) return;
+      try {
+        const res = await api(`/vms/${vmMig.dataset.vmMigrate}/migrate`, "POST", { target_node: target, online: vmMig.dataset.vmOnline === "1" });
+        flash(res.message || "Migration complete.");
+        await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
     }
   });
 
@@ -871,8 +1017,56 @@ function bindEvents() {
       e.preventDefault();
       const fd = new FormData(e.target);
       try {
-        await api("/users", "POST", { username: String(fd.get("username")), password: String(fd.get("password")), role: String(fd.get("role")), comment: String(fd.get("comment") || "") });
-        e.target.reset(); flash("User created."); await refreshAll();
+        const res = await api("/users", "POST", {
+          username: String(fd.get("username")),
+          password: String(fd.get("password")),
+          role: String(fd.get("role")),
+          enable_totp: String(fd.get("enable_totp")) === "1",
+        });
+        state.lastTotpSecret = res.totp_secret || "";
+        e.target.reset(); flash("User created (Argon2id hashed)."); await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+    if (e.target.id === "pool-form") {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      try {
+        await api("/storage/pools", "POST", {
+          id: String(fd.get("id")),
+          kind: String(fd.get("kind")),
+          target: String(fd.get("target")),
+          content: String(fd.get("content") || "images, backups"),
+        });
+        e.target.reset(); flash("Storage pool added."); await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+    if (e.target.id === "sdn-form") {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      try {
+        await api("/sdn", "POST", {
+          name: String(fd.get("name")),
+          vni: Number(fd.get("vni")),
+          peers: String(fd.get("peers") || ""),
+          cidr: String(fd.get("cidr") || ""),
+        });
+        e.target.reset(); flash("SDN VNet saved. Click 'Apply SDN' to activate."); await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+    if (e.target.id === "rep-form") {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      try {
+        await api("/replication", "POST", {
+          dataset: String(fd.get("dataset")),
+          target_host: String(fd.get("target_host")),
+          target_dataset: String(fd.get("target_dataset")),
+          interval_mins: Number(fd.get("interval_mins") || 15),
+        });
+        e.target.reset(); flash("ZFS replication job added."); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
@@ -906,8 +1100,27 @@ function bindEvents() {
     if (e.target.id === "edit-vm-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
-      await api(`/vms/${state.scopeId}`, "PUT", { cores: Number(fd.get("cores")), memory_mb: Number(fd.get("memory_mb")), bios: String(fd.get("bios")), bridge: String(fd.get("bridge")), iso: String(fd.get("iso")) });
+      const splitCsv = (v) => String(v || "").split(",").map((s) => s.trim()).filter(Boolean);
+      await api(`/vms/${state.scopeId}`, "PUT", {
+        cores: Number(fd.get("cores")),
+        memory_mb: Number(fd.get("memory_mb")),
+        bios: String(fd.get("bios")),
+        bridge: String(fd.get("bridge")),
+        iso: String(fd.get("iso")),
+        extra_nics: splitCsv(fd.get("extra_nics")),
+        pci_devices: splitCsv(fd.get("pci_devices")),
+      });
       flash("Hardware updated."); await refreshAll(); return;
+    }
+    if (e.target.id === "add-disk-form") {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      try {
+        await api(`/vms/${state.scopeId}/disks`, "POST", { size_gb: Number(fd.get("size_gb") || 20) });
+        flash("Extra disk attached. Restart VM to see new disk.");
+        await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return;
     }
     if (e.target.id === "snap-form") {
       e.preventDefault();

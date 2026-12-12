@@ -39,7 +39,7 @@ jobs:
           chmod 0755 build/cero-installer
           chmod 0755 packaging/cero-ve-native/DEBIAN/postinst
 
-          VERSION="0.4.0+${GITHUB_RUN_NUMBER}"
+          VERSION="1.0.0+${GITHUB_RUN_NUMBER}"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           sed -i "s/^Version:.*/Version: ${VERSION}/" packaging/cero-ve-native/DEBIAN/control
 
