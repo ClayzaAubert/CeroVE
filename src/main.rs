@@ -30,6 +30,7 @@ struct AppState {
     pve_url: String,
     demo_mode: bool,
     http: reqwest::Client,
+    upload_http: reqwest::Client,
     demo_resources: Arc<RwLock<Vec<ClusterResource>>>,
 }
 
@@ -56,10 +57,17 @@ async fn main() {
         .build()
         .expect("failed to build HTTP client");
 
+    // Dedicated client without short timeout for streaming large ISO/template uploads.
+    let upload_http = reqwest::Client::builder()
+        .danger_accept_invalid_certs(true)
+        .build()
+        .expect("failed to build upload HTTP client");
+
     let state = AppState {
         pve_url,
         demo_mode,
         http,
+        upload_http,
         demo_resources: Arc::new(RwLock::new(seed_demo_resources())),
     };
 
@@ -166,7 +174,13 @@ async fn proxy_pve_api(
         .unwrap_or(reqwest::Method::GET);
 
     let mut forward_headers = reqwest::header::HeaderMap::new();
-    for name in ["cookie", "csrfpreventiontoken", "content-type", "accept"] {
+    for name in [
+        "cookie",
+        "csrfpreventiontoken",
+        "content-type",
+        "content-length",
+        "accept",
+    ] {
         if let Some(val) = req.headers().get(name) {
             if let Ok(parsed_name) = reqwest::header::HeaderName::from_bytes(name.as_bytes()) {
                 if let Ok(parsed_val) = reqwest::header::HeaderValue::from_bytes(val.as_bytes()) {
@@ -176,20 +190,35 @@ async fn proxy_pve_api(
         }
     }
 
-    let body_bytes = match axum::body::to_bytes(req.into_body(), 16 * 1024 * 1024).await {
-        Ok(b) => b,
-        Err(_) => {
-            return (StatusCode::BAD_REQUEST, "Request body too large").into_response();
-        }
+    let is_upload = path.ends_with("/upload");
+    let client = if is_upload {
+        &state.upload_http
+    } else {
+        &state.http
     };
 
-    let upstream = state
-        .http
-        .request(method, &target_url)
-        .headers(forward_headers)
-        .body(body_bytes)
-        .send()
-        .await;
+    let upstream = if is_upload {
+        let stream_body = reqwest::Body::wrap_stream(req.into_body().into_data_stream());
+        client
+            .request(method, &target_url)
+            .headers(forward_headers)
+            .body(stream_body)
+            .send()
+            .await
+    } else {
+        let body_bytes = match axum::body::to_bytes(req.into_body(), 16 * 1024 * 1024).await {
+            Ok(b) => b,
+            Err(_) => {
+                return (StatusCode::BAD_REQUEST, "Request body too large").into_response();
+            }
+        };
+        client
+            .request(method, &target_url)
+            .headers(forward_headers)
+            .body(body_bytes)
+            .send()
+            .await
+    };
 
     match upstream {
         Ok(resp) => {

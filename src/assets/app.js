@@ -536,6 +536,28 @@ function renderStorage() {
         <h2>Storage Content: ${escapeHtml(state.selectedStorage || "-")}</h2>
       </div>
       ${
+        !state.demoMode && (supportsIso || supportsTmpl)
+          ? `<form id="upload-file-form" class="field-row" style="margin-bottom:14px;align-items:end;">
+               <div class="field-group" style="margin:0;">
+                 <label for="upload-content">Upload Type</label>
+                 <select id="upload-content" name="content">
+                   ${supportsIso ? `<option value="iso">ISO Image (.iso)</option>` : ""}
+                   ${supportsTmpl ? `<option value="vztmpl">CT Template (.tar.zst / .tar.gz)</option>` : ""}
+                 </select>
+               </div>
+               <div class="field-group" style="margin:0;">
+                 <label for="upload-file">Local File from PC</label>
+                 <input id="upload-file" name="filename" type="file" accept=".iso,.img,.tar.gz,.tar.xz,.tar.zst" required />
+               </div>
+               <button type="submit" class="btn-primary" id="upload-submit-btn">Upload File</button>
+             </form>
+             <div id="upload-progress-wrap" hidden style="margin-bottom:14px;">
+               <div class="metric-label"><span id="upload-progress-label">Uploading...</span><span id="upload-progress-pct">0%</span></div>
+               <div class="bar"><div class="bar-fill" id="upload-progress-bar" style="width:0%"></div></div>
+             </div>`
+          : ""
+      }
+      ${
         !state.demoMode && supportsIso
           ? `<form id="download-iso-form" class="field-row" style="margin-bottom:14px;align-items:end;">
                <div class="field-group" style="margin:0;">
@@ -1313,6 +1335,64 @@ function bindEvents() {
   });
 
   document.addEventListener("submit", async (e) => {
+    if (e.target.id === "upload-file-form") {
+      e.preventDefault();
+      const form = e.target;
+      const fileInput = form.querySelector("#upload-file");
+      const contentType = form.querySelector("#upload-content").value;
+      const file = fileInput?.files?.[0];
+      if (!file) return;
+
+      const wrap = $("#upload-progress-wrap");
+      const bar = $("#upload-progress-bar");
+      const pctEl = $("#upload-progress-pct");
+      const labelEl = $("#upload-progress-label");
+      const btn = $("#upload-submit-btn");
+      if (wrap) wrap.hidden = false;
+      if (btn) btn.disabled = true;
+      if (labelEl) labelEl.textContent = `Uploading ${file.name} (${formatBytes(file.size)})...`;
+
+      const fd = new FormData();
+      fd.append("content", contentType);
+      fd.append("filename", file, file.name);
+
+      const storage = state.selectedStorage || "local";
+      const url = `/api2/json/nodes/${encodeURIComponent(primaryNode())}/storage/${encodeURIComponent(storage)}/upload`;
+
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", url, true);
+      xhr.withCredentials = true;
+      if (state.csrfToken) {
+        xhr.setRequestHeader("CSRFPreventionToken", state.csrfToken);
+      }
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && bar && pctEl) {
+          const p = Math.round((ev.loaded / ev.total) * 100);
+          bar.style.width = `${p}%`;
+          pctEl.textContent = `${p}%`;
+        }
+      };
+      xhr.onload = async () => {
+        if (btn) btn.disabled = false;
+        if (xhr.status >= 200 && xhr.status < 300) {
+          form.reset();
+          if (wrap) wrap.hidden = true;
+          flashNotice(`Uploaded ${file.name} to ${storage}.`);
+          await loadViewData();
+        } else {
+          state.error = `Upload failed (HTTP ${xhr.status}): ${xhr.responseText || xhr.statusText}`;
+          render();
+        }
+      };
+      xhr.onerror = () => {
+        if (btn) btn.disabled = false;
+        state.error = "Upload network error. Check connection to Cero VE.";
+        render();
+      };
+      xhr.send(fd);
+      return;
+    }
+
     if (e.target.id === "download-iso-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
