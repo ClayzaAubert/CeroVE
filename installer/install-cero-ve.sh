@@ -23,7 +23,7 @@ fi
 
 echo "[1/5] Installing prerequisites..."
 apt-get update -y
-apt-get install -y curl gnupg ca-certificates jq nginx
+apt-get install -y curl gnupg ca-certificates jq
 
 echo "[2/5] Configuring Proxmox VE 9 (Trixie) open-source repository..."
 curl -fsSL "$KEY_URL" -o "$KEYRING"
@@ -40,26 +40,24 @@ apt-get update -y
 DEBIAN_FRONTEND=noninteractive apt-get full-upgrade -y
 DEBIAN_FRONTEND=noninteractive apt-get install -y proxmox-default-kernel proxmox-ve postfix open-iscsi chrony
 
-echo "[4/5] Installing Cero VE packages from GitHub Releases..."
+echo "[4/5] Installing Cero VE Rust binary package from GitHub Releases..."
 RELEASE_JSON=$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest")
 TMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-for pkg in cero-ve-core cero-ve-ui; do
-  URL=$(echo "$RELEASE_JSON" | jq -r --arg p "$pkg" '.assets[] | select(.name | startswith($p) and endswith(".deb")) | .browser_download_url' | head -n1)
-  if [ -n "$URL" ] && [ "$URL" != "null" ]; then
-    echo "Downloading ${pkg}..."
-    curl -fsSL "$URL" -o "${TMP_DIR}/${pkg}.deb"
-    apt-get install -y "${TMP_DIR}/${pkg}.deb"
-  else
-    echo "Warning: ${pkg}.deb not found in latest release, skipping."
-  fi
-done
+URL=$(echo "$RELEASE_JSON" | jq -r '.assets[] | select(.name | startswith("cero-ve_") and endswith("_amd64.deb")) | .browser_download_url' | head -n1)
+if [ -n "$URL" ] && [ "$URL" != "null" ]; then
+  curl -fsSL "$URL" -o "${TMP_DIR}/cero-ve.deb"
+  apt-get install -y "${TMP_DIR}/cero-ve.deb"
+else
+  echo "Error: cero-ve_*_amd64.deb not found in latest GitHub Release." >&2
+  exit 1
+fi
 
 echo "[5/5] Cleaning up..."
 apt-get remove -y os-prober || true
 
 echo ""
-echo "Cero VE installation complete. Reboot to boot into the Proxmox/Cero VE kernel:"
+echo "Cero VE installation complete. Reboot into the Proxmox/Cero VE kernel:"
 echo "  systemctl reboot"
-echo "After reboot, open https://$(hostname -I | awk '{print $1}')"
+echo "After reboot, open http://$(hostname -I | awk '{print $1}'):8080"

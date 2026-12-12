@@ -1,0 +1,16 @@
+[Unit]
+Description=Cero VE Lightweight Rust Management Server
+After=network-online.target pveproxy.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/default/cero-ve
+ExecStart=/usr/bin/cero-ve
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

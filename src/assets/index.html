@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="id" data-theme="light">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Cero VE</title>
+    <link rel="stylesheet" href="/assets/app.css" />
+  </head>
+  <body>
+    <div class="app-shell" id="app-shell">
+      <aside class="sidebar" id="sidebar" aria-label="Navigasi Cluster">
+        <div class="sidebar-header">
+          <div class="brand">
+            <span class="brand-mark" aria-hidden="true">CV</span>
+            <span class="brand-name">Cero VE</span>
+          </div>
+          <button
+            type="button"
+            class="icon-btn mobile-only"
+            id="close-sidebar-btn"
+            aria-label="Tutup menu"
+          >
+            &times;
+          </button>
+        </div>
+
+        <nav class="sidebar-nav" id="resource-tree">
+          <div class="nav-group">
+            <p class="nav-label">Ringkasan</p>
+            <button type="button" class="nav-item active" data-view="overview">
+              Cluster &amp; Node
+            </button>
+            <button type="button" class="nav-item" data-view="storage">
+              Penyimpanan
+            </button>
+          </div>
+
+          <div class="nav-group">
+            <p class="nav-label">Virtual Machine</p>
+            <div id="nav-vms" class="nav-list"></div>
+          </div>
+
+          <div class="nav-group">
+            <p class="nav-label">Container (LXC)</p>
+            <div id="nav-cts" class="nav-list"></div>
+          </div>
+        </nav>
+
+        <div class="sidebar-footer">
+          <span class="mode-indicator" id="connection-badge">Memeriksa...</span>
+          <button type="button" class="btn-secondary btn-sm" id="open-login-btn">
+            Login PVE
+          </button>
+        </div>
+      </aside>
+
+      <div class="sidebar-backdrop" id="sidebar-backdrop" hidden></div>
+
+      <div class="workspace">
+        <header class="topbar">
+          <div class="topbar-left">
+            <button
+              type="button"
+              class="icon-btn mobile-only"
+              id="open-sidebar-btn"
+              aria-label="Buka menu"
+              aria-expanded="false"
+            >
+              &#9776;
+            </button>
+            <h1 class="page-title" id="page-title">Ringkasan Cluster</h1>
+          </div>
+
+          <div class="topbar-actions">
+            <label class="search-box">
+              <span class="sr-only">Cari VM atau Container</span>
+              <input
+                type="search"
+                id="search-input"
+                placeholder="Cari nama atau ID..."
+              />
+            </label>
+
+            <button
+              type="button"
+              class="btn-secondary"
+              id="toggle-advanced-btn"
+              aria-pressed="false"
+            >
+              Mode: Sederhana
+            </button>
+
+            <button
+              type="button"
+              class="btn-secondary"
+              id="toggle-theme-btn"
+              aria-label="Ganti tema terang atau gelap"
+            >
+              Tema Gelap
+            </button>
+
+            <button type="button" class="btn-primary" id="open-create-btn">
+              Buat VM / Container
+            </button>
+          </div>
+        </header>
+
+        <div class="demo-banner" id="demo-banner" hidden>
+          <span>
+            Mode Preview aktif: data di layar adalah simulasi lokal. Login ke node PVE 9 untuk mengelola server asli.
+          </span>
+          <button type="button" class="btn-secondary btn-sm" id="banner-login-btn">
+            Hubungkan Server
+          </button>
+        </div>
+
+        <main class="main-content" id="main-content">
+          <div class="state-box" id="loading-state">
+            <p>Memuat data node dan workload...</p>
+          </div>
+        </main>
+      </div>
+    </div>
+
+    <dialog class="modal" id="create-modal" aria-labelledby="create-modal-title">
+      <form id="create-form" class="modal-card">
+        <div class="modal-header">
+          <h2 id="create-modal-title">Buat VM atau Container Baru</h2>
+          <button type="button" class="icon-btn" data-close-modal="create-modal" aria-label="Tutup">
+            &times;
+          </button>
+        </div>
+
+        <div class="wizard-steps" aria-label="Langkah pembuatan">
+          <span class="step-chip active" data-step-chip="1">1. Identitas</span>
+          <span class="step-chip" data-step-chip="2">2. Sumber Daya</span>
+          <span class="step-chip" data-step-chip="3">3. Konfirmasi</span>
+        </div>
+
+        <div class="wizard-pane" data-step-pane="1">
+          <div class="field-group">
+            <label for="workload-type">Pilih Jenis</label>
+            <select id="workload-type" name="type">
+              <option value="qemu">Virtual Machine (KVM, OS penuh)</option>
+              <option value="lxc">Container (LXC, ringan &amp; cepat)</option>
+            </select>
+          </div>
+
+          <div class="field-group">
+            <label for="workload-name">Nama Server</label>
+            <input
+              id="workload-name"
+              name="name"
+              type="text"
+              required
+              placeholder="mis. web-server-01"
+            />
+          </div>
+
+          <div class="field-row">
+            <div class="field-group">
+              <label for="workload-vmid">ID (VMID)</label>
+              <input id="workload-vmid" name="vmid" type="number" min="100" max="999999" required />
+            </div>
+            <div class="field-group">
+              <label for="workload-node">Node Tujuan</label>
+              <select id="workload-node" name="node"></select>
+            </div>
+          </div>
+        </div>
+
+        <div class="wizard-pane" data-step-pane="2" hidden>
+          <p class="helper-text">Pilih paket cepat agar tidak perlu pusing mengatur spesifikasi dari nol:</p>
+          <div class="preset-grid">
+            <button type="button" class="preset-btn" data-preset="light">
+              <strong>Ringan</strong>
+              <span>1 vCPU, 1 GB RAM, 16 GB Disk</span>
+            </button>
+            <button type="button" class="preset-btn active" data-preset="standard">
+              <strong>Standar</strong>
+              <span>2 vCPU, 4 GB RAM, 40 GB Disk</span>
+            </button>
+            <button type="button" class="preset-btn" data-preset="heavy">
+              <strong>Tinggi</strong>
+              <span>4 vCPU, 8 GB RAM, 100 GB Disk</span>
+            </button>
+          </div>
+
+          <div class="field-row">
+            <div class="field-group">
+              <label for="workload-cores">CPU (Core)</label>
+              <input id="workload-cores" name="cores" type="number" min="1" max="64" value="2" required />
+            </div>
+            <div class="field-group">
+              <label for="workload-mem">RAM (MB)</label>
+              <input id="workload-mem" name="memory_mb" type="number" min="256" step="256" value="4096" required />
+            </div>
+            <div class="field-group">
+              <label for="workload-disk">Disk (GB)</label>
+              <input id="workload-disk" name="disk_gb" type="number" min="4" value="40" required />
+            </div>
+          </div>
+        </div>
+
+        <div class="wizard-pane" data-step-pane="3" hidden>
+          <dl class="summary-list" id="create-summary"></dl>
+          <p class="error-inline" id="create-error" hidden></p>
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn-secondary" id="wizard-prev-btn" hidden>Kembali</button>
+          <div class="spacer"></div>
+          <button type="button" class="btn-primary" id="wizard-next-btn">Lanjut</button>
+          <button type="submit" class="btn-primary" id="wizard-submit-btn" hidden>Buat Sekarang</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog class="modal" id="login-modal" aria-labelledby="login-modal-title">
+      <form id="login-form" class="modal-card">
+        <div class="modal-header">
+          <h2 id="login-modal-title">Login ke Node Cero VE / PVE 9</h2>
+          <button type="button" class="icon-btn" data-close-modal="login-modal" aria-label="Tutup">
+            &times;
+          </button>
+        </div>
+
+        <div class="field-group">
+          <label for="login-user">Username</label>
+          <input id="login-user" name="username" type="text" value="root" required />
+        </div>
+
+        <div class="field-group">
+          <label for="login-pass">Password</label>
+          <input id="login-pass" name="password" type="password" required placeholder="Password node" />
+        </div>
+
+        <div class="field-group">
+          <label for="login-realm">Realm</label>
+          <select id="login-realm" name="realm">
+            <option value="pam">Linux PAM (pam)</option>
+            <option value="pve">Proxmox VE auth (pve)</option>
+          </select>
+        </div>
+
+        <p class="error-inline" id="login-error" hidden></p>
+
+        <div class="modal-footer">
+          <button type="button" class="btn-secondary" id="use-demo-btn">Pakai Mode Preview</button>
+          <div class="spacer"></div>
+          <button type="submit" class="btn-primary">Masuk</button>
+        </div>
+      </form>
+    </dialog>
+
+    <script src="/assets/app.js" defer></script>
+  </body>
+</html>

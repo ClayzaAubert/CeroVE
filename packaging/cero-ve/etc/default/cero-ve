@@ -1,0 +1,4 @@
+# Cero VE runtime configuration
+CERO_BIND=0.0.0.0:8080
+CERO_PVE_URL=https://127.0.0.1:8006
+CERO_DEMO=0
