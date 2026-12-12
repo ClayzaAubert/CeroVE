@@ -1,0 +1,115 @@
+name: Build Cero VE Packages
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-web:
+    runs-on: ubuntu-latest
+    outputs:
+      has_web: ${{ steps.check.outputs.has_web }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check if web UI exists
+        id: check
+        run: |
+          if [ -f web/package.json ]; then
+            echo "has_web=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_web=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup Node.js
+        if: steps.check.outputs.has_web == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build Web UI
+        if: steps.check.outputs.has_web == 'true'
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+
+      - name: Upload Web UI dist
+        if: steps.check.outputs.has_web == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: cero-ve-ui-dist
+          path: web/dist
+
+  build-deb:
+    needs: build-web
+    runs-on: ubuntu-latest
+    container:
+      image: debian:trixie
+    steps:
+      - name: Install build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends dpkg-dev ca-certificates
+
+      - uses: actions/checkout@v4
+
+      - name: Download Web UI dist
+        if: needs.build-web.outputs.has_web == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: cero-ve-ui-dist
+          path: packaging/cero-ve-ui/usr/share/cero-ve-ui
+
+      - name: Build cero-ve-core .deb
+        run: |
+          mkdir -p build
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [[ "$GITHUB_REF_TYPE" != "tag" ]]; then
+            VERSION="0.1.0+${GITHUB_RUN_NUMBER}"
+          fi
+          sed -i "s/^Version:.*/Version: ${VERSION}/" packaging/cero-ve-core/DEBIAN/control
+          chmod 0755 packaging/cero-ve-core/DEBIAN/postinst
+          dpkg-deb --build --root-owner-group packaging/cero-ve-core "build/cero-ve-core_${VERSION}_all.deb"
+          dpkg-deb --info "build/cero-ve-core_${VERSION}_all.deb"
+          dpkg-deb --contents "build/cero-ve-core_${VERSION}_all.deb"
+
+      - name: Build cero-ve-ui .deb
+        if: needs.build-web.outputs.has_web == 'true'
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [[ "$GITHUB_REF_TYPE" != "tag" ]]; then
+            VERSION="0.1.0+${GITHUB_RUN_NUMBER}"
+          fi
+          sed -i "s/^Version:.*/Version: ${VERSION}/" packaging/cero-ve-ui/DEBIAN/control
+          dpkg-deb --build --root-owner-group packaging/cero-ve-ui "build/cero-ve-ui_${VERSION}_all.deb"
+          dpkg-deb --info "build/cero-ve-ui_${VERSION}_all.deb"
+          dpkg-deb --contents "build/cero-ve-ui_${VERSION}_all.deb"
+
+      - name: Generate APT Packages index
+        run: |
+          cd build
+          dpkg-scanpackages --multiversion . > Packages
+          gzip -k -f Packages
+
+      - name: Upload .deb artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: cero-ve-debian-trixie-packages
+          path: build/*
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: build/*.deb
+          generate_release_notes: true
