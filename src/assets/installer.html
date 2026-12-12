@@ -1,0 +1,438 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Cero VE Installer</title>
+    <style>
+      :root {
+        --navy: #090d16;
+        --surface: #101624;
+        --surface-alt: #172034;
+        --border: #232e47;
+        --indigo: #5b6ef5;
+        --teal: #17e8c4;
+        --paper: #f5f7fa;
+        --slate: #8b96af;
+        --danger: #f87171;
+        --danger-bg: rgba(248, 113, 113, 0.14);
+      }
+      * { box-sizing: border-box; }
+      [hidden] { display: none !important; }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        background: var(--navy);
+        color: var(--paper);
+        font-family: "DejaVu Sans", system-ui, -apple-system, sans-serif;
+        display: grid;
+        place-items: center;
+        padding: 20px;
+      }
+      .shell {
+        width: 100%;
+        max-width: 920px;
+        min-height: 580px;
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        display: grid;
+        grid-template-columns: 240px 1fr;
+        overflow: hidden;
+      }
+      .rail {
+        background: #0c111d;
+        border-right: 1px solid var(--border);
+        padding: 24px 18px;
+        display: flex;
+        flex-direction: column;
+        gap: 20px;
+      }
+      .brand { display: flex; align-items: center; gap: 10px; }
+      .brand img { height: 30px; width: auto; }
+      .brand-text { font-size: 1.35rem; letter-spacing: -0.02em; }
+      .brand-text strong { font-weight: 700; }
+      .brand-text span { font-weight: 500; color: var(--teal); margin-left: 2px; }
+      .step-list { display: flex; flex-direction: column; gap: 8px; flex: 1; }
+      .step-item {
+        padding: 10px 12px;
+        border-radius: 8px;
+        border: 1px solid transparent;
+        color: var(--slate);
+        font-size: 0.92rem;
+      }
+      .step-item.active {
+        background: var(--surface-alt);
+        border-color: var(--indigo);
+        color: var(--paper);
+        font-weight: 600;
+      }
+      .step-item.done { color: var(--teal); }
+      .rail-foot { font-size: 0.78rem; color: var(--slate); font-family: monospace; }
+      .content {
+        padding: 28px 32px;
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+        gap: 20px;
+      }
+      h1 { margin: 0 0 8px; font-size: 1.35rem; }
+      .sub { margin: 0 0 18px; color: var(--slate); font-size: 0.92rem; }
+      .info-list {
+        list-style: none;
+        padding: 0;
+        margin: 0;
+        display: grid;
+        gap: 10px;
+      }
+      .info-list li {
+        background: var(--navy);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 10px 14px;
+        display: flex;
+        justify-content: space-between;
+        font-size: 0.92rem;
+      }
+      .info-list span { color: var(--slate); }
+      .info-list strong { font-family: monospace; color: var(--teal); }
+      .disk-list { display: flex; flex-direction: column; gap: 10px; }
+      .disk-card {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        padding: 14px 16px;
+        border-radius: 8px;
+        border: 1px solid var(--border);
+        background: var(--navy);
+        cursor: pointer;
+      }
+      .disk-card.selected { border-color: var(--teal); background: var(--surface-alt); }
+      .disk-card input { width: 18px; height: 18px; accent-color: var(--teal); }
+      .field-group { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
+      .field-group label { font-size: 0.86rem; color: var(--slate); }
+      .field-group input, .field-group select {
+        min-height: 40px;
+        padding: 8px 12px;
+        border-radius: 6px;
+        border: 1px solid var(--border);
+        background: var(--navy);
+        color: var(--paper);
+        font-size: 0.94rem;
+      }
+      .row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+      .row-3 { display: grid; grid-template-columns: 1.3fr 1fr 1fr; gap: 10px; }
+      .mode-toggle { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 14px; }
+      .mode-btn {
+        min-height: 42px;
+        border-radius: 8px;
+        border: 1px solid var(--border);
+        background: var(--navy);
+        color: var(--paper);
+        font-weight: 500;
+        cursor: pointer;
+      }
+      .mode-btn.active { border-color: var(--teal); background: var(--surface-alt); color: var(--teal); font-weight: 700; }
+      .bar { height: 12px; background: var(--navy); border: 1px solid var(--border); border-radius: 6px; overflow: hidden; margin: 12px 0; }
+      .bar-fill { height: 100%; background: var(--teal); transition: width 0.25s ease; }
+      .log-box {
+        background: var(--navy);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 12px;
+        height: 220px;
+        overflow-y: auto;
+        font-family: monospace;
+        font-size: 0.82rem;
+        color: var(--slate);
+        white-space: pre-wrap;
+      }
+      .err {
+        background: var(--danger-bg);
+        color: var(--danger);
+        padding: 10px 12px;
+        border-radius: 6px;
+        font-size: 0.88rem;
+        margin-top: 8px;
+      }
+      .actions {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        border-top: 1px solid var(--border);
+        padding-top: 16px;
+      }
+      button.primary, button.secondary {
+        min-height: 42px;
+        padding: 0 20px;
+        border-radius: 8px;
+        font-size: 0.94rem;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      button.primary { background: var(--teal); color: var(--navy); border: none; }
+      button.secondary { background: transparent; color: var(--paper); border: 1px solid var(--border); }
+      button:disabled { opacity: 0.5; cursor: not-allowed; }
+    </style>
+  </head>
+  <body>
+    <div class="shell">
+      <aside class="rail">
+        <div class="brand">
+          <img src="/logo.png" alt="CeroSphere" />
+          <div class="brand-text"><strong>cero</strong><span>ve</span></div>
+        </div>
+        <div class="step-list">
+          <div class="step-item active" data-rail="1">1. Welcome</div>
+          <div class="step-item" data-rail="2">2. Target Harddisk</div>
+          <div class="step-item" data-rail="3">3. Root &amp; Network</div>
+          <div class="step-item" data-rail="4">4. Install</div>
+        </div>
+        <div class="rail-foot">CEROSPHERE NATIVE RUST<br />Debian 13 Trixie</div>
+      </aside>
+
+      <main class="content">
+        <section id="pane-1">
+          <h1>Welcome to Cero VE Native Installer</h1>
+          <p class="sub">100% Rust lightweight hypervisor (KVM/QEMU + LXC) with offline SquashFS installation.</p>
+          <ul class="info-list">
+            <li><span>Fixed Hostname</span><strong id="info-host">cerove</strong></li>
+            <li><span>Detected Network Interface</span><strong id="info-nic">detecting...</strong></li>
+            <li><span>Boot Mode</span><strong id="info-boot">detecting...</strong></li>
+            <li><span>Web UI Port</span><strong>http://&lt;IP&gt;:8006</strong></li>
+          </ul>
+        </section>
+
+        <section id="pane-2" hidden>
+          <h1>Select Target Harddisk</h1>
+          <p class="sub">All existing partitions and data on the selected disk will be permanently erased.</p>
+          <div id="disk-list" class="disk-list"></div>
+          <div id="disk-err" class="err" hidden></div>
+        </section>
+
+        <section id="pane-3" hidden>
+          <h1>Root Password &amp; Network (vmbr0)</h1>
+          <p class="sub">Configure root credentials and choose DHCP or Static IP for bridge <code>vmbr0</code>.</p>
+
+          <div class="row-2">
+            <div class="field-group">
+              <label for="root-pass">Root Password (min 5 chars)</label>
+              <input id="root-pass" type="password" placeholder="Enter root password" />
+            </div>
+            <div class="field-group">
+              <label for="root-pass2">Confirm Password</label>
+              <input id="root-pass2" type="password" placeholder="Confirm password" />
+            </div>
+          </div>
+
+          <div class="field-group">
+            <label>Network Configuration Mode</label>
+            <div class="mode-toggle">
+              <button type="button" class="mode-btn active" id="mode-dhcp-btn">DHCP (Automatic)</button>
+              <button type="button" class="mode-btn" id="mode-static-btn">Static IP</button>
+            </div>
+          </div>
+
+          <div id="static-fields" hidden>
+            <div class="row-3">
+              <div class="field-group">
+                <label for="static-ip">IP Address / CIDR</label>
+                <input id="static-ip" type="text" value="192.168.1.50/24" placeholder="192.168.1.50/24" />
+              </div>
+              <div class="field-group">
+                <label for="static-gw">Gateway</label>
+                <input id="static-gw" type="text" value="192.168.1.1" placeholder="192.168.1.1" />
+              </div>
+              <div class="field-group">
+                <label for="static-dns">DNS Server</label>
+                <input id="static-dns" type="text" value="1.1.1.1" placeholder="1.1.1.1" />
+              </div>
+            </div>
+          </div>
+
+          <div id="cfg-err" class="err" hidden></div>
+        </section>
+
+        <section id="pane-4" hidden>
+          <h1 id="install-title">Ready to Install Cero VE</h1>
+          <p class="sub" id="install-sub">Review your settings and click Install to write Cero VE to disk.</p>
+
+          <ul class="info-list" id="summary-list"></ul>
+
+          <div id="progress-area" hidden>
+            <div style="display:flex;justify-content:space-between;font-size:0.9rem;margin-top:8px;">
+              <span id="prog-msg">Starting...</span>
+              <strong id="prog-pct" style="font-family:monospace;color:var(--teal);">0%</strong>
+            </div>
+            <div class="bar"><div class="bar-fill" id="prog-fill" style="width:0%"></div></div>
+            <div class="log-box" id="prog-logs"></div>
+          </div>
+          <div id="install-err" class="err" hidden></div>
+        </section>
+
+        <div class="actions">
+          <button type="button" class="secondary" id="back-btn" hidden>Back</button>
+          <div style="flex:1"></div>
+          <button type="button" class="primary" id="next-btn">Next</button>
+          <button type="button" class="primary" id="install-btn" hidden>Install Cero VE</button>
+          <button type="button" class="primary" id="reboot-btn" hidden>Reboot Now</button>
+        </div>
+      </main>
+    </div>
+
+    <script>
+      const state = { step: 1, disks: [], selectedDisk: "", nic: "enp0s3", hostname: "cerove", netMode: "dhcp", installing: false };
+      const $ = (s) => document.querySelector(s);
+
+      function showStep(n) {
+        state.step = n;
+        for (let i = 1; i <= 4; i++) {
+          $(`#pane-${i}`).hidden = i !== n;
+          const rail = $(`[data-rail="${i}"]`);
+          rail.classList.toggle("active", i === n);
+          rail.classList.toggle("done", i < n);
+        }
+        $("#back-btn").hidden = n === 1 || state.installing;
+        $("#next-btn").hidden = n === 4;
+        $("#install-btn").hidden = n !== 4 || state.installing;
+
+        if (n === 4) {
+          const netDesc = state.netMode === "static"
+            ? `Static ${$("#static-ip").value} (GW ${$("#static-gw").value}, DNS ${$("#static-dns").value}) on vmbr0`
+            : `DHCP (Automatic) on vmbr0 (${state.nic})`;
+          $("#summary-list").innerHTML = `
+            <li><span>Hostname</span><strong>${state.hostname}</strong></li>
+            <li><span>Target Disk</span><strong>${state.selectedDisk}</strong></li>
+            <li><span>Network</span><strong>${netDesc}</strong></li>
+          `;
+        }
+      }
+
+      async function loadInfo() {
+        const info = await fetch("/api/info").then((r) => r.json());
+        state.disks = info.disks || [];
+        state.nic = info.nic || "enp0s3";
+        state.hostname = info.hostname || "cerove";
+        $("#info-host").textContent = state.hostname;
+        $("#info-nic").textContent = state.nic;
+        $("#info-boot").textContent = info.uefi ? "UEFI" : "Legacy BIOS";
+
+        if (state.disks.length) {
+          state.selectedDisk = state.disks[0].device;
+          renderDisks();
+        } else {
+          $("#disk-err").textContent = "No target harddisks detected.";
+          $("#disk-err").hidden = false;
+        }
+      }
+
+      function renderDisks() {
+        $("#disk-list").innerHTML = state.disks.map((d) => `
+          <label class="disk-card ${state.selectedDisk === d.device ? "selected" : ""}">
+            <input type="radio" name="disk" value="${d.device}" ${state.selectedDisk === d.device ? "checked" : ""} />
+            <div>
+              <strong>${d.device}</strong> <span style="color:var(--teal);font-family:monospace;">(${d.size})</span>
+              <div style="font-size:0.84rem;color:var(--slate);">${d.model}</div>
+            </div>
+          </label>
+        `).join("");
+        document.querySelectorAll('input[name="disk"]').forEach((el) => {
+          el.addEventListener("change", () => {
+            state.selectedDisk = el.value;
+            renderDisks();
+          });
+        });
+      }
+
+      $("#mode-dhcp-btn").addEventListener("click", () => {
+        state.netMode = "dhcp";
+        $("#mode-dhcp-btn").classList.add("active");
+        $("#mode-static-btn").classList.remove("active");
+        $("#static-fields").hidden = true;
+      });
+
+      $("#mode-static-btn").addEventListener("click", () => {
+        state.netMode = "static";
+        $("#mode-static-btn").classList.add("active");
+        $("#mode-dhcp-btn").classList.remove("active");
+        $("#static-fields").hidden = false;
+      });
+
+      $("#back-btn").addEventListener("click", () => showStep(state.step - 1));
+
+      $("#next-btn").addEventListener("click", () => {
+        if (state.step === 2 && !state.selectedDisk) return;
+        if (state.step === 3) {
+          const p1 = $("#root-pass").value;
+          const p2 = $("#root-pass2").value;
+          const err = $("#cfg-err");
+          err.hidden = true;
+          if (p1.length < 5) { err.textContent = "Root password must be at least 5 characters."; err.hidden = false; return; }
+          if (p1 !== p2) { err.textContent = "Password confirmation does not match."; err.hidden = false; return; }
+          if (state.netMode === "static" && !$("#static-ip").value.includes("/")) {
+            err.textContent = "Static IP must include CIDR prefix (e.g. 192.168.1.50/24).";
+            err.hidden = false;
+            return;
+          }
+        }
+        showStep(state.step + 1);
+      });
+
+      $("#install-btn").addEventListener("click", async () => {
+        state.installing = true;
+        $("#back-btn").hidden = true;
+        $("#install-btn").hidden = true;
+        $("#summary-list").hidden = true;
+        $("#progress-area").hidden = false;
+        $("#install-title").textContent = "Installing Cero VE Native...";
+        $("#install-sub").textContent = "Writing offline SquashFS image to disk (~2 minutes).";
+
+        const res = await fetch("/api/install", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            disk: state.selectedDisk,
+            password: $("#root-pass").value,
+            net_mode: state.netMode,
+            static_ip: $("#static-ip").value.trim(),
+            gateway: $("#static-gw").value.trim(),
+            dns: $("#static-dns").value.trim(),
+          }),
+        });
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          $("#install-err").textContent = err.error || "Failed to start installation.";
+          $("#install-err").hidden = false;
+          return;
+        }
+
+        const poll = setInterval(async () => {
+          const st = await fetch("/api/progress").then((r) => r.json());
+          $("#prog-pct").textContent = `${st.pct}%`;
+          $("#prog-fill").style.width = `${st.pct}%`;
+          $("#prog-msg").textContent = st.msg;
+          $("#prog-logs").textContent = (st.logs || []).join("\n");
+          $("#prog-logs").scrollTop = $("#prog-logs").scrollHeight;
+          if (st.status === "done") {
+            clearInterval(poll);
+            $("#install-title").textContent = "Installation Complete!";
+            $("#install-sub").textContent = "Remove installation media and reboot into Cero VE Native.";
+            $("#reboot-btn").hidden = false;
+          } else if (st.status === "error") {
+            clearInterval(poll);
+            $("#install-err").textContent = st.error || "Installation failed.";
+            $("#install-err").hidden = false;
+            state.installing = false;
+            $("#back-btn").hidden = false;
+          }
+        }, 500);
+      });
+
+      $("#reboot-btn").addEventListener("click", async () => {
+        await fetch("/api/reboot", { method: "POST" });
+      });
+
+      loadInfo();
+    </script>
+  </body>
+</html>

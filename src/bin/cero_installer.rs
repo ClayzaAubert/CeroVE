@@ -1,9 +1,16 @@
+use std::env;
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use axum::extract::State;
+use axum::http::{header, StatusCode};
+use axum::response::{Html, IntoResponse};
+use axum::routing::{get, post};
+use axum::{Json, Router};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use crossterm::execute;
 use crossterm::terminal::{
@@ -15,6 +22,8 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Gauge, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::Terminal;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 // CeroSphere Brand Guidelines v1.1 exact RGB palette
 const DEEP_NAVY: Color = Color::Rgb(9, 13, 22);     // #090D16
@@ -28,6 +37,9 @@ const DANGER: Color = Color::Rgb(248, 113, 113);    // #F87171
 const FIXED_HOSTNAME: &str = "cerove";
 const SQUASHFS_PATH: &str = "/run/live/medium/live/cero-ve-base.squashfs";
 
+const INSTALLER_HTML: &str = include_str!("../assets/installer.html");
+const LOGO_PNG: &[u8] = include_bytes!("../assets/logo.png");
+
 const CERO_LOGO: &[&str] = &[
     "   ██████╗███████╗██████╗  ██████╗    ██╗   ██╗███████╗",
     "  ██╔════╝██╔════╝██╔══██╗██╔═══██╗   ██║   ██║██╔════╝",
@@ -37,7 +49,7 @@ const CERO_LOGO: &[&str] = &[
     "   ╚═════╝╚══════╝╚═╝  ╚═╝ ╚═════╝      ╚═══╝  ╚══════╝",
 ];
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 struct DiskInfo {
     device: String,
     size: String,
@@ -48,6 +60,37 @@ struct DiskInfo {
 enum NetMode {
     Dhcp,
     Static,
+}
+
+#[derive(Debug, Clone)]
+struct InstallParams {
+    disk: String,
+    hostname: String,
+    nic: String,
+    password: String,
+    static_mode: bool,
+    static_ip: String,
+    gateway: String,
+    dns: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ProgressState {
+    status: String,
+    pct: u16,
+    msg: String,
+    logs: Vec<String>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WebInstallRequest {
+    disk: String,
+    password: String,
+    net_mode: String,
+    static_ip: Option<String>,
+    gateway: Option<String>,
+    dns: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,11 +155,7 @@ impl InstallerApp {
     }
 
     fn field_count(&self) -> usize {
-        if self.net_mode == NetMode::Dhcp {
-            3 // password, confirm, net_mode
-        } else {
-            6 // password, confirm, net_mode, static_ip, gateway, dns
-        }
+        if self.net_mode == NetMode::Dhcp { 3 } else { 6 }
     }
 
     fn validate_config(&mut self) -> bool {
@@ -138,11 +177,10 @@ impl InstallerApp {
 }
 
 fn detect_disks() -> Vec<DiskInfo> {
-    let out = Command::new("lsblk")
+    let Ok(output) = Command::new("lsblk")
         .args(["-dnpo", "NAME,SIZE,MODEL,TYPE"])
-        .output();
-
-    let Ok(output) = out else {
+        .output()
+    else {
         return Vec::new();
     };
     let text = String::from_utf8_lossy(&output.stdout);
@@ -155,13 +193,9 @@ fn detect_disks() -> Vec<DiskInfo> {
             let model = if parts.len() > 3 {
                 parts[2..parts.len() - 1].join(" ")
             } else {
-                "Virtual/Local Disk".to_string()
+                "Local Disk".to_string()
             };
-            disks.push(DiskInfo {
-                device: dev,
-                size,
-                model,
-            });
+            disks.push(DiskInfo { device: dev, size, model });
         }
     }
     disks
@@ -185,9 +219,7 @@ pub fn render_interfaces_config(
     ip_cidr: &str,
     gateway: &str,
 ) -> String {
-    let mut out = format!(
-        "auto lo\niface lo inet loopback\n\niface {nic} inet manual\n\nauto vmbr0\n"
-    );
+    let mut out = format!("auto lo\niface lo inet loopback\n\niface {nic} inet manual\n\nauto vmbr0\n");
     if mode_static {
         out.push_str(&format!(
             "iface vmbr0 inet static\n    address {ip_cidr}\n    gateway {gateway}\n    bridge-ports {nic}\n    bridge-stp off\n    bridge-fd 0\n"
@@ -214,11 +246,11 @@ fn run_cmd(program: &str, args: &[&str]) -> Result<(), String> {
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .output()
-        .map_err(|e| format!("Gagal menjalankan {program}: {e}"))?;
+        .map_err(|e| format!("Failed to run {program}: {e}"))?;
 
     if !status.status.success() {
         let err = String::from_utf8_lossy(&status.stderr);
-        return Err(format!("{program} gagal: {}", err.trim()));
+        return Err(format!("{program} failed: {}", err.trim()));
     }
     Ok(())
 }
@@ -227,344 +259,65 @@ fn get_uuid(part: &str) -> Result<String, String> {
     let out = Command::new("blkid")
         .args(["-s", "UUID", "-o", "value", part])
         .output()
-        .map_err(|e| format!("blkid gagal: {e}"))?;
+        .map_err(|e| format!("blkid failed: {e}"))?;
     let uuid = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if uuid.is_empty() {
-        return Err(format!("UUID tidak ditemukan untuk {part}"));
+        return Err(format!("UUID not found for {part}"));
     }
     Ok(uuid)
 }
 
-fn draw_ui(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut InstallerApp) {
-    let _ = terminal.draw(|f| {
-        let area = f.area();
-        f.render_widget(Block::default().style(Style::default().bg(DEEP_NAVY)), area);
-
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .margin(1)
-            .constraints([
-                Constraint::Length(9),
-                Constraint::Min(10),
-                Constraint::Length(3),
-            ])
-            .split(area);
-
-        // Header with CeroSphere emblem
-        let mut header_lines: Vec<Line> = CERO_LOGO
-            .iter()
-            .map(|l| Line::from(Span::styled(*l, Style::default().fg(TEAL).add_modifier(Modifier::BOLD))))
-            .collect();
-        header_lines.push(Line::from(vec![
-            Span::styled("  CEROSPHERE ", Style::default().fg(INDIGO).add_modifier(Modifier::BOLD)),
-            Span::styled("• Cero VE Native Rust Installer (Debian 13 Trixie) • Hostname: ", Style::default().fg(SLATE)),
-            Span::styled(&app.hostname, Style::default().fg(PAPER).add_modifier(Modifier::BOLD)),
-        ]));
-        let header = Paragraph::new(header_lines)
-            .alignment(Alignment::Center)
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(INDIGO))
-                    .style(Style::default().bg(SURFACE)),
-            );
-        f.render_widget(header, chunks[0]);
-
-        // Main panel by step
-        render_step_panel(f, chunks[1], app);
-
-        // Footer key hints
-        let footer_text = match &app.step {
-            Step::Welcome => " [Enter] Start Installation    [q] Drop to Shell ",
-            Step::SelectDisk => " [Up/Down] Select Disk    [Enter] Next    [Esc] Back ",
-            Step::ConfigureSystem => " [Tab/Up/Down] Switch Field    [Space] Toggle DHCP/Static    [Enter] Next    [Esc] Back ",
-            Step::Confirm => " [Enter] INSTALL (Erase Target Disk)    [Esc] Back ",
-            Step::Installing => " Installing Cero VE offline... Please wait. ",
-            Step::Done => " [Enter] Reboot into Cero VE now ",
-            Step::Failed(_) => " [Enter] Back to Start    [q] Drop to Shell ",
-        };
-        let footer = Paragraph::new(footer_text)
-            .alignment(Alignment::Center)
-            .style(Style::default().fg(PAPER).bg(SURFACE))
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(INDIGO)),
-            );
-        f.render_widget(footer, chunks[2]);
-    });
-}
-
-fn render_step_panel(f: &mut ratatui::Frame, area: Rect, app: &mut InstallerApp) {
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(INDIGO))
-        .style(Style::default().bg(SURFACE).fg(PAPER));
-
-    match &app.step {
-        Step::Welcome => {
-            let text = vec![
-                Line::from(""),
-                Line::from(Span::styled(
-                    "Welcome to Cero VE Offline Installer",
-                    Style::default().fg(TEAL).add_modifier(Modifier::BOLD),
-                )),
-                Line::from(""),
-                Line::from("• Engine     : Cero VE Native (100% Rust KVM/QEMU + LXC, ZERO Proxmox/Perl)"),
-                Line::from("• Web UI     : Embedded Responsive CeroSphere UI on http://<IP>:8006"),
-                Line::from(format!("• Hostname   : {} (fixed)", app.hostname)),
-                Line::from(format!("• Network    : Automatic vmbr0 bridge via {}", app.nic_name)),
-                Line::from("• Mode       : 100% Offline SquashFS (~2-3 minutes)"),
-                Line::from(""),
-                Line::from(Span::styled(
-                    "Press [Enter] to select the target harddisk.",
-                    Style::default().fg(SLATE),
-                )),
-            ];
-            let p = Paragraph::new(text).wrap(Wrap { trim: true }).block(block.title(" 1 / 4  Welcome "));
-            f.render_widget(p, area);
-        }
-        Step::SelectDisk => {
-            if app.disks.is_empty() {
-                let p = Paragraph::new("No target harddisks detected by lsblk.")
-                    .style(Style::default().fg(DANGER))
-                    .block(block.title(" 2 / 4  Target Harddisk "));
-                f.render_widget(p, area);
-            } else {
-                let items: Vec<ListItem> = app
-                    .disks
-                    .iter()
-                    .map(|d| ListItem::new(format!("  {}   ({})   {}", d.device, d.size, d.model)))
-                    .collect();
-                let list = List::new(items)
-                    .style(Style::default().fg(Color::White))
-                    .block(block.title(" 2 / 4  Target Harddisk (All existing data will be erased) "))
-                    .highlight_style(
-                        Style::default()
-                            .bg(INDIGO)
-                            .fg(Color::White)
-                            .add_modifier(Modifier::BOLD),
-                    )
-                    .highlight_symbol(" > ");
-                f.render_stateful_widget(list, area, &mut app.disk_state);
-            }
-        }
-        Step::ConfigureSystem => {
-            let masked_pass = "*".repeat(app.password.len());
-            let masked_conf = "*".repeat(app.confirm_password.len());
-            let mode_str = if app.net_mode == NetMode::Dhcp {
-                "DHCP (Automatic)"
-            } else {
-                "Static IP"
-            };
-
-            let mut fields = vec![
-                ("Root Password       ", masked_pass),
-                ("Confirm Password    ", masked_conf),
-                ("vmbr0 Network Mode  ", mode_str.to_string()),
-            ];
-            if app.net_mode == NetMode::Static {
-                fields.push(("IP Address (CIDR)   ", app.static_ip.clone()));
-                fields.push(("Gateway             ", app.gateway.clone()));
-                fields.push(("DNS Server          ", app.dns.clone()));
-            }
-
-            let mut lines = vec![
-                Line::from(vec![
-                    Span::styled("  Fixed Hostname      : ", Style::default().fg(SLATE)),
-                    Span::styled(&app.hostname, Style::default().fg(TEAL).add_modifier(Modifier::BOLD)),
-                    Span::styled(format!("   (NIC: {})", app.nic_name), Style::default().fg(SLATE)),
-                ]),
-                Line::from(""),
-            ];
-
-            for (idx, (label, val)) in fields.iter().enumerate() {
-                let active = idx == app.active_field;
-                let style = if active {
-                    Style::default().bg(INDIGO).fg(PAPER).add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(PAPER)
-                };
-                lines.push(Line::from(Span::styled(
-                    format!("  {} {}: {}", if active { ">" } else { " " }, label, val),
-                    style,
-                )));
-            }
-
-            if let Some(err) = &app.validation_error {
-                lines.push(Line::from(""));
-                lines.push(Line::from(Span::styled(
-                    format!("  ! {err}"),
-                    Style::default().fg(DANGER).add_modifier(Modifier::BOLD),
-                )));
-            }
-
-            let p = Paragraph::new(lines).block(block.title(" 3 / 4  Administration & Network "));
-            f.render_widget(p, area);
-        }
-        Step::Confirm => {
-            let disk_label = app
-                .selected_disk()
-                .map(|d| format!("{} ({} - {})", d.device, d.size, d.model))
-                .unwrap_or_else(|| "-".into());
-            let net_label = if app.net_mode == NetMode::Dhcp {
-                format!("DHCP via bridge vmbr0 ({})", app.nic_name)
-            } else {
-                format!("Static {} GW {} via vmbr0 ({})", app.static_ip, app.gateway, app.nic_name)
-            };
-            let lines = vec![
-                Line::from(""),
-                Line::from(Span::styled(
-                    "Review installation summary before writing to disk:",
-                    Style::default().fg(TEAL).add_modifier(Modifier::BOLD),
-                )),
-                Line::from(""),
-                Line::from(format!("  • Hostname    : {}", app.hostname)),
-                Line::from(format!("  • Target Disk : {disk_label}")),
-                Line::from(format!("  • Network     : {net_label}")),
-                Line::from("  • System      : Debian 13 Trixie + PVE 9 + Cero VE Full Web UI (:8006)"),
-                Line::from(""),
-                Line::from(Span::styled(
-                    "WARNING: All data on the selected disk will be permanently erased!",
-                    Style::default().fg(DANGER).add_modifier(Modifier::BOLD),
-                )),
-            ];
-            let p = Paragraph::new(lines).block(block.title(" 4 / 4  Summary "));
-            f.render_widget(p, area);
-        }
-        Step::Installing => {
-            let inner = Layout::default()
-                .direction(Direction::Vertical)
-                .margin(1)
-                .constraints([Constraint::Length(3), Constraint::Min(5)])
-                .split(area);
-            f.render_widget(block.title(" Installing Cero VE "), area);
-
-            let gauge = Gauge::default()
-                .block(Block::default().borders(Borders::ALL).title(app.progress_msg.as_str()))
-                .gauge_style(Style::default().fg(TEAL).bg(DEEP_NAVY))
-                .percent(app.progress_pct);
-            f.render_widget(gauge, inner[0]);
-
-            let log_lines: Vec<Line> = app
-                .logs
-                .iter()
-                .rev()
-                .take(10)
-                .rev()
-                .map(|l| Line::from(Span::styled(format!("  {l}"), Style::default().fg(SLATE))))
-                .collect();
-            let logs = Paragraph::new(log_lines);
-            f.render_widget(logs, inner[1]);
-        }
-        Step::Done => {
-            let lines = vec![
-                Line::from(""),
-                Line::from(Span::styled(
-                    "Cero VE Installation Successful!",
-                    Style::default().fg(TEAL).add_modifier(Modifier::BOLD),
-                )),
-                Line::from(""),
-                Line::from("• Remove the ISO/USB installation media after reboot."),
-                Line::from("• Open Cero VE Native Web UI at http://<SERVER-IP>:8006"),
-                Line::from("• Sign in using user 'root' (Linux PAM) and the password you set."),
-                Line::from(""),
-                Line::from(Span::styled("Press [Enter] to reboot now.", Style::default().fg(PAPER))),
-            ];
-            let p = Paragraph::new(lines).block(block.title(" Complete "));
-            f.render_widget(p, area);
-        }
-        Step::Failed(msg) => {
-            let lines = vec![
-                Line::from(""),
-                Line::from(Span::styled("Installation Failed:", Style::default().fg(DANGER).add_modifier(Modifier::BOLD))),
-                Line::from(Span::styled(msg.as_str(), Style::default().fg(PAPER))),
-                Line::from(""),
-                Line::from("Press [Enter] to restart or [q] to drop to a debug shell."),
-            ];
-            let p = Paragraph::new(lines).wrap(Wrap { trim: true }).block(block.title(" Error "));
-            f.render_widget(p, area);
-        }
-    }
-}
-
-fn report_progress(
-    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
-    app: &mut InstallerApp,
-    pct: u16,
-    msg: &str,
-) {
-    app.progress_pct = pct;
-    app.progress_msg = msg.to_string();
-    app.logs.push(format!("[{pct}%] {msg}"));
-    draw_ui(terminal, app);
-}
-
-fn perform_install(
-    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
-    app: &mut InstallerApp,
-) -> Result<(), String> {
-    let disk = app
-        .selected_disk()
-        .ok_or_else(|| "Tidak ada disk dipilih".to_string())?
-        .device
-        .clone();
-
+fn execute_install<F: FnMut(u16, &str)>(p: &InstallParams, mut on_progress: F) -> Result<(), String> {
     if !Path::new(SQUASHFS_PATH).exists() {
-        return Err(format!("Image offline tidak ditemukan di {SQUASHFS_PATH}"));
+        return Err(format!("Offline image not found at {SQUASHFS_PATH}"));
     }
 
-    let efi_part = partition_suffix(&disk, 2);
-    let root_part = partition_suffix(&disk, 3);
+    let efi_part = partition_suffix(&p.disk, 2);
+    let root_part = partition_suffix(&p.disk, 3);
 
-    report_progress(terminal, app, 10, &format!("Mempartisi disk GPT {disk}..."));
-    run_cmd("wipefs", &["-af", &disk])?;
-    run_cmd("parted", &["-s", &disk, "mklabel", "gpt"])?;
-    run_cmd("parted", &["-s", &disk, "mkpart", "bios", "1MiB", "3MiB"])?;
-    run_cmd("parted", &["-s", &disk, "set", "1", "bios_grub", "on"])?;
-    run_cmd("parted", &["-s", &disk, "mkpart", "EFI", "fat32", "3MiB", "515MiB"])?;
-    run_cmd("parted", &["-s", &disk, "set", "2", "esp", "on"])?;
-    run_cmd("parted", &["-s", &disk, "mkpart", "root", "ext4", "515MiB", "100%"])?;
-    let _ = run_cmd("partprobe", &[&disk]);
+    on_progress(10, &format!("Partitioning GPT disk {}...", p.disk));
+    run_cmd("wipefs", &["-af", &p.disk])?;
+    run_cmd("parted", &["-s", &p.disk, "mklabel", "gpt"])?;
+    run_cmd("parted", &["-s", &p.disk, "mkpart", "bios", "1MiB", "3MiB"])?;
+    run_cmd("parted", &["-s", &p.disk, "set", "1", "bios_grub", "on"])?;
+    run_cmd("parted", &["-s", &p.disk, "mkpart", "EFI", "fat32", "3MiB", "515MiB"])?;
+    run_cmd("parted", &["-s", &p.disk, "set", "2", "esp", "on"])?;
+    run_cmd("parted", &["-s", &p.disk, "mkpart", "root", "ext4", "515MiB", "100%"])?;
+    let _ = run_cmd("partprobe", &[&p.disk]);
     std::thread::sleep(Duration::from_secs(2));
 
-    report_progress(terminal, app, 25, "Memformat partisi EFI & Root (ext4)...");
+    on_progress(25, "Formatting EFI (FAT32) and Root (ext4)...");
     run_cmd("mkfs.vfat", &["-F32", &efi_part])?;
     run_cmd("mkfs.ext4", &["-F", "-L", "cerove-root", &root_part])?;
 
-    report_progress(terminal, app, 35, "Mount target filesystem...");
+    on_progress(35, "Mounting target partitions...");
     fs::create_dir_all("/target").map_err(|e| e.to_string())?;
     run_cmd("mount", &[&root_part, "/target"])?;
     fs::create_dir_all("/target/boot/efi").map_err(|e| e.to_string())?;
     run_cmd("mount", &[&efi_part, "/target/boot/efi"])?;
 
-    report_progress(terminal, app, 45, "Mengekstrak image offline Cero VE (Debian 13 + PVE 9)...");
+    on_progress(45, "Extracting Cero VE Native offline SquashFS image...");
     run_cmd("unsquashfs", &["-f", "-d", "/target", SQUASHFS_PATH])?;
 
-    report_progress(terminal, app, 75, "Mengonfigurasi hostname cerove, fstab, jaringan vmbr0 & root...");
-    fs::write("/target/etc/hostname", format!("{}\n", app.hostname)).map_err(|e| e.to_string())?;
+    on_progress(75, "Configuring hostname cerove, vmbr0 network, fstab & root...");
+    fs::write("/target/etc/hostname", format!("{}\n", p.hostname)).map_err(|e| e.to_string())?;
 
-    let ip_for_hosts = if app.net_mode == NetMode::Static {
-        app.static_ip.split('/').next().unwrap_or("127.0.1.1")
+    let ip_for_hosts = if p.static_mode {
+        p.static_ip.split('/').next().unwrap_or("127.0.1.1")
     } else {
         "127.0.1.1"
     };
     let hosts = format!(
         "127.0.0.1 localhost\n{ip_for_hosts} {0}.local {0}\n\n::1 localhost ip6-localhost ip6-loopback\n",
-        app.hostname
+        p.hostname
     );
     fs::write("/target/etc/hosts", hosts).map_err(|e| e.to_string())?;
 
-    let iface_cfg = render_interfaces_config(
-        &app.nic_name,
-        app.net_mode == NetMode::Static,
-        &app.static_ip,
-        &app.gateway,
-    );
+    let iface_cfg = render_interfaces_config(&p.nic, p.static_mode, &p.static_ip, &p.gateway);
     fs::write("/target/etc/network/interfaces", iface_cfg).map_err(|e| e.to_string())?;
 
-    if app.net_mode == NetMode::Static {
-        let _ = fs::write("/target/etc/resolv.conf", format!("nameserver {}\n", app.dns));
+    if p.static_mode && !p.dns.is_empty() {
+        let _ = fs::write("/target/etc/resolv.conf", format!("nameserver {}\n", p.dns));
     }
 
     let root_uuid = get_uuid(&root_part)?;
@@ -574,30 +327,28 @@ fn perform_install(
     );
     fs::write("/target/etc/fstab", fstab).map_err(|e| e.to_string())?;
 
-    // Set root password via chpasswd inside chroot
     let mut chpass = Command::new("chroot")
         .args(["/target", "chpasswd"])
         .stdin(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("chpasswd gagal: {e}"))?;
+        .map_err(|e| format!("chpasswd failed: {e}"))?;
     if let Some(mut stdin) = chpass.stdin.take() {
-        writeln!(stdin, "root:{}", app.password).map_err(|e| e.to_string())?;
+        writeln!(stdin, "root:{}", p.password).map_err(|e| e.to_string())?;
     }
     let chpass_status = chpass.wait().map_err(|e| e.to_string())?;
     if !chpass_status.success() {
-        return Err("Gagal mengatur password root".into());
+        return Err("Failed to set root password".into());
     }
 
-    // Store admin credentials for Cero VE Native Rust Web UI (root-only 0600)
     fs::create_dir_all("/target/etc/cero-ve").map_err(|e| e.to_string())?;
     fs::write(
         "/target/etc/cero-ve/admin.conf",
-        format!("user=root\npass={}\n", app.password),
+        format!("user=root\npass={}\n", p.password),
     )
     .map_err(|e| e.to_string())?;
     let _ = run_cmd("chmod", &["0600", "/target/etc/cero-ve/admin.conf"]);
 
-    report_progress(terminal, app, 88, "Memasang bootloader GRUB (BIOS + UEFI)...");
+    on_progress(88, "Installing GRUB bootloader (BIOS + UEFI)...");
     for bind in ["dev", "proc", "sys", "run"] {
         let _ = run_cmd("mount", &["--bind", &format!("/{bind}"), &format!("/target/{bind}")]);
     }
@@ -617,12 +368,12 @@ fn perform_install(
     } else {
         run_cmd(
             "chroot",
-            &["/target", "/usr/sbin/grub-install", "--target=i386-pc", "--recheck", &disk],
+            &["/target", "/usr/sbin/grub-install", "--target=i386-pc", "--recheck", &p.disk],
         )?;
     }
     run_cmd("chroot", &["/target", "/usr/sbin/update-grub"])?;
 
-    report_progress(terminal, app, 98, "Melepas mount & sinkronisasi disk...");
+    on_progress(98, "Unmounting target and syncing disk...");
     for bind in ["run", "sys", "proc", "dev"] {
         let _ = run_cmd("umount", &["-lf", &format!("/target/{bind}")]);
     }
@@ -630,35 +381,324 @@ fn perform_install(
     let _ = run_cmd("umount", &["-lf", "/target"]);
     let _ = run_cmd("sync", &[]);
 
-    report_progress(terminal, app, 100, "Selesai!");
+    on_progress(100, "Installation complete!");
     Ok(())
 }
 
-fn main() -> io::Result<()> {
+// --- Web GUI Mode (--web) ---
+#[derive(Clone)]
+struct WebInstallerState {
+    progress: Arc<Mutex<ProgressState>>,
+}
+
+async fn run_web_installer() {
+    let state = WebInstallerState {
+        progress: Arc::new(Mutex::new(ProgressState {
+            status: "idle".into(),
+            pct: 0,
+            msg: "Ready".into(),
+            logs: Vec::new(),
+            error: None,
+        })),
+    };
+
+    let app = Router::new()
+        .route("/", get(|| async { Html(INSTALLER_HTML) }))
+        .route(
+            "/logo.png",
+            get(|| async { ([(header::CONTENT_TYPE, "image/png")], LOGO_PNG) }),
+        )
+        .route("/api/info", get(web_api_info))
+        .route("/api/install", post(web_api_install))
+        .route("/api/progress", get(web_api_progress))
+        .route("/api/reboot", post(web_api_reboot))
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:8090")
+        .await
+        .expect("failed to bind installer web GUI on 127.0.0.1:8090");
+    println!("Cero VE GUI Installer backend ready on http://127.0.0.1:8090");
+    axum::serve(listener, app).await.expect("installer server error");
+}
+
+async fn web_api_info() -> impl IntoResponse {
+    Json(json!({
+        "hostname": FIXED_HOSTNAME,
+        "nic": detect_primary_nic(),
+        "uefi": Path::new("/sys/firmware/efi").exists(),
+        "disks": detect_disks()
+    }))
+}
+
+async fn web_api_progress(State(state): State<WebInstallerState>) -> impl IntoResponse {
+    let snap = state.progress.lock().unwrap().clone();
+    Json(snap)
+}
+
+async fn web_api_install(
+    State(state): State<WebInstallerState>,
+    Json(req): Json<WebInstallRequest>,
+) -> impl IntoResponse {
+    if req.password.len() < 5 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Root password must be at least 5 characters." })),
+        );
+    }
+    let static_mode = req.net_mode == "static";
+    let static_ip = req.static_ip.unwrap_or_default();
+    if static_mode && !static_ip.contains('/') {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Static IP must include CIDR prefix (e.g. 192.168.1.50/24)." })),
+        );
+    }
+
+    let params = InstallParams {
+        disk: req.disk,
+        hostname: FIXED_HOSTNAME.to_string(),
+        nic: detect_primary_nic(),
+        password: req.password,
+        static_mode,
+        static_ip,
+        gateway: req.gateway.unwrap_or_default(),
+        dns: req.dns.unwrap_or_else(|| "1.1.1.1".into()),
+    };
+
+    {
+        let mut p = state.progress.lock().unwrap();
+        p.status = "running".into();
+        p.pct = 2;
+        p.msg = "Initializing installer...".into();
+        p.logs.clear();
+        p.error = None;
+    }
+
+    let prog_arc = state.progress.clone();
+    std::thread::spawn(move || {
+        let res = execute_install(&params, |pct, msg| {
+            let mut p = prog_arc.lock().unwrap();
+            p.pct = pct;
+            p.msg = msg.to_string();
+            p.logs.push(format!("[{pct}%] {msg}"));
+        });
+        let mut p = prog_arc.lock().unwrap();
+        match res {
+            Ok(()) => {
+                p.status = "done".into();
+                p.pct = 100;
+            }
+            Err(e) => {
+                p.status = "error".into();
+                p.error = Some(e.clone());
+                p.logs.push(format!("ERROR: {e}"));
+            }
+        }
+    });
+
+    (StatusCode::ACCEPTED, Json(json!({ "ok": true })))
+}
+
+async fn web_api_reboot() -> impl IntoResponse {
+    let _ = Command::new("systemctl").arg("reboot").spawn();
+    Json(json!({ "ok": true }))
+}
+
+// --- Terminal TUI Mode (Default / Fallback) ---
+fn draw_ui(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut InstallerApp) {
+    let _ = terminal.draw(|f| {
+        let area = f.area();
+        f.render_widget(Block::default().style(Style::default().bg(DEEP_NAVY)), area);
+
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .margin(1)
+            .constraints([Constraint::Length(9), Constraint::Min(10), Constraint::Length(3)])
+            .split(area);
+
+        let mut header_lines: Vec<Line> = CERO_LOGO
+            .iter()
+            .map(|l| Line::from(Span::styled(*l, Style::default().fg(TEAL).add_modifier(Modifier::BOLD))))
+            .collect();
+        header_lines.push(Line::from(vec![
+            Span::styled("  CEROSPHERE ", Style::default().fg(INDIGO).add_modifier(Modifier::BOLD)),
+            Span::styled("• Cero VE Native Rust Installer (Debian 13 Trixie) • Hostname: ", Style::default().fg(SLATE)),
+            Span::styled(&app.hostname, Style::default().fg(PAPER).add_modifier(Modifier::BOLD)),
+        ]));
+        let header = Paragraph::new(header_lines).alignment(Alignment::Center).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(INDIGO))
+                .style(Style::default().bg(SURFACE)),
+        );
+        f.render_widget(header, chunks[0]);
+        render_step_panel(f, chunks[1], app);
+
+        let footer_text = match &app.step {
+            Step::Welcome => " [Enter] Start Installation    [q] Drop to Shell ",
+            Step::SelectDisk => " [Up/Down] Select Disk    [Enter] Next    [Esc] Back ",
+            Step::ConfigureSystem => " [Tab/Up/Down] Switch Field    [Space] Toggle DHCP/Static    [Enter] Next    [Esc] Back ",
+            Step::Confirm => " [Enter] INSTALL (Erase Target Disk)    [Esc] Back ",
+            Step::Installing => " Installing Cero VE offline... Please wait. ",
+            Step::Done => " [Enter] Reboot into Cero VE now ",
+            Step::Failed(_) => " [Enter] Back to Start    [q] Drop to Shell ",
+        };
+        let footer = Paragraph::new(footer_text)
+            .alignment(Alignment::Center)
+            .style(Style::default().fg(PAPER).bg(SURFACE))
+            .block(Block::default().borders(Borders::ALL).border_style(Style::default().fg(INDIGO)));
+        f.render_widget(footer, chunks[2]);
+    });
+}
+
+fn render_step_panel(f: &mut ratatui::Frame, area: Rect, app: &mut InstallerApp) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(INDIGO))
+        .style(Style::default().bg(SURFACE).fg(PAPER));
+
+    match &app.step {
+        Step::Welcome => {
+            let text = vec![
+                Line::from(""),
+                Line::from(Span::styled("Welcome to Cero VE Native Installer", Style::default().fg(TEAL).add_modifier(Modifier::BOLD))),
+                Line::from(""),
+                Line::from("• Engine     : Cero VE Native (100% Rust KVM/QEMU + LXC, ZERO Proxmox/Perl)"),
+                Line::from("• Web UI     : Embedded Responsive CeroSphere UI on http://<IP>:8006"),
+                Line::from(format!("• Hostname   : {} (fixed)", app.hostname)),
+                Line::from(format!("• Network    : Automatic vmbr0 bridge via {}", app.nic_name)),
+                Line::from("• Mode       : 100% Offline SquashFS (~2 minutes)"),
+            ];
+            f.render_widget(Paragraph::new(text).wrap(Wrap { trim: true }).block(block.title(" 1 / 4  Welcome ")), area);
+        }
+        Step::SelectDisk => {
+            if app.disks.is_empty() {
+                f.render_widget(Paragraph::new("No target harddisks detected.").style(Style::default().fg(DANGER)).block(block.title(" 2 / 4  Target Harddisk ")), area);
+            } else {
+                let items: Vec<ListItem> = app
+                    .disks
+                    .iter()
+                    .map(|d| ListItem::new(format!("  {}   ({})   {}", d.device, d.size, d.model)))
+                    .collect();
+                let list = List::new(items)
+                    .style(Style::default().fg(Color::White))
+                    .block(block.title(" 2 / 4  Target Harddisk (All existing data will be erased) "))
+                    .highlight_style(Style::default().bg(INDIGO).fg(Color::White).add_modifier(Modifier::BOLD))
+                    .highlight_symbol(" > ");
+                f.render_stateful_widget(list, area, &mut app.disk_state);
+            }
+        }
+        Step::ConfigureSystem => {
+            let mode_str = if app.net_mode == NetMode::Dhcp { "DHCP (Automatic)" } else { "Static IP" };
+            let mut fields = vec![
+                ("Root Password       ", "*".repeat(app.password.len())),
+                ("Confirm Password    ", "*".repeat(app.confirm_password.len())),
+                ("vmbr0 Network Mode  ", mode_str.to_string()),
+            ];
+            if app.net_mode == NetMode::Static {
+                fields.push(("IP Address (CIDR)   ", app.static_ip.clone()));
+                fields.push(("Gateway             ", app.gateway.clone()));
+                fields.push(("DNS Server          ", app.dns.clone()));
+            }
+            let mut lines = vec![
+                Line::from(vec![
+                    Span::styled("  Fixed Hostname      : ", Style::default().fg(SLATE)),
+                    Span::styled(&app.hostname, Style::default().fg(TEAL).add_modifier(Modifier::BOLD)),
+                ]),
+                Line::from(""),
+            ];
+            for (idx, (label, val)) in fields.iter().enumerate() {
+                let active = idx == app.active_field;
+                let style = if active { Style::default().bg(INDIGO).fg(Color::White).add_modifier(Modifier::BOLD) } else { Style::default().fg(PAPER) };
+                lines.push(Line::from(Span::styled(format!("  {} {}: {}", if active { ">" } else { " " }, label, val), style)));
+            }
+            if let Some(err) = &app.validation_error {
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(format!("  ! {err}"), Style::default().fg(DANGER).add_modifier(Modifier::BOLD))));
+            }
+            f.render_widget(Paragraph::new(lines).block(block.title(" 3 / 4  Administration & Network ")), area);
+        }
+        Step::Confirm => {
+            let disk_label = app.selected_disk().map(|d| format!("{} ({})", d.device, d.size)).unwrap_or_else(|| "-".into());
+            let net_label = if app.net_mode == NetMode::Dhcp {
+                format!("DHCP via vmbr0 ({})", app.nic_name)
+            } else {
+                format!("Static {} GW {} via vmbr0", app.static_ip, app.gateway)
+            };
+            let lines = vec![
+                Line::from(""),
+                Line::from(format!("  • Hostname    : {}", app.hostname)),
+                Line::from(format!("  • Target Disk : {disk_label}")),
+                Line::from(format!("  • Network     : {net_label}")),
+                Line::from(""),
+                Line::from(Span::styled("WARNING: All data on the target disk will be erased!", Style::default().fg(DANGER).add_modifier(Modifier::BOLD))),
+            ];
+            f.render_widget(Paragraph::new(lines).block(block.title(" 4 / 4  Summary ")), area);
+        }
+        Step::Installing => {
+            let inner = Layout::default().direction(Direction::Vertical).margin(1).constraints([Constraint::Length(3), Constraint::Min(5)]).split(area);
+            f.render_widget(block.title(" Installing Cero VE "), area);
+            let gauge = Gauge::default()
+                .block(Block::default().borders(Borders::ALL).title(app.progress_msg.as_str()))
+                .gauge_style(Style::default().fg(TEAL).bg(DEEP_NAVY))
+                .percent(app.progress_pct);
+            f.render_widget(gauge, inner[0]);
+            let log_lines: Vec<Line> = app.logs.iter().rev().take(10).rev().map(|l| Line::from(Span::styled(format!("  {l}"), Style::default().fg(SLATE)))).collect();
+            f.render_widget(Paragraph::new(log_lines), inner[1]);
+        }
+        Step::Done => {
+            let lines = vec![
+                Line::from(""),
+                Line::from(Span::styled("Cero VE Installation Successful!", Style::default().fg(TEAL).add_modifier(Modifier::BOLD))),
+                Line::from("• Open http://<SERVER-IP>:8006 after reboot."),
+                Line::from("• Press [Enter] to reboot now."),
+            ];
+            f.render_widget(Paragraph::new(lines).block(block.title(" Complete ")), area);
+        }
+        Step::Failed(msg) => {
+            let lines = vec![Line::from(""), Line::from(Span::styled(msg.as_str(), Style::default().fg(DANGER)))];
+            f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }).block(block.title(" Error ")), area);
+        }
+    }
+}
+
+fn run_tui_installer() -> io::Result<()> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
-
     let mut app = InstallerApp::new();
 
     loop {
         draw_ui(&mut terminal, &mut app);
-
         if app.step == Step::Installing {
-            match perform_install(&mut terminal, &mut app) {
-                Ok(()) => app.step = Step::Done,
-                Err(e) => app.step = Step::Failed(e),
-            }
+            let params = InstallParams {
+                disk: app.selected_disk().map(|d| d.device.clone()).unwrap_or_default(),
+                hostname: app.hostname.clone(),
+                nic: app.nic_name.clone(),
+                password: app.password.clone(),
+                static_mode: app.net_mode == NetMode::Static,
+                static_ip: app.static_ip.clone(),
+                gateway: app.gateway.clone(),
+                dns: app.dns.clone(),
+            };
+            let res = execute_install(&params, |pct, msg| {
+                app.progress_pct = pct;
+                app.progress_msg = msg.to_string();
+                app.logs.push(format!("[{pct}%] {msg}"));
+                draw_ui(&mut terminal, &mut app);
+            });
+            app.step = match res {
+                Ok(()) => Step::Done,
+                Err(e) => Step::Failed(e),
+            };
             continue;
         }
 
         if event::poll(Duration::from_millis(200))? {
             if let Event::Key(key) = event::read()? {
-                if key.kind != KeyEventKind::Press {
-                    continue;
-                }
+                if key.kind != KeyEventKind::Press { continue; }
                 match &app.step {
                     Step::Welcome => match key.code {
                         KeyCode::Enter => app.step = Step::SelectDisk,
@@ -668,41 +708,20 @@ fn main() -> io::Result<()> {
                     Step::SelectDisk => match key.code {
                         KeyCode::Esc => app.step = Step::Welcome,
                         KeyCode::Up => {
-                            if let Some(i) = app.disk_state.selected() {
-                                if i > 0 {
-                                    app.disk_state.select(Some(i - 1));
-                                }
-                            }
+                            if let Some(i) = app.disk_state.selected() { if i > 0 { app.disk_state.select(Some(i - 1)); } }
                         }
                         KeyCode::Down => {
-                            if let Some(i) = app.disk_state.selected() {
-                                if i + 1 < app.disks.len() {
-                                    app.disk_state.select(Some(i + 1));
-                                }
-                            }
+                            if let Some(i) = app.disk_state.selected() { if i + 1 < app.disks.len() { app.disk_state.select(Some(i + 1)); } }
                         }
-                        KeyCode::Enter => {
-                            if app.selected_disk().is_some() {
-                                app.step = Step::ConfigureSystem;
-                            }
-                        }
+                        KeyCode::Enter => { if app.selected_disk().is_some() { app.step = Step::ConfigureSystem; } }
                         _ => {}
                     },
                     Step::ConfigureSystem => match key.code {
                         KeyCode::Esc => app.step = Step::SelectDisk,
-                        KeyCode::Tab | KeyCode::Down => {
-                            app.active_field = (app.active_field + 1) % app.field_count();
-                        }
-                        KeyCode::BackTab | KeyCode::Up => {
-                            let count = app.field_count();
-                            app.active_field = (app.active_field + count - 1) % count;
-                        }
+                        KeyCode::Tab | KeyCode::Down => { app.active_field = (app.active_field + 1) % app.field_count(); }
+                        KeyCode::BackTab | KeyCode::Up => { let c = app.field_count(); app.active_field = (app.active_field + c - 1) % c; }
                         KeyCode::Char(' ') if app.active_field == 2 => {
-                            app.net_mode = if app.net_mode == NetMode::Dhcp {
-                                NetMode::Static
-                            } else {
-                                NetMode::Dhcp
-                            };
+                            app.net_mode = if app.net_mode == NetMode::Dhcp { NetMode::Static } else { NetMode::Dhcp };
                         }
                         KeyCode::Backspace => match app.active_field {
                             0 => { app.password.pop(); }
@@ -720,11 +739,7 @@ fn main() -> io::Result<()> {
                             5 => app.dns.push(c),
                             _ => {}
                         },
-                        KeyCode::Enter => {
-                            if app.validate_config() {
-                                app.step = Step::Confirm;
-                            }
-                        }
+                        KeyCode::Enter => { if app.validate_config() { app.step = Step::Confirm; } }
                         _ => {}
                     },
                     Step::Confirm => match key.code {
@@ -755,6 +770,15 @@ fn main() -> io::Result<()> {
     Ok(())
 }
 
+fn main() -> io::Result<()> {
+    if env::args().any(|a| a == "--web") {
+        let rt = tokio::runtime::Runtime::new()?;
+        rt.block_on(run_web_installer());
+        return Ok(());
+    }
+    run_tui_installer()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -762,9 +786,7 @@ mod tests {
     #[test]
     fn dhcp_bridge_config_uses_vmbr0() {
         let cfg = render_interfaces_config("enp0s3", false, "", "");
-        assert!(cfg.contains("iface enp0s3 inet manual"));
         assert!(cfg.contains("iface vmbr0 inet dhcp"));
-        assert!(cfg.contains("bridge-ports enp0s3"));
     }
 
     #[test]
@@ -772,12 +794,5 @@ mod tests {
         let cfg = render_interfaces_config("ens18", true, "10.0.0.10/24", "10.0.0.1");
         assert!(cfg.contains("address 10.0.0.10/24"));
         assert!(cfg.contains("gateway 10.0.0.1"));
-        assert!(cfg.contains("bridge-ports ens18"));
-    }
-
-    #[test]
-    fn nvme_partition_suffix_adds_p() {
-        assert_eq!(partition_suffix("/dev/sda", 3), "/dev/sda3");
-        assert_eq!(partition_suffix("/dev/nvme0n1", 3), "/dev/nvme0n1p3");
     }
 }

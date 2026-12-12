@@ -108,7 +108,7 @@ echo "=== [2/4] Compressing Ultra-Lightweight Base Image ==="
 mksquashfs "$BASE_ROOT" "${ISO_ROOT}/live/cero-ve-base.squashfs" -comp zstd -b 1M -noappend
 rm -rf "$BASE_ROOT"
 
-echo "=== [3/4] Bootstrapping Live Installer Environment (Rust TUI) ==="
+echo "=== [3/4] Bootstrapping Live Installer Environment (Graphical GUI + Rust TUI Fallback) ==="
 debootstrap --arch=amd64 trixie "$LIVE_ROOT" http://deb.debian.org/debian
 echo 'Acquire::ForceIPv4 "true";' > "${LIVE_ROOT}/etc/apt/apt.conf.d/99force-ipv4"
 echo "cero-installer" > "${LIVE_ROOT}/etc/hostname"
@@ -121,10 +121,12 @@ export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export LC_ALL=C.UTF-8
 export LANG=C.UTF-8
 apt-get update
-apt-get install -y \
+apt-get install -y --no-install-recommends \
   zstd busybox e2fsprogs initramfs-tools parted dosfstools \
   squashfs-tools util-linux iproute2 kbd ncurses-term \
-  linux-image-amd64 live-boot
+  linux-image-amd64 live-boot \
+  xserver-xorg-core xserver-xorg-video-fbdev xserver-xorg-video-vesa \
+  xserver-xorg-input-libinput xinit openbox chromium fonts-dejavu-core
 apt-get clean
 rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
 CHROOT_LIVE
@@ -132,11 +134,32 @@ CHROOT_LIVE
 umount_chroot "$LIVE_ROOT"
 
 install -m 0755 "$INSTALLER_BIN" "${LIVE_ROOT}/usr/bin/cero-installer"
+
+cat <<'EOF' > "${LIVE_ROOT}/usr/local/bin/cero-kiosk"
+#!/bin/sh
+openbox &
+sleep 1
+exec chromium --kiosk --no-sandbox --disable-gpu --noerrdialogs --disable-infobars \
+  --disable-session-crashed-bubble --window-size=1280,800 http://127.0.0.1:8090
+EOF
+chmod 0755 "${LIVE_ROOT}/usr/local/bin/cero-kiosk"
+
+cat <<'EOF' > "${LIVE_ROOT}/usr/local/bin/cero-installer-launch"
+#!/bin/sh
+if grep -q 'cero_tui=1' /proc/cmdline; then
+  exec /usr/bin/cero-installer
+fi
+/usr/bin/cero-installer --web >/var/log/cero-installer-web.log 2>&1 &
+sleep 2
+xinit /usr/local/bin/cero-kiosk -- :0 vt1 || exec /usr/bin/cero-installer
+EOF
+chmod 0755 "${LIVE_ROOT}/usr/local/bin/cero-installer-launch"
+
 mkdir -p "${LIVE_ROOT}/etc/systemd/system/getty@tty1.service.d"
 cat <<'EOF' > "${LIVE_ROOT}/etc/systemd/system/getty@tty1.service.d/override.conf"
 [Service]
 ExecStart=
-ExecStart=-/usr/bin/cero-installer
+ExecStart=-/usr/local/bin/cero-installer-launch
 Environment=TERM=xterm-256color
 StandardInput=tty
 StandardOutput=tty
@@ -160,13 +183,13 @@ set timeout=5
 set color_normal=light-gray/black
 set color_highlight=black/light-cyan
 
-menuentry "Install Cero VE Native (100% Rust Hypervisor - Hostname: cerove)" {
+menuentry "Install Cero VE Native (Graphical GUI Installer - Hostname: cerove)" {
     linux /live/vmlinuz boot=live quiet splash
     initrd /live/initrd.img
 }
 
-menuentry "Install Cero VE Native (Verbose Debug Mode)" {
-    linux /live/vmlinuz boot=live
+menuentry "Install Cero VE Native (Terminal TUI Installer)" {
+    linux /live/vmlinuz boot=live cero_tui=1
     initrd /live/initrd.img
 }
 EOF
