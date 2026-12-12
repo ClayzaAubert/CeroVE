@@ -1,0 +1,9 @@
+pub mod auth;
+pub mod backup;
+pub mod cluster;
+pub mod firewall;
+pub mod kvm;
+pub mod lxc;
+pub mod storage;
+pub mod tasks;
+pub mod telemetry;

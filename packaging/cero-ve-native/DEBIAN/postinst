@@ -1,9 +1,13 @@
 #!/bin/bash
 set -euo pipefail
 
-mkdir -p /var/lib/cero-ve/vms /var/lib/cero-ve/images /var/lib/cero-ve/isos /etc/cero-ve /etc/qemu
+mkdir -p /var/lib/cero-ve/vms /var/lib/cero-ve/images /var/lib/cero-ve/isos /var/lib/cero-ve/backups /etc/cero-ve /etc/qemu /run/cero-ve
 
-# Allow qemu-bridge-helper to attach VMs to vmbr0
+# Create dedicated unprivileged user for cero-proxy (1:1 isolation like Proxmox www-data)
+if ! id -u cero >/dev/null 2>&1; then
+  useradd --system --no-create-home --shell /usr/sbin/nologin cero || true
+fi
+
 if ! grep -q '^allow vmbr0' /etc/qemu/bridge.conf 2>/dev/null; then
   echo "allow vmbr0" >> /etc/qemu/bridge.conf
 fi
@@ -12,17 +16,20 @@ chmod 0644 /etc/qemu/bridge.conf
 cat <<'EOF' > /etc/issue
 
 ------------------------------------------------------------------------------
-Welcome to Cero VE Native (100% Rust Hypervisor - Debian 13 Trixie)
+Welcome to Cero VE Native (100% Rust Multi-Daemon Hypervisor - Debian 13)
+Daemons: cero-proxy (:8006), cero-daemon (127.0.0.1:85), cero-statd, cero-ha
 Manage this node via http://<node-ip>:8006
 ------------------------------------------------------------------------------
 
 EOF
 
 if command -v systemctl >/dev/null 2>&1; then
-  systemctl enable cero-ve.service || true
+  systemctl enable cero-daemon.service cero-proxy.service cero-statd.service cero-ha.service || true
   if [ -d /run/systemd/system ]; then
+    systemctl disable --now cero-ve.service 2>/dev/null || true
+    rm -f /lib/systemd/system/cero-ve.service /usr/bin/cero-ve
     systemctl daemon-reload || true
-    systemctl restart cero-ve.service || true
+    systemctl restart cero-daemon.service cero-statd.service cero-ha.service cero-proxy.service || true
   fi
 fi
 

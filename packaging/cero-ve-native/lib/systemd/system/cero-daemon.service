@@ -1,12 +1,12 @@
 [Unit]
-Description=Cero VE Native Rust Hypervisor (KVM/QEMU + LXC)
+Description=Cero VE Privileged Hypervisor Daemon (Proxmox pvedaemon equivalent)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
 EnvironmentFile=-/etc/default/cero-ve
-ExecStart=/usr/bin/cero-ve
+ExecStart=/usr/bin/cero-daemon
 Restart=on-failure
 RestartSec=3
 

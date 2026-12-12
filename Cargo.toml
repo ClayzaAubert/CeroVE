@@ -1,13 +1,29 @@
 [package]
 name = "cero-ve"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 license = "AGPL-3.0-or-later"
-description = "Cero VE Native: 100% Rust lightweight hypervisor (KVM/QEMU + LXC) on Debian 13"
+description = "Cero VE Native: 1:1 Proxmox-style multi-daemon 100% Rust hypervisor on Debian 13"
+
+[lib]
+name = "cero_core"
+path = "src/lib.rs"
 
 [[bin]]
-name = "cero-ve"
-path = "src/main.rs"
+name = "cero-proxy"
+path = "src/bin/cero_proxy.rs"
+
+[[bin]]
+name = "cero-daemon"
+path = "src/bin/cero_daemon.rs"
+
+[[bin]]
+name = "cero-statd"
+path = "src/bin/cero_statd.rs"
+
+[[bin]]
+name = "cero-ha"
+path = "src/bin/cero_ha.rs"
 
 [[bin]]
 name = "cero-installer"

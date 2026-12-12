@@ -1,0 +1,18 @@
+[Unit]
+Description=Cero VE Non-Root Web UI & API Proxy (Proxmox pveproxy equivalent)
+After=network-online.target cero-daemon.service
+Wants=network-online.target cero-daemon.service
+
+[Service]
+Type=simple
+User=cero
+Group=cero
+EnvironmentFile=-/etc/default/cero-ve
+ExecStart=/usr/bin/cero-proxy
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

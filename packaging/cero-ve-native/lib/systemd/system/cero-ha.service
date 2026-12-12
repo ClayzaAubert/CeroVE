@@ -1,0 +1,13 @@
+[Unit]
+Description=Cero VE High Availability Watchdog (Proxmox pve-ha equivalent)
+After=network-online.target cero-daemon.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/cero-ha
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

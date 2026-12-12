@@ -31,18 +31,21 @@ jobs:
         shell: bash
         run: |
           mkdir -p build packaging/cero-ve-native/usr/bin
-          cp target/release/cero-ve packaging/cero-ve-native/usr/bin/cero-ve
+          for bin in cero-proxy cero-daemon cero-statd cero-ha; do
+            cp "target/release/${bin}" "packaging/cero-ve-native/usr/bin/${bin}"
+            chmod 0755 "packaging/cero-ve-native/usr/bin/${bin}"
+          done
           cp target/release/cero-installer build/cero-installer
-          chmod 0755 packaging/cero-ve-native/usr/bin/cero-ve build/cero-installer
+          chmod 0755 build/cero-installer
           chmod 0755 packaging/cero-ve-native/DEBIAN/postinst
 
-          VERSION="0.2.0+${GITHUB_RUN_NUMBER}"
+          VERSION="0.4.0+${GITHUB_RUN_NUMBER}"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           sed -i "s/^Version:.*/Version: ${VERSION}/" packaging/cero-ve-native/DEBIAN/control
 
           dpkg-deb --build --root-owner-group packaging/cero-ve-native "build/cero-ve-native_${VERSION}_amd64.deb"
           dpkg-deb --info "build/cero-ve-native_${VERSION}_amd64.deb"
-          ls -lh target/release/cero-ve target/release/cero-installer "build/cero-ve-native_${VERSION}_amd64.deb"
+          ls -lh target/release/cero-* "build/cero-ve-native_${VERSION}_amd64.deb"
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4

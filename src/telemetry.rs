@@ -1,9 +1,11 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-#[derive(Debug, Clone, Serialize)]
+pub const TELEMETRY_CACHE_PATH: &str = "/run/cero-ve/telemetry.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeTelemetry {
     pub hostname: String,
     pub kernel: String,

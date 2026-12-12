@@ -1,0 +1,13 @@
+[Unit]
+Description=Cero VE Telemetry Collector Daemon (Proxmox pvestatd equivalent)
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/cero-statd
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
