@@ -85,7 +85,8 @@ button:disabled { cursor: not-allowed; opacity: 0.55; }
 
 .pve-topbar-left, .pve-topbar-right { display: flex; align-items: center; gap: 8px; }
 .brand { display: flex; align-items: center; gap: 7px; }
-.brand-logo { display: block; object-fit: contain; }
+.brand-logo { display: block; object-fit: contain; border-radius: 4px; }
+[data-theme="light"] .brand-logo { mix-blend-mode: multiply; }
 .brand-name { font-size: 1.1rem; letter-spacing: -0.02em; }
 .brand-name strong { font-weight: 700; }
 .brand-name span { font-weight: 500; color: var(--accent); margin-left: 2px; }
@@ -177,6 +178,8 @@ button:disabled { cursor: not-allowed; opacity: 0.55; }
   display: flex;
   flex-direction: column;
   min-height: 0;
+  min-width: 0;
+  overflow: hidden;
   background: var(--bg);
 }
 
@@ -223,7 +226,7 @@ button:disabled { cursor: not-allowed; opacity: 0.55; }
 .dock-body table th, .dock-body table td { padding: 4px 10px; }
 
 /* Panels, Metrics, Tables */
-.panel { background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 14px 16px; }
+.panel { background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 14px 16px; min-width: 0; max-width: 100%; }
 .panel-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; flex-wrap: wrap; }
 .panel-head h2 { margin: 0; font-size: 0.94rem; }
 
@@ -290,10 +293,10 @@ th { font-family: var(--font-mono); font-size: 0.72rem; text-transform: uppercas
 .spacer { flex: 1; }
 .vnc-screen { width: 100%; height: 520px; background: #000; border: 1px solid var(--border); border-radius: 5px; overflow: hidden; }
 
-.field-group { display: flex; flex-direction: column; gap: 4px; margin-bottom: 8px; }
+.field-group { display: flex; flex-direction: column; gap: 4px; margin-bottom: 8px; min-width: 0; }
 .field-group label { font-size: 0.8rem; color: var(--text-muted); }
-.field-group input, .field-group select, .notes-area { min-height: 34px; padding: 6px 10px; border: 1px solid var(--border); border-radius: 4px; background: var(--bg); color: var(--text); font: inherit; }
-.field-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px; }
+.field-group input, .field-group select, .notes-area { width: 100%; min-width: 0; min-height: 34px; padding: 6px 10px; border: 1px solid var(--border); border-radius: 4px; background: var(--bg); color: var(--text); font: inherit; }
+.field-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; }
 .check-row { display: inline-flex; align-items: center; gap: 8px; font-size: 0.85rem; margin-top: 4px; cursor: pointer; }
 
 /* 1:1 Proxmox Icons, Tree View Select, Ring Gauges, Wizard & Context Menu */

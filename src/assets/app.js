@@ -125,8 +125,9 @@ async function api(path, method = "GET", body = null) {
 
 async function refreshAll(silent = false) {
   try {
-    const [node, vms, cts, isos, backups, tasks, cluster, ha, fw, hist, nets, scheds, users, tokens, pools, zfs, lxcTpls, sdn, reps, pcis, svcs, notif] = await Promise.all([
-      api("/node/telemetry"),
+    // Check auth first via telemetry so unauthenticated login screen never spams 401s
+    const node = await api("/node/telemetry");
+    const [vms, cts, isos, backups, tasks, cluster, ha, fw, hist, nets, scheds, users, tokens, pools, zfs, lxcTpls, sdn, reps, pcis, svcs, notif] = await Promise.all([
       api("/vms"),
       api("/containers"),
       api("/storage/isos"),
@@ -1034,12 +1035,14 @@ async function connectShell(target) {
       box.innerHTML = "";
       box.className = "xterm-host";
       if (fallbackForm) fallbackForm.hidden = true;
+      const fitCols = Math.max(52, Math.floor(((box.clientWidth || 720) - 24) / 8));
+      const fitRows = Math.max(18, Math.floor(((box.clientHeight || 420) - 16) / 17));
       xtermTerm = new mod.Terminal({
         cursorBlink: true,
         fontFamily: "IBM Plex Mono, monospace",
         fontSize: 13,
-        cols: 120,
-        rows: 30,
+        cols: fitCols,
+        rows: fitRows,
         theme: { background: "#060911", foreground: "#f5f7fa", cursor: "#17e8c4" },
       });
       xtermTerm.open(box);
@@ -1298,6 +1301,17 @@ function bindEvents() {
       const stSel = $("#vm-iso-storage");
       if (isoSel) isoSel.disabled = noMedia;
       if (stSel) stSel.disabled = noMedia;
+    }
+    if (e.target.id === "vm-ostype") {
+      const verSel = $("#vm-osver");
+      if (!verSel) return;
+      const map = {
+        linux: [["l26", "6.x - 2.6 Kernel"], ["l24", "2.4 Kernel"]],
+        windows: [["win11", "11 / 2022 / 2025"], ["win10", "10 / 2016 / 2019"], ["win8", "8.x / 2012"]],
+        other: [["other", "Other OS"]],
+      };
+      const opts = map[e.target.value] || map.other;
+      verSel.innerHTML = opts.map(([v, l]) => `<option value="${v}">${l}</option>`).join("");
     }
   });
 
