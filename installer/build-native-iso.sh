@@ -85,7 +85,7 @@ apt-get update
 apt-get install -y --no-install-recommends \
   linux-image-amd64 initramfs-tools zstd busybox e2fsprogs \
   ca-certificates curl openssh-server sudo iproute2 ifupdown2 bridge-utils \
-  grub-common grub-pc-bin grub-efi-amd64-bin \
+  grub-common grub2-common grub-pc-bin grub-efi-amd64-bin \
   qemu-system-x86 qemu-utils ovmf lxc nftables
 
 mkdir -p /etc/ssh/sshd_config.d

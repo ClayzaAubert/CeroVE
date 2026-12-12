@@ -606,7 +606,7 @@ fn perform_install(
             "chroot",
             &[
                 "/target",
-                "grub-install",
+                "/usr/sbin/grub-install",
                 "--target=x86_64-efi",
                 "--efi-directory=/boot/efi",
                 "--bootloader-id=cerove",
@@ -615,9 +615,12 @@ fn perform_install(
             ],
         )?;
     } else {
-        run_cmd("chroot", &["/target", "grub-install", "--target=i386-pc", "--recheck", &disk])?;
+        run_cmd(
+            "chroot",
+            &["/target", "/usr/sbin/grub-install", "--target=i386-pc", "--recheck", &disk],
+        )?;
     }
-    run_cmd("chroot", &["/target", "update-grub"])?;
+    run_cmd("chroot", &["/target", "/usr/sbin/update-grub"])?;
 
     report_progress(terminal, app, 98, "Melepas mount & sinkronisasi disk...");
     for bind in ["run", "sys", "proc", "dev"] {
