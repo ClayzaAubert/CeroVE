@@ -113,6 +113,8 @@ apt-get install -y proxmox-default-kernel
 apt-get install -y proxmox-ve postfix open-iscsi
 
 apt-get remove -y os-prober || true
+mkdir -p /etc/ssh/sshd_config.d
+echo "PermitRootLogin yes" > /etc/ssh/sshd_config.d/99-cero-root.conf
 CHROOT_BASE
 
 cp "$DEB_PATH" "${BASE_ROOT}/tmp/cero-ve.deb"

@@ -1,16 +1,14 @@
 #!/bin/bash
 set -euo pipefail
 
-# Disable Proxmox enterprise repositories (legacy .list and Trixie deb822 .sources)
-for f in /etc/apt/sources.list.d/pve-enterprise.list /etc/apt/sources.list.d/ceph.list; do
+# Disable Proxmox enterprise repositories cleanly (both legacy .list and Trixie deb822 .sources)
+for f in \
+  /etc/apt/sources.list.d/pve-enterprise.list \
+  /etc/apt/sources.list.d/ceph.list \
+  /etc/apt/sources.list.d/pve-enterprise.sources \
+  /etc/apt/sources.list.d/ceph.sources; do
   if [ -f "$f" ]; then
     mv -f "$f" "${f}.disabled"
-  fi
-done
-
-for f in /etc/apt/sources.list.d/pve-enterprise.sources /etc/apt/sources.list.d/ceph.sources; do
-  if [ -f "$f" ] && ! grep -q '^Enabled: no' "$f"; then
-    printf '\nEnabled: no\n' >> "$f"
   fi
 done
 
@@ -24,8 +22,11 @@ Manage this node via http://<node-ip>:8080 (PVE API on https://<node-ip>:8006).
 EOF
 
 if command -v systemctl >/dev/null 2>&1; then
-  systemctl daemon-reload || true
-  systemctl enable --now cero-ve.service || true
+  systemctl enable cero-ve.service || true
+  if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload || true
+    systemctl restart cero-ve.service || true
+  fi
 fi
 
 exit 0
