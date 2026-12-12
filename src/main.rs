@@ -52,6 +52,7 @@ async fn main() {
     // Local PVE 9 API uses a self-signed certificate on 127.0.0.1:8006.
     let http = reqwest::Client::builder()
         .danger_accept_invalid_certs(true)
+        .timeout(std::time::Duration::from_secs(15))
         .build()
         .expect("failed to build HTTP client");
 
@@ -240,7 +241,7 @@ async fn proxy_pve_api(
         Err(err) => (
             StatusCode::BAD_GATEWAY,
             Json(json!({
-                "error": format!("Tidak dapat terhubung ke PVE API ({}): {}", state.pve_url, err)
+                "error": format!("Unable to reach PVE API ({}): {}", state.pve_url, err)
             })),
         )
             .into_response(),

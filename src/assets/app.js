@@ -4,7 +4,7 @@ const state = {
   selectedId: null,
   search: "",
   advanced: false,
-  demoMode: true,
+  demoMode: false,
   needsLogin: false,
   csrfToken: sessionStorage.getItem("cero-csrf") || "",
   username: sessionStorage.getItem("cero-user") || "",
@@ -23,7 +23,7 @@ const $ = (sel) => document.querySelector(sel);
 
 function formatBytes(bytes = 0) {
   if (!bytes || bytes <= 0) return "0 B";
-  const units = ["B", "KB", "MB", "GB", "TB"];
+  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
   const idx = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
   const value = bytes / Math.pow(1024, idx);
   return `${value.toFixed(value >= 100 ? 0 : 1)} ${units[idx]}`;
@@ -34,8 +34,8 @@ function formatUptime(sec = 0) {
   const d = Math.floor(sec / 86400);
   const h = Math.floor((sec % 86400) / 3600);
   const m = Math.floor((sec % 3600) / 60);
-  if (d > 0) return `${d}h ${h}j`;
-  if (h > 0) return `${h}j ${m}m`;
+  if (d > 0) return `${d}d ${h}h`;
+  if (h > 0) return `${h}h ${m}m`;
   return `${m}m`;
 }
 
@@ -52,6 +52,16 @@ function pct(used = 0, total = 0) {
   return Math.min(100, Math.round((used / total) * 100));
 }
 
+async function fetchWithTimeout(url, options = {}, timeoutMs = 12000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function loadResources() {
   state.loading = true;
   state.error = "";
@@ -60,7 +70,7 @@ async function loadResources() {
 
   try {
     const url = state.demoMode ? "/cero/demo/resources" : "/api2/json/cluster/resources";
-    const res = await fetch(url, { credentials: "include" });
+    const res = await fetchWithTimeout(url, { credentials: "include" });
     if (res.status === 401) {
       state.needsLogin = true;
       state.resources = [];
@@ -72,11 +82,10 @@ async function loadResources() {
     const payload = await res.json();
     state.resources = Array.isArray(payload.data) ? payload.data : [];
   } catch (err) {
-    if (!state.demoMode) {
-      state.error = `Gagal memuat API PVE 9 (${err.message}). Pastikan pveproxy berjalan di port 8006, atau gunakan Mode Preview.`;
-    } else {
-      state.error = `Gagal memuat data simulasi (${err.message}).`;
-    }
+    const msg = err.name === "AbortError" ? "Request timed out" : err.message;
+    state.error = state.demoMode
+      ? `Failed to load preview data (${msg}).`
+      : `Failed to reach PVE API (${msg}). Check that pveproxy is running on port 8006, or switch to Preview Mode.`;
     state.resources = [];
   } finally {
     state.loading = false;
@@ -87,14 +96,14 @@ async function loadResources() {
 async function runPowerAction(item, action) {
   try {
     if (state.demoMode) {
-      const res = await fetch("/cero/demo/action", {
+      const res = await fetchWithTimeout("/cero/demo/action", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ id: item.id, action }),
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
     } else {
-      const res = await fetch(
+      const res = await fetchWithTimeout(
         `/api2/json/nodes/${encodeURIComponent(item.node)}/${item.type}/${item.vmid}/status/${action}`,
         {
           method: "POST",
@@ -106,7 +115,7 @@ async function runPowerAction(item, action) {
     }
     await loadResources();
   } catch (err) {
-    state.error = `Gagal menjalankan aksi ${action}: ${err.message}`;
+    state.error = `Action '${action}' failed: ${err.message}`;
     render();
   }
 }
@@ -121,11 +130,11 @@ function renderSidebar() {
           (r) => `
       <button type="button" class="nav-item ${state.view === "detail" && state.selectedId === r.id ? "active" : ""}" data-detail="${escapeHtml(r.id)}">
         <span>${escapeHtml(r.name || `VM ${r.vmid}`)}</span>
-        <span class="status-tag status-${escapeHtml(r.status)}">${r.status === "running" ? "Aktif" : "Mati"}</span>
+        <span class="status-tag status-${escapeHtml(r.status)}">${r.status === "running" ? "Running" : "Stopped"}</span>
       </button>`
         )
         .join("")
-    : `<p class="helper-text" style="padding:0 8px;">Belum ada VM</p>`;
+    : `<p class="helper-text" style="padding:0 8px;">No VMs</p>`;
 
   $("#nav-cts").innerHTML = cts.length
     ? cts
@@ -133,19 +142,21 @@ function renderSidebar() {
           (r) => `
       <button type="button" class="nav-item ${state.view === "detail" && state.selectedId === r.id ? "active" : ""}" data-detail="${escapeHtml(r.id)}">
         <span>${escapeHtml(r.name || `CT ${r.vmid}`)}</span>
-        <span class="status-tag status-${escapeHtml(r.status)}">${r.status === "running" ? "Aktif" : "Mati"}</span>
+        <span class="status-tag status-${escapeHtml(r.status)}">${r.status === "running" ? "Running" : "Stopped"}</span>
       </button>`
         )
         .join("")
-    : `<p class="helper-text" style="padding:0 8px;">Belum ada Container</p>`;
+    : `<p class="helper-text" style="padding:0 8px;">No Containers</p>`;
 
   document.querySelectorAll("[data-view]").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.view === state.view);
   });
 
   $("#connection-badge").textContent = state.demoMode
-    ? "Preview (Simulasi)"
-    : `Live: ${state.username || "PVE 9"}`;
+    ? "Preview Mode"
+    : state.username
+    ? state.username
+    : "Not signed in";
   $("#demo-banner").hidden = !state.demoMode;
 }
 
@@ -176,17 +187,17 @@ function renderOverview() {
           </div>
           <div class="node-grid">
             <div class="metric-block">
-              <div class="metric-label"><span>CPU</span><span>${n.maxcpu || 0} Core</span></div>
+              <div class="metric-label"><span>CPU Usage</span><span>${n.maxcpu || 0} Cores</span></div>
               <div class="metric-value">${cpuPct}%</div>
               <div class="bar"><div class="bar-fill" style="width:${cpuPct}%"></div></div>
             </div>
             <div class="metric-block">
-              <div class="metric-label"><span>Memori (RAM)</span><span>${formatBytes(n.mem)} / ${formatBytes(n.maxmem)}</span></div>
+              <div class="metric-label"><span>Memory</span><span>${formatBytes(n.mem)} / ${formatBytes(n.maxmem)}</span></div>
               <div class="metric-value">${memPct}%</div>
               <div class="bar"><div class="bar-fill" style="width:${memPct}%"></div></div>
             </div>
             <div class="metric-block">
-              <div class="metric-label"><span>Penyimpanan Sistem</span><span>${formatBytes(n.disk)} / ${formatBytes(n.maxdisk)}</span></div>
+              <div class="metric-label"><span>Root HD Space</span><span>${formatBytes(n.disk)} / ${formatBytes(n.maxdisk)}</span></div>
               <div class="metric-value">${diskPct}%</div>
               <div class="bar"><div class="bar-fill" style="width:${diskPct}%"></div></div>
             </div>
@@ -206,9 +217,9 @@ function renderOverview() {
             ${escapeHtml(w.name || `${w.type.toUpperCase()} ${w.vmid}`)}
           </button>
         </td>
-        <td>${w.type === "qemu" ? "VM" : "Container"}</td>
+        <td>${w.type === "qemu" ? "VM" : "LXC"}</td>
         ${state.advanced ? `<td>${escapeHtml(w.vmid)}</td><td>${escapeHtml(w.node)}</td>` : ""}
-        <td><span class="status-tag status-${escapeHtml(w.status)}">${w.status === "running" ? "Aktif" : "Mati"}</span></td>
+        <td><span class="status-tag status-${escapeHtml(w.status)}">${w.status === "running" ? "Running" : "Stopped"}</span></td>
         <td>${Math.round((w.cpu || 0) * 100)}% (${w.maxcpu || 0}c)</td>
         <td>${formatBytes(w.mem)} / ${formatBytes(w.maxmem)}</td>
         <td>${formatUptime(w.uptime)}</td>
@@ -217,35 +228,35 @@ function renderOverview() {
             ${
               w.status === "running"
                 ? `<button type="button" class="btn-secondary btn-sm" data-act="reboot" data-id="${escapeHtml(w.id)}">Reboot</button>
-                   <button type="button" class="btn-danger btn-sm" data-act="shutdown" data-id="${escapeHtml(w.id)}">Matikan</button>`
-                : `<button type="button" class="btn-primary btn-sm" data-act="start" data-id="${escapeHtml(w.id)}">Nyalakan</button>`
+                   <button type="button" class="btn-danger btn-sm" data-act="shutdown" data-id="${escapeHtml(w.id)}">Shutdown</button>`
+                : `<button type="button" class="btn-primary btn-sm" data-act="start" data-id="${escapeHtml(w.id)}">Start</button>`
             }
           </div>
         </td>
       </tr>`
         )
         .join("")
-    : `<tr><td colspan="${state.advanced ? 8 : 6}">Tidak ada VM atau Container yang cocok. Klik "Buat VM / Container" untuk memulai.</td></tr>`;
+    : `<tr><td colspan="${state.advanced ? 8 : 6}">No virtual machines or containers found. Click "Create VM / CT" to add one.</td></tr>`;
 
   return `
     ${nodeCards}
     <section class="panel">
       <div class="panel-head">
-        <h2>Daftar VM &amp; Container</h2>
-        <span class="helper-text" style="margin:0;">${workloads.length} workload</span>
+        <h2>Guests (VMs &amp; Containers)</h2>
+        <span class="helper-text" style="margin:0;">${workloads.length} total</span>
       </div>
       <div class="table-wrap">
         <table>
           <thead>
             <tr>
-              <th>Nama</th>
-              <th>Jenis</th>
+              <th>Name</th>
+              <th>Type</th>
               ${state.advanced ? "<th>VMID</th><th>Node</th>" : ""}
               <th>Status</th>
               <th>CPU</th>
-              <th>RAM</th>
+              <th>Memory</th>
               <th>Uptime</th>
-              <th>Aksi Cepat</th>
+              <th>Actions</th>
             </tr>
           </thead>
           <tbody>${rows}</tbody>
@@ -258,11 +269,11 @@ function renderOverview() {
 function renderStorage() {
   const storages = state.resources.filter((r) => r.type === "storage");
   if (!storages.length) {
-    return `<div class="state-box"><p>Belum ada penyimpanan terdeteksi pada node ini.</p></div>`;
+    return `<div class="state-box"><p>No storage pools detected on this node.</p></div>`;
   }
   return `
     <section class="panel">
-      <div class="panel-head"><h2>Penyimpanan Node</h2></div>
+      <div class="panel-head"><h2>Node Storage</h2></div>
       <div class="node-grid">
         ${storages
           .map((s) => {
@@ -276,7 +287,7 @@ function renderStorage() {
                 <div class="metric-value">${formatBytes(s.disk)} / ${formatBytes(s.maxdisk)}</div>
                 <div class="bar"><div class="bar-fill" style="width:${usedPct}%"></div></div>
                 <p class="helper-text" style="margin:8px 0 0;">
-                  ${state.advanced ? `Tipe: ${escapeHtml(s.plugintype || "-")} | Konten: ${escapeHtml(s.content || "-")}` : `Terpakai ${usedPct}%`}
+                  ${state.advanced ? `Type: ${escapeHtml(s.plugintype || "-")} | Content: ${escapeHtml(s.content || "-")}` : `${usedPct}% used`}
                 </p>
               </div>`;
           })
@@ -289,7 +300,7 @@ function renderStorage() {
 function renderDetail() {
   const item = state.resources.find((r) => r.id === state.selectedId);
   if (!item) {
-    return `<div class="state-box"><p>Workload tidak ditemukan. Pilih item dari menu sebelah kiri.</p></div>`;
+    return `<div class="state-box"><p>Guest not found. Select a VM or Container from the sidebar.</p></div>`;
   }
   const cpuPct = Math.round((item.cpu || 0) * 100);
   const memPct = pct(item.mem, item.maxmem);
@@ -301,16 +312,16 @@ function renderDetail() {
         <div>
           <h2>${escapeHtml(item.name || item.id)}</h2>
           <p class="helper-text" style="margin:4px 0 0;">
-            ${item.type === "qemu" ? "Virtual Machine (KVM)" : "Container (LXC)"} pada node ${escapeHtml(item.node)} (ID: ${escapeHtml(item.vmid)})
+            ${item.type === "qemu" ? "Virtual Machine (KVM)" : "Container (LXC)"} on node ${escapeHtml(item.node)} (VMID: ${escapeHtml(item.vmid)})
           </p>
         </div>
         <div class="action-row">
           ${
             item.status === "running"
               ? `<button type="button" class="btn-secondary" data-act="reboot" data-id="${escapeHtml(item.id)}">Reboot</button>
-                 <button type="button" class="btn-danger" data-act="shutdown" data-id="${escapeHtml(item.id)}">Matikan</button>
-                 <button type="button" class="btn-danger" data-act="stop" data-id="${escapeHtml(item.id)}">Paksa Berhenti</button>`
-              : `<button type="button" class="btn-primary" data-act="start" data-id="${escapeHtml(item.id)}">Nyalakan</button>`
+                 <button type="button" class="btn-danger" data-act="shutdown" data-id="${escapeHtml(item.id)}">Shutdown</button>
+                 <button type="button" class="btn-danger" data-act="stop" data-id="${escapeHtml(item.id)}">Stop</button>`
+              : `<button type="button" class="btn-primary" data-act="start" data-id="${escapeHtml(item.id)}">Start</button>`
           }
         </div>
       </div>
@@ -318,7 +329,7 @@ function renderDetail() {
       <div class="node-grid">
         <div class="metric-block">
           <div class="metric-label"><span>Status</span><span>Uptime: ${formatUptime(item.uptime)}</span></div>
-          <div class="metric-value">${item.status === "running" ? "Sedang Berjalan" : "Mati"}</div>
+          <div class="metric-value">${item.status === "running" ? "Running" : "Stopped"}</div>
         </div>
         <div class="metric-block">
           <div class="metric-label"><span>CPU</span><span>${item.maxcpu || 0} vCPU</span></div>
@@ -326,12 +337,12 @@ function renderDetail() {
           <div class="bar"><div class="bar-fill" style="width:${cpuPct}%"></div></div>
         </div>
         <div class="metric-block">
-          <div class="metric-label"><span>RAM</span><span>${formatBytes(item.mem)} / ${formatBytes(item.maxmem)}</span></div>
+          <div class="metric-label"><span>Memory</span><span>${formatBytes(item.mem)} / ${formatBytes(item.maxmem)}</span></div>
           <div class="metric-value">${memPct}%</div>
           <div class="bar"><div class="bar-fill" style="width:${memPct}%"></div></div>
         </div>
         <div class="metric-block">
-          <div class="metric-label"><span>Disk</span><span>${formatBytes(item.disk)} / ${formatBytes(item.maxdisk)}</span></div>
+          <div class="metric-label"><span>Bootdisk</span><span>${formatBytes(item.disk)} / ${formatBytes(item.maxdisk)}</span></div>
           <div class="metric-value">${diskPct}%</div>
           <div class="bar"><div class="bar-fill" style="width:${diskPct}%"></div></div>
         </div>
@@ -340,7 +351,7 @@ function renderDetail() {
       ${
         state.advanced
           ? `<div style="margin-top:16px;padding-top:14px;border-top:1px solid var(--border);">
-               <p class="helper-text">Info Advanced PVE 9 API: <code>/api2/json/nodes/${escapeHtml(item.node)}/${escapeHtml(item.type)}/${escapeHtml(item.vmid)}/status/current</code></p>
+               <p class="helper-text">API Endpoint: <code>/api2/json/nodes/${escapeHtml(item.node)}/${escapeHtml(item.type)}/${escapeHtml(item.vmid)}/status/current</code></p>
              </div>`
           : ""
       }
@@ -352,27 +363,27 @@ function render() {
   renderSidebar();
 
   const titleEl = $("#page-title");
-  if (state.view === "overview") titleEl.textContent = "Ringkasan Cluster";
-  else if (state.view === "storage") titleEl.textContent = "Penyimpanan";
+  if (state.view === "overview") titleEl.textContent = "Datacenter Summary";
+  else if (state.view === "storage") titleEl.textContent = "Storage";
   else {
     const item = state.resources.find((r) => r.id === state.selectedId);
-    titleEl.textContent = item ? item.name || item.id : "Detail Workload";
+    titleEl.textContent = item ? item.name || item.id : "Guest Summary";
   }
 
   const main = $("#main-content");
   if (state.loading) {
-    main.innerHTML = `<div class="state-box"><p>Memuat data node dan workload...</p></div>`;
+    main.innerHTML = `<div class="state-box"><p>Loading cluster resources...</p></div>`;
     return;
   }
 
   if (state.needsLogin) {
     main.innerHTML = `
       <div class="state-box" style="max-width:460px;margin:32px auto;text-align:left;">
-        <h2 style="margin:0 0 8px;color:var(--text);">Masuk ke Node Cero VE</h2>
-        <p class="helper-text">Login dengan akun Linux PAM (<code>root</code>) untuk mengelola VM, Container, dan Storage pada server ini.</p>
+        <h2 style="margin:0 0 8px;color:var(--text);">Sign in to Cero VE</h2>
+        <p class="helper-text">Authenticate with your Linux PAM account (<code>root</code>) to manage VMs, Containers, and Storage on this node.</p>
         <div class="action-row" style="margin-top:14px;">
-          <button type="button" class="btn-primary" id="inline-login-btn">Login Sekarang</button>
-          <button type="button" class="btn-secondary" id="inline-demo-btn">Buka Mode Preview</button>
+          <button type="button" class="btn-primary" id="inline-login-btn">Sign In</button>
+          <button type="button" class="btn-secondary" id="inline-demo-btn">Preview Mode</button>
         </div>
       </div>`;
     $("#inline-login-btn")?.addEventListener("click", () => $("#login-modal").showModal());
@@ -389,8 +400,8 @@ function render() {
       <div class="state-box">
         <p style="color:var(--danger);font-weight:600;">${escapeHtml(state.error)}</p>
         <div class="action-row" style="justify-content:center;margin-top:12px;">
-          <button type="button" class="btn-primary" id="retry-btn">Coba Lagi</button>
-          <button type="button" class="btn-secondary" id="error-demo-btn">Buka Mode Preview</button>
+          <button type="button" class="btn-primary" id="retry-btn">Retry</button>
+          <button type="button" class="btn-secondary" id="error-demo-btn">Open Preview Mode</button>
         </div>
       </div>`;
     $("#retry-btn")?.addEventListener("click", loadResources);
@@ -422,11 +433,11 @@ function setWizardStep(step) {
     const form = $("#create-form");
     const fd = new FormData(form);
     $("#create-summary").innerHTML = `
-      <dt>Jenis</dt><dd>${fd.get("type") === "qemu" ? "Virtual Machine (KVM)" : "Container (LXC)"}</dd>
-      <dt>Nama</dt><dd>${escapeHtml(fd.get("name"))}</dd>
-      <dt>VMID</dt><dd>${escapeHtml(fd.get("vmid"))}</dd>
+      <dt>Type</dt><dd>${fd.get("type") === "qemu" ? "Virtual Machine (KVM)" : "Container (LXC)"}</dd>
+      <dt>Name</dt><dd>${escapeHtml(fd.get("name"))}</dd>
+      <dt>VM ID</dt><dd>${escapeHtml(fd.get("vmid"))}</dd>
       <dt>Node</dt><dd>${escapeHtml(fd.get("node"))}</dd>
-      <dt>CPU / RAM / Disk</dt><dd>${escapeHtml(fd.get("cores"))} Core / ${escapeHtml(fd.get("memory_mb"))} MB / ${escapeHtml(fd.get("disk_gb"))} GB</dd>
+      <dt>Resources</dt><dd>${escapeHtml(fd.get("cores"))} Cores / ${escapeHtml(fd.get("memory_mb"))} MiB / ${escapeHtml(fd.get("disk_gb"))} GiB</dd>
     `;
   }
 }
@@ -434,7 +445,7 @@ function setWizardStep(step) {
 function openCreateModal() {
   const nodes = state.resources.filter((r) => r.type === "node");
   const nodeSelect = $("#workload-node");
-  nodeSelect.innerHTML = (nodes.length ? nodes : [{ node: "cero-node-01" }])
+  nodeSelect.innerHTML = (nodes.length ? nodes : [{ node: "cerove" }])
     .map((n) => `<option value="${escapeHtml(n.node)}">${escapeHtml(n.node)}</option>`)
     .join("");
 
@@ -455,7 +466,7 @@ function setSidebarOpen(open) {
 function initTheme() {
   const saved = localStorage.getItem("cero-theme") || "dark";
   document.documentElement.setAttribute("data-theme", saved);
-  $("#toggle-theme-btn").textContent = saved === "dark" ? "Tema Terang" : "Tema Gelap";
+  $("#toggle-theme-btn").textContent = saved === "dark" ? "Light Theme" : "Dark Theme";
 }
 
 function bindEvents() {
@@ -511,7 +522,7 @@ function bindEvents() {
 
   $("#toggle-advanced-btn").addEventListener("click", (e) => {
     state.advanced = !state.advanced;
-    e.target.textContent = state.advanced ? "Mode: Advanced" : "Mode: Sederhana";
+    e.target.textContent = state.advanced ? "Mode: Advanced" : "Mode: Simple";
     e.target.setAttribute("aria-pressed", String(state.advanced));
     render();
   });
@@ -521,7 +532,7 @@ function bindEvents() {
     const next = current === "dark" ? "light" : "dark";
     document.documentElement.setAttribute("data-theme", next);
     localStorage.setItem("cero-theme", next);
-    $("#toggle-theme-btn").textContent = next === "dark" ? "Tema Terang" : "Tema Gelap";
+    $("#toggle-theme-btn").textContent = next === "dark" ? "Light Theme" : "Dark Theme";
   });
 
   $("#open-sidebar-btn").addEventListener("click", () => setSidebarOpen(true));
@@ -559,7 +570,7 @@ function bindEvents() {
 
     try {
       if (state.demoMode) {
-        const res = await fetch("/cero/demo/create", {
+        const res = await fetchWithTimeout("/cero/demo/create", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload),
@@ -583,7 +594,7 @@ function bindEvents() {
           body.set("rootfs", `local-lvm:${payload.disk_gb}`);
           body.set("net0", "name=eth0,bridge=vmbr0,ip=dhcp");
         }
-        const res = await fetch(
+        const res = await fetchWithTimeout(
           `/api2/json/nodes/${encodeURIComponent(payload.node)}/${payload.type}`,
           {
             method: "POST",
@@ -608,6 +619,7 @@ function bindEvents() {
 
   $("#use-demo-btn").addEventListener("click", () => {
     state.demoMode = true;
+    state.needsLogin = false;
     $("#login-modal").close();
     loadResources();
   });
@@ -623,7 +635,7 @@ function bindEvents() {
         username: `${fd.get("username")}@${fd.get("realm")}`,
         password: String(fd.get("password")),
       });
-      const res = await fetch("/api2/json/access/ticket", {
+      const res = await fetchWithTimeout("/api2/json/access/ticket", {
         method: "POST",
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
         body,
@@ -631,7 +643,7 @@ function bindEvents() {
       });
       if (!res.ok) {
         const msg = await res.text();
-        throw new Error(`Login ditolak (HTTP ${res.status}): ${msg || "cek username/password atau pastikan pveproxy aktif"}`);
+        throw new Error(`Login failed (HTTP ${res.status}): ${msg || "invalid credentials or pveproxy unavailable"}`);
       }
       const json = await res.json();
       if (json.data?.ticket) {
@@ -656,10 +668,10 @@ async function boot() {
   initTheme();
   bindEvents();
   try {
-    const health = await fetch("/cero/health").then((r) => r.json());
+    const health = await fetchWithTimeout("/cero/health", {}, 5000).then((r) => r.json());
     state.demoMode = Boolean(health.demo_mode);
   } catch {
-    state.demoMode = true;
+    state.demoMode = false;
   }
   await loadResources();
 }

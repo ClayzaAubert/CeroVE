@@ -121,15 +121,15 @@ impl InstallerApp {
 
     fn validate_config(&mut self) -> bool {
         if self.password.len() < 5 {
-            self.validation_error = Some("Password root minimal 5 karakter.".into());
+            self.validation_error = Some("Root password must be at least 5 characters.".into());
             return false;
         }
         if self.password != self.confirm_password {
-            self.validation_error = Some("Konfirmasi password tidak cocok.".into());
+            self.validation_error = Some("Password confirmation does not match.".into());
             return false;
         }
         if self.net_mode == NetMode::Static && !self.static_ip.contains('/') {
-            self.validation_error = Some("IP Statis harus memakai CIDR (mis. 192.168.1.50/24).".into());
+            self.validation_error = Some("Static IP must include CIDR prefix (e.g. 192.168.1.50/24).".into());
             return false;
         }
         self.validation_error = None;
@@ -275,13 +275,13 @@ fn draw_ui(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut Inst
 
         // Footer key hints
         let footer_text = match &app.step {
-            Step::Welcome => " [Enter] Mulai Instalasi    [q] Keluar ke Shell ",
-            Step::SelectDisk => " [↑/↓] Pilih Disk    [Enter] Lanjut    [Esc] Kembali ",
-            Step::ConfigureSystem => " [Tab/↑/↓] Pindah Kolom    [Space] Ubah DHCP/Static    [Enter] Lanjut    [Esc] Kembali ",
-            Step::Confirm => " [Enter] MULAI INSTALL (Hapus Disk)    [Esc] Kembali ",
-            Step::Installing => " Sedang memasang Cero VE secara offline... Mohon tunggu. ",
-            Step::Done => " [Enter] Reboot ke Cero VE sekarang ",
-            Step::Failed(_) => " [Enter] Kembali ke Awal    [q] Keluar ke Shell ",
+            Step::Welcome => " [Enter] Start Installation    [q] Drop to Shell ",
+            Step::SelectDisk => " [Up/Down] Select Disk    [Enter] Next    [Esc] Back ",
+            Step::ConfigureSystem => " [Tab/Up/Down] Switch Field    [Space] Toggle DHCP/Static    [Enter] Next    [Esc] Back ",
+            Step::Confirm => " [Enter] INSTALL (Erase Target Disk)    [Esc] Back ",
+            Step::Installing => " Installing Cero VE offline... Please wait. ",
+            Step::Done => " [Enter] Reboot into Cero VE now ",
+            Step::Failed(_) => " [Enter] Back to Start    [q] Drop to Shell ",
         };
         let footer = Paragraph::new(footer_text)
             .alignment(Alignment::Center)
@@ -306,29 +306,29 @@ fn render_step_panel(f: &mut ratatui::Frame, area: Rect, app: &mut InstallerApp)
             let text = vec![
                 Line::from(""),
                 Line::from(Span::styled(
-                    "Selamat datang di Cero VE Offline Installer",
+                    "Welcome to Cero VE Offline Installer",
                     Style::default().fg(TEAL).add_modifier(Modifier::BOLD),
                 )),
                 Line::from(""),
-                Line::from("• Engine     : Debian 13 (Trixie) + Proxmox VE 9 Open-Source (Tanpa Subscription Nag)"),
-                Line::from("• Web Server : Single-binary Rust (cero-ve) pada port 8080"),
-                Line::from(format!("• Hostname   : {} (otomatis)", app.hostname)),
-                Line::from(format!("• Network    : Bridge vmbr0 otomatis via {}", app.nic_name)),
-                Line::from("• Mode       : 100% Offline SquashFS (selesai dalam ~2-3 menit)"),
+                Line::from("• Engine     : Debian 13 (Trixie) + Proxmox VE 9 Open-Source (No Subscription Nag)"),
+                Line::from("• Web UI     : Single-binary Rust server (cero-ve) on port 8080"),
+                Line::from(format!("• Hostname   : {} (fixed)", app.hostname)),
+                Line::from(format!("• Network    : Automatic vmbr0 bridge via {}", app.nic_name)),
+                Line::from("• Mode       : 100% Offline SquashFS (~2-3 minutes)"),
                 Line::from(""),
                 Line::from(Span::styled(
-                    "Tekan [Enter] untuk memilih disk tujuan.",
+                    "Press [Enter] to select the target harddisk.",
                     Style::default().fg(SLATE),
                 )),
             ];
-            let p = Paragraph::new(text).wrap(Wrap { trim: true }).block(block.title(" 1 / 4  Selamat Datang "));
+            let p = Paragraph::new(text).wrap(Wrap { trim: true }).block(block.title(" 1 / 4  Welcome "));
             f.render_widget(p, area);
         }
         Step::SelectDisk => {
             if app.disks.is_empty() {
-                let p = Paragraph::new("Tidak ada disk terdeteksi oleh lsblk.")
+                let p = Paragraph::new("No target harddisks detected by lsblk.")
                     .style(Style::default().fg(DANGER))
-                    .block(block.title(" 2 / 4  Pilih Target Disk "));
+                    .block(block.title(" 2 / 4  Target Harddisk "));
                 f.render_widget(p, area);
             } else {
                 let items: Vec<ListItem> = app
@@ -340,14 +340,14 @@ fn render_step_panel(f: &mut ratatui::Frame, area: Rect, app: &mut InstallerApp)
                     })
                     .collect();
                 let list = List::new(items)
-                    .block(block.title(" 2 / 4  Pilih Target Disk (Seluruh isi disk akan dihapus) "))
+                    .block(block.title(" 2 / 4  Target Harddisk (All existing data will be erased) "))
                     .highlight_style(
                         Style::default()
                             .bg(TEAL)
                             .fg(DEEP_NAVY)
                             .add_modifier(Modifier::BOLD),
                     )
-                    .highlight_symbol("▶ ");
+                    .highlight_symbol("> ");
                 f.render_stateful_widget(list, area, &mut app.disk_state);
             }
         }
@@ -355,15 +355,15 @@ fn render_step_panel(f: &mut ratatui::Frame, area: Rect, app: &mut InstallerApp)
             let masked_pass = "*".repeat(app.password.len());
             let masked_conf = "*".repeat(app.confirm_password.len());
             let mode_str = if app.net_mode == NetMode::Dhcp {
-                "DHCP (Otomatis)"
+                "DHCP (Automatic)"
             } else {
                 "Static IP"
             };
 
             let mut fields = vec![
-                ("Password Root       ", masked_pass),
-                ("Konfirmasi Password ", masked_conf),
-                ("Mode Jaringan vmbr0 ", mode_str.to_string()),
+                ("Root Password       ", masked_pass),
+                ("Confirm Password    ", masked_conf),
+                ("vmbr0 Network Mode  ", mode_str.to_string()),
             ];
             if app.net_mode == NetMode::Static {
                 fields.push(("IP Address (CIDR)   ", app.static_ip.clone()));
@@ -373,7 +373,7 @@ fn render_step_panel(f: &mut ratatui::Frame, area: Rect, app: &mut InstallerApp)
 
             let mut lines = vec![
                 Line::from(vec![
-                    Span::styled("  Hostname Fix        : ", Style::default().fg(SLATE)),
+                    Span::styled("  Fixed Hostname      : ", Style::default().fg(SLATE)),
                     Span::styled(&app.hostname, Style::default().fg(TEAL).add_modifier(Modifier::BOLD)),
                     Span::styled(format!("   (NIC: {})", app.nic_name), Style::default().fg(SLATE)),
                 ]),
@@ -388,7 +388,7 @@ fn render_step_panel(f: &mut ratatui::Frame, area: Rect, app: &mut InstallerApp)
                     Style::default().fg(PAPER)
                 };
                 lines.push(Line::from(Span::styled(
-                    format!("  {} {}: {}", if active { "▶" } else { " " }, label, val),
+                    format!("  {} {}: {}", if active { ">" } else { " " }, label, val),
                     style,
                 )));
             }
@@ -401,7 +401,7 @@ fn render_step_panel(f: &mut ratatui::Frame, area: Rect, app: &mut InstallerApp)
                 )));
             }
 
-            let p = Paragraph::new(lines).block(block.title(" 3 / 4  Konfigurasi Root & Jaringan "));
+            let p = Paragraph::new(lines).block(block.title(" 3 / 4  Administration & Network "));
             f.render_widget(p, area);
         }
         Step::Confirm => {
@@ -417,21 +417,21 @@ fn render_step_panel(f: &mut ratatui::Frame, area: Rect, app: &mut InstallerApp)
             let lines = vec![
                 Line::from(""),
                 Line::from(Span::styled(
-                    "Periksa ringkasan instalasi sebelum menulis ke disk:",
+                    "Review installation summary before writing to disk:",
                     Style::default().fg(TEAL).add_modifier(Modifier::BOLD),
                 )),
                 Line::from(""),
                 Line::from(format!("  • Hostname    : {}", app.hostname)),
                 Line::from(format!("  • Target Disk : {disk_label}")),
-                Line::from(format!("  • Jaringan    : {net_label}")),
-                Line::from("  • Sistem      : Debian 13 Trixie + PVE 9 + Cero VE Rust UI (:8080)"),
+                Line::from(format!("  • Network     : {net_label}")),
+                Line::from("  • System      : Debian 13 Trixie + PVE 9 + Cero VE Rust UI (:8080)"),
                 Line::from(""),
                 Line::from(Span::styled(
-                    "PERINGATAN: Seluruh data pada target disk akan dihapus permanen!",
+                    "WARNING: All data on the selected disk will be permanently erased!",
                     Style::default().fg(DANGER).add_modifier(Modifier::BOLD),
                 )),
             ];
-            let p = Paragraph::new(lines).block(block.title(" 4 / 4  Konfirmasi Instalasi "));
+            let p = Paragraph::new(lines).block(block.title(" 4 / 4  Summary "));
             f.render_widget(p, area);
         }
         Step::Installing => {
@@ -440,7 +440,7 @@ fn render_step_panel(f: &mut ratatui::Frame, area: Rect, app: &mut InstallerApp)
                 .margin(1)
                 .constraints([Constraint::Length(3), Constraint::Min(5)])
                 .split(area);
-            f.render_widget(block.title(" Memasang Cero VE "), area);
+            f.render_widget(block.title(" Installing Cero VE "), area);
 
             let gauge = Gauge::default()
                 .block(Block::default().borders(Borders::ALL).title(app.progress_msg.as_str()))
@@ -463,26 +463,26 @@ fn render_step_panel(f: &mut ratatui::Frame, area: Rect, app: &mut InstallerApp)
             let lines = vec![
                 Line::from(""),
                 Line::from(Span::styled(
-                    "Instalasi Cero VE Berhasil!",
+                    "Cero VE Installation Successful!",
                     Style::default().fg(TEAL).add_modifier(Modifier::BOLD),
                 )),
                 Line::from(""),
-                Line::from("• Lepaskan media ISO/USB setelah sistem reboot."),
-                Line::from("• Setelah boot, buka Cero VE Web UI di http://<IP-SERVER>:8080"),
-                Line::from("• Login memakai username 'root' (realm PAM) dan password yang baru dibuat."),
+                Line::from("• Remove the ISO/USB installation media after reboot."),
+                Line::from("• Open Cero VE Web UI at http://<SERVER-IP>:8080"),
+                Line::from("• Sign in using user 'root' (Linux PAM) and the password you set."),
                 Line::from(""),
-                Line::from(Span::styled("Tekan [Enter] untuk reboot sekarang.", Style::default().fg(PAPER))),
+                Line::from(Span::styled("Press [Enter] to reboot now.", Style::default().fg(PAPER))),
             ];
-            let p = Paragraph::new(lines).block(block.title(" Selesai "));
+            let p = Paragraph::new(lines).block(block.title(" Complete "));
             f.render_widget(p, area);
         }
         Step::Failed(msg) => {
             let lines = vec![
                 Line::from(""),
-                Line::from(Span::styled("Instalasi Gagal:", Style::default().fg(DANGER).add_modifier(Modifier::BOLD))),
+                Line::from(Span::styled("Installation Failed:", Style::default().fg(DANGER).add_modifier(Modifier::BOLD))),
                 Line::from(Span::styled(msg.as_str(), Style::default().fg(PAPER))),
                 Line::from(""),
-                Line::from("Tekan [Enter] untuk kembali atau [q] untuk masuk shell debugging."),
+                Line::from("Press [Enter] to restart or [q] to drop to a debug shell."),
             ];
             let p = Paragraph::new(lines).wrap(Wrap { trim: true }).block(block.title(" Error "));
             f.render_widget(p, area);
