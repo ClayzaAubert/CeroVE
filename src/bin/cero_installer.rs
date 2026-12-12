@@ -257,7 +257,7 @@ fn draw_ui(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut Inst
             .collect();
         header_lines.push(Line::from(vec![
             Span::styled("  CEROSPHERE ", Style::default().fg(INDIGO).add_modifier(Modifier::BOLD)),
-            Span::styled("• Offline Hypervisor Installer (Debian 13 Trixie / PVE 9) • Hostname: ", Style::default().fg(SLATE)),
+            Span::styled("• Cero VE Native Rust Installer (Debian 13 Trixie) • Hostname: ", Style::default().fg(SLATE)),
             Span::styled(&app.hostname, Style::default().fg(PAPER).add_modifier(Modifier::BOLD)),
         ]));
         let header = Paragraph::new(header_lines)
@@ -334,20 +334,18 @@ fn render_step_panel(f: &mut ratatui::Frame, area: Rect, app: &mut InstallerApp)
                 let items: Vec<ListItem> = app
                     .disks
                     .iter()
-                    .map(|d| {
-                        ListItem::new(format!("  {}   ({})   {}", d.device, d.size, d.model))
-                            .style(Style::default().fg(PAPER))
-                    })
+                    .map(|d| ListItem::new(format!("  {}   ({})   {}", d.device, d.size, d.model)))
                     .collect();
                 let list = List::new(items)
+                    .style(Style::default().fg(Color::White))
                     .block(block.title(" 2 / 4  Target Harddisk (All existing data will be erased) "))
                     .highlight_style(
                         Style::default()
-                            .bg(TEAL)
-                            .fg(DEEP_NAVY)
+                            .bg(INDIGO)
+                            .fg(Color::White)
                             .add_modifier(Modifier::BOLD),
                     )
-                    .highlight_symbol("> ");
+                    .highlight_symbol(" > ");
                 f.render_stateful_widget(list, area, &mut app.disk_state);
             }
         }
