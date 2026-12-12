@@ -113,7 +113,7 @@ button:disabled { cursor: not-allowed; opacity: 0.55; }
 .splitter-h { background: var(--border); cursor: row-resize; transition: background 0.12s; }
 .splitter-v:hover, .splitter-h:hover { background: var(--indigo); }
 .drawer-form { background: var(--bg); border: 1px solid var(--border); border-radius: 5px; padding: 12px; margin-bottom: 12px; }
-.xterm-host { background: #060911; border: 1px solid var(--border); border-radius: 5px; height: 360px; overflow: hidden; margin-bottom: 8px; }
+.xterm-host { background: #060911; border: 1px solid var(--border); border-radius: 5px; height: calc(100vh - 255px); min-height: 360px; overflow: hidden; padding: 6px; }
 
 .pve-tree-pane, .pve-context-pane {
   background: var(--surface);
@@ -271,7 +271,8 @@ th { font-family: var(--font-mono); font-size: 0.72rem; text-transform: uppercas
   border: 1px solid var(--border);
   border-radius: 5px;
   padding: 10px;
-  height: 320px;
+  height: calc(100vh - 255px);
+  min-height: 360px;
   overflow-y: auto;
   white-space: pre-wrap;
   word-break: break-word;

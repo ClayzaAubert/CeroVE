@@ -967,14 +967,14 @@ function renderSvgChart(title, values, fixedMax, strokeColor, unit) {
 function renderShellPane(target) {
   state.shellTarget = target;
   return `
-    <section class="panel">
-      <div class="panel-head">
+    <section class="panel" style="padding:10px 12px;">
+      <div class="panel-head" style="margin-bottom:8px;">
         <h2>Shell (${esc(target)})</h2>
-        <button type="button" class="btn-primary btn-sm" id="shell-connect-btn">Connect</button>
+        <button type="button" class="btn-secondary btn-sm" id="shell-connect-btn">Reconnect</button>
       </div>
-      <div id="shell-output-box" class="shell-box">${esc(state.shellOutput || "Click 'Connect' to start shell.")}</div>
-      <form id="shell-input-form" class="action-row">
-        <input id="shell-cmd-input" type="text" placeholder="Type command and press Enter..." style="flex:1;min-height:34px;padding:4px 10px;border:1px solid var(--border);border-radius:4px;background:var(--bg);font-family:var(--font-mono);" />
+      <div id="shell-output-box" class="shell-box">${esc(state.shellOutput || "Connecting to terminal...")}</div>
+      <form id="shell-input-form" class="action-row" hidden>
+        <input id="shell-cmd-input" type="text" placeholder="Offline fallback: type command and press Enter..." style="flex:1;min-height:34px;padding:4px 10px;border:1px solid var(--border);border-radius:4px;background:var(--bg);font-family:var(--font-mono);" />
         <button type="submit" class="btn-primary btn-sm">Send</button>
       </form>
     </section>`;
@@ -984,12 +984,15 @@ async function connectShell(target) {
   if (shellWs) { try { shellWs.close(); } catch {} shellWs = null; }
   if (xtermTerm) { try { xtermTerm.dispose(); } catch {} xtermTerm = null; }
   state.shellTarget = target;
-  state.shellOutput = `[Connecting to ${target}...]\n`;
-  renderMain();
+  state.shellOutput = "";
+  const box = $("#shell-output-box");
+  const fallbackForm = $("#shell-input-form");
+  if (!box) return;
+
   const proto = window.location.protocol === "https:" ? "wss" : "ws";
   shellWs = new WebSocket(`${proto}://${window.location.host}/api/v1/shell/ws?target=${encodeURIComponent(target)}`);
 
-  // Try loading full xterm.js ANSI terminal when online; seamlessly fall back to built-in shell box when offline
+  // Try loading full xterm.js ANSI terminal when online; fall back to built-in shell box when offline
   let usingXterm = false;
   try {
     if (!document.getElementById("xterm-css")) {
@@ -1000,20 +1003,33 @@ async function connectShell(target) {
       document.head.appendChild(link);
     }
     const mod = await import("https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/+esm");
-    const box = $("#shell-output-box");
-    if (box && mod.Terminal) {
+    if (mod.Terminal) {
       box.innerHTML = "";
       box.className = "xterm-host";
-      xtermTerm = new mod.Terminal({ cursorBlink: true, fontFamily: "IBM Plex Mono, monospace", fontSize: 13, theme: { background: "#060911", foreground: "#f5f7fa" } });
+      if (fallbackForm) fallbackForm.hidden = true;
+      xtermTerm = new mod.Terminal({
+        cursorBlink: true,
+        fontFamily: "IBM Plex Mono, monospace",
+        fontSize: 13,
+        cols: 120,
+        rows: 30,
+        theme: { background: "#060911", foreground: "#f5f7fa", cursor: "#17e8c4" },
+      });
       xtermTerm.open(box);
+      xtermTerm.focus();
       xtermTerm.onData((d) => { if (shellWs && shellWs.readyState === WebSocket.OPEN) shellWs.send(d); });
       usingXterm = true;
     }
-  } catch {}
+  } catch {
+    if (fallbackForm) fallbackForm.hidden = false;
+  }
+  if (!usingXterm && fallbackForm) fallbackForm.hidden = false;
 
-  shellWs.onopen = () => usingXterm ? xtermTerm.writeln(`\x1b[36m[Connected to ${target}]\x1b[0m`) : appendShell(`[Connected to ${target}]\n`);
+  shellWs.onopen = () => {
+    if (!usingXterm) appendShell(`[Connected to ${target}]\n`);
+  };
   shellWs.onmessage = (ev) => usingXterm ? xtermTerm.write(ev.data) : appendShell(ev.data);
-  shellWs.onclose = () => usingXterm ? xtermTerm.writeln("\r\n\x1b[33m[Disconnected]\x1b[0m") : appendShell("\n[Disconnected]\n");
+  shellWs.onclose = () => usingXterm ? xtermTerm.writeln("\r\n\x1b[33m[Session closed — click Reconnect]\x1b[0m") : appendShell("\n[Disconnected]\n");
 }
 
 async function connectInlineVnc(vmId) {
@@ -1156,7 +1172,8 @@ function bindEvents() {
   $("#open-vm-modal-btn").addEventListener("click", () => {
     const bridges = state.telemetry?.bridges || ["vmbr0"];
     $("#vm-bridge").innerHTML = bridges.map((b) => `<option value="${esc(b)}">${esc(b)}</option>`).join("");
-    $("#vm-iso").innerHTML = [`<option value="">None</option>`, ...state.isos.map((i) => `<option value="${esc(i.name)}">${esc(i.name)}</option>`)].join("");
+    $("#vm-iso-storage").innerHTML = (state.pools.length ? state.pools : [{ id: "local" }]).map((p) => `<option value="${esc(p.id)}">${esc(p.id)}</option>`).join("");
+    $("#vm-iso").innerHTML = [`<option value="">-- Select ISO image --</option>`, ...state.isos.map((i) => `<option value="${esc(i.name)}">${esc(i.name)} (${formatBytes(i.size_bytes)})</option>`)].join("");
     $("#vm-error").hidden = true;
     setWizStep(0);
     $("#vm-modal").showModal();
@@ -1164,6 +1181,17 @@ function bindEvents() {
   $("#open-ct-modal-btn").addEventListener("click", () => {
     const bridges = state.telemetry?.bridges || ["vmbr0"];
     $("#ct-bridge").innerHTML = bridges.map((b) => `<option value="${esc(b)}">${esc(b)}</option>`).join("");
+    $("#ct-tpl-storage").innerHTML = (state.pools.length ? state.pools : [{ id: "local" }]).map((p) => `<option value="${esc(p.id)}">${esc(p.id)}</option>`).join("");
+    const tpls = state.lxcTemplates.length
+      ? state.lxcTemplates
+      : [
+          { id: "debian-trixie-amd64", dist: "debian", release: "trixie", cached: false },
+          { id: "ubuntu-noble-amd64", dist: "ubuntu", release: "noble", cached: false },
+          { id: "alpine-3.21-amd64", dist: "alpine", release: "3.21", cached: false },
+        ];
+    $("#ct-template").innerHTML = tpls
+      .map((tpl) => `<option value="${esc(tpl.dist)}|${esc(tpl.release)}">${esc(tpl.id)} [${tpl.cached ? "Local Cache" : "Auto-Download"}]</option>`)
+      .join("");
     $("#ct-error").hidden = true;
     setCtWizStep(0);
     $("#ct-modal").showModal();
@@ -1178,9 +1206,10 @@ function bindEvents() {
     $("#ctwiz-finish-btn").hidden = state.ctWizStep !== 6;
     if (state.ctWizStep === 6) {
       const fd = new FormData($("#create-ct-form"));
+      const tplLabel = String(fd.get("template") || "debian|trixie").replace("|", " / ");
       const rows = [
         ["Hostname", fd.get("name") || "-"],
-        ["Template", `${fd.get("dist")} / ${fd.get("release")}`],
+        ["Template", `${fd.get("tpl_storage") || "local"}: ${tplLabel}`],
         ["CPU", `${fd.get("cores")} core(s)`],
         ["Memory / Swap", `${fd.get("memory_mb")} MiB / ${fd.get("swap_mb")} MiB`],
         ["Network", `${fd.get("bridge")} (${fd.get("ip_cidr") || "DHCP"})`],
@@ -1229,6 +1258,18 @@ function bindEvents() {
   $("#tree-view-select").addEventListener("change", (e) => {
     state.treeView = e.target.value;
     renderTree();
+  });
+
+  document.addEventListener("change", (e) => {
+    if (e.target.name === "os_media") {
+      const noMedia = e.target.value === "none";
+      const row = $("#vm-iso-row");
+      if (row) row.style.opacity = noMedia ? "0.45" : "1";
+      const isoSel = $("#vm-iso");
+      const stSel = $("#vm-iso-storage");
+      if (isoSel) isoSel.disabled = noMedia;
+      if (stSel) stSel.disabled = noMedia;
+    }
   });
 
   document.addEventListener("contextmenu", (e) => {
@@ -1287,7 +1328,8 @@ function bindEvents() {
         cpu_type: String(fd.get("cpu_type")), memory_mb: Number(fd.get("memory_mb")), disk_gb: Number(fd.get("disk_gb")),
         disk_bus: String(fd.get("disk_bus")), machine: String(fd.get("machine")), bios: String(fd.get("bios")),
         bridge: String(fd.get("bridge")), vlan: vlanRaw ? Number(vlanRaw) : null,
-        iso: String(fd.get("iso")) || null, onboot: fd.get("onboot") === "1",
+        iso: fd.get("os_media") === "none" ? null : (String(fd.get("iso")) || null),
+        onboot: fd.get("onboot") === "1",
       });
       $("#vm-modal").close();
       e.target.reset();
@@ -1304,10 +1346,11 @@ function bindEvents() {
     const fd = new FormData(e.target);
     try {
       const name = String(fd.get("name"));
+      const [dist, release] = String(fd.get("template") || "debian|trixie").split("|");
       await api("/containers", "POST", {
         name,
-        dist: String(fd.get("dist")),
-        release: String(fd.get("release")),
+        dist: dist || "debian",
+        release: release || "trixie",
         cores: Number(fd.get("cores") || 1),
         memory_mb: Number(fd.get("memory_mb") || 512),
         swap_mb: Number(fd.get("swap_mb") || 512),
@@ -1360,7 +1403,14 @@ function bindEvents() {
       state.tab = tabBtn.dataset.tab;
       state.openDrawer = "";
       renderAll();
-      await refreshAll(true);
+      if (state.tab === "shell") {
+        connectShell(state.scopeType === "ct" ? `lxc:${state.scopeId}` : "host");
+      } else if (state.tab === "console" && state.scopeType === "vm") {
+        const vm = state.vms.find((v) => String(v.id) === String(state.scopeId));
+        if (vm && vm.status === "running") connectInlineVnc(vm.id);
+      } else {
+        await refreshAll(true);
+      }
       return;
     }
     const closeBtn = e.target.closest("[data-close-modal]");

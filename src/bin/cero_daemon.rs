@@ -376,17 +376,20 @@ async fn ws_shell(
 }
 
 async fn handle_shell_socket(ws: WebSocket, target: String) {
-    let mut cmd = if let Some(ct) = target.strip_prefix("lxc:") {
+    let shell_cmd = if let Some(ct) = target.strip_prefix("lxc:") {
         let Ok(clean) = sanitize_tag(ct) else { return };
-        let mut c = tokio::process::Command::new("lxc-attach");
-        c.args(["-n", &clean, "--", "/bin/sh"]);
-        c
+        format!("lxc-attach -n {clean}")
     } else {
-        let mut c = tokio::process::Command::new("/bin/bash");
-        c.arg("-i");
-        c
+        "/bin/bash -l".into()
     };
-    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).env("TERM", "xterm-256color");
+    let mut cmd = tokio::process::Command::new("script");
+    cmd.args(["-qfc", &shell_cmd, "/dev/null"]);
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("TERM", "xterm-256color")
+        .env("COLUMNS", "120")
+        .env("LINES", "32");
     let Ok(mut child) = cmd.spawn() else { return };
     let Some(mut stdin) = child.stdin.take() else { return };
     let Some(mut stdout) = child.stdout.take() else { return };
