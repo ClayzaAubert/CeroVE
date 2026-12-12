@@ -261,6 +261,25 @@
       </form>
     </dialog>
 
+    <!-- CT Templates Catalog Modal (1:1 Proxmox Templates Dialog) -->
+    <dialog class="modal modal-wizard" id="ct-tpl-modal" aria-labelledby="ct-tpl-modal-title">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h2 id="ct-tpl-modal-title">Templates</h2>
+          <div class="action-row">
+            <input id="ct-tpl-search" type="search" placeholder="Search templates (debian, ubuntu, alpine...)" style="min-height:30px;padding:0 10px;border:1px solid var(--border);border-radius:4px;background:var(--bg);width:260px;" />
+            <button type="button" class="icon-btn" data-close-modal="ct-tpl-modal" aria-label="Close">&times;</button>
+          </div>
+        </div>
+        <div class="table-wrap" style="max-height:380px;overflow-y:auto;">
+          <table>
+            <thead><tr><th>Package</th><th>Distribution</th><th>Release</th><th>Status</th><th>Action</th></tr></thead>
+            <tbody id="ct-tpl-catalog-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </dialog>
+
     <!-- Inline noVNC Console Modal -->
     <dialog class="modal modal-vnc" id="vnc-modal" aria-labelledby="vnc-modal-title">
       <div class="modal-card">

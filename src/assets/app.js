@@ -41,6 +41,8 @@ const state = {
   pools: [],
   zfsPools: [],
   lxcTemplates: [],
+  localTemplates: [],
+  tplSearch: "",
   sdn: [],
   replications: [],
   pciDevices: [],
@@ -169,6 +171,7 @@ async function refreshAll(silent = false) {
     state.pools = pools.data || [];
     state.zfsPools = zfs.data || [];
     state.lxcTemplates = lxcTpls.data || [];
+    state.localTemplates = lxcTpls.local || [];
     state.sdn = sdn.data || [];
     state.replications = reps.data || [];
     state.pciDevices = pcis.data || [];
@@ -938,9 +941,16 @@ function renderMain() {
         <form id="download-iso-form" class="field-row" style="margin-bottom:12px;align-items:end;"><div class="field-group" style="margin:0;"><label>Download from URL</label><input name="url" type="url" required placeholder="https://..." /></div><div class="field-group" style="margin:0;"><label>Filename</label><input name="filename" required placeholder="ubuntu.iso" /></div><button type="submit" class="btn-secondary">Download</button></form>
         <div class="table-wrap"><table><thead><tr><th>Name</th><th>Size</th><th>Action</th></tr></thead><tbody>${state.isos.map((i) => `<tr><td><code>${esc(i.name)}</code></td><td>${formatBytes(i.size_bytes)}</td><td><button type="button" class="btn-danger btn-xs" data-iso-del="${esc(i.name)}">Remove</button></td></tr>`).join("") || `<tr><td colspan="3">No ISOs.</td></tr>`}</tbody></table></div></section>`;
     } else if (state.tab === "cttemplates") {
-      html = `<section class="panel"><div class="panel-head"><h2>LXC Container Templates (images.linuxcontainers.org)</h2></div>
-        <div class="table-wrap"><table><thead><tr><th>Template</th><th>Dist</th><th>Release</th><th>Status</th><th>Action</th></tr></thead>
-        <tbody>${state.lxcTemplates.map((tpl) => `<tr><td><code>${esc(tpl.id)}</code></td><td>${esc(tpl.dist)}</td><td>${esc(tpl.release)}</td><td><span class="status-tag status-${tpl.cached ? "running" : "stopped"}">${tpl.cached ? "Cached" : "Remote"}</span></td><td><button type="button" class="btn-primary btn-xs" data-tpl-dl="${esc(tpl.dist)}|${esc(tpl.release)}">Download</button></td></tr>`).join("")}</tbody></table></div></section>`;
+      html = `<section class="panel"><div class="panel-head"><h2>CT Templates</h2>
+        <div class="action-row">
+          <button type="button" class="btn-primary btn-sm" id="open-ct-tpl-modal">Templates</button>
+          <button type="button" class="btn-secondary btn-sm" data-toggle-drawer="tpl-upload">Upload</button>
+          <button type="button" class="btn-secondary btn-sm" data-toggle-drawer="tpl-url">Download from URL</button>
+        </div></div>
+        ${state.openDrawer === "tpl-upload" ? `<form id="upload-tpl-form" class="drawer-form field-row" style="align-items:end;"><div class="field-group" style="margin:0;"><label>Upload CT Template (.tar.xz / .tar.gz / .tar.zst)</label><input id="tpl-file" name="file" type="file" accept=".xz,.gz,.zst,.tar,.tgz" required /></div><button type="submit" class="btn-primary">Upload</button></form>` : ""}
+        ${state.openDrawer === "tpl-url" ? `<form id="download-tpl-url-form" class="drawer-form field-row" style="align-items:end;"><div class="field-group" style="margin:0;"><label>Template URL</label><input name="url" type="url" required placeholder="https://..." /></div><div class="field-group" style="margin:0;"><label>Filename</label><input name="filename" required placeholder="debian-13-amd64.tar.xz" /></div><button type="submit" class="btn-primary">Download</button></form>` : ""}
+        <div class="table-wrap"><table><thead><tr><th>Name</th><th>Format</th><th>Size</th><th>Action</th></tr></thead>
+        <tbody>${state.localTemplates.map((lt) => `<tr><td><code>${esc(lt.name)}</code></td><td><code>${esc(lt.format)}</code></td><td>${formatBytes(lt.size_bytes)}</td><td><button type="button" class="btn-danger btn-xs" data-local-tpl-del="${esc(lt.name)}">Remove</button></td></tr>`).join("") || `<tr><td colspan="4">No CT templates downloaded yet. Click <strong>Templates</strong> to browse &amp; download.</td></tr>`}</tbody></table></div></section>`;
     } else if (state.tab === "backups") {
       html = `<section class="panel"><div class="panel-head"><h2>All Backups</h2></div>
         <div class="table-wrap"><table><thead><tr><th>Archive</th><th>Size</th><th>Actions</th></tr></thead><tbody>${state.backups.map((b) => `<tr><td><code>${esc(b.name)}</code></td><td>${formatBytes(b.size_bytes)}</td><td><div class="action-row"><button type="button" class="btn-primary btn-xs" data-bak-restore="${esc(b.name)}">Restore</button><button type="button" class="btn-danger btn-xs" data-bak-del="${esc(b.name)}">Remove</button></div></td></tr>`).join("") || `<tr><td colspan="3">No backups.</td></tr>`}</tbody></table></div></section>`;
@@ -1182,6 +1192,19 @@ function bindEvents() {
   $("#tree-search").addEventListener("input", (e) => {
     state.search = e.target.value;
     renderTree();
+  });
+
+  function renderTplCatalog() {
+    const q = (state.tplSearch || "").toLowerCase();
+    const rows = state.lxcTemplates
+      .filter((t) => !q || t.id.toLowerCase().includes(q) || t.dist.toLowerCase().includes(q) || t.release.toLowerCase().includes(q))
+      .map((t) => `<tr><td><code>${esc(t.id)}</code></td><td>${esc(t.dist)}</td><td>${esc(t.release)}</td><td><span class="status-tag status-${t.cached ? "running" : "stopped"}">${t.cached ? formatBytes(t.size_bytes) : "Available"}</span></td><td><button type="button" class="btn-primary btn-xs" data-tpl-dl="${esc(t.dist)}|${esc(t.release)}">${t.cached ? "Re-download" : "Download"}</button></td></tr>`);
+    const tbody = $("#ct-tpl-catalog-body");
+    if (tbody) tbody.innerHTML = rows.join("") || `<tr><td colspan="5">No matching templates.</td></tr>`;
+  }
+  $("#ct-tpl-search")?.addEventListener("input", (e) => {
+    state.tplSearch = e.target.value;
+    renderTplCatalog();
   });
 
   $("#toggle-theme-btn").addEventListener("click", () => {
@@ -1667,8 +1690,24 @@ function bindEvents() {
     const tplDl = e.target.closest("[data-tpl-dl]");
     if (tplDl) {
       const [dist, release] = tplDl.dataset.tplDl.split("|");
+      $("#ct-tpl-modal")?.close();
       flash(`Downloading LXC template ${dist}/${release}...`);
       try { await api("/storage/lxc-templates/download", "POST", { dist, release }); flash(`Downloaded ${dist}/${release}.`); await refreshAll(); }
+      catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+
+    if (e.target.id === "open-ct-tpl-modal") {
+      state.tplSearch = "";
+      if ($("#ct-tpl-search")) $("#ct-tpl-search").value = "";
+      renderTplCatalog();
+      $("#ct-tpl-modal")?.showModal();
+      return;
+    }
+
+    const localTplDel = e.target.closest("[data-local-tpl-del]");
+    if (localTplDel && confirm(`Delete template ${localTplDel.dataset.localTplDel}?`)) {
+      try { await api(`/storage/lxc-templates/${encodeURIComponent(localTplDel.dataset.localTplDel)}`, "DELETE"); await refreshAll(); }
       catch (err) { state.error = err.message; renderMain(); }
       return;
     }
@@ -1952,6 +1991,28 @@ function bindEvents() {
       flash("Downloading ISO...");
       await api("/storage/isos/download", "POST", { url: String(fd.get("url")), filename: String(fd.get("filename")) });
       e.target.reset(); flash("ISO downloaded."); await refreshAll(); return;
+    }
+    if (e.target.id === "download-tpl-url-form") {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      flash("Downloading CT template from URL...");
+      try {
+        await api("/storage/lxc-templates/download-url", "POST", { url: String(fd.get("url")), filename: String(fd.get("filename")) });
+        e.target.reset(); state.openDrawer = ""; flash("CT template downloaded."); await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+    if (e.target.id === "upload-tpl-form") {
+      e.preventDefault();
+      const file = e.target.querySelector("#tpl-file")?.files?.[0];
+      if (!file) return;
+      const fd = new FormData();
+      fd.append("file", file, file.name);
+      flash(`Uploading ${file.name}...`);
+      const res = await fetch("/api/v1/storage/lxc-templates/upload", { method: "POST", credentials: "include", body: fd });
+      if (res.ok) { e.target.reset(); state.openDrawer = ""; flash(`Uploaded ${file.name}`); await refreshAll(); }
+      else { const j = await res.json().catch(() => ({})); state.error = j.error || "Upload failed"; renderMain(); }
+      return;
     }
     if (e.target.id === "upload-iso-form") {
       e.preventDefault();

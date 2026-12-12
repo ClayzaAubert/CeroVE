@@ -12,6 +12,14 @@ pub struct LxcTemplateView {
     pub release: String,
     pub arch: String,
     pub cached: bool,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LocalTemplateView {
+    pub name: String,
+    pub format: String,
+    pub size_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -148,30 +156,101 @@ pub fn container_action(name: &str, action: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub fn templates_cache_dir() -> std::path::PathBuf {
+    Path::new(DATA_ROOT).join("template/cache")
+}
+
 pub fn list_lxc_templates() -> Vec<LxcTemplateView> {
-    let cache_dir = Path::new(DATA_ROOT).join("template/cache");
+    let cache_dir = templates_cache_dir();
     let catalog = [
         ("debian", "trixie"),
         ("debian", "bookworm"),
+        ("debian", "bullseye"),
         ("ubuntu", "noble"),
         ("ubuntu", "jammy"),
         ("alpine", "3.21"),
+        ("alpine", "3.20"),
         ("rockylinux", "9"),
+        ("almalinux", "9"),
+        ("fedora", "41"),
+        ("archlinux", "current"),
+        ("opensuse", "15.6"),
+        ("devuan", "daedalus"),
+        ("kali", "current"),
     ];
     catalog
         .iter()
         .map(|(dist, rel)| {
             let id = format!("{dist}-{rel}-amd64");
-            let cached = cache_dir.join(format!("{id}.tar.xz")).exists();
+            let path = cache_dir.join(format!("{id}.tar.xz"));
+            let size_bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
             LxcTemplateView {
                 id,
                 dist: (*dist).into(),
                 release: (*rel).into(),
                 arch: "amd64".into(),
-                cached,
+                cached: path.exists(),
+                size_bytes,
             }
         })
         .collect()
+}
+
+pub fn list_local_lxc_templates() -> Vec<LocalTemplateView> {
+    let dir = templates_cache_dir();
+    let _ = fs::create_dir_all(&dir);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_file() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                let format = if name.ends_with(".tar.zst") {
+                    "tzst"
+                } else if name.ends_with(".tar.xz") {
+                    "txz"
+                } else if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
+                    "tgz"
+                } else {
+                    "tar"
+                };
+                out.push(LocalTemplateView {
+                    name,
+                    format: format.into(),
+                    size_bytes: meta.len(),
+                });
+            }
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+pub fn delete_lxc_template(name: &str) -> Result<(), String> {
+    let clean = crate::storage::sanitize_filename(name)?;
+    fs::remove_file(templates_cache_dir().join(clean)).map_err(|e| e.to_string())
+}
+
+pub async fn download_lxc_template_url(url: &str, filename: &str) -> Result<String, String> {
+    let clean = crate::storage::sanitize_filename(filename)?;
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err("URL must start with http:// or https://".into());
+    }
+    let dir = templates_cache_dir();
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let dest = dir.join(&clean);
+    let out = tokio::process::Command::new("curl")
+        .args(["-fsSL", "-o", &dest.to_string_lossy(), url])
+        .output()
+        .await
+        .map_err(|e| format!("curl failed: {e}"))?;
+    if !out.status.success() {
+        let _ = fs::remove_file(&dest);
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(clean)
 }
 
 pub async fn download_lxc_template(dist: &str, release: &str) -> Result<String, String> {

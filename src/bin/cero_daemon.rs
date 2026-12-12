@@ -46,7 +46,8 @@ use cero_core::kvm::{
 };
 use cero_core::lxc::{
     container_action, create_container, create_ct_snapshot, delete_ct_snapshot,
-    download_lxc_template, list_containers, list_ct_snapshots, list_lxc_templates,
+    delete_lxc_template, download_lxc_template, download_lxc_template_url, list_containers,
+    list_ct_snapshots, list_local_lxc_templates, list_lxc_templates, templates_cache_dir,
     CreateContainerRequest,
 };
 use cero_core::network::{add_bridge, apply_network, list_interfaces, CreateBridgeRequest};
@@ -224,6 +225,9 @@ async fn main() {
         .route("/api/v1/storage/zfs", get(api_list_zfs))
         .route("/api/v1/storage/lxc-templates", get(api_list_lxc_templates))
         .route("/api/v1/storage/lxc-templates/download", post(api_download_lxc_template))
+        .route("/api/v1/storage/lxc-templates/download-url", post(api_download_lxc_template_url))
+        .route("/api/v1/storage/lxc-templates/upload", post(api_upload_lxc_template).layer(DefaultBodyLimit::disable()))
+        .route("/api/v1/storage/lxc-templates/{name}", delete(api_delete_lxc_template))
         .route("/api/v1/storage/isos", get(api_list_isos))
         .route("/api/v1/storage/isos/download", post(api_download_iso))
         .route("/api/v1/storage/isos/upload", post(api_upload_iso).layer(DefaultBodyLimit::disable()))
@@ -998,7 +1002,68 @@ async fn api_list_zfs(State(state): State<AppState>, headers: HeaderMap) -> impl
 
 async fn api_list_lxc_templates(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
-    Json(json!({ "data": list_lxc_templates() })).into_response()
+    Json(json!({
+        "data": list_lxc_templates(),
+        "local": list_local_lxc_templates()
+    })).into_response()
+}
+
+async fn api_download_lxc_template_url(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<DownloadIsoRequest>,
+) -> impl IntoResponse {
+    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    let res = download_lxc_template_url(&req.url, &req.filename).await;
+    state
+        .tasks
+        .record_instant("lxc-template-url", &req.filename, &res.as_ref().map(|_| ()).map_err(|e| e.clone()))
+        .await;
+    match res {
+        Ok(name) => (StatusCode::CREATED, Json(json!({ "ok": true, "name": name }))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_upload_lxc_template(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    mut multipart: Multipart,
+) -> impl IntoResponse {
+    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    let dir = templates_cache_dir();
+    let _ = fs::create_dir_all(&dir);
+    while let Ok(Some(mut field)) = multipart.next_field().await {
+        let Some(fname) = field.file_name().map(String::from) else { continue };
+        let Ok(clean) = sanitize_filename(&fname) else {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Invalid template filename" }))).into_response();
+        };
+        let dest = dir.join(&clean);
+        let Ok(mut f) = tokio::fs::File::create(&dest).await else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "Failed creating file" }))).into_response();
+        };
+        while let Ok(Some(chunk)) = field.chunk().await {
+            if f.write_all(&chunk).await.is_err() {
+                let _ = fs::remove_file(&dest);
+                return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "Write failed" }))).into_response();
+            }
+        }
+        state.tasks.record_instant("lxc-template-upload", &clean, &Ok(())).await;
+        return (StatusCode::CREATED, Json(json!({ "ok": true, "name": clean }))).into_response();
+    }
+    (StatusCode::BAD_REQUEST, Json(json!({ "error": "No file uploaded" }))).into_response()
+}
+
+async fn api_delete_lxc_template(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> impl IntoResponse {
+    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    match delete_lxc_template(&name) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
 }
 
 async fn api_download_lxc_template(
