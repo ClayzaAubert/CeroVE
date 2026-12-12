@@ -10,6 +10,11 @@ if command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload 2>/dev/null || true
     /usr/sbin/cero-ve-hosts-sync || true
     systemctl enable pve-cluster pvedaemon pveproxy pvestatd 2>/dev/null || true
+    # Reduce idle RAM on standalone single-node servers (re-enabled automatically when joining a cluster)
+    if [ ! -f /etc/pve/corosync.conf ]; then
+      systemctl disable --now spiceproxy postfix pve-ha-lrm pve-ha-crm 2>/dev/null || true
+    fi
+    systemctl restart systemd-journald 2>/dev/null || true
   fi
 fi
 rm -f /lib/systemd/system/cero-ve.service /etc/default/cero-ve /usr/bin/cero-ve
