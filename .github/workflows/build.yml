@@ -1,4 +1,4 @@
-name: Build Cero VE (Rust .deb + Bootable ISO)
+name: Build Cero VE (Rust .deb + Pro Offline ISO)
 
 on:
   push:
@@ -21,19 +21,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Run Rust unit tests
+      - name: Run Rust unit tests (server + installer)
         run: cargo test
 
-      - name: Build optimized release binary
+      - name: Build optimized release binaries
         run: cargo build --release
 
-      - name: Package cero-ve .deb
+      - name: Package cero-ve .deb and stage cero-installer
         id: pkg
         shell: bash
         run: |
           mkdir -p build packaging/cero-ve/usr/bin
           cp target/release/cero-ve packaging/cero-ve/usr/bin/cero-ve
-          chmod 0755 packaging/cero-ve/usr/bin/cero-ve
+          cp target/release/cero-installer build/cero-installer
+          chmod 0755 packaging/cero-ve/usr/bin/cero-ve build/cero-installer
           chmod 0755 packaging/cero-ve/DEBIAN/postinst
 
           VERSION="${GITHUB_REF_NAME#v}"
@@ -45,14 +46,15 @@ jobs:
 
           dpkg-deb --build --root-owner-group packaging/cero-ve "build/cero-ve_${VERSION}_amd64.deb"
           dpkg-deb --info "build/cero-ve_${VERSION}_amd64.deb"
-          dpkg-deb --contents "build/cero-ve_${VERSION}_amd64.deb"
-          ls -lh target/release/cero-ve "build/cero-ve_${VERSION}_amd64.deb"
+          ls -lh target/release/cero-ve target/release/cero-installer "build/cero-ve_${VERSION}_amd64.deb"
 
-      - name: Upload .deb artifact
+      - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: cero-ve-amd64-deb
-          path: build/*.deb
+          name: cero-ve-amd64-artifacts
+          path: |
+            build/*.deb
+            build/cero-installer
 
   build-iso:
     needs: build-deb
@@ -60,26 +62,35 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install ISO repack tools
+      - name: Free runner disk space for SquashFS build
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Install Offline ISO build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y xorriso curl ca-certificates
+          sudo apt-get install -y \
+            debootstrap squashfs-tools xorriso mtools \
+            grub-common grub-pc-bin grub-efi-amd64-bin \
+            curl ca-certificates
 
-      - name: Download cero-ve .deb artifact
+      - name: Download Rust binaries & .deb
         uses: actions/download-artifact@v4
         with:
-          name: cero-ve-amd64-deb
+          name: cero-ve-amd64-artifacts
           path: build
 
-      - name: Build bootable Cero VE ISO (Debian 13 Trixie)
+      - name: Build Pro Offline SquashFS ISO (Debian 13 + PVE 9 + Rust TUI)
         shell: bash
         run: |
           VERSION="${{ needs.build-deb.outputs.version }}"
           DEB_FILE=$(ls build/cero-ve_*_amd64.deb | head -n1)
-          chmod +x installer/build-iso.sh installer/post-install.sh
-          bash installer/build-iso.sh "$VERSION" "$DEB_FILE" build
+          chmod +x installer/build-offline-iso.sh build/cero-installer
+          sudo bash installer/build-offline-iso.sh "$VERSION" "$DEB_FILE" build/cero-installer build
+          sudo chown -R "$(id -u):$(id -g)" build
 
-      - name: Upload ISO artifact
+      - name: Upload Offline ISO artifact
         uses: actions/upload-artifact@v4
         with:
           name: cero-ve-amd64-iso
@@ -103,7 +114,7 @@ jobs:
         with:
           tag_name: latest
           name: Cero VE Latest (${{ needs.build-deb.outputs.version }})
-          body: Automated build from `main` containing `cero-ve` `.deb`, bootable Debian 13 / PVE 9 `.iso`, and `SHA256SUMS`.
+          body: Automated Pro Offline ISO build from `main` (Debian 13 Trixie + PVE 9 + Rust TUI Installer, fixed hostname `cerove`).
           make_latest: true
           files: |
             build/*.deb
