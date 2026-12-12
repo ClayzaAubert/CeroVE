@@ -8,6 +8,22 @@ use tokio::net::UnixStream;
 pub const DATA_ROOT: &str = "/var/lib/cero-ve";
 pub const RUN_ROOT: &str = "/run/cero-ve";
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CloudInitConfig {
+    #[serde(default)]
+    pub user: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub ssh_key: String,
+    #[serde(default)]
+    pub ip_cidr: String,
+    #[serde(default)]
+    pub gateway: String,
+    #[serde(default)]
+    pub dns: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VmConfig {
     pub id: u32,
@@ -30,6 +46,8 @@ pub struct VmConfig {
     #[serde(default)]
     pub onboot: bool,
     pub vnc_port: u16,
+    #[serde(default)]
+    pub cloudinit: Option<CloudInitConfig>,
 }
 
 fn default_sockets() -> u32 {
@@ -107,6 +125,10 @@ pub fn vm_config_path(id: u32) -> PathBuf {
 
 pub fn vm_disk_path(id: u32) -> PathBuf {
     images_dir().join(format!("vm-{id}.qcow2"))
+}
+
+pub fn vm_cloudinit_path(id: u32) -> PathBuf {
+    images_dir().join(format!("vm-{id}-cloudinit.iso"))
 }
 
 fn vm_pid_path(id: u32) -> PathBuf {
@@ -217,6 +239,7 @@ pub fn create_vm(req: CreateVmRequest) -> Result<VmView, String> {
         machine: req.machine.unwrap_or_else(|| "q35".into()),
         onboot: req.onboot.unwrap_or(false),
         vnc_port,
+        cloudinit: None,
     };
 
     let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
@@ -307,6 +330,14 @@ pub fn start_vm(id: u32) -> Result<(), String> {
         }
     }
 
+    let ci_iso = vm_cloudinit_path(id);
+    if ci_iso.exists() {
+        cmd.args([
+            "-drive",
+            &format!("file={},media=cdrom,readonly=on,if=ide", ci_iso.display()),
+        ]);
+    }
+
     if Path::new("/usr/lib/qemu/qemu-bridge-helper").exists()
         && Path::new(&format!("/sys/class/net/{}", cfg.bridge)).exists()
     {
@@ -361,6 +392,7 @@ pub fn delete_vm(id: u32) -> Result<(), String> {
     let _ = stop_vm(id, true);
     let _ = fs::remove_file(vm_config_path(id));
     let _ = fs::remove_file(vm_disk_path(id));
+    let _ = fs::remove_file(vm_cloudinit_path(id));
     let _ = fs::remove_file(vm_qmp_path(id));
     let _ = fs::remove_file(vm_pid_path(id));
     Ok(())
@@ -442,6 +474,83 @@ pub fn sanitize_tag(raw: &str) -> Result<String, String> {
     Ok(s.to_string())
 }
 
+pub fn render_cloudinit_user_data(ci: &CloudInitConfig) -> String {
+    let user = if ci.user.trim().is_empty() { "ubuntu" } else { ci.user.trim() };
+    let mut out = String::from("#cloud-config\nmanage_etc_hosts: true\nssh_pwauth: true\n");
+    out.push_str(&format!("users:\n  - name: {user}\n    sudo: ALL=(ALL) NOPASSWD:ALL\n    shell: /bin/bash\n    lock_passwd: false\n"));
+    if !ci.ssh_key.trim().is_empty() {
+        out.push_str(&format!("    ssh_authorized_keys:\n      - {}\n", ci.ssh_key.trim()));
+    }
+    if !ci.password.is_empty() {
+        let safe_pw = ci.password.replace('\n', "");
+        out.push_str(&format!("chpasswd:\n  expire: false\n  list: |\n    {user}:{safe_pw}\n"));
+    }
+    out
+}
+
+pub fn generate_cloudinit_iso(id: u32, ci: CloudInitConfig) -> Result<String, String> {
+    ensure_dirs()?;
+    let mut cfg = get_vm_config(id)?;
+    let work = Path::new(RUN_ROOT).join(format!("ci-{id}"));
+    let _ = fs::remove_dir_all(&work);
+    fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+
+    let meta = format!("instance-id: cero-{id}\nlocal-hostname: {}\n", cfg.name);
+    fs::write(work.join("meta-data"), meta).map_err(|e| e.to_string())?;
+    fs::write(work.join("user-data"), render_cloudinit_user_data(&ci)).map_err(|e| e.to_string())?;
+
+    let mut files = vec![
+        work.join("user-data").to_string_lossy().to_string(),
+        work.join("meta-data").to_string_lossy().to_string(),
+    ];
+
+    if !ci.ip_cidr.trim().is_empty() {
+        let mut net = format!(
+            "version: 2\nethernets:\n  eth0:\n    addresses:\n      - {}\n",
+            ci.ip_cidr.trim()
+        );
+        if !ci.gateway.trim().is_empty() {
+            net.push_str(&format!("    gateway4: {}\n", ci.gateway.trim()));
+        }
+        if !ci.dns.trim().is_empty() {
+            net.push_str(&format!(
+                "    nameservers:\n      addresses: [{}]\n",
+                ci.dns.trim()
+            ));
+        }
+        let net_path = work.join("network-config");
+        fs::write(&net_path, net).map_err(|e| e.to_string())?;
+        files.push(net_path.to_string_lossy().to_string());
+    }
+
+    let iso_path = vm_cloudinit_path(id);
+    let mut args = vec![
+        "-output".to_string(),
+        iso_path.to_string_lossy().to_string(),
+        "-volid".to_string(),
+        "cidata".to_string(),
+        "-joliet".to_string(),
+        "-rock".to_string(),
+    ];
+    args.extend(files);
+
+    let out = Command::new("genisoimage")
+        .args(&args)
+        .output()
+        .or_else(|_| Command::new("mkisofs").args(&args).output())
+        .map_err(|e| format!("genisoimage/mkisofs failed: {e}"))?;
+    let _ = fs::remove_dir_all(&work);
+
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+
+    cfg.cloudinit = Some(ci);
+    let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
+    fs::write(vm_config_path(id), json).map_err(|e| e.to_string())?;
+    Ok(iso_path.to_string_lossy().to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -458,5 +567,19 @@ mod tests {
     fn rejects_shell_chars_in_snapshot_tag() {
         assert!(sanitize_tag("snap-1_ok").is_ok());
         assert!(sanitize_tag("../bad;rm").is_err());
+    }
+
+    #[test]
+    fn renders_cloudinit_user_data() {
+        let ci = CloudInitConfig {
+            user: "admin".into(),
+            password: "secret".into(),
+            ssh_key: "ssh-ed25519 AAAA test@host".into(),
+            ..Default::default()
+        };
+        let yaml = render_cloudinit_user_data(&ci);
+        assert!(yaml.contains("name: admin"));
+        assert!(yaml.contains("admin:secret"));
+        assert!(yaml.contains("ssh-ed25519 AAAA"));
     }
 }

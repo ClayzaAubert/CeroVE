@@ -19,8 +19,14 @@ use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use cero_core::auth::{extract_cookie_token, AuthStore};
-use cero_core::backup::{create_vm_backup, delete_backup, list_backups, restore_backup};
+use cero_core::auth::{
+    create_token, create_user, delete_token, delete_user, extract_cookie_token, list_tokens,
+    list_users, AuthStore, CreateTokenRequest, CreateUserRequest, SessionInfo,
+};
+use cero_core::backup::{
+    add_schedule, create_vm_backup, delete_backup, delete_schedule, list_backups, list_schedules,
+    restore_backup, AddScheduleRequest,
+};
 use cero_core::cluster::{
     add_cluster_node, create_cluster, delete_ha_resource, list_ha_resources, load_cluster,
     remove_cluster_node, upsert_ha_resource, CreateClusterRequest, JoinNodeRequest,
@@ -28,9 +34,9 @@ use cero_core::cluster::{
 };
 use cero_core::firewall::{add_rule, apply_nftables, delete_rule, list_rules, AddFirewallRuleRequest};
 use cero_core::kvm::{
-    create_snapshot, create_vm, delete_snapshot, delete_vm, ensure_dirs, get_vm_config, isos_dir,
-    list_snapshots, list_vms, qmp_shutdown, rollback_snapshot, sanitize_tag, start_vm, stop_vm,
-    update_vm, CreateVmRequest, UpdateVmRequest,
+    create_snapshot, create_vm, delete_snapshot, delete_vm, ensure_dirs, generate_cloudinit_iso,
+    get_vm_config, isos_dir, list_snapshots, list_vms, qmp_shutdown, rollback_snapshot,
+    sanitize_tag, start_vm, stop_vm, update_vm, CloudInitConfig, CreateVmRequest, UpdateVmRequest,
 };
 use cero_core::lxc::{container_action, create_container, list_containers, CreateContainerRequest};
 use cero_core::network::{add_bridge, apply_network, list_interfaces, CreateBridgeRequest};
@@ -95,9 +101,16 @@ async fn main() {
         .route("/api/v1/firewall", get(api_list_fw).post(api_add_fw))
         .route("/api/v1/firewall/apply", post(api_apply_fw))
         .route("/api/v1/firewall/{id}", delete(api_delete_fw))
+        .route("/api/v1/schedules", get(api_list_schedules).post(api_add_schedule))
+        .route("/api/v1/schedules/{id}", delete(api_delete_schedule))
+        .route("/api/v1/users", get(api_list_users).post(api_create_user))
+        .route("/api/v1/users/{username}", delete(api_delete_user))
+        .route("/api/v1/tokens", get(api_list_tokens).post(api_create_token))
+        .route("/api/v1/tokens/{id}", delete(api_delete_token))
         .route("/api/v1/shell/ws", get(ws_shell))
         .route("/api/v1/vms", get(api_list_vms).post(api_create_vm))
         .route("/api/v1/vms/{id}", put(api_update_vm).delete(api_delete_vm))
+        .route("/api/v1/vms/{id}/cloudinit", post(api_vm_cloudinit))
         .route("/api/v1/vms/{id}/vnc", get(ws_vnc_proxy))
         .route("/api/v1/vms/{id}/backup", post(api_backup_vm))
         .route("/api/v1/vms/{id}/{action}", post(api_vm_action))
@@ -132,14 +145,35 @@ async fn main() {
 async fn require_auth(
     state: &AppState,
     headers: &HeaderMap,
-) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+) -> Result<SessionInfo, (StatusCode, Json<serde_json::Value>)> {
     let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
-    if let Some(tok) = extract_cookie_token(cookie) {
-        if state.auth.validate(&tok).await {
-            return Ok(());
-        }
+    let auth = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
+    if let Some(info) = state.auth.validate_request(cookie, auth).await {
+        return Ok(info);
     }
     Err((StatusCode::UNAUTHORIZED, Json(json!({ "error": "Authentication required" }))))
+}
+
+async fn require_write(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<SessionInfo, (StatusCode, Json<serde_json::Value>)> {
+    let info = require_auth(state, headers).await?;
+    if !info.can_write() {
+        return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "Read-only role (PVEAuditor) cannot perform write operations" }))));
+    }
+    Ok(info)
+}
+
+async fn require_admin(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<SessionInfo, (StatusCode, Json<serde_json::Value>)> {
+    let info = require_auth(state, headers).await?;
+    if !info.is_admin() {
+        return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "Administrator role required" }))));
+    }
+    Ok(info)
 }
 
 async fn api_health() -> impl IntoResponse {
@@ -153,16 +187,16 @@ async fn api_health() -> impl IntoResponse {
 }
 
 async fn api_login(State(state): State<AppState>, Json(req): Json<LoginRequest>) -> impl IntoResponse {
-    if !state.auth.verify_credentials(&req.username, &req.password) {
+    let Some(role) = state.auth.verify_credentials(&req.username, &req.password) else {
         return (StatusCode::UNAUTHORIZED, HeaderMap::new(), Json(json!({ "error": "Invalid username or password" })));
-    }
-    let token = state.auth.create_session().await;
+    };
+    let token = state.auth.create_session(&req.username, &role).await;
     let mut headers = HeaderMap::new();
     let cookie = format!("CeroSession={token}; Path=/; HttpOnly; SameSite=Lax");
     if let Ok(hv) = HeaderValue::from_str(&cookie) {
         headers.insert(header::SET_COOKIE, hv);
     }
-    (StatusCode::OK, headers, Json(json!({ "ok": true, "username": req.username })))
+    (StatusCode::OK, headers, Json(json!({ "ok": true, "username": req.username, "role": role })))
 }
 
 async fn api_logout(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
@@ -602,10 +636,124 @@ async fn api_add_bridge(State(state): State<AppState>, headers: HeaderMap, Json(
 }
 
 async fn api_apply_network(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
-    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
     let res = apply_network();
     state.tasks.record_instant("network-apply", "ifreload", &res).await;
     match res {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_vm_cloudinit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<u32>,
+    Json(req): Json<CloudInitConfig>,
+) -> impl IntoResponse {
+    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    let res = generate_cloudinit_iso(id, req);
+    state
+        .tasks
+        .record_instant("vm-cloudinit", &format!("vm/{id}"), &res.as_ref().map(|_| ()).map_err(|e| e.clone()))
+        .await;
+    match res {
+        Ok(path) => Json(json!({ "ok": true, "iso": path })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_list_schedules(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": list_schedules() })).into_response()
+}
+
+async fn api_add_schedule(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AddScheduleRequest>,
+) -> impl IntoResponse {
+    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    match add_schedule(req) {
+        Ok(item) => {
+            state.tasks.record_instant("backup-schedule-add", &format!("sched/{}", item.id), &Ok(())).await;
+            (StatusCode::CREATED, Json(json!({ "data": item }))).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_delete_schedule(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<u64>,
+) -> impl IntoResponse {
+    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    match delete_schedule(id) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_list_users(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": list_users() })).into_response()
+}
+
+async fn api_create_user(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateUserRequest>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match create_user(req) {
+        Ok(user) => {
+            state.tasks.record_instant("user-create", &user.username, &Ok(())).await;
+            (StatusCode::CREATED, Json(json!({ "data": user }))).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_delete_user(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(username): Path<String>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match delete_user(&username) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_list_tokens(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": list_tokens() })).into_response()
+}
+
+async fn api_create_token(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateTokenRequest>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match create_token(req) {
+        Ok(tok) => {
+            state.tasks.record_instant("token-create", &tok.id, &Ok(())).await;
+            (StatusCode::CREATED, Json(json!({ "data": tok }))).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_delete_token(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match delete_token(&id) {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }

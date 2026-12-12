@@ -1,10 +1,28 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::kvm::{ensure_dirs, vm_config_path, vm_disk_path, DATA_ROOT};
+use crate::kvm::{ensure_dirs, list_vms, vm_config_path, vm_disk_path, DATA_ROOT};
 use crate::storage::sanitize_filename;
+
+const SCHEDULES_FILE: &str = "/etc/cero-ve/backup-schedules.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupSchedule {
+    pub id: u64,
+    pub vmid: Option<u32>,
+    pub interval_hours: u64,
+    pub enabled: bool,
+    pub last_run: u64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AddScheduleRequest {
+    pub vmid: Option<u32>,
+    pub interval_hours: u64,
+    pub enabled: Option<bool>,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct BackupEntry {
@@ -109,4 +127,76 @@ pub async fn restore_backup(name: &str) -> Result<(), String> {
 pub fn delete_backup(name: &str) -> Result<(), String> {
     let clean = sanitize_filename(name)?;
     fs::remove_file(backups_dir().join(clean)).map_err(|e| e.to_string())
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn list_schedules() -> Vec<BackupSchedule> {
+    fs::read_to_string(SCHEDULES_FILE)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_schedules(list: &[BackupSchedule]) -> Result<(), String> {
+    let _ = fs::create_dir_all("/etc/cero-ve");
+    let json = serde_json::to_string_pretty(list).map_err(|e| e.to_string())?;
+    fs::write(SCHEDULES_FILE, json).map_err(|e| e.to_string())
+}
+
+pub fn add_schedule(req: AddScheduleRequest) -> Result<BackupSchedule, String> {
+    let mut list = list_schedules();
+    let id = list.iter().map(|s| s.id).max().unwrap_or(0) + 1;
+    let item = BackupSchedule {
+        id,
+        vmid: req.vmid,
+        interval_hours: req.interval_hours.clamp(1, 720),
+        enabled: req.enabled.unwrap_or(true),
+        last_run: 0,
+    };
+    list.push(item.clone());
+    save_schedules(&list)?;
+    Ok(item)
+}
+
+pub fn delete_schedule(id: u64) -> Result<(), String> {
+    let mut list = list_schedules();
+    list.retain(|s| s.id != id);
+    save_schedules(&list)
+}
+
+pub async fn run_due_schedules() {
+    let mut list = list_schedules();
+    let now = now_secs();
+    let mut changed = false;
+    for sched in &mut list {
+        if !sched.enabled {
+            continue;
+        }
+        let interval_secs = sched.interval_hours.saturating_mul(3600);
+        if now.saturating_sub(sched.last_run) < interval_secs {
+            continue;
+        }
+        let targets: Vec<u32> = match sched.vmid {
+            Some(id) => vec![id],
+            None => list_vms()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|v| v.config.id)
+                .collect(),
+        };
+        for vmid in targets {
+            let _ = create_vm_backup(vmid).await;
+        }
+        sched.last_run = now;
+        changed = true;
+    }
+    if changed {
+        let _ = save_schedules(&list);
+    }
 }

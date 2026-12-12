@@ -18,6 +18,10 @@ const state = {
   firewall: [],
   history: [],
   interfaces: [],
+  schedules: [],
+  users: [],
+  tokens: [],
+  lastCreatedToken: "",
   snapshots: [],
   shellTarget: "host",
   shellOutput: "",
@@ -90,7 +94,7 @@ async function api(path, method = "GET", body = null) {
 
 async function refreshAll(silent = false) {
   try {
-    const [node, vms, cts, isos, backups, tasks, cluster, ha, fw, hist, nets] = await Promise.all([
+    const [node, vms, cts, isos, backups, tasks, cluster, ha, fw, hist, nets, scheds, users, tokens] = await Promise.all([
       api("/node/telemetry"),
       api("/vms"),
       api("/containers"),
@@ -102,6 +106,9 @@ async function refreshAll(silent = false) {
       api("/firewall"),
       api("/node/history").catch(() => ({ data: [] })),
       api("/network").catch(() => ({ data: [] })),
+      api("/schedules").catch(() => ({ data: [] })),
+      api("/users").catch(() => ({ data: [] })),
+      api("/tokens").catch(() => ({ data: [] })),
     ]);
     state.authed = true;
     state.telemetry = node.telemetry;
@@ -116,6 +123,9 @@ async function refreshAll(silent = false) {
     state.firewall = fw.data || [];
     state.history = hist.data || [];
     state.interfaces = nets.data || [];
+    state.schedules = scheds.data || [];
+    state.users = users.data || [];
+    state.tokens = tokens.data || [];
     if (state.scopeType === "vm" && state.tab === "snapshots") {
       const snaps = await api(`/vms/${state.scopeId}/snapshots`).catch(() => ({ data: [] }));
       state.snapshots = snaps.data || [];
@@ -185,7 +195,9 @@ function getContextTabs() {
       ["summary", "Summary"],
       ["cluster", "Cluster"],
       ["ha", "HA"],
+      ["backup", "Backup"],
       ["firewall", "Firewall"],
+      ["permissions", "Permissions"],
       ["storage", "Storage"],
     ];
   }
@@ -201,6 +213,7 @@ function getContextTabs() {
     return [
       ["summary", "Summary"],
       ["hardware", "Hardware"],
+      ["cloudinit", "Cloud-Init"],
       ["snapshots", "Snapshots"],
       ["backup", "Backup"],
     ];
@@ -349,6 +362,43 @@ function renderMain() {
           <div class="table-wrap"><table><thead><tr><th>#</th><th>Dir</th><th>Action</th><th>Proto</th><th>Port</th><th>Remove</th></tr></thead>
           <tbody>${state.firewall.map((r) => `<tr><td>${r.id}</td><td>${esc(r.direction)}</td><td><strong>${esc(r.action)}</strong></td><td>${esc(r.protocol)}</td><td>${esc(r.port)}</td><td><button type="button" class="btn-danger btn-xs" data-fw-del="${r.id}">Delete</button></td></tr>`).join("") || `<tr><td colspan="6">No firewall rules configured.</td></tr>`}</tbody></table></div>
         </section>`;
+    } else if (state.tab === "backup") {
+      html = `
+        <section class="panel">
+          <div class="panel-head"><h2>Scheduled Backup Jobs</h2></div>
+          <form id="sched-form" class="field-row" style="margin-bottom:12px;align-items:end;">
+            <div class="field-group" style="margin:0;"><label>Target VM</label><select name="vmid"><option value="">All VMs</option>${state.vms.map((v) => `<option value="${v.id}">${v.id} (${esc(v.name)})</option>`).join("")}</select></div>
+            <div class="field-group" style="margin:0;"><label>Interval</label><select name="interval_hours"><option value="1">Hourly (1h)</option><option value="6">Every 6h</option><option value="12">Every 12h</option><option value="24" selected>Daily (24h)</option><option value="168">Weekly (7d)</option></select></div>
+            <button type="submit" class="btn-primary">Add Schedule</button>
+          </form>
+          <div class="table-wrap"><table><thead><tr><th>ID</th><th>Target</th><th>Interval</th><th>Last Run</th><th>Remove</th></tr></thead>
+          <tbody>${state.schedules.map((s) => `<tr><td>${s.id}</td><td>${s.vmid ? `VM ${s.vmid}` : "All VMs"}</td><td>Every ${s.interval_hours}h</td><td>${s.last_run ? formatTime(s.last_run) : "Pending"}</td><td><button type="button" class="btn-danger btn-xs" data-sched-del="${s.id}">Delete</button></td></tr>`).join("") || `<tr><td colspan="5">No backup schedules configured.</td></tr>`}</tbody></table></div>
+        </section>`;
+    } else if (state.tab === "permissions") {
+      html = `
+        <section class="panel">
+          <div class="panel-head"><h2>Users (RBAC)</h2></div>
+          <form id="user-form" class="field-row" style="margin-bottom:12px;align-items:end;">
+            <div class="field-group" style="margin:0;"><label>Username</label><input name="username" required placeholder="ops" /></div>
+            <div class="field-group" style="margin:0;"><label>Password</label><input name="password" type="password" required minlength="4" /></div>
+            <div class="field-group" style="margin:0;"><label>Role</label><select name="role"><option value="Administrator">Administrator</option><option value="PVEAdmin" selected>PVEAdmin</option><option value="PVEAuditor">PVEAuditor (Read-Only)</option></select></div>
+            <div class="field-group" style="margin:0;"><label>Comment</label><input name="comment" placeholder="Optional" /></div>
+            <button type="submit" class="btn-primary">Add User</button>
+          </form>
+          <div class="table-wrap"><table><thead><tr><th>Username</th><th>Role</th><th>Comment</th><th>Action</th></tr></thead>
+          <tbody>${state.users.map((u) => `<tr><td><strong>${esc(u.username)}</strong></td><td><code>${esc(u.role)}</code></td><td>${esc(u.comment || "-")}</td><td>${u.username === "root" ? "-" : `<button type="button" class="btn-danger btn-xs" data-user-del="${esc(u.username)}">Remove</button>`}</td></tr>`).join("")}</tbody></table></div>
+        </section>
+        <section class="panel">
+          <div class="panel-head"><h2>API Tokens</h2></div>
+          ${state.lastCreatedToken ? `<div class="notice" style="margin-bottom:10px;">Save token secret now (shown once): <code>Authorization: ${esc(state.lastCreatedToken)}</code></div>` : ""}
+          <form id="token-form" class="field-row" style="margin-bottom:12px;align-items:end;">
+            <div class="field-group" style="margin:0;"><label>Token Name</label><input name="token_name" required placeholder="terraform" /></div>
+            <div class="field-group" style="margin:0;"><label>Role</label><select name="role"><option value="Administrator">Administrator</option><option value="PVEAdmin" selected>PVEAdmin</option><option value="PVEAuditor">PVEAuditor</option></select></div>
+            <button type="submit" class="btn-primary">Create API Token</button>
+          </form>
+          <div class="table-wrap"><table><thead><tr><th>Token ID</th><th>Role</th><th>Created</th><th>Action</th></tr></thead>
+          <tbody>${state.tokens.map((tk) => `<tr><td><code>${esc(tk.id)}</code></td><td>${esc(tk.role)}</td><td>${formatTime(tk.created_at)}</td><td><button type="button" class="btn-danger btn-xs" data-token-del="${esc(tk.id)}">Revoke</button></td></tr>`).join("") || `<tr><td colspan="4">No API tokens created.</td></tr>`}</tbody></table></div>
+        </section>`;
     } else {
       html = `<section class="panel"><div class="panel-head"><h2>Storage Pools</h2></div>
         <div class="table-wrap"><table><thead><tr><th>ID</th><th>Path</th><th>Content</th><th>Used / Total</th></tr></thead>
@@ -431,6 +481,22 @@ function renderMain() {
             <div class="field-group" style="margin:0;"><label>Bridge</label><select name="bridge">${bridges.map((b) => `<option value="${esc(b)}" ${vm.bridge === b ? "selected" : ""}>${esc(b)}</option>`).join("")}</select></div>
             <div class="field-group" style="margin:0;"><label>CD/DVD (ISO)</label><select name="iso"><option value="">None</option>${state.isos.map((i) => `<option value="${esc(i.name)}" ${vm.iso === i.name ? "selected" : ""}>${esc(i.name)}</option>`).join("")}</select></div>
             <button type="submit" class="btn-primary">Apply</button>
+          </form></section>`;
+      } else if (state.tab === "cloudinit") {
+        const ci = vm.cloudinit || {};
+        html = `<section class="panel"><div class="panel-head"><h2>Cloud-Init Configuration (NoCloud ISO)</h2></div>
+          <form id="cloudinit-form">
+            <div class="field-row">
+              <div class="field-group"><label>User</label><input name="user" value="${esc(ci.user || "ubuntu")}" placeholder="ubuntu" /></div>
+              <div class="field-group"><label>Password</label><input name="password" type="password" value="${esc(ci.password || "")}" placeholder="Optional" /></div>
+            </div>
+            <div class="field-row">
+              <div class="field-group"><label>IPv4 / CIDR</label><input name="ip_cidr" value="${esc(ci.ip_cidr || "")}" placeholder="192.168.1.50/24 (blank = DHCP)" /></div>
+              <div class="field-group"><label>Gateway</label><input name="gateway" value="${esc(ci.gateway || "")}" placeholder="192.168.1.1" /></div>
+              <div class="field-group"><label>DNS Server</label><input name="dns" value="${esc(ci.dns || "")}" placeholder="1.1.1.1" /></div>
+            </div>
+            <div class="field-group"><label>SSH Public Key</label><input name="ssh_key" value="${esc(ci.ssh_key || "")}" placeholder="ssh-ed25519 AAAA..." /></div>
+            <button type="submit" class="btn-primary">Regenerate Cloud-Init Image</button>
           </form></section>`;
       } else if (state.tab === "snapshots") {
         html = `<section class="panel"><div class="panel-head"><h2>Snapshots</h2>
@@ -715,6 +781,23 @@ function bindEvents() {
     const fwDel = e.target.closest("[data-fw-del]");
     if (fwDel) { await api(`/firewall/${fwDel.dataset.fwDel}`, "DELETE"); await refreshAll(); return; }
 
+    const schedDel = e.target.closest("[data-sched-del]");
+    if (schedDel) { await api(`/schedules/${schedDel.dataset.schedDel}`, "DELETE"); await refreshAll(); return; }
+
+    const userDel = e.target.closest("[data-user-del]");
+    if (userDel && confirm(`Delete user ${userDel.dataset.userDel}?`)) {
+      try { await api(`/users/${encodeURIComponent(userDel.dataset.userDel)}`, "DELETE"); await refreshAll(); }
+      catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+
+    const tokDel = e.target.closest("[data-token-del]");
+    if (tokDel && confirm(`Revoke API token ${tokDel.dataset.tokenDel}?`)) {
+      try { await api(`/tokens/${encodeURIComponent(tokDel.dataset.tokenDel)}`, "DELETE"); await refreshAll(); }
+      catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+
     if (e.target.id === "apply-fw-btn") {
       try { await api("/firewall/apply", "POST"); flash("Firewall rules applied to nftables."); await refreshAll(); }
       catch (err) { state.error = err.message; renderMain(); }
@@ -776,6 +859,49 @@ function bindEvents() {
       const fd = new FormData(e.target);
       await api("/firewall", "POST", { direction: String(fd.get("direction")), action: String(fd.get("action")), protocol: String(fd.get("protocol")), port: String(fd.get("port") || "any") });
       e.target.reset(); flash("Firewall rule added."); await refreshAll(); return;
+    }
+    if (e.target.id === "sched-form") {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      const vmidRaw = String(fd.get("vmid") || "");
+      await api("/schedules", "POST", { vmid: vmidRaw ? Number(vmidRaw) : null, interval_hours: Number(fd.get("interval_hours") || 24), enabled: true });
+      flash("Backup schedule created."); await refreshAll(); return;
+    }
+    if (e.target.id === "user-form") {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      try {
+        await api("/users", "POST", { username: String(fd.get("username")), password: String(fd.get("password")), role: String(fd.get("role")), comment: String(fd.get("comment") || "") });
+        e.target.reset(); flash("User created."); await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+    if (e.target.id === "token-form") {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      try {
+        const res = await api("/tokens", "POST", { token_name: String(fd.get("token_name")), role: String(fd.get("role")) });
+        state.lastCreatedToken = res.data?.token_header || "";
+        e.target.reset(); flash("API token created."); await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+    if (e.target.id === "cloudinit-form") {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      try {
+        await api(`/vms/${state.scopeId}/cloudinit`, "POST", {
+          user: String(fd.get("user") || "ubuntu"),
+          password: String(fd.get("password") || ""),
+          ssh_key: String(fd.get("ssh_key") || ""),
+          ip_cidr: String(fd.get("ip_cidr") || ""),
+          gateway: String(fd.get("gateway") || ""),
+          dns: String(fd.get("dns") || ""),
+        });
+        flash("Cloud-Init ISO generated. Restart VM to apply.");
+        await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return;
     }
     if (e.target.id === "edit-vm-form") {
       e.preventDefault();
