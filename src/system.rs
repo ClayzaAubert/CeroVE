@@ -163,6 +163,37 @@ pub fn save_note(key: &str, text: String) -> Result<(), String> {
     fs::write(NOTES_FILE, json).map_err(|e| e.to_string())
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct HostSystemInfo {
+    pub dns: String,
+    pub hosts: String,
+    pub time: String,
+}
+
+pub fn get_host_system_info() -> HostSystemInfo {
+    let dns = fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
+    let hosts = fs::read_to_string("/etc/hosts").unwrap_or_default();
+    let time = Command::new("date")
+        .arg("+%Y-%m-%d %H:%M:%S %Z")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_else(|_| "unknown".into());
+    HostSystemInfo { dns, hosts, time }
+}
+
+pub fn node_power_action(action: &str) -> Result<(), String> {
+    let cmd = match action {
+        "reboot" => "reboot",
+        "shutdown" => "poweroff",
+        _ => return Err("Unsupported power action".into()),
+    };
+    Command::new("systemctl")
+        .arg(cmd)
+        .spawn()
+        .map_err(|e| format!("systemctl {cmd} failed: {e}"))?;
+    Ok(())
+}
+
 pub fn get_notification_config() -> NotificationConfig {
     fs::read_to_string(NOTIFY_FILE)
         .ok()

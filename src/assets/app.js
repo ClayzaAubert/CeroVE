@@ -13,6 +13,7 @@ const state = {
   wizStep: 0,
   ctWizStep: 0,
   services: [],
+  sysInfo: { dns: "", hosts: "", time: "" },
   syslog: [],
   updates: [],
   notes: {},
@@ -172,6 +173,10 @@ async function refreshAll(silent = false) {
     state.pciDevices = pcis.data || [];
     state.services = svcs.data || [];
     state.notifications = notif.data || state.notifications;
+    if (state.scopeType === "node" && state.tab === "services") {
+      const siRes = await api("/node/system-info").catch(() => ({ data: {} }));
+      state.sysInfo = siRes.data || state.sysInfo;
+    }
     if (state.scopeType === "node" && state.tab === "syslog") {
       const logRes = await api("/node/syslog").catch(() => ({ data: [] }));
       state.syslog = logRes.data || [];
@@ -684,6 +689,9 @@ function renderMain() {
     }
   } else if (state.scopeType === "node") {
     heading = `Node '${host}' - ${state.tab[0].toUpperCase() + state.tab.slice(1)}`;
+    toolbar.innerHTML = `<button type="button" class="btn-secondary btn-sm" id="node-quick-shell">Shell</button>
+      <button type="button" class="btn-secondary btn-sm" data-node-power="reboot">Reboot</button>
+      <button type="button" class="btn-danger btn-sm" data-node-power="shutdown">Shutdown</button>`;
     if (state.tab === "summary") {
       const memPct = pct(t?.mem_used_bytes, t?.mem_total_bytes);
       const diskPct = pct(t?.disk_used_bytes, t?.disk_total_bytes);
@@ -739,7 +747,12 @@ function renderMain() {
     } else if (state.tab === "services") {
       html = `<section class="panel"><div class="panel-head"><h2>System Services</h2></div>
         <div class="table-wrap"><table><thead><tr><th>Service</th><th>Status</th><th>Boot</th><th>Description</th><th>Actions</th></tr></thead>
-        <tbody>${state.services.map((s) => `<tr><td><code>${esc(s.name)}</code></td><td><span class="status-tag status-${s.active === "active" ? "running" : "stopped"}">${esc(s.active)}</span></td><td>${esc(s.enabled)}</td><td>${esc(s.description)}</td><td><div class="action-row"><button type="button" class="btn-secondary btn-xs" data-svc-act="restart" data-svc-name="${esc(s.name)}">Restart</button><button type="button" class="btn-secondary btn-xs" data-svc-act="start" data-svc-name="${esc(s.name)}">Start</button><button type="button" class="btn-danger btn-xs" data-svc-act="stop" data-svc-name="${esc(s.name)}">Stop</button></div></td></tr>`).join("") || `<tr><td colspan="5">No services reported.</td></tr>`}</tbody></table></div></section>`;
+        <tbody>${state.services.map((s) => `<tr><td><code>${esc(s.name)}</code></td><td><span class="status-tag status-${s.active === "active" ? "running" : "stopped"}">${esc(s.active)}</span></td><td>${esc(s.enabled)}</td><td>${esc(s.description)}</td><td><div class="action-row"><button type="button" class="btn-secondary btn-xs" data-svc-act="restart" data-svc-name="${esc(s.name)}">Restart</button><button type="button" class="btn-secondary btn-xs" data-svc-act="start" data-svc-name="${esc(s.name)}">Start</button><button type="button" class="btn-danger btn-xs" data-svc-act="stop" data-svc-name="${esc(s.name)}">Stop</button></div></td></tr>`).join("") || `<tr><td colspan="5">No services reported.</td></tr>`}</tbody></table></div></section>
+        <section class="panel"><div class="panel-head"><h2>Host Time, DNS &amp; Hosts</h2><span class="helper-text" style="margin:0;"><code>${esc(state.sysInfo?.time || "")}</code></span></div>
+        <div class="spec-grid">
+          <div class="metric-block"><div class="metric-label"><span>DNS (/etc/resolv.conf)</span></div><pre style="margin:0;font-family:var(--font-mono);font-size:0.78rem;white-space:pre-wrap;">${esc(state.sysInfo?.dns || "-")}</pre></div>
+          <div class="metric-block"><div class="metric-label"><span>Hosts (/etc/hosts)</span></div><pre style="margin:0;font-family:var(--font-mono);font-size:0.78rem;white-space:pre-wrap;">${esc(state.sysInfo?.hosts || "-")}</pre></div>
+        </div></section>`;
     } else if (state.tab === "syslog") {
       html = `<section class="panel"><div class="panel-head"><h2>System Log (journalctl)</h2><button type="button" class="btn-secondary btn-sm" id="refresh-syslog-btn">Refresh</button></div>
         <div class="shell-box" style="height:420px;">${esc((state.syslog || []).join("\n") || "Click Refresh to load journalctl entries.")}</div></section>`;
@@ -914,7 +927,8 @@ function renderMain() {
         </div></section>${renderNotesPanel()}`;
     }
   } else {
-    heading = `Storage 'local' - ${state.tab[0].toUpperCase() + state.tab.slice(1)}`;
+    const pool = state.pools.find((p) => p.id === state.scopeId) || { id: state.scopeId || "local", kind: "dir", target: "/var/lib/cero-ve", mountpoint: "/var/lib/cero-ve", content: "images, isos, backups, templates" };
+    heading = `Storage '${pool.id}' - ${state.tab[0].toUpperCase() + state.tab.slice(1)}`;
     if (state.tab === "isos") {
       html = `<section class="panel"><div class="panel-head"><h2>ISO Images</h2></div>
         <form id="upload-iso-form" class="field-row" style="margin-bottom:10px;align-items:end;"><div class="field-group" style="margin:0;"><label>Upload ISO</label><input id="iso-file" name="file" type="file" accept=".iso,.img" required /></div><button type="submit" class="btn-primary" id="upload-iso-btn">Upload</button></form>
@@ -930,7 +944,20 @@ function renderMain() {
         <div class="table-wrap"><table><thead><tr><th>Archive</th><th>Size</th><th>Actions</th></tr></thead><tbody>${state.backups.map((b) => `<tr><td><code>${esc(b.name)}</code></td><td>${formatBytes(b.size_bytes)}</td><td><div class="action-row"><button type="button" class="btn-primary btn-xs" data-bak-restore="${esc(b.name)}">Restore</button><button type="button" class="btn-danger btn-xs" data-bak-del="${esc(b.name)}">Remove</button></div></td></tr>`).join("") || `<tr><td colspan="3">No backups.</td></tr>`}</tbody></table></div></section>`;
     } else {
       const diskPct = pct(t?.disk_used_bytes, t?.disk_total_bytes);
-      html = `<section class="panel"><div class="panel-head"><h2>Storage 'local' Summary</h2></div><div class="metric-block"><div class="metric-label"><span>Usage</span><span>${formatBytes(t?.disk_used_bytes)} / ${formatBytes(t?.disk_total_bytes)}</span></div><div class="metric-value">${diskPct}%</div><div class="bar"><div class="bar-fill" style="width:${diskPct}%"></div></div></div></section>`;
+      html = `<section class="panel"><div class="panel-head"><h2>Storage '${esc(pool.id)}' Summary</h2><span class="status-tag status-running">${esc(pool.kind)}</span></div>
+        <div class="spec-grid" style="margin-bottom:12px;">
+          <table class="kv-table"><tbody>
+            <tr><td>Storage ID</td><td><strong>${esc(pool.id)}</strong></td></tr>
+            <tr><td>Type</td><td><code>${esc(pool.kind)}</code></td></tr>
+            <tr><td>Content</td><td>${esc(pool.content)}</td></tr>
+          </tbody></table>
+          <table class="kv-table"><tbody>
+            <tr><td>Target / Export</td><td><code>${esc(pool.target)}</code></td></tr>
+            <tr><td>Mountpoint</td><td><code>${esc(pool.mountpoint)}</code></td></tr>
+            <tr><td>Usage</td><td>${formatBytes(t?.disk_used_bytes)} / ${formatBytes(t?.disk_total_bytes)} (${diskPct}%)</td></tr>
+          </tbody></table>
+        </div>
+        <div class="bar"><div class="bar-fill" style="width:${diskPct}%"></div></div></section>`;
     }
   }
 
@@ -1182,6 +1209,7 @@ function bindEvents() {
     const bridges = state.telemetry?.bridges || ["vmbr0"];
     $("#ct-bridge").innerHTML = bridges.map((b) => `<option value="${esc(b)}">${esc(b)}</option>`).join("");
     $("#ct-tpl-storage").innerHTML = (state.pools.length ? state.pools : [{ id: "local" }]).map((p) => `<option value="${esc(p.id)}">${esc(p.id)}</option>`).join("");
+    $("#ct-disk-storage").innerHTML = (state.pools.length ? state.pools : [{ id: "local" }]).map((p) => `<option value="${esc(p.id)}">${esc(p.id)}</option>`).join("");
     const tpls = state.lxcTemplates.length
       ? state.lxcTemplates
       : [
@@ -1198,18 +1226,19 @@ function bindEvents() {
   });
 
   function setCtWizStep(step) {
-    state.ctWizStep = Math.max(0, Math.min(6, step));
+    state.ctWizStep = Math.max(0, Math.min(7, step));
     document.querySelectorAll("[data-ctwiz-step]").forEach((b) => b.classList.toggle("active", Number(b.dataset.ctwizStep) === state.ctWizStep));
     document.querySelectorAll("[data-ctwiz-panel]").forEach((p) => { p.hidden = Number(p.dataset.ctwizPanel) !== state.ctWizStep; });
     $("#ctwiz-back-btn").disabled = state.ctWizStep === 0;
-    $("#ctwiz-next-btn").hidden = state.ctWizStep === 6;
-    $("#ctwiz-finish-btn").hidden = state.ctWizStep !== 6;
-    if (state.ctWizStep === 6) {
+    $("#ctwiz-next-btn").hidden = state.ctWizStep === 7;
+    $("#ctwiz-finish-btn").hidden = state.ctWizStep !== 7;
+    if (state.ctWizStep === 7) {
       const fd = new FormData($("#create-ct-form"));
       const tplLabel = String(fd.get("template") || "debian|trixie").replace("|", " / ");
       const rows = [
         ["Hostname", fd.get("name") || "-"],
         ["Template", `${fd.get("tpl_storage") || "local"}: ${tplLabel}`],
+        ["Root Disk", `${fd.get("disk_storage") || "local"} (${fd.get("disk_gb") || 8} GiB)`],
         ["CPU", `${fd.get("cores")} core(s)`],
         ["Memory / Swap", `${fd.get("memory_mb")} MiB / ${fd.get("swap_mb")} MiB`],
         ["Network", `${fd.get("bridge")} (${fd.get("ip_cidr") || "DHCP"})`],
@@ -1416,6 +1445,18 @@ function bindEvents() {
     const closeBtn = e.target.closest("[data-close-modal]");
     if (closeBtn) { document.getElementById(closeBtn.dataset.closeModal)?.close(); return; }
     if (e.target.id === "shell-connect-btn") { connectShell(state.shellTarget); return; }
+    if (e.target.id === "node-quick-shell") {
+      state.tab = "shell";
+      renderAll();
+      connectShell("host");
+      return;
+    }
+    const nodePwr = e.target.closest("[data-node-power]");
+    if (nodePwr && confirm(`Are you sure you want to ${nodePwr.dataset.nodePower} host '${state.telemetry?.hostname || "cerove"}'?`)) {
+      try { await api(`/node/power/${nodePwr.dataset.nodePower}`, "POST"); flash(`Host ${nodePwr.dataset.nodePower} initiated.`); }
+      catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
 
     const vncBtn = e.target.closest("[data-vm-vnc]");
     if (vncBtn) { openVncConsole(Number(vncBtn.dataset.vmVnc), vncBtn.dataset.vmName || ""); return; }

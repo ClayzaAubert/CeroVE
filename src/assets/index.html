@@ -202,11 +202,12 @@
         <div class="wizard-tabs" id="ct-wizard-tabs">
           <button type="button" class="wiz-tab active" data-ctwiz-step="0">General</button>
           <button type="button" class="wiz-tab" data-ctwiz-step="1">Template</button>
-          <button type="button" class="wiz-tab" data-ctwiz-step="2">CPU</button>
-          <button type="button" class="wiz-tab" data-ctwiz-step="3">Memory</button>
-          <button type="button" class="wiz-tab" data-ctwiz-step="4">Network</button>
-          <button type="button" class="wiz-tab" data-ctwiz-step="5">DNS</button>
-          <button type="button" class="wiz-tab" data-ctwiz-step="6">Confirm</button>
+          <button type="button" class="wiz-tab" data-ctwiz-step="2">Disks</button>
+          <button type="button" class="wiz-tab" data-ctwiz-step="3">CPU</button>
+          <button type="button" class="wiz-tab" data-ctwiz-step="4">Memory</button>
+          <button type="button" class="wiz-tab" data-ctwiz-step="5">Network</button>
+          <button type="button" class="wiz-tab" data-ctwiz-step="6">DNS</button>
+          <button type="button" class="wiz-tab" data-ctwiz-step="7">Confirm</button>
         </div>
         <div class="wiz-panel" data-ctwiz-panel="0">
           <div class="field-row">
@@ -223,25 +224,31 @@
           <p class="helper-text" style="margin-top:8px;">Select a container template (cached locally or pulled automatically from images.linuxcontainers.org).</p>
         </div>
         <div class="wiz-panel" data-ctwiz-panel="2" hidden>
-          <div class="field-group"><label for="ct-cores">Cores</label><input id="ct-cores" name="cores" type="number" min="1" max="64" value="1" required /></div>
+          <div class="field-row">
+            <div class="field-group"><label for="ct-disk-storage">Storage</label><select id="ct-disk-storage" name="disk_storage"><option value="local">local</option></select></div>
+            <div class="field-group"><label for="ct-disk-gb">Disk size (GiB)</label><input id="ct-disk-gb" name="disk_gb" type="number" min="1" value="8" required /></div>
+          </div>
         </div>
         <div class="wiz-panel" data-ctwiz-panel="3" hidden>
+          <div class="field-group"><label for="ct-cores">Cores</label><input id="ct-cores" name="cores" type="number" min="1" max="64" value="1" required /></div>
+        </div>
+        <div class="wiz-panel" data-ctwiz-panel="4" hidden>
           <div class="field-row">
             <div class="field-group"><label for="ct-mem">Memory (MiB)</label><input id="ct-mem" name="memory_mb" type="number" min="128" step="128" value="512" required /></div>
             <div class="field-group"><label for="ct-swap">Swap (MiB)</label><input id="ct-swap" name="swap_mb" type="number" min="0" step="128" value="512" required /></div>
           </div>
         </div>
-        <div class="wiz-panel" data-ctwiz-panel="4" hidden>
+        <div class="wiz-panel" data-ctwiz-panel="5" hidden>
           <div class="field-row">
             <div class="field-group"><label for="ct-bridge">Bridge</label><select id="ct-bridge" name="bridge"></select></div>
             <div class="field-group"><label for="ct-ip">IPv4 / CIDR (blank = DHCP)</label><input id="ct-ip" name="ip_cidr" placeholder="e.g. 192.168.1.60/24" /></div>
             <div class="field-group"><label for="ct-gw">Gateway (optional)</label><input id="ct-gw" name="gateway" placeholder="e.g. 192.168.1.1" /></div>
           </div>
         </div>
-        <div class="wiz-panel" data-ctwiz-panel="5" hidden>
+        <div class="wiz-panel" data-ctwiz-panel="6" hidden>
           <div class="field-group"><label for="ct-dns">DNS Server (optional)</label><input id="ct-dns" name="dns" placeholder="e.g. 1.1.1.1" /></div>
         </div>
-        <div class="wiz-panel" data-ctwiz-panel="6" hidden>
+        <div class="wiz-panel" data-ctwiz-panel="7" hidden>
           <div id="ct-confirm-summary" class="table-wrap"></div>
         </div>
         <p class="error-inline" id="ct-error" hidden></p>

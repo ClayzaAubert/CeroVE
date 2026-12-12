@@ -61,9 +61,9 @@ use cero_core::storage_pools::{
     add_pool, delete_pool, list_pools, list_zfs_pools, AddPoolRequest,
 };
 use cero_core::system::{
-    get_notification_config, list_apt_updates, list_notes, list_services, read_syslog,
-    refresh_apt_updates, render_prometheus_metrics, save_note, save_notification_config,
-    service_action, upgrade_apt_packages, NotificationConfig,
+    get_host_system_info, get_notification_config, list_apt_updates, list_notes, list_services,
+    node_power_action, read_syslog, refresh_apt_updates, render_prometheus_metrics, save_note,
+    save_notification_config, service_action, upgrade_apt_packages, NotificationConfig,
 };
 use cero_core::tasks::TaskStore;
 use cero_core::telemetry::{
@@ -149,6 +149,8 @@ async fn main() {
         .route("/api/v1/node/pci", get(api_list_pci))
         .route("/api/v1/node/services", get(api_list_services))
         .route("/api/v1/node/services/{unit}/{action}", post(api_service_action))
+        .route("/api/v1/node/system-info", get(api_host_system_info))
+        .route("/api/v1/node/power/{action}", post(api_node_power))
         .route("/api/v1/node/syslog", get(api_syslog))
         .route("/api/v1/node/updates", get(api_list_updates))
         .route("/api/v1/node/updates/refresh", post(api_refresh_updates))
@@ -1359,6 +1361,25 @@ async fn api_delete_ct_snap(
 ) -> impl IntoResponse {
     if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
     match delete_ct_snapshot(&name, &snap) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_host_system_info(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": get_host_system_info() })).into_response()
+}
+
+async fn api_node_power(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(action): Path<String>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    let res = node_power_action(&action);
+    state.tasks.record_instant(&format!("node-{action}"), "host", &res).await;
+    match res {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
