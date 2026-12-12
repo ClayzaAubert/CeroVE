@@ -5,7 +5,11 @@ const state = {
   scopeId: "datacenter",
   tab: "summary",
   search: "",
+  treeView: "server",
+  nodeCollapsed: false,
+  dockTab: "tasks",
   dockCollapsed: false,
+  wizStep: 0,
   telemetry: null,
   disks: [],
   vms: [],
@@ -175,6 +179,71 @@ function renderAll(silent = false) {
   }
 }
 
+const ICONS = {
+  datacenter: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/>',
+  node: '<rect x="3" y="4" width="18" height="6" rx="1.5"/><rect x="3" y="14" width="18" height="6" rx="1.5"/><circle cx="7" cy="7" r="1"/><circle cx="7" cy="17" r="1"/>',
+  vm: '<rect x="3" y="4" width="18" height="12" rx="1.5"/><path d="M8 20h8M12 16v4"/>',
+  template: '<rect x="4" y="4" width="14" height="12" rx="1.5"/><path d="M8 20h10a2 2 0 0 0 2-2V8"/>',
+  ct: '<path d="M12 3 4 7.5v9L12 21l8-4.5v-9L12 3z"/><path d="M12 12 4 7.5M12 12l8-4.5M12 12v9"/>',
+  storage: '<ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 1.66 3.58 3 8 3s8-1.34 8-3V5"/><path d="M4 12c0 1.66 3.58 3 8 3s8-1.34 8-3"/>',
+  summary: '<path d="M4 19h16M7 15V9M12 15V5M17 15v-3"/>',
+  cluster: '<circle cx="12" cy="5" r="2.5"/><circle cx="5" cy="18" r="2.5"/><circle cx="19" cy="18" r="2.5"/><path d="M12 7.5V12m0 0-5.5 4M12 12l5.5 4"/>',
+  ha: '<path d="M12 2 4 6v6c0 5 3.4 9.4 8 10 4.6-.6 8-5 8-10V6l-8-4z"/><path d="m9 12 2 2 4-4"/>',
+  backup: '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/>',
+  replication: '<path d="M17 2l4 4-4 4"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><path d="M7 22l-4-4 4-4"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/>',
+  sdn: '<rect x="3" y="3" width="6" height="6" rx="1"/><rect x="15" y="3" width="6" height="6" rx="1"/><rect x="9" y="15" width="6" height="6" rx="1"/><path d="M6 9v3h12V9M12 12v3"/>',
+  firewall: '<path d="M12 2 4 5v6c0 5.5 3.8 10.2 8 11 4.2-.8 8-5.5 8-11V5l-8-3z"/>',
+  permissions: '<circle cx="9" cy="8" r="3.5"/><path d="M3 20c0-3.3 2.7-6 6-6s6 2.7 6 6"/><path d="M16 11h5M18.5 8.5v5"/>',
+  shell: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 10 3 2-3 2M12 14h5"/>',
+  network: '<path d="M5 12h14M12 5v14"/><circle cx="12" cy="12" r="9"/>',
+  pci: '<rect x="4" y="6" width="16" height="12" rx="1.5"/><path d="M8 6V3M12 6V3M16 6V3M8 21v-3M12 21v-3M16 21v-3"/>',
+  disks: '<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="2.5"/>',
+  hardware: '<rect x="6" y="6" width="12" height="12" rx="1"/><path d="M9 3v3M15 3v3M9 18v3M15 18v3M3 9h3M3 15h3M18 9h3M18 15h3"/>',
+  cloudinit: '<path d="M6.5 19h11a4.5 4.5 0 0 0 .9-8.9A6 6 0 0 0 7 8a4 4 0 0 0-.5 11z"/>',
+  snapshots: '<path d="M4 7h4l2-2h4l2 2h4v12H4z"/><circle cx="12" cy="13" r="3"/>',
+  isos: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2.5"/>',
+  cttemplates: '<path d="M12 3v12m0 0-4-4m4 4 4-4M4 19h16"/>',
+  backups: '<path d="M4 6h16v12H4zM4 10h16"/>',
+};
+
+function ico(name, cls = "") {
+  const path = ICONS[name] || ICONS.summary;
+  return `<svg class="ico ${cls}" viewBox="0 0 24 24" aria-hidden="true">${path}</svg>`;
+}
+
+function renderRingGauge(title, pctVal, sub, strokeColor) {
+  const p = Math.max(0, Math.min(100, Number(pctVal) || 0));
+  const r = 22;
+  const c = 2 * Math.PI * r;
+  const dash = ((100 - p) / 100) * c;
+  return `<div class="gauge-card">
+    <svg width="56" height="56" viewBox="0 0 56 56" aria-hidden="true">
+      <circle cx="28" cy="28" r="${r}" fill="none" stroke="var(--surface-alt)" stroke-width="6"/>
+      <circle cx="28" cy="28" r="${r}" fill="none" stroke="${strokeColor}" stroke-width="6"
+        stroke-dasharray="${c.toFixed(1)}" stroke-dashoffset="${dash.toFixed(1)}"
+        stroke-linecap="round" transform="rotate(-90 28 28)"/>
+      <text x="28" y="31" text-anchor="middle" fill="var(--text)" font-family="var(--font-mono)" font-size="11" font-weight="600">${p}%</text>
+    </svg>
+    <div class="gauge-meta">
+      <span class="gauge-title">${esc(title)}</span>
+      <span class="gauge-val">${p}%</span>
+      <span class="gauge-sub">${esc(sub)}</span>
+    </div>
+  </div>`;
+}
+
+function getNotesKey() {
+  return `cero-notes:${state.scopeType}:${state.scopeId}`;
+}
+
+function renderNotesPanel() {
+  const saved = localStorage.getItem(getNotesKey()) || "";
+  return `<section class="panel">
+    <div class="panel-head"><h2>Notes</h2><span class="helper-text" style="margin:0;">Saved locally per object</span></div>
+    <textarea id="scope-notes" class="notes-area" placeholder="Add operational notes, IPs, or runbook reminders...">${esc(saved)}</textarea>
+  </section>`;
+}
+
 function renderTree() {
   const host = state.telemetry?.hostname || "cerove";
   const q = state.search.toLowerCase();
@@ -184,27 +253,41 @@ function renderTree() {
   const isActive = (t, id) => state.scopeType === t && String(state.scopeId) === String(id);
   const items = [
     `<button type="button" class="tree-item ${isActive("datacenter", "datacenter") ? "active" : ""}" data-scope="datacenter" data-id="datacenter">
-       <span class="dot dot-online"></span><span>Datacenter</span>
-     </button>`,
-    `<button type="button" class="tree-item tree-indent-1 ${isActive("node", host) ? "active" : ""}" data-scope="node" data-id="${esc(host)}">
-       <span class="dot dot-online"></span><span>${esc(host)}</span>
-     </button>`,
-    ...vms.map(
-      (v) => `<button type="button" class="tree-item tree-indent-2 ${isActive("vm", v.id) ? "active" : ""}" data-scope="vm" data-id="${v.id}">
-        <span class="dot ${v.status === "running" ? "dot-online" : "dot-stopped"}"></span>
-        <span>${v.id} (${esc(v.name)})</span>
-      </button>`
-    ),
-    ...cts.map(
-      (c) => `<button type="button" class="tree-item tree-indent-2 ${isActive("ct", c.name) ? "active" : ""}" data-scope="ct" data-id="${esc(c.name)}">
-        <span class="dot ${c.state === "running" ? "dot-online" : "dot-stopped"}"></span>
-        <span>ct (${esc(c.name)})</span>
-      </button>`
-    ),
-    `<button type="button" class="tree-item tree-indent-2 ${isActive("storage", "local") ? "active" : ""}" data-scope="storage" data-id="local">
-       <span class="dot dot-online"></span><span>local (storage)</span>
+       ${ico("datacenter", "ico-indigo")}<span>Datacenter</span>
      </button>`,
   ];
+
+  if (state.treeView === "storage") {
+    for (const p of state.pools) {
+      items.push(`<button type="button" class="tree-item tree-indent-1 ${isActive("storage", p.id) ? "active" : ""}" data-scope="storage" data-id="${esc(p.id)}">
+        ${ico("storage", "ico-ok")}<span>${esc(p.id)} (${esc(p.kind)})</span>
+      </button>`);
+    }
+  } else {
+    items.push(`<div class="tree-item tree-indent-1 ${isActive("node", host) ? "active" : ""}" data-scope="node" data-id="${esc(host)}" role="button" tabindex="0">
+      <button type="button" class="tree-caret" id="toggle-node-tree" aria-label="Toggle node">${state.nodeCollapsed ? "▸" : "▾"}</button>
+      ${ico("node", "ico-ok")}<span>${esc(host)}</span>
+    </div>`);
+    if (!state.nodeCollapsed) {
+      for (const v of vms) {
+        const iconName = v.is_template ? "template" : "vm";
+        const iconCls = v.status === "running" ? "ico-ok" : "ico-muted";
+        items.push(`<button type="button" class="tree-item tree-indent-2 ${isActive("vm", v.id) ? "active" : ""}" data-scope="vm" data-id="${v.id}">
+          ${ico(iconName, iconCls)}<span>${v.id} (${esc(v.name)})</span>
+        </button>`);
+      }
+      for (const c of cts) {
+        items.push(`<button type="button" class="tree-item tree-indent-2 ${isActive("ct", c.name) ? "active" : ""}" data-scope="ct" data-id="${esc(c.name)}">
+          ${ico("ct", c.state === "running" ? "ico-ok" : "ico-muted")}<span>ct (${esc(c.name)})</span>
+        </button>`);
+      }
+      for (const p of state.pools) {
+        items.push(`<button type="button" class="tree-item tree-indent-2 ${isActive("storage", p.id) ? "active" : ""}" data-scope="storage" data-id="${esc(p.id)}">
+          ${ico("storage", "ico-indigo")}<span>${esc(p.id)} (${esc(p.kind)})</span>
+        </button>`);
+      }
+    }
+  }
   $("#server-tree").innerHTML = items.join("");
 }
 
@@ -269,12 +352,26 @@ function renderContextNav() {
   $("#context-nav").innerHTML = tabs
     .map(
       ([k, label]) =>
-        `<button type="button" class="ctx-item ${state.tab === k ? "active" : ""}" data-tab="${k}">${label}</button>`
+        `<button type="button" class="ctx-item ${state.tab === k ? "active" : ""}" data-tab="${k}">${ico(k)}<span>${label}</span></button>`
     )
     .join("");
 }
 
 function renderTasksDock() {
+  document.querySelectorAll("[data-dock-tab]").forEach((b) => {
+    b.classList.toggle("active", b.dataset.dockTab === state.dockTab);
+  });
+  if (state.dockTab === "log") {
+    const logs = state.tasks.slice(0, 20).map(
+      (t) => `<tr><td>${formatTime(t.started_at)}</td><td>${esc(state.telemetry?.hostname || "cerove")}</td><td>cero-daemon</td><td><code>${esc(t.action)}</code> on <code>${esc(t.target)}</code> → ${esc(t.status)} ${esc(t.output || "")}</td></tr>`
+    );
+    $("#dock-tasks-body").innerHTML = `
+      <table>
+        <thead><tr><th>Time</th><th>Node</th><th>Service</th><th>Log Message</th></tr></thead>
+        <tbody>${logs.join("") || `<tr><td colspan="4" style="color:var(--text-muted);">Cluster log is empty.</td></tr>`}</tbody>
+      </table>`;
+    return;
+  }
   const rows = state.tasks.slice(0, 12).map(
     (t) => `
     <tr>
@@ -310,18 +407,25 @@ function renderMain() {
       html = `
         <section class="panel">
           <div class="panel-head"><h2>Health &amp; Resources</h2><span class="status-tag status-running">${state.cluster ? `Cluster: ${esc(state.cluster.cluster_name)}` : "Standalone Node"}</span></div>
-          <div class="metric-grid">
-            <div class="metric-block"><div class="metric-label"><span>CPU</span><span>${t?.cpu_cores || 0} Cores</span></div><div class="metric-value">${t?.cpu_usage_pct || 0}%</div><div class="bar"><div class="bar-fill" style="width:${t?.cpu_usage_pct || 0}%"></div></div></div>
-            <div class="metric-block"><div class="metric-label"><span>Memory</span><span>${formatBytes(t?.mem_used_bytes)} / ${formatBytes(t?.mem_total_bytes)}</span></div><div class="metric-value">${memPct}%</div><div class="bar"><div class="bar-fill" style="width:${memPct}%"></div></div></div>
-            <div class="metric-block"><div class="metric-label"><span>Storage</span><span>${formatBytes(t?.disk_used_bytes)} / ${formatBytes(t?.disk_total_bytes)}</span></div><div class="metric-value">${diskPct}%</div><div class="bar"><div class="bar-fill" style="width:${diskPct}%"></div></div></div>
-            <div class="metric-block"><div class="metric-label"><span>Guests</span><span>VMs / LXC</span></div><div class="metric-value">${runVms}/${state.vms.length} VM · ${runCts}/${state.containers.length} CT</div></div>
+          <div class="gauge-grid">
+            ${renderRingGauge("CPU", t?.cpu_usage_pct || 0, `${t?.cpu_cores || 0} Cores`, "#17e8c4")}
+            ${renderRingGauge("Memory", memPct, `${formatBytes(t?.mem_used_bytes)} / ${formatBytes(t?.mem_total_bytes)}`, "#5b6ef5")}
+            ${renderRingGauge("Storage", diskPct, `${formatBytes(t?.disk_used_bytes)} / ${formatBytes(t?.disk_total_bytes)}`, "#17e8c4")}
+            <div class="gauge-card">
+              <div class="gauge-meta">
+                <span class="gauge-title">Guests Running</span>
+                <span class="gauge-val">${runVms}/${state.vms.length} VM · ${runCts}/${state.containers.length} CT</span>
+                <span class="gauge-sub">Pools: ${state.pools.length} · SDN: ${state.sdn.length}</span>
+              </div>
+            </div>
           </div>
         </section>
         <section class="panel">
           <div class="panel-head"><h2>Nodes</h2></div>
           <div class="table-wrap"><table><thead><tr><th>Name</th><th>Status</th><th>CPU</th><th>Memory</th><th>Uptime</th></tr></thead>
           <tbody><tr><td><strong>${esc(host)}</strong></td><td><span class="status-tag status-running">Online</span></td><td>${t?.cpu_usage_pct || 0}%</td><td>${memPct}%</td><td>${formatUptime(t?.uptime_secs)}</td></tr></tbody></table></div>
-        </section>`;
+        </section>
+        ${renderNotesPanel()}`;
     } else if (state.tab === "cluster") {
       const c = state.cluster;
       html = `
@@ -474,11 +578,22 @@ function renderMain() {
       html = `
         <section class="panel">
           <div class="panel-head"><h2>${esc(host)}</h2><span class="status-tag status-running">${t?.kvm_available ? "KVM Enabled" : "QEMU Mode"}</span></div>
-          <div class="metric-grid">
-            <div class="metric-block"><div class="metric-label"><span>CPU Usage</span><span>${t?.cpu_cores || 0} Cores</span></div><div class="metric-value">${t?.cpu_usage_pct || 0}%</div><div class="bar"><div class="bar-fill" style="width:${t?.cpu_usage_pct || 0}%"></div></div></div>
-            <div class="metric-block"><div class="metric-label"><span>RAM Usage</span><span>${formatBytes(t?.mem_used_bytes)} / ${formatBytes(t?.mem_total_bytes)}</span></div><div class="metric-value">${memPct}%</div><div class="bar"><div class="bar-fill" style="width:${memPct}%"></div></div></div>
-            <div class="metric-block"><div class="metric-label"><span>HD Space</span><span>${formatBytes(t?.disk_used_bytes)} / ${formatBytes(t?.disk_total_bytes)}</span></div><div class="metric-value">${diskPct}%</div><div class="bar"><div class="bar-fill" style="width:${diskPct}%"></div></div></div>
-            <div class="metric-block"><div class="metric-label"><span>Uptime</span><span>${esc(t?.kernel || "")}</span></div><div class="metric-value">${formatUptime(t?.uptime_secs)}</div></div>
+          <div class="gauge-grid" style="margin-bottom:12px;">
+            ${renderRingGauge("CPU Usage", t?.cpu_usage_pct || 0, `${t?.cpu_cores || 0} Cores`, "#17e8c4")}
+            ${renderRingGauge("RAM Usage", memPct, `${formatBytes(t?.mem_used_bytes)} / ${formatBytes(t?.mem_total_bytes)}`, "#5b6ef5")}
+            ${renderRingGauge("HD Space", diskPct, `${formatBytes(t?.disk_used_bytes)} / ${formatBytes(t?.disk_total_bytes)}`, "#17e8c4")}
+          </div>
+          <div class="spec-grid">
+            <table class="kv-table"><tbody>
+              <tr><td>Kernel Version</td><td><code>${esc(t?.kernel || "-")}</code></td></tr>
+              <tr><td>Cero VE Version</td><td><code>cero-ve 1.0.0 (100% Rust)</code></td></tr>
+              <tr><td>Uptime</td><td>${formatUptime(t?.uptime_secs)}</td></tr>
+            </tbody></table>
+            <table class="kv-table"><tbody>
+              <tr><td>Virtualization</td><td>${t?.kvm_available ? "KVM Hardware Assisted" : "QEMU TCG Software"}</td></tr>
+              <tr><td>Linux Bridges</td><td><code>${esc((t?.bridges || ["vmbr0"]).join(", "))}</code></td></tr>
+              <tr><td>Active Daemons</td><td><code>cero-proxy, cero-daemon, cero-statd, cero-ha</code></td></tr>
+            </tbody></table>
           </div>
         </section>
         <section class="panel">
@@ -488,7 +603,8 @@ function renderMain() {
             ${renderSvgChart("Memory Usage (%)", state.history.map((p) => p.mem_pct), 100, "#5b6ef5", "%")}
             ${renderSvgChart("Network RX (KB/s)", state.history.map((p) => p.net_rx_kbs), null, "#17e8c4", " KB/s")}
           </div>
-        </section>`;
+        </section>
+        ${renderNotesPanel()}`;
     } else if (state.tab === "network") {
       html = `
         <section class="panel">
@@ -760,19 +876,102 @@ function bindEvents() {
     $("#vm-bridge").innerHTML = bridges.map((b) => `<option value="${esc(b)}">${esc(b)}</option>`).join("");
     $("#vm-iso").innerHTML = [`<option value="">None</option>`, ...state.isos.map((i) => `<option value="${esc(i.name)}">${esc(i.name)}</option>`)].join("");
     $("#vm-error").hidden = true;
+    setWizStep(0);
     $("#vm-modal").showModal();
   });
   $("#open-ct-modal-btn").addEventListener("click", () => { $("#ct-error").hidden = true; $("#ct-modal").showModal(); });
+
+  function setWizStep(step) {
+    state.wizStep = Math.max(0, Math.min(7, step));
+    document.querySelectorAll("[data-wiz-step]").forEach((b) => b.classList.toggle("active", Number(b.dataset.wizStep) === state.wizStep));
+    document.querySelectorAll("[data-wiz-panel]").forEach((p) => { p.hidden = Number(p.dataset.wizPanel) !== state.wizStep; });
+    $("#wiz-back-btn").disabled = state.wizStep === 0;
+    $("#wiz-next-btn").hidden = state.wizStep === 7;
+    $("#wiz-finish-btn").hidden = state.wizStep !== 7;
+    if (state.wizStep === 7) {
+      const fd = new FormData($("#create-vm-form"));
+      const rows = [
+        ["VM ID", fd.get("id") || "Auto"],
+        ["Name", fd.get("name") || "-"],
+        ["ISO", fd.get("iso") || "None"],
+        ["Machine / BIOS", `${fd.get("machine")} / ${fd.get("bios")}`],
+        ["Disk", `${fd.get("disk_gb")} GiB (${fd.get("disk_bus")})`],
+        ["CPU", `${fd.get("sockets")} socket x ${fd.get("cores")} cores (${fd.get("cpu_type")})`],
+        ["Memory", `${fd.get("memory_mb")} MiB`],
+        ["Network", `${fd.get("bridge")}${fd.get("vlan") ? ` (VLAN ${fd.get("vlan")})` : ""}`],
+      ];
+      $("#vm-confirm-summary").innerHTML = `<table class="kv-table"><tbody>${rows.map(([k, v]) => `<tr><td>${esc(k)}</td><td><strong>${esc(String(v))}</strong></td></tr>`).join("")}</tbody></table>`;
+    }
+  }
+  $("#wiz-back-btn").addEventListener("click", () => setWizStep(state.wizStep - 1));
+  $("#wiz-next-btn").addEventListener("click", () => setWizStep(state.wizStep + 1));
+  $("#vm-wizard-tabs").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-wiz-step]");
+    if (b) setWizStep(Number(b.dataset.wizStep));
+  });
+
+  $("#tree-view-select").addEventListener("change", (e) => {
+    state.treeView = e.target.value;
+    renderTree();
+  });
+
+  document.addEventListener("contextmenu", (e) => {
+    const item = e.target.closest(".tree-item[data-scope]");
+    const menu = $("#tree-ctx-menu");
+    if (!item || (item.dataset.scope !== "vm" && item.dataset.scope !== "ct")) {
+      menu.hidden = true;
+      return;
+    }
+    e.preventDefault();
+    const sc = item.dataset.scope;
+    const id = item.dataset.id;
+    if (sc === "vm") {
+      const vm = state.vms.find((v) => String(v.id) === String(id));
+      if (!vm) return;
+      menu.innerHTML = vm.status === "running"
+        ? `<button type="button" class="ctx-menu-item" data-vm-vnc="${vm.id}" data-vm-name="${esc(vm.name)}">Console</button>
+           <button type="button" class="ctx-menu-item" data-vm-migrate="${vm.id}" data-vm-online="1">Migrate</button>
+           <div class="ctx-menu-sep"></div>
+           <button type="button" class="ctx-menu-item danger" data-vm-act="shutdown" data-vm-id="${vm.id}">Shutdown</button>
+           <button type="button" class="ctx-menu-item danger" data-vm-act="stop" data-vm-id="${vm.id}">Stop</button>`
+        : `${vm.is_template ? "" : `<button type="button" class="ctx-menu-item" data-vm-act="start" data-vm-id="${vm.id}">Start</button>`}
+           <button type="button" class="ctx-menu-item" data-vm-clone="${vm.id}">Clone</button>
+           ${vm.is_template ? "" : `<button type="button" class="ctx-menu-item" data-vm-tpl="${vm.id}">Convert to Template</button>`}
+           <button type="button" class="ctx-menu-item" data-vm-migrate="${vm.id}" data-vm-online="0">Migrate</button>
+           <div class="ctx-menu-sep"></div>
+           <button type="button" class="ctx-menu-item danger" data-vm-del="${vm.id}">Remove</button>`;
+    } else {
+      const ct = state.containers.find((c) => c.name === id);
+      if (!ct) return;
+      menu.innerHTML = ct.state === "running"
+        ? `<button type="button" class="ctx-menu-item danger" data-ct-act="stop" data-ct-name="${esc(ct.name)}">Stop</button>`
+        : `<button type="button" class="ctx-menu-item" data-ct-act="start" data-ct-name="${esc(ct.name)}">Start</button>
+           <button type="button" class="ctx-menu-item danger" data-ct-act="destroy" data-ct-name="${esc(ct.name)}">Remove</button>`;
+    }
+    menu.style.left = `${Math.min(e.clientX, window.innerWidth - 190)}px`;
+    menu.style.top = `${Math.min(e.clientY, window.innerHeight - 200)}px`;
+    menu.hidden = false;
+  });
+
+  document.addEventListener("input", (e) => {
+    if (e.target.id === "scope-notes") {
+      localStorage.setItem(getNotesKey(), e.target.value);
+    }
+  });
 
   $("#create-vm-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
     try {
+      const idRaw = String(fd.get("id") || "").trim();
+      const vlanRaw = String(fd.get("vlan") || "").trim();
       const res = await api("/vms", "POST", {
+        id: idRaw ? Number(idRaw) : null,
         name: String(fd.get("name")), sockets: Number(fd.get("sockets")), cores: Number(fd.get("cores")),
         cpu_type: String(fd.get("cpu_type")), memory_mb: Number(fd.get("memory_mb")), disk_gb: Number(fd.get("disk_gb")),
         disk_bus: String(fd.get("disk_bus")), machine: String(fd.get("machine")), bios: String(fd.get("bios")),
-        bridge: String(fd.get("bridge")), iso: String(fd.get("iso")) || null,
+        bridge: String(fd.get("bridge")), vlan: vlanRaw ? Number(vlanRaw) : null,
+        iso: String(fd.get("iso")) || null, onboot: fd.get("onboot") === "1",
       });
       $("#vm-modal").close();
       e.target.reset();
@@ -801,6 +1000,21 @@ function bindEvents() {
   });
 
   document.addEventListener("click", async (e) => {
+    const ctxMenu = $("#tree-ctx-menu");
+    if (ctxMenu && !ctxMenu.hidden) ctxMenu.hidden = true;
+
+    if (e.target.id === "toggle-node-tree") {
+      e.stopPropagation();
+      state.nodeCollapsed = !state.nodeCollapsed;
+      renderTree();
+      return;
+    }
+    const dockBtn = e.target.closest("[data-dock-tab]");
+    if (dockBtn) {
+      state.dockTab = dockBtn.dataset.dockTab;
+      renderTasksDock();
+      return;
+    }
     const scopeBtn = e.target.closest("[data-scope]");
     if (scopeBtn) {
       state.scopeType = scopeBtn.dataset.scope;

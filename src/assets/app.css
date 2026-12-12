@@ -281,8 +281,44 @@ th { font-family: var(--font-mono); font-size: 0.72rem; text-transform: uppercas
 
 .field-group { display: flex; flex-direction: column; gap: 4px; margin-bottom: 8px; }
 .field-group label { font-size: 0.8rem; color: var(--text-muted); }
-.field-group input, .field-group select { min-height: 34px; padding: 6px 10px; border: 1px solid var(--border); border-radius: 4px; background: var(--bg); }
+.field-group input, .field-group select, .notes-area { min-height: 34px; padding: 6px 10px; border: 1px solid var(--border); border-radius: 4px; background: var(--bg); color: var(--text); font: inherit; }
 .field-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px; }
+.check-row { display: inline-flex; align-items: center; gap: 8px; font-size: 0.85rem; margin-top: 4px; cursor: pointer; }
+
+/* 1:1 Proxmox Icons, Tree View Select, Ring Gauges, Wizard & Context Menu */
+.ico { width: 15px; height: 15px; flex-shrink: 0; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; opacity: 0.88; }
+.ico-ok { color: var(--ok); opacity: 1; }
+.ico-muted { color: var(--text-muted); }
+.ico-indigo { color: var(--indigo); opacity: 1; }
+.tree-view-select { background: var(--surface); border: 1px solid var(--border); border-radius: 4px; padding: 2px 6px; font-family: var(--font-mono); font-size: 0.72rem; color: var(--text); }
+.tree-caret { background: none; border: none; padding: 0 3px; color: var(--text-muted); font-size: 0.72rem; line-height: 1; }
+.dock-tabs { display: flex; gap: 4px; }
+.dock-tab { background: transparent; border: none; border-bottom: 2px solid transparent; padding: 4px 10px; font-family: var(--font-mono); font-size: 0.73rem; text-transform: uppercase; color: var(--text-muted); }
+.dock-tab.active { color: var(--accent); border-bottom-color: var(--accent); font-weight: 600; }
+
+.modal-wizard { max-width: 680px; }
+.wizard-tabs { display: flex; flex-wrap: wrap; gap: 2px; border-bottom: 1px solid var(--border); padding-bottom: 6px; margin-bottom: 4px; }
+.wiz-tab { background: transparent; border: 1px solid transparent; border-radius: 4px; padding: 5px 10px; font-size: 0.8rem; color: var(--text-muted); }
+.wiz-tab:hover { background: var(--surface-alt); color: var(--text); }
+.wiz-tab.active { background: rgba(91, 110, 245, 0.22); border-color: var(--indigo); color: var(--text); font-weight: 600; }
+.wiz-panel { min-height: 130px; }
+
+.ctx-menu { position: fixed; z-index: 60; min-width: 175px; background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 4px; box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45); display: flex; flex-direction: column; gap: 2px; }
+.ctx-menu-item { width: 100%; background: transparent; border: none; border-radius: 4px; padding: 6px 10px; text-align: left; font-size: 0.83rem; display: flex; align-items: center; gap: 8px; }
+.ctx-menu-item:hover { background: var(--surface-alt); }
+.ctx-menu-item.danger { color: var(--danger); }
+.ctx-menu-sep { height: 1px; background: var(--border); margin: 3px 4px; }
+
+.gauge-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; }
+.gauge-card { background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 12px; display: flex; align-items: center; gap: 12px; }
+.gauge-meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.gauge-title { font-size: 0.78rem; color: var(--text-muted); }
+.gauge-val { font-family: var(--font-mono); font-size: 1.05rem; font-weight: 650; }
+.gauge-sub { font-family: var(--font-mono); font-size: 0.74rem; color: var(--text-muted); }
+
+.spec-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
+.kv-table td:first-child { color: var(--text-muted); font-family: var(--font-mono); font-size: 0.78rem; width: 42%; }
+.notes-area { width: 100%; min-height: 88px; resize: vertical; font-family: var(--font-mono); font-size: 0.8rem; }
 
 .mobile-only { display: none; }
 

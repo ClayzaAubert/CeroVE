@@ -67,7 +67,10 @@
         <!-- Pane 1: Left Resource Tree (Server View) -->
         <aside class="pve-tree-pane" id="pve-tree-pane" aria-label="Server View">
           <div class="pane-header">
-            <span>Server View</span>
+            <select id="tree-view-select" class="tree-view-select" aria-label="Resource Tree View">
+              <option value="server">Server View</option>
+              <option value="storage">Storage View</option>
+            </select>
             <button type="button" class="icon-btn mobile-only" id="close-tree-btn" aria-label="Close">&times;</button>
           </div>
           <div class="tree-scroll" id="server-tree"></div>
@@ -93,54 +96,84 @@
       <!-- Bottom Collapsible Tasks Dock (Proxmox style) -->
       <footer class="pve-tasks-dock" id="pve-tasks-dock">
         <div class="dock-header">
-          <span>Tasks</span>
+          <div class="dock-tabs">
+            <button type="button" class="dock-tab active" data-dock-tab="tasks">Tasks</button>
+            <button type="button" class="dock-tab" data-dock-tab="log">Cluster Log</button>
+          </div>
           <button type="button" class="btn-secondary btn-xs" id="toggle-dock-btn">Expand / Collapse</button>
         </div>
         <div class="dock-body" id="dock-tasks-body"></div>
       </footer>
     </div>
 
-    <!-- Create VM Modal -->
-    <dialog class="modal" id="vm-modal" aria-labelledby="vm-modal-title">
+    <!-- Right-Click Context Menu for Server Tree -->
+    <div id="tree-ctx-menu" class="ctx-menu" hidden></div>
+
+    <!-- Create VM Modal (1:1 Proxmox 8-Tab Wizard) -->
+    <dialog class="modal modal-wizard" id="vm-modal" aria-labelledby="vm-modal-title">
       <form id="create-vm-form" class="modal-card">
         <div class="modal-header">
           <h2 id="vm-modal-title">Create: Virtual Machine</h2>
           <button type="button" class="icon-btn" data-close-modal="vm-modal" aria-label="Close">&times;</button>
         </div>
-        <div class="field-group">
-          <label for="vm-name">Name</label>
-          <input id="vm-name" name="name" type="text" required placeholder="e.g. ubuntu-srv-01" />
+        <div class="wizard-tabs" id="vm-wizard-tabs">
+          <button type="button" class="wiz-tab active" data-wiz-step="0">General</button>
+          <button type="button" class="wiz-tab" data-wiz-step="1">OS</button>
+          <button type="button" class="wiz-tab" data-wiz-step="2">System</button>
+          <button type="button" class="wiz-tab" data-wiz-step="3">Disks</button>
+          <button type="button" class="wiz-tab" data-wiz-step="4">CPU</button>
+          <button type="button" class="wiz-tab" data-wiz-step="5">Memory</button>
+          <button type="button" class="wiz-tab" data-wiz-step="6">Network</button>
+          <button type="button" class="wiz-tab" data-wiz-step="7">Confirm</button>
         </div>
-        <div class="field-row">
-          <div class="field-group"><label for="vm-sockets">Sockets</label><input id="vm-sockets" name="sockets" type="number" min="1" max="4" value="1" required /></div>
-          <div class="field-group"><label for="vm-cores">Cores</label><input id="vm-cores" name="cores" type="number" min="1" max="64" value="2" required /></div>
-          <div class="field-group">
-            <label for="vm-cputype">CPU Type</label>
-            <select id="vm-cputype" name="cpu_type"><option value="host">host</option><option value="qemu64">qemu64</option></select>
+        <div class="wiz-panel" data-wiz-panel="0">
+          <div class="field-row">
+            <div class="field-group"><label for="vm-id">VM ID (blank = auto)</label><input id="vm-id" name="id" type="number" min="100" max="999999" placeholder="Auto (e.g. 100)" /></div>
+            <div class="field-group"><label for="vm-name">Name</label><input id="vm-name" name="name" type="text" required placeholder="e.g. ubuntu-srv-01" /></div>
+          </div>
+          <label class="check-row"><input type="checkbox" name="onboot" value="1" /> Start at boot</label>
+        </div>
+        <div class="wiz-panel" data-wiz-panel="1" hidden>
+          <div class="field-group"><label for="vm-iso">Use CD/DVD disc image file (ISO)</label><select id="vm-iso" name="iso"></select></div>
+        </div>
+        <div class="wiz-panel" data-wiz-panel="2" hidden>
+          <div class="field-row">
+            <div class="field-group"><label for="vm-machine">Machine</label><select id="vm-machine" name="machine"><option value="q35">q35</option><option value="pc">pc (i440fx)</option></select></div>
+            <div class="field-group"><label for="vm-bios">BIOS</label><select id="vm-bios" name="bios"><option value="seabios">SeaBIOS</option><option value="ovmf">OVMF (UEFI)</option></select></div>
           </div>
         </div>
-        <div class="field-row">
+        <div class="wiz-panel" data-wiz-panel="3" hidden>
+          <div class="field-row">
+            <div class="field-group"><label for="vm-bus">Bus / Device</label><select id="vm-bus" name="disk_bus"><option value="virtio">VirtIO Block</option><option value="scsi">SCSI / IDE</option></select></div>
+            <div class="field-group"><label for="vm-disk">Disk size (GiB)</label><input id="vm-disk" name="disk_gb" type="number" min="1" value="20" required /></div>
+          </div>
+        </div>
+        <div class="wiz-panel" data-wiz-panel="4" hidden>
+          <div class="field-row">
+            <div class="field-group"><label for="vm-sockets">Sockets</label><input id="vm-sockets" name="sockets" type="number" min="1" max="4" value="1" required /></div>
+            <div class="field-group"><label for="vm-cores">Cores</label><input id="vm-cores" name="cores" type="number" min="1" max="64" value="2" required /></div>
+            <div class="field-group"><label for="vm-cputype">Type</label><select id="vm-cputype" name="cpu_type"><option value="host">host</option><option value="qemu64">qemu64</option></select></div>
+          </div>
+        </div>
+        <div class="wiz-panel" data-wiz-panel="5" hidden>
           <div class="field-group"><label for="vm-mem">Memory (MiB)</label><input id="vm-mem" name="memory_mb" type="number" min="256" step="256" value="2048" required /></div>
-          <div class="field-group"><label for="vm-disk">Disk (GiB)</label><input id="vm-disk" name="disk_gb" type="number" min="1" value="20" required /></div>
-          <div class="field-group">
-            <label for="vm-bus">Bus</label>
-            <select id="vm-bus" name="disk_bus"><option value="virtio">VirtIO</option><option value="scsi">SCSI/IDE</option></select>
+        </div>
+        <div class="wiz-panel" data-wiz-panel="6" hidden>
+          <div class="field-row">
+            <div class="field-group"><label for="vm-bridge">Bridge</label><select id="vm-bridge" name="bridge"></select></div>
+            <div class="field-group"><label for="vm-vlan">VLAN Tag (optional)</label><input id="vm-vlan" name="vlan" type="number" min="1" max="4094" placeholder="no VLAN" /></div>
           </div>
         </div>
-        <div class="field-row">
-          <div class="field-group">
-            <label for="vm-machine">Machine</label>
-            <select id="vm-machine" name="machine"><option value="q35">q35</option><option value="pc">pc (i440fx)</option></select>
-          </div>
-          <div class="field-group">
-            <label for="vm-bios">BIOS</label>
-            <select id="vm-bios" name="bios"><option value="seabios">SeaBIOS</option><option value="ovmf">UEFI (OVMF)</option></select>
-          </div>
-          <div class="field-group"><label for="vm-bridge">Bridge</label><select id="vm-bridge" name="bridge"></select></div>
+        <div class="wiz-panel" data-wiz-panel="7" hidden>
+          <div id="vm-confirm-summary" class="table-wrap"></div>
         </div>
-        <div class="field-group"><label for="vm-iso">ISO Image</label><select id="vm-iso" name="iso"></select></div>
         <p class="error-inline" id="vm-error" hidden></p>
-        <div class="modal-footer"><div class="spacer"></div><button type="submit" class="btn-primary">Create</button></div>
+        <div class="modal-footer">
+          <button type="button" class="btn-secondary" id="wiz-back-btn" disabled>Back</button>
+          <div class="spacer"></div>
+          <button type="button" class="btn-secondary" id="wiz-next-btn">Next</button>
+          <button type="submit" class="btn-primary" id="wiz-finish-btn" hidden>Finish</button>
+        </div>
       </form>
     </dialog>
 
