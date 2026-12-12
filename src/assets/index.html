@@ -52,6 +52,9 @@
             <button type="button" class="nav-item" data-view="vms">Virtual Machines</button>
             <button type="button" class="nav-item" data-view="containers">Containers (LXC)</button>
             <button type="button" class="nav-item" data-view="storage">Storage &amp; ISOs</button>
+            <button type="button" class="nav-item" data-view="backups">Backups</button>
+            <button type="button" class="nav-item" data-view="shell">Web Shell</button>
+            <button type="button" class="nav-item" data-view="tasks">Task History</button>
           </div>
         </nav>
 
@@ -92,9 +95,22 @@
         </div>
         <div class="field-row">
           <div class="field-group">
-            <label for="vm-cores">vCPU Cores</label>
+            <label for="vm-sockets">Sockets</label>
+            <input id="vm-sockets" name="sockets" type="number" min="1" max="4" value="1" required />
+          </div>
+          <div class="field-group">
+            <label for="vm-cores">Cores</label>
             <input id="vm-cores" name="cores" type="number" min="1" max="64" value="2" required />
           </div>
+          <div class="field-group">
+            <label for="vm-cputype">CPU Type</label>
+            <select id="vm-cputype" name="cpu_type">
+              <option value="host">host (Recommended)</option>
+              <option value="qemu64">qemu64</option>
+            </select>
+          </div>
+        </div>
+        <div class="field-row">
           <div class="field-group">
             <label for="vm-mem">Memory (MiB)</label>
             <input id="vm-mem" name="memory_mb" type="number" min="256" step="256" value="2048" required />
@@ -103,8 +119,22 @@
             <label for="vm-disk">Disk (GiB)</label>
             <input id="vm-disk" name="disk_gb" type="number" min="1" value="20" required />
           </div>
+          <div class="field-group">
+            <label for="vm-bus">Disk Bus</label>
+            <select id="vm-bus" name="disk_bus">
+              <option value="virtio">VirtIO</option>
+              <option value="scsi">SCSI / IDE</option>
+            </select>
+          </div>
         </div>
         <div class="field-row">
+          <div class="field-group">
+            <label for="vm-machine">Machine</label>
+            <select id="vm-machine" name="machine">
+              <option value="q35">q35</option>
+              <option value="pc">pc (i440fx)</option>
+            </select>
+          </div>
           <div class="field-group">
             <label for="vm-bios">BIOS</label>
             <select id="vm-bios" name="bios">
@@ -159,6 +189,20 @@
           <button type="submit" class="btn-primary">Create Container</button>
         </div>
       </form>
+    </dialog>
+
+    <dialog class="modal modal-vnc" id="vnc-modal" aria-labelledby="vnc-modal-title">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h2 id="vnc-modal-title">VM Console (noVNC)</h2>
+          <div class="action-row">
+            <button type="button" class="btn-secondary btn-sm" id="vnc-cad-btn">Ctrl+Alt+Del</button>
+            <button type="button" class="icon-btn" id="vnc-close-btn" aria-label="Close">&times;</button>
+          </div>
+        </div>
+        <div id="vnc-screen" class="vnc-screen"></div>
+        <p class="helper-text" id="vnc-status" style="margin:0;">Connecting to WebSocket VNC...</p>
+      </div>
     </dialog>
 
     <script src="/assets/app.js" defer></script>

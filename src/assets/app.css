@@ -256,7 +256,30 @@ th { font-family: var(--font-mono); font-size: 0.74rem; text-transform: uppercas
   font-size: 0.86rem;
 }
 
-.modal { border: none; padding: 0; background: transparent; max-width: 520px; width: calc(100% - 24px); }
+.modal { border: none; padding: 0; background: transparent; max-width: 560px; width: calc(100% - 24px); }
+.modal-vnc { max-width: 960px; }
+.vnc-screen {
+  width: 100%;
+  height: 540px;
+  background: #000;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+}
+.shell-box {
+  background: #060911;
+  color: #e2e8f0;
+  font-family: var(--font-mono);
+  font-size: 0.84rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 12px;
+  height: 380px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  margin-bottom: 10px;
+}
 .modal::backdrop { background: rgba(9, 13, 22, 0.7); }
 .modal-card {
   background: var(--surface);

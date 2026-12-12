@@ -6,12 +6,20 @@ const state = {
   vms: [],
   containers: [],
   isos: [],
+  backups: [],
+  tasks: [],
   selectedVmId: null,
+  vmSubView: "snapshots",
   snapshots: [],
+  shellTarget: "host",
+  shellOutput: "",
   notice: "",
   error: "",
   uploading: false,
 };
+
+let activeRfb = null;
+let shellWs = null;
 
 const $ = (sel) => document.querySelector(sel);
 
@@ -30,6 +38,11 @@ function formatUptime(sec = 0) {
   if (d > 0) return `${d}d ${h}h ${m}m`;
   if (h > 0) return `${h}h ${m}m`;
   return `${m}m`;
+}
+
+function formatTime(epoch) {
+  if (!epoch) return "-";
+  return new Date(epoch * 1000).toLocaleString();
 }
 
 function pct(used = 0, total = 0) {
@@ -75,11 +88,13 @@ async function api(path, method = "GET", body = null) {
 
 async function refreshAll(silent = false) {
   try {
-    const [node, vms, cts, isos] = await Promise.all([
+    const [node, vms, cts, isos, backups, tasks] = await Promise.all([
       api("/node/telemetry"),
       api("/vms"),
       api("/containers"),
       api("/storage/isos"),
+      api("/backups"),
+      api("/tasks"),
     ]);
     state.authed = true;
     state.telemetry = node.telemetry;
@@ -87,13 +102,15 @@ async function refreshAll(silent = false) {
     state.vms = vms.data || [];
     state.containers = cts.data || [];
     state.isos = isos.data || [];
-    if (state.selectedVmId) {
+    state.backups = backups.data || [];
+    state.tasks = tasks.data || [];
+    if (state.selectedVmId && state.vmSubView === "snapshots") {
       const snaps = await api(`/vms/${state.selectedVmId}/snapshots`).catch(() => ({ data: [] }));
       state.snapshots = snaps.data || [];
     }
     if (!silent) state.error = "";
     renderAuth();
-    render();
+    if (state.view !== "shell" || !silent) render();
   } catch (err) {
     if (err.message !== "AUTH_REQUIRED" && !silent) {
       state.error = err.message;
@@ -105,6 +122,76 @@ async function refreshAll(silent = false) {
 function renderAuth() {
   $("#login-screen").hidden = state.authed;
   $("#app-shell").hidden = !state.authed;
+}
+
+async function openVncConsole(vmId, vmName) {
+  const modal = $("#vnc-modal");
+  const screen = $("#vnc-screen");
+  const status = $("#vnc-status");
+  $("#vnc-modal-title").textContent = `Console: VM ${vmId} (${vmName})`;
+  screen.innerHTML = "";
+  status.textContent = "Connecting to Rust WebSocket VNC proxy...";
+  modal.showModal();
+
+  try {
+    const mod = await import("https://cdn.jsdelivr.net/npm/@novnc/novnc@1.5.0/lib/rfb.js");
+    const RFB = mod.default;
+    const proto = window.location.protocol === "https:" ? "wss" : "ws";
+    const wsUrl = `${proto}://${window.location.host}/api/v1/vms/${vmId}/vnc`;
+    activeRfb = new RFB(screen, wsUrl);
+    activeRfb.scaleViewport = true;
+    activeRfb.resizeSession = true;
+    activeRfb.addEventListener("connect", () => {
+      status.textContent = `Connected to VM ${vmId} via native Rust WebSocket proxy.`;
+    });
+    activeRfb.addEventListener("disconnect", () => {
+      status.textContent = "Console disconnected.";
+    });
+  } catch (err) {
+    status.textContent = `noVNC client could not load (${err.message}). Connect directly with any VNC viewer to ${window.location.hostname}:${5900 + (vmId % 900)}.`;
+  }
+}
+
+function closeVncConsole() {
+  if (activeRfb) {
+    try { activeRfb.disconnect(); } catch {}
+    activeRfb = null;
+  }
+  $("#vnc-modal").close();
+}
+
+function connectShell(target) {
+  if (shellWs) {
+    try { shellWs.close(); } catch {}
+    shellWs = null;
+  }
+  state.shellTarget = target;
+  state.shellOutput = `[Connecting to ${target}...]\n`;
+  render();
+
+  const proto = window.location.protocol === "https:" ? "wss" : "ws";
+  shellWs = new WebSocket(`${proto}://${window.location.host}/api/v1/shell/ws?target=${encodeURIComponent(target)}`);
+  shellWs.onopen = () => {
+    appendShellOutput(`[Connected to ${target}. Type a command below and press Enter.]\n`);
+  };
+  shellWs.onmessage = (ev) => {
+    appendShellOutput(ev.data);
+  };
+  shellWs.onclose = () => {
+    appendShellOutput("\n[Session closed]\n");
+  };
+}
+
+function appendShellOutput(text) {
+  state.shellOutput += text;
+  if (state.shellOutput.length > 30000) {
+    state.shellOutput = state.shellOutput.slice(-24000);
+  }
+  const box = $("#shell-output-box");
+  if (box) {
+    box.textContent = state.shellOutput;
+    box.scrollTop = box.scrollHeight;
+  }
 }
 
 function renderOverview() {
@@ -144,7 +231,7 @@ function renderOverview() {
 
     <section class="panel">
       <div class="panel-head">
-        <h2>Running Summary</h2>
+        <h2>Workloads Overview</h2>
         <span class="helper-text" style="margin:0;">Bridges: ${esc((t.bridges || []).join(", "))}</span>
       </div>
       <div class="metric-grid">
@@ -155,6 +242,10 @@ function renderOverview() {
         <div class="metric-block">
           <div class="metric-label"><span>Containers</span><span>LXC</span></div>
           <div class="metric-value">${state.containers.filter((c) => c.state === "running").length} / ${state.containers.length}</div>
+        </div>
+        <div class="metric-block">
+          <div class="metric-label"><span>Backups</span><span>zstd Archives</span></div>
+          <div class="metric-value">${state.backups.length}</div>
         </div>
         <div class="metric-block">
           <div class="metric-label"><span>ISO Library</span><span>/var/lib/cero-ve/isos</span></div>
@@ -172,18 +263,21 @@ function renderVms() {
       <tr>
         <td><strong>${v.id}</strong> - ${esc(v.name)}</td>
         <td><span class="status-tag status-${esc(v.status)}">${v.status === "running" ? "Running" : "Stopped"}</span></td>
-        <td>${v.cores} vCPU / ${v.memory_mb} MiB / ${v.disk_gb} GiB</td>
-        <td><code>:${v.vnc_port}</code> (${esc(v.bridge)})</td>
+        <td>${v.sockets || 1}x${v.cores} vCPU / ${v.memory_mb} MiB / ${v.disk_gb} GiB</td>
+        <td>${esc(v.bios)} | ${esc(v.bridge)}</td>
         <td>
           <div class="action-row">
             ${
               v.status === "running"
-                ? `<button type="button" class="btn-danger btn-sm" data-vm-act="shutdown" data-vm-id="${v.id}">Shutdown</button>
-                   <button type="button" class="btn-danger btn-sm" data-vm-act="stop" data-vm-id="${v.id}">Force Stop</button>`
+                ? `<button type="button" class="btn-primary btn-sm" data-vm-vnc="${v.id}" data-vm-name="${esc(v.name)}">Console</button>
+                   <button type="button" class="btn-danger btn-sm" data-vm-act="shutdown" data-vm-id="${v.id}">Shutdown</button>
+                   <button type="button" class="btn-danger btn-sm" data-vm-act="stop" data-vm-id="${v.id}">Stop</button>`
                 : `<button type="button" class="btn-primary btn-sm" data-vm-act="start" data-vm-id="${v.id}">Start</button>
                    <button type="button" class="btn-danger btn-sm" data-vm-del="${v.id}">Delete</button>`
             }
-            <button type="button" class="btn-secondary btn-sm" data-vm-snaps="${v.id}">Snapshots</button>
+            <button type="button" class="btn-secondary btn-sm" data-vm-sub="hardware" data-vm-id="${v.id}">Hardware</button>
+            <button type="button" class="btn-secondary btn-sm" data-vm-sub="snapshots" data-vm-id="${v.id}">Snapshots</button>
+            <button type="button" class="btn-secondary btn-sm" data-vm-backup="${v.id}">Backup</button>
           </div>
         </td>
       </tr>`
@@ -191,57 +285,89 @@ function renderVms() {
         .join("")
     : `<tr><td colspan="5">No Virtual Machines created yet. Click "Create VM" above.</td></tr>`;
 
-  const snapPanel = state.selectedVmId
-    ? `<section class="panel">
-         <div class="panel-head">
-           <h2>Snapshots for VM ${state.selectedVmId}</h2>
-           <form id="snap-form" class="action-row">
-             <input name="name" type="text" required placeholder="Snapshot tag (e.g. clean-install)" style="min-height:34px;padding:4px 10px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg);" />
-             <button type="submit" class="btn-primary btn-sm">Take Snapshot</button>
-           </form>
-         </div>
-         <div class="table-wrap">
-           <table>
-             <thead><tr><th>ID</th><th>Tag</th><th>Size</th><th>Date</th><th>Actions</th></tr></thead>
-             <tbody>
-               ${
-                 state.snapshots.length
-                   ? state.snapshots
-                       .map(
-                         (s) => `
-                   <tr>
-                     <td>${esc(s.id)}</td>
-                     <td><strong>${esc(s.tag)}</strong></td>
-                     <td>${esc(s.size)}</td>
-                     <td>${esc(s.date)}</td>
-                     <td>
-                       <div class="action-row">
-                         <button type="button" class="btn-secondary btn-sm" data-snap-rb="${esc(s.tag)}">Rollback</button>
-                         <button type="button" class="btn-danger btn-sm" data-snap-del="${esc(s.tag)}">Delete</button>
-                       </div>
-                     </td>
-                   </tr>`
-                       )
-                       .join("")
-                   : `<tr><td colspan="5">No snapshots for this VM.</td></tr>`
-               }
-             </tbody>
-           </table>
-         </div>
-       </section>`
-    : "";
+  let subPanel = "";
+  const selectedVm = state.vms.find((v) => v.id === state.selectedVmId);
+  if (selectedVm && state.vmSubView === "hardware") {
+    const bridges = state.telemetry?.bridges || ["vmbr0"];
+    subPanel = `
+      <section class="panel">
+        <div class="panel-head"><h2>Edit Hardware: VM ${selectedVm.id} (${esc(selectedVm.name)})</h2></div>
+        <form id="edit-vm-form" class="field-row" style="align-items:end;">
+          <div class="field-group" style="margin:0;"><label>Cores</label><input name="cores" type="number" min="1" max="128" value="${selectedVm.cores}" /></div>
+          <div class="field-group" style="margin:0;"><label>Memory (MiB)</label><input name="memory_mb" type="number" min="256" step="256" value="${selectedVm.memory_mb}" /></div>
+          <div class="field-group" style="margin:0;">
+            <label>BIOS</label>
+            <select name="bios">
+              <option value="seabios" ${selectedVm.bios === "seabios" ? "selected" : ""}>SeaBIOS</option>
+              <option value="ovmf" ${selectedVm.bios === "ovmf" ? "selected" : ""}>UEFI (OVMF)</option>
+            </select>
+          </div>
+          <div class="field-group" style="margin:0;">
+            <label>Bridge</label>
+            <select name="bridge">${bridges.map((b) => `<option value="${esc(b)}" ${selectedVm.bridge === b ? "selected" : ""}>${esc(b)}</option>`).join("")}</select>
+          </div>
+          <div class="field-group" style="margin:0;">
+            <label>ISO</label>
+            <select name="iso">
+              <option value="">None</option>
+              ${state.isos.map((i) => `<option value="${esc(i.name)}" ${selectedVm.iso === i.name ? "selected" : ""}>${esc(i.name)}</option>`).join("")}
+            </select>
+          </div>
+          <button type="submit" class="btn-primary">Save</button>
+        </form>
+      </section>`;
+  } else if (selectedVm && state.vmSubView === "snapshots") {
+    subPanel = `
+      <section class="panel">
+        <div class="panel-head">
+          <h2>Snapshots: VM ${selectedVm.id} (${esc(selectedVm.name)})</h2>
+          <form id="snap-form" class="action-row">
+            <input name="name" type="text" required placeholder="Snapshot tag (e.g. pre-update)" style="min-height:34px;padding:4px 10px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg);" />
+            <button type="submit" class="btn-primary btn-sm">Take Snapshot</button>
+          </form>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>ID</th><th>Tag</th><th>Size</th><th>Date</th><th>Actions</th></tr></thead>
+            <tbody>
+              ${
+                state.snapshots.length
+                  ? state.snapshots
+                      .map(
+                        (s) => `
+                  <tr>
+                    <td>${esc(s.id)}</td>
+                    <td><strong>${esc(s.tag)}</strong></td>
+                    <td>${esc(s.size)}</td>
+                    <td>${esc(s.date)}</td>
+                    <td>
+                      <div class="action-row">
+                        <button type="button" class="btn-secondary btn-sm" data-snap-rb="${esc(s.tag)}">Rollback</button>
+                        <button type="button" class="btn-danger btn-sm" data-snap-del="${esc(s.tag)}">Delete</button>
+                      </div>
+                    </td>
+                  </tr>`
+                      )
+                      .join("")
+                  : `<tr><td colspan="5">No snapshots for this VM.</td></tr>`
+              }
+            </tbody>
+          </table>
+        </div>
+      </section>`;
+  }
 
   return `
     <section class="panel">
       <div class="panel-head"><h2>Virtual Machines (KVM/QEMU)</h2></div>
       <div class="table-wrap">
         <table>
-          <thead><tr><th>VM</th><th>Status</th><th>Resources</th><th>VNC / Network</th><th>Actions</th></tr></thead>
+          <thead><tr><th>VM</th><th>Status</th><th>Resources</th><th>BIOS / Net</th><th>Actions</th></tr></thead>
           <tbody>${rows}</tbody>
         </table>
       </div>
     </section>
-    ${snapPanel}`;
+    ${subPanel}`;
 }
 
 function renderContainers() {
@@ -257,7 +383,8 @@ function renderContainers() {
           <div class="action-row">
             ${
               c.state === "running"
-                ? `<button type="button" class="btn-danger btn-sm" data-ct-act="stop" data-ct-name="${esc(c.name)}">Stop</button>`
+                ? `<button type="button" class="btn-primary btn-sm" data-ct-shell="${esc(c.name)}">Shell</button>
+                   <button type="button" class="btn-danger btn-sm" data-ct-act="stop" data-ct-name="${esc(c.name)}">Stop</button>`
                 : `<button type="button" class="btn-primary btn-sm" data-ct-act="start" data-ct-name="${esc(c.name)}">Start</button>
                    <button type="button" class="btn-danger btn-sm" data-ct-act="destroy" data-ct-name="${esc(c.name)}">Delete</button>`
             }
@@ -337,6 +464,88 @@ function renderStorage() {
     </section>`;
 }
 
+function renderBackups() {
+  const rows = state.backups.length
+    ? state.backups
+        .map(
+          (b) => `
+      <tr>
+        <td><code>${esc(b.name)}</code></td>
+        <td>${formatBytes(b.size_bytes)}</td>
+        <td>${formatTime(b.modified_at)}</td>
+        <td>
+          <div class="action-row">
+            <button type="button" class="btn-primary btn-sm" data-bak-restore="${esc(b.name)}">Restore</button>
+            <button type="button" class="btn-danger btn-sm" data-bak-del="${esc(b.name)}">Delete</button>
+          </div>
+        </td>
+      </tr>`
+        )
+        .join("")
+    : `<tr><td colspan="4">No backups yet. Click "Backup" on any Virtual Machine to create a compressed zstd archive.</td></tr>`;
+
+  return `
+    <section class="panel">
+      <div class="panel-head"><h2>VM Backups (/var/lib/cero-ve/backups)</h2></div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Archive</th><th>Size</th><th>Created</th><th>Actions</th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>
+    </section>`;
+}
+
+function renderShell() {
+  const runningCts = state.containers.filter((c) => c.state === "running");
+  return `
+    <section class="panel">
+      <div class="panel-head">
+        <h2>Interactive Web Shell</h2>
+        <div class="action-row">
+          <select id="shell-target-select" style="min-height:36px;padding:4px 10px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg);">
+            <option value="host" ${state.shellTarget === "host" ? "selected" : ""}>Host Node (${esc(state.telemetry?.hostname || "cerove")})</option>
+            ${runningCts.map((c) => `<option value="lxc:${esc(c.name)}" ${state.shellTarget === `lxc:${c.name}` ? "selected" : ""}>LXC: ${esc(c.name)}</option>`).join("")}
+          </select>
+          <button type="button" class="btn-primary btn-sm" id="shell-connect-btn">Connect</button>
+        </div>
+      </div>
+      <div id="shell-output-box" class="shell-box">${esc(state.shellOutput || "Click 'Connect' to open a live shell session.")}</div>
+      <form id="shell-input-form" class="action-row">
+        <input id="shell-cmd-input" type="text" placeholder="Type command (e.g. free -h, ip a, lsblk) and press Enter..." style="flex:1;min-height:38px;padding:6px 10px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg);font-family:var(--font-mono);" />
+        <button type="submit" class="btn-primary">Send</button>
+      </form>
+    </section>`;
+}
+
+function renderTasks() {
+  const rows = state.tasks.length
+    ? state.tasks
+        .map(
+          (t) => `
+      <tr>
+        <td>${formatTime(t.started_at)}</td>
+        <td><strong>${esc(t.action)}</strong></td>
+        <td><code>${esc(t.target)}</code></td>
+        <td><span class="status-tag status-${t.status === "ok" || t.status === "running" ? "running" : "stopped"}">${esc(t.status)}</span></td>
+        <td>${esc(t.output || "-")}</td>
+      </tr>`
+        )
+        .join("")
+    : `<tr><td colspan="5">No tasks recorded since service start.</td></tr>`;
+
+  return `
+    <section class="panel">
+      <div class="panel-head"><h2>Task History</h2></div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Started</th><th>Action</th><th>Target</th><th>Status</th><th>Output</th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>
+    </section>`;
+}
+
 function render() {
   document.querySelectorAll("[data-view]").forEach((b) => {
     b.classList.toggle("active", b.dataset.view === state.view);
@@ -346,6 +555,9 @@ function render() {
     vms: "Virtual Machines",
     containers: "Containers (LXC)",
     storage: "Storage & ISOs",
+    backups: "VM Backups",
+    shell: "Web Shell",
+    tasks: "Task History",
   };
   $("#page-title").textContent = titles[state.view] || "Cero VE";
 
@@ -355,9 +567,16 @@ function render() {
   if (state.view === "overview") body = renderOverview();
   else if (state.view === "vms") body = renderVms();
   else if (state.view === "containers") body = renderContainers();
-  else body = renderStorage();
+  else if (state.view === "storage") body = renderStorage();
+  else if (state.view === "backups") body = renderBackups();
+  else if (state.view === "shell") body = renderShell();
+  else body = renderTasks();
 
   $("#main-content").innerHTML = `${notice}${err}${body}`;
+  if (state.view === "shell") {
+    const box = $("#shell-output-box");
+    if (box) box.scrollTop = box.scrollHeight;
+  }
 }
 
 function bindEvents() {
@@ -383,6 +602,11 @@ function bindEvents() {
     await api("/auth/logout", "POST").catch(() => {});
     state.authed = false;
     renderAuth();
+  });
+
+  $("#vnc-close-btn").addEventListener("click", closeVncConsole);
+  $("#vnc-cad-btn").addEventListener("click", () => {
+    if (activeRfb) activeRfb.sendCtrlAltDel();
   });
 
   $("#toggle-theme-btn").addEventListener("click", () => {
@@ -428,9 +652,13 @@ function bindEvents() {
     try {
       await api("/vms", "POST", {
         name: String(fd.get("name")),
+        sockets: Number(fd.get("sockets")),
         cores: Number(fd.get("cores")),
+        cpu_type: String(fd.get("cpu_type")),
         memory_mb: Number(fd.get("memory_mb")),
         disk_gb: Number(fd.get("disk_gb")),
+        disk_bus: String(fd.get("disk_bus")),
+        machine: String(fd.get("machine")),
         bios: String(fd.get("bios")),
         bridge: String(fd.get("bridge")),
         iso: String(fd.get("iso")) || null,
@@ -481,6 +709,21 @@ function bindEvents() {
       document.getElementById(closeBtn.dataset.closeModal)?.close();
       return;
     }
+    if (e.target.id === "shell-connect-btn") {
+      connectShell($("#shell-target-select")?.value || "host");
+      return;
+    }
+    const ctShell = e.target.closest("[data-ct-shell]");
+    if (ctShell) {
+      state.view = "shell";
+      connectShell(`lxc:${ctShell.dataset.ctShell}`);
+      return;
+    }
+    const vncBtn = e.target.closest("[data-vm-vnc]");
+    if (vncBtn) {
+      openVncConsole(Number(vncBtn.dataset.vmVnc), vncBtn.dataset.vmName || "");
+      return;
+    }
     const vmAct = e.target.closest("[data-vm-act]");
     if (vmAct) {
       try {
@@ -501,9 +744,31 @@ function bindEvents() {
       await refreshAll();
       return;
     }
-    const vmSnaps = e.target.closest("[data-vm-snaps]");
-    if (vmSnaps) {
-      state.selectedVmId = Number(vmSnaps.dataset.vmSnaps);
+    const vmSub = e.target.closest("[data-vm-sub]");
+    if (vmSub) {
+      state.selectedVmId = Number(vmSub.dataset.vmId);
+      state.vmSubView = vmSub.dataset.vmSub;
+      await refreshAll();
+      return;
+    }
+    const vmBak = e.target.closest("[data-vm-backup]");
+    if (vmBak) {
+      await api(`/vms/${vmBak.dataset.vmBackup}/backup`, "POST");
+      flash(`Backup started for VM ${vmBak.dataset.vmBackup}. Check Task History & Backups.`);
+      await refreshAll();
+      return;
+    }
+    const bakRes = e.target.closest("[data-bak-restore]");
+    if (bakRes && confirm(`Restore backup ${bakRes.dataset.bakRestore}? Existing VM files with same ID will be overwritten.`)) {
+      await api(`/backups/${encodeURIComponent(bakRes.dataset.bakRestore)}/restore`, "POST");
+      flash(`Restored ${bakRes.dataset.bakRestore}`);
+      await refreshAll();
+      return;
+    }
+    const bakDel = e.target.closest("[data-bak-del]");
+    if (bakDel && confirm(`Delete backup ${bakDel.dataset.bakDel}?`)) {
+      await api(`/backups/${encodeURIComponent(bakDel.dataset.bakDel)}`, "DELETE");
+      flash(`Deleted ${bakDel.dataset.bakDel}`);
       await refreshAll();
       return;
     }
@@ -546,6 +811,38 @@ function bindEvents() {
   });
 
   document.addEventListener("submit", async (e) => {
+    if (e.target.id === "shell-input-form") {
+      e.preventDefault();
+      const input = $("#shell-cmd-input");
+      const cmd = input?.value || "";
+      if (!shellWs || shellWs.readyState !== WebSocket.OPEN) {
+        connectShell($("#shell-target-select")?.value || "host");
+        return;
+      }
+      appendShellOutput(`$ ${cmd}\n`);
+      shellWs.send(`${cmd}\n`);
+      input.value = "";
+      return;
+    }
+    if (e.target.id === "edit-vm-form" && state.selectedVmId) {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      try {
+        await api(`/vms/${state.selectedVmId}`, "PUT", {
+          cores: Number(fd.get("cores")),
+          memory_mb: Number(fd.get("memory_mb")),
+          bios: String(fd.get("bios")),
+          bridge: String(fd.get("bridge")),
+          iso: String(fd.get("iso")),
+        });
+        flash("VM hardware updated (restart VM if running).");
+        await refreshAll();
+      } catch (err) {
+        state.error = err.message;
+        render();
+      }
+      return;
+    }
     if (e.target.id === "snap-form" && state.selectedVmId) {
       e.preventDefault();
       const fd = new FormData(e.target);
@@ -634,7 +931,7 @@ async function boot() {
   await refreshAll();
 
   setInterval(() => {
-    if (!state.authed || document.hidden || state.uploading || document.querySelector("dialog[open]")) return;
+    if (!state.authed || document.hidden || state.uploading || state.view === "shell" || document.querySelector("dialog[open]")) return;
     const tag = document.activeElement?.tagName;
     if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
     refreshAll(true);

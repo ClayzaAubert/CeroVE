@@ -2,6 +2,8 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use tokio::io::AsyncWriteExt;
+use tokio::net::UnixStream;
 
 pub const DATA_ROOT: &str = "/var/lib/cero-ve";
 pub const RUN_ROOT: &str = "/run/cero-ve";
@@ -10,14 +12,34 @@ pub const RUN_ROOT: &str = "/run/cero-ve";
 pub struct VmConfig {
     pub id: u32,
     pub name: String,
+    #[serde(default = "default_sockets")]
+    pub sockets: u32,
     pub cores: u32,
+    #[serde(default = "default_cpu_type")]
+    pub cpu_type: String,
     pub memory_mb: u64,
     pub disk_gb: u64,
+    #[serde(default = "default_disk_bus")]
+    pub disk_bus: String,
     pub iso: Option<String>,
     pub bridge: String,
+    #[serde(default)]
+    pub vlan: Option<u16>,
     pub bios: String,
     pub machine: String,
+    #[serde(default)]
+    pub onboot: bool,
     pub vnc_port: u16,
+}
+
+fn default_sockets() -> u32 {
+    1
+}
+fn default_cpu_type() -> String {
+    "host".into()
+}
+fn default_disk_bus() -> String {
+    "virtio".into()
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -32,13 +54,31 @@ pub struct VmView {
 pub struct CreateVmRequest {
     pub id: Option<u32>,
     pub name: String,
+    pub sockets: Option<u32>,
     pub cores: u32,
+    pub cpu_type: Option<String>,
     pub memory_mb: u64,
     pub disk_gb: u64,
+    pub disk_bus: Option<String>,
+    pub iso: Option<String>,
+    pub bridge: Option<String>,
+    pub vlan: Option<u16>,
+    pub bios: Option<String>,
+    pub machine: Option<String>,
+    pub onboot: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateVmRequest {
+    pub name: Option<String>,
+    pub sockets: Option<u32>,
+    pub cores: Option<u32>,
+    pub cpu_type: Option<String>,
+    pub memory_mb: Option<u64>,
     pub iso: Option<String>,
     pub bridge: Option<String>,
     pub bios: Option<String>,
-    pub machine: Option<String>,
+    pub onboot: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -61,7 +101,7 @@ pub fn isos_dir() -> PathBuf {
     Path::new(DATA_ROOT).join("isos")
 }
 
-fn vm_config_path(id: u32) -> PathBuf {
+pub fn vm_config_path(id: u32) -> PathBuf {
     vms_dir().join(format!("{id}.json"))
 }
 
@@ -78,7 +118,13 @@ fn vm_qmp_path(id: u32) -> PathBuf {
 }
 
 pub fn ensure_dirs() -> Result<(), String> {
-    for dir in [vms_dir(), images_dir(), isos_dir(), PathBuf::from(RUN_ROOT)] {
+    for dir in [
+        vms_dir(),
+        images_dir(),
+        isos_dir(),
+        Path::new(DATA_ROOT).join("backups"),
+        PathBuf::from(RUN_ROOT),
+    ] {
         fs::create_dir_all(&dir).map_err(|e| format!("Failed to create {}: {e}", dir.display()))?;
     }
     Ok(())
@@ -92,6 +138,11 @@ fn read_running_pid(id: u32) -> Option<u32> {
     } else {
         None
     }
+}
+
+pub fn get_vm_config(id: u32) -> Result<VmConfig, String> {
+    let raw = fs::read_to_string(vm_config_path(id)).map_err(|_| format!("VM {id} not found"))?;
+    serde_json::from_str(&raw).map_err(|e| e.to_string())
 }
 
 pub fn list_vms() -> Result<Vec<VmView>, String> {
@@ -136,7 +187,13 @@ pub fn create_vm(req: CreateVmRequest) -> Result<VmView, String> {
 
     let disk = vm_disk_path(id);
     let status = Command::new("qemu-img")
-        .args(["create", "-f", "qcow2", &disk.to_string_lossy(), &format!("{}G", req.disk_gb.max(1))])
+        .args([
+            "create",
+            "-f",
+            "qcow2",
+            &disk.to_string_lossy(),
+            &format!("{}G", req.disk_gb.max(1)),
+        ])
         .output()
         .map_err(|e| format!("qemu-img failed: {e}"))?;
     if !status.status.success() {
@@ -147,13 +204,18 @@ pub fn create_vm(req: CreateVmRequest) -> Result<VmView, String> {
     let cfg = VmConfig {
         id,
         name,
+        sockets: req.sockets.unwrap_or(1).clamp(1, 4),
         cores: req.cores.clamp(1, 128),
+        cpu_type: req.cpu_type.unwrap_or_else(default_cpu_type),
         memory_mb: req.memory_mb.max(256),
         disk_gb: req.disk_gb.max(1),
+        disk_bus: req.disk_bus.unwrap_or_else(default_disk_bus),
         iso: req.iso.filter(|s| !s.trim().is_empty()),
         bridge: req.bridge.unwrap_or_else(|| "vmbr0".into()),
+        vlan: req.vlan,
         bios: req.bios.unwrap_or_else(|| "seabios".into()),
         machine: req.machine.unwrap_or_else(|| "q35".into()),
+        onboot: req.onboot.unwrap_or(false),
         vnc_port,
     };
 
@@ -167,29 +229,71 @@ pub fn create_vm(req: CreateVmRequest) -> Result<VmView, String> {
     })
 }
 
+pub fn update_vm(id: u32, req: UpdateVmRequest) -> Result<VmConfig, String> {
+    let mut cfg = get_vm_config(id)?;
+    if let Some(name) = req.name {
+        let trimmed = name.trim().to_string();
+        if !trimmed.is_empty() {
+            cfg.name = trimmed;
+        }
+    }
+    if let Some(s) = req.sockets {
+        cfg.sockets = s.clamp(1, 4);
+    }
+    if let Some(c) = req.cores {
+        cfg.cores = c.clamp(1, 128);
+    }
+    if let Some(cpu) = req.cpu_type {
+        cfg.cpu_type = cpu;
+    }
+    if let Some(m) = req.memory_mb {
+        cfg.memory_mb = m.max(256);
+    }
+    if let Some(iso) = req.iso {
+        cfg.iso = if iso.trim().is_empty() { None } else { Some(iso) };
+    }
+    if let Some(br) = req.bridge {
+        cfg.bridge = br;
+    }
+    if let Some(bios) = req.bios {
+        cfg.bios = bios;
+    }
+    if let Some(onboot) = req.onboot {
+        cfg.onboot = onboot;
+    }
+
+    let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
+    fs::write(vm_config_path(id), json).map_err(|e| e.to_string())?;
+    Ok(cfg)
+}
+
 pub fn start_vm(id: u32) -> Result<(), String> {
     ensure_dirs()?;
     if read_running_pid(id).is_some() {
         return Ok(());
     }
-    let raw = fs::read_to_string(vm_config_path(id)).map_err(|_| format!("VM {id} not found"))?;
-    let cfg: VmConfig = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    let cfg = get_vm_config(id)?;
+    let total_vcpus = cfg.sockets.saturating_mul(cfg.cores).max(1);
+    let drive_if = match cfg.disk_bus.as_str() {
+        "scsi" | "sata" => "ide",
+        _ => "virtio",
+    };
 
     let mut cmd = Command::new("qemu-system-x86_64");
     cmd.args([
         "-name", &cfg.name,
         "-machine", &cfg.machine,
-        "-smp", &cfg.cores.to_string(),
+        "-smp", &format!("{total_vcpus},sockets={},cores={}", cfg.sockets, cfg.cores),
         "-m", &cfg.memory_mb.to_string(),
-        "-drive", &format!("file={},format=qcow2,if=virtio", vm_disk_path(id).display()),
-        "-vnc", &format!("0.0.0.0:{}", cfg.vnc_port.saturating_sub(5900)),
+        "-drive", &format!("file={},format=qcow2,if={drive_if}", vm_disk_path(id).display()),
+        "-vnc", &format!("127.0.0.1:{}", cfg.vnc_port.saturating_sub(5900)),
         "-qmp", &format!("unix:{},server,nowait", vm_qmp_path(id).display()),
         "-pidfile", &vm_pid_path(id).to_string_lossy(),
         "-daemonize",
     ]);
 
     if Path::new("/dev/kvm").exists() {
-        cmd.args(["-enable-kvm", "-cpu", "host"]);
+        cmd.args(["-enable-kvm", "-cpu", &cfg.cpu_type]);
     }
 
     if cfg.bios == "ovmf" && Path::new("/usr/share/OVMF/OVMF_CODE_4M.fd").exists() {
@@ -203,7 +307,6 @@ pub fn start_vm(id: u32) -> Result<(), String> {
         }
     }
 
-    // Attach to bridge via qemu-bridge-helper if configured, else fallback to user networking
     if Path::new("/usr/lib/qemu/qemu-bridge-helper").exists()
         && Path::new(&format!("/sys/class/net/{}", cfg.bridge)).exists()
     {
@@ -227,6 +330,19 @@ pub fn start_vm(id: u32) -> Result<(), String> {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
     Ok(())
+}
+
+pub async fn qmp_shutdown(id: u32) -> Result<(), String> {
+    let qmp = vm_qmp_path(id);
+    if qmp.exists() {
+        if let Ok(mut stream) = UnixStream::connect(&qmp).await {
+            let _ = stream
+                .write_all(b"{\"execute\":\"qmp_capabilities\"}\n{\"execute\":\"system_powerdown\"}\n")
+                .await;
+            return Ok(());
+        }
+    }
+    stop_vm(id, false)
 }
 
 pub fn stop_vm(id: u32, force: bool) -> Result<(), String> {

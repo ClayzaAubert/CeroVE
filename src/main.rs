@@ -1,32 +1,43 @@
 mod auth;
+mod backup;
 mod kvm;
 mod lxc;
 mod storage;
+mod tasks;
 mod telemetry;
 
 use std::env;
 use std::net::SocketAddr;
+use std::process::Stdio;
 
 use axum::{
-    extract::{DefaultBodyLimit, Multipart, Path, State},
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        DefaultBodyLimit, Multipart, Path, Query, State,
+    },
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{Html, IntoResponse},
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
     Json, Router,
 };
+use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::json;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 
 use crate::auth::{extract_cookie_token, AuthStore};
+use crate::backup::{create_vm_backup, delete_backup, list_backups, restore_backup};
 use crate::kvm::{
-    create_snapshot, create_vm, delete_snapshot, delete_vm, isos_dir, list_snapshots, list_vms,
-    rollback_snapshot, start_vm, stop_vm, CreateVmRequest,
+    create_snapshot, create_vm, delete_snapshot, delete_vm, get_vm_config, isos_dir,
+    list_snapshots, list_vms, qmp_shutdown, rollback_snapshot, sanitize_tag, start_vm, stop_vm,
+    update_vm, CreateVmRequest, UpdateVmRequest,
 };
 use crate::lxc::{container_action, create_container, list_containers, CreateContainerRequest};
 use crate::storage::{
     delete_iso, download_iso, list_block_disks, list_isos, sanitize_filename, DownloadIsoRequest,
 };
+use crate::tasks::TaskStore;
 use crate::telemetry::collect_telemetry;
 
 const INDEX_HTML: &str = include_str!("assets/index.html");
@@ -37,6 +48,7 @@ const LOGO_PNG: &[u8] = include_bytes!("assets/logo.png");
 #[derive(Clone)]
 struct AppState {
     auth: AuthStore,
+    tasks: TaskStore,
 }
 
 #[derive(Deserialize)]
@@ -50,6 +62,11 @@ struct SnapshotRequest {
     name: String,
 }
 
+#[derive(Deserialize)]
+struct ShellQuery {
+    target: Option<String>,
+}
+
 #[tokio::main]
 async fn main() {
     let bind_addr: SocketAddr = env::var("CERO_BIND")
@@ -59,6 +76,7 @@ async fn main() {
 
     let state = AppState {
         auth: AuthStore::new(),
+        tasks: TaskStore::new(),
     };
 
     let app = Router::new()
@@ -70,8 +88,12 @@ async fn main() {
         .route("/api/v1/auth/login", post(api_login))
         .route("/api/v1/auth/logout", post(api_logout))
         .route("/api/v1/node/telemetry", get(api_telemetry))
+        .route("/api/v1/tasks", get(api_list_tasks))
+        .route("/api/v1/shell/ws", get(ws_shell))
         .route("/api/v1/vms", get(api_list_vms).post(api_create_vm))
-        .route("/api/v1/vms/{id}", delete(api_delete_vm))
+        .route("/api/v1/vms/{id}", put(api_update_vm).delete(api_delete_vm))
+        .route("/api/v1/vms/{id}/vnc", get(ws_vnc_proxy))
+        .route("/api/v1/vms/{id}/backup", post(api_backup_vm))
         .route("/api/v1/vms/{id}/{action}", post(api_vm_action))
         .route(
             "/api/v1/vms/{id}/snapshots",
@@ -87,6 +109,9 @@ async fn main() {
             get(api_list_cts).post(api_create_ct),
         )
         .route("/api/v1/containers/{name}/{action}", post(api_ct_action))
+        .route("/api/v1/backups", get(api_list_backups))
+        .route("/api/v1/backups/{name}", delete(api_delete_backup))
+        .route("/api/v1/backups/{name}/restore", post(api_restore_backup))
         .route("/api/v1/storage/isos", get(api_list_isos))
         .route("/api/v1/storage/isos/download", post(api_download_iso))
         .route(
@@ -100,7 +125,7 @@ async fn main() {
         .await
         .expect("failed to bind Cero VE Native listener");
 
-    println!("Cero VE Native (100% Rust Hypervisor) listening on http://{bind_addr}");
+    println!("Cero VE Native v{} listening on http://{bind_addr}", env!("CARGO_PKG_VERSION"));
 
     axum::serve(listener, app)
         .with_graceful_shutdown(async {
@@ -110,14 +135,20 @@ async fn main() {
         .expect("server error");
 }
 
-async fn require_auth(state: &AppState, headers: &HeaderMap) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+async fn require_auth(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
     let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
     if let Some(tok) = extract_cookie_token(cookie) {
         if state.auth.validate(&tok).await {
             return Ok(());
         }
     }
-    Err((StatusCode::UNAUTHORIZED, Json(json!({ "error": "Authentication required" }))))
+    Err((
+        StatusCode::UNAUTHORIZED,
+        Json(json!({ "error": "Authentication required" })),
+    ))
 }
 
 async fn serve_index() -> Html<&'static str> {
@@ -129,7 +160,10 @@ async fn serve_css() -> impl IntoResponse {
 }
 
 async fn serve_js() -> impl IntoResponse {
-    ([(header::CONTENT_TYPE, "application/javascript; charset=utf-8")], APP_JS)
+    (
+        [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
+        APP_JS,
+    )
 }
 
 async fn serve_logo() -> impl IntoResponse {
@@ -162,7 +196,11 @@ async fn api_login(
     if let Ok(hv) = HeaderValue::from_str(&cookie) {
         headers.insert(header::SET_COOKIE, hv);
     }
-    (StatusCode::OK, headers, Json(json!({ "ok": true, "username": req.username })))
+    (
+        StatusCode::OK,
+        headers,
+        Json(json!({ "ok": true, "username": req.username })),
+    )
 }
 
 async fn api_logout(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
@@ -189,6 +227,166 @@ async fn api_telemetry(State(state): State<AppState>, headers: HeaderMap) -> imp
     .into_response()
 }
 
+async fn api_list_tasks(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await {
+        return e.into_response();
+    }
+    Json(json!({ "data": state.tasks.list().await })).into_response()
+}
+
+// Inline WebSocket-to-VNC TCP proxy (no external websockify needed)
+async fn ws_vnc_proxy(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<u32>,
+    ws: WebSocketUpgrade,
+) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await {
+        return e.into_response();
+    }
+    let cfg = match get_vm_config(id) {
+        Ok(c) => c,
+        Err(e) => return (StatusCode::NOT_FOUND, Json(json!({ "error": e }))).into_response(),
+    };
+    let port = cfg.vnc_port;
+    ws.protocols(["binary"])
+        .on_upgrade(move |socket| handle_vnc_socket(socket, port))
+        .into_response()
+}
+
+async fn handle_vnc_socket(ws: WebSocket, vnc_port: u16) {
+    let Ok(tcp) = TcpStream::connect(("127.0.0.1", vnc_port)).await else {
+        return;
+    };
+    let (mut tcp_read, mut tcp_write) = tcp.into_split();
+    let (mut ws_tx, mut ws_rx) = ws.split();
+
+    let to_ws = tokio::spawn(async move {
+        let mut buf = [0u8; 16384];
+        while let Ok(n) = tcp_read.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            if ws_tx.send(Message::Binary(buf[..n].to_vec().into())).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let to_tcp = tokio::spawn(async move {
+        while let Some(Ok(msg)) = ws_rx.next().await {
+            match msg {
+                Message::Binary(data) => {
+                    if tcp_write.write_all(&data).await.is_err() {
+                        break;
+                    }
+                }
+                Message::Close(_) => break,
+                _ => {}
+            }
+        }
+    });
+
+    let _ = tokio::select! {
+        _ = to_ws => {},
+        _ = to_tcp => {},
+    };
+}
+
+// Interactive Host & LXC Web Shell over WebSocket
+async fn ws_shell(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<ShellQuery>,
+    ws: WebSocketUpgrade,
+) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await {
+        return e.into_response();
+    }
+    let target = q.target.unwrap_or_else(|| "host".into());
+    ws.on_upgrade(move |socket| handle_shell_socket(socket, target))
+        .into_response()
+}
+
+async fn handle_shell_socket(ws: WebSocket, target: String) {
+    let mut cmd = if let Some(ct) = target.strip_prefix("lxc:") {
+        let Ok(clean) = sanitize_tag(ct) else {
+            return;
+        };
+        let mut c = tokio::process::Command::new("lxc-attach");
+        c.args(["-n", &clean, "--", "/bin/sh"]);
+        c
+    } else {
+        let mut c = tokio::process::Command::new("/bin/bash");
+        c.arg("-i");
+        c
+    };
+
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("TERM", "xterm-256color");
+
+    let Ok(mut child) = cmd.spawn() else {
+        return;
+    };
+    let Some(mut stdin) = child.stdin.take() else { return };
+    let Some(mut stdout) = child.stdout.take() else { return };
+    let Some(mut stderr) = child.stderr.take() else { return };
+
+    let (ws_tx, mut ws_rx) = ws.split();
+    let ws_tx = std::sync::Arc::new(tokio::sync::Mutex::new(ws_tx));
+    let ws_tx_err = ws_tx.clone();
+
+    let out_task = tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = stdout.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            let text = String::from_utf8_lossy(&buf[..n]).to_string();
+            if ws_tx.lock().await.send(Message::Text(text.into())).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let err_task = tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = stderr.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            let text = String::from_utf8_lossy(&buf[..n]).to_string();
+            if ws_tx_err.lock().await.send(Message::Text(text.into())).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let in_task = tokio::spawn(async move {
+        while let Some(Ok(msg)) = ws_rx.next().await {
+            match msg {
+                Message::Text(txt) => {
+                    if stdin.write_all(txt.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    let _ = stdin.flush().await;
+                }
+                Message::Close(_) => break,
+                _ => {}
+            }
+        }
+    });
+
+    let _ = tokio::select! {
+        _ = out_task => {},
+        _ = err_task => {},
+        _ = in_task => {},
+    };
+    let _ = child.kill().await;
+}
+
 async fn api_list_vms(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     if let Err(e) = require_auth(&state, &headers).await {
         return e.into_response();
@@ -207,8 +405,39 @@ async fn api_create_vm(
     if let Err(e) = require_auth(&state, &headers).await {
         return e.into_response();
     }
+    let name = req.name.clone();
     match create_vm(req) {
-        Ok(vm) => (StatusCode::CREATED, Json(json!({ "data": vm }))).into_response(),
+        Ok(vm) => {
+            state
+                .tasks
+                .record_instant("vm-create", &format!("vm-{} ({name})", vm.config.id), &Ok(()))
+                .await;
+            (StatusCode::CREATED, Json(json!({ "data": vm }))).into_response()
+        }
+        Err(e) => {
+            state.tasks.record_instant("vm-create", &name, &Err(e.clone())).await;
+            (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response()
+        }
+    }
+}
+
+async fn api_update_vm(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<u32>,
+    Json(req): Json<UpdateVmRequest>,
+) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await {
+        return e.into_response();
+    }
+    match update_vm(id, req) {
+        Ok(cfg) => {
+            state
+                .tasks
+                .record_instant("vm-config", &format!("vm-{id}"), &Ok(()))
+                .await;
+            Json(json!({ "data": cfg })).into_response()
+        }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
 }
@@ -223,10 +452,14 @@ async fn api_vm_action(
     }
     let res = match action.as_str() {
         "start" => start_vm(id),
-        "shutdown" => stop_vm(id, false),
+        "shutdown" => qmp_shutdown(id).await,
         "stop" => stop_vm(id, true),
         _ => Err("Unsupported VM action".into()),
     };
+    state
+        .tasks
+        .record_instant(&format!("vm-{action}"), &format!("vm-{id}"), &res)
+        .await;
     match res {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
@@ -241,7 +474,12 @@ async fn api_delete_vm(
     if let Err(e) = require_auth(&state, &headers).await {
         return e.into_response();
     }
-    match delete_vm(id) {
+    let res = delete_vm(id);
+    state
+        .tasks
+        .record_instant("vm-delete", &format!("vm-{id}"), &res)
+        .await;
+    match res {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
@@ -270,7 +508,12 @@ async fn api_create_snap(
     if let Err(e) = require_auth(&state, &headers).await {
         return e.into_response();
     }
-    match create_snapshot(id, &req.name) {
+    let res = create_snapshot(id, &req.name);
+    state
+        .tasks
+        .record_instant("snapshot-create", &format!("vm-{id}@{}", req.name), &res)
+        .await;
+    match res {
         Ok(()) => (StatusCode::CREATED, Json(json!({ "ok": true }))).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
@@ -284,7 +527,12 @@ async fn api_rollback_snap(
     if let Err(e) = require_auth(&state, &headers).await {
         return e.into_response();
     }
-    match rollback_snapshot(id, &name) {
+    let res = rollback_snapshot(id, &name);
+    state
+        .tasks
+        .record_instant("snapshot-rollback", &format!("vm-{id}@{name}"), &res)
+        .await;
+    match res {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
@@ -298,7 +546,76 @@ async fn api_delete_snap(
     if let Err(e) = require_auth(&state, &headers).await {
         return e.into_response();
     }
-    match delete_snapshot(id, &name) {
+    let res = delete_snapshot(id, &name);
+    state
+        .tasks
+        .record_instant("snapshot-delete", &format!("vm-{id}@{name}"), &res)
+        .await;
+    match res {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_list_backups(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await {
+        return e.into_response();
+    }
+    match list_backups() {
+        Ok(list) => Json(json!({ "data": list })).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_backup_vm(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<u32>,
+) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await {
+        return e.into_response();
+    }
+    let tasks = state.tasks.clone();
+    let tid = tasks.start("backup", &format!("vm-{id}")).await;
+    tokio::spawn(async move {
+        match create_vm_backup(id).await {
+            Ok(archive) => tasks.finish(&tid, true, format!("Created {archive}")).await,
+            Err(e) => tasks.finish(&tid, false, e).await,
+        }
+    });
+    (StatusCode::ACCEPTED, Json(json!({ "ok": true }))).into_response()
+}
+
+async fn api_restore_backup(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await {
+        return e.into_response();
+    }
+    let tid = state.tasks.start("restore", &name).await;
+    match restore_backup(&name).await {
+        Ok(()) => {
+            state.tasks.finish(&tid, true, format!("Restored {name}")).await;
+            Json(json!({ "ok": true })).into_response()
+        }
+        Err(e) => {
+            state.tasks.finish(&tid, false, e.clone()).await;
+            (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response()
+        }
+    }
+}
+
+async fn api_delete_backup(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await {
+        return e.into_response();
+    }
+    match delete_backup(&name) {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
@@ -322,7 +639,10 @@ async fn api_create_ct(
     if let Err(e) = require_auth(&state, &headers).await {
         return e.into_response();
     }
-    match create_container(req) {
+    let name = req.name.clone();
+    let res = create_container(req);
+    state.tasks.record_instant("ct-create", &name, &res).await;
+    match res {
         Ok(()) => (StatusCode::CREATED, Json(json!({ "ok": true }))).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
@@ -336,7 +656,12 @@ async fn api_ct_action(
     if let Err(e) = require_auth(&state, &headers).await {
         return e.into_response();
     }
-    match container_action(&name, &action) {
+    let res = container_action(&name, &action);
+    state
+        .tasks
+        .record_instant(&format!("ct-{action}"), &name, &res)
+        .await;
+    match res {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
@@ -360,9 +685,17 @@ async fn api_download_iso(
     if let Err(e) = require_auth(&state, &headers).await {
         return e.into_response();
     }
+    let fname = req.filename.clone();
+    let tid = state.tasks.start("iso-download", &fname).await;
     match download_iso(req).await {
-        Ok(name) => (StatusCode::CREATED, Json(json!({ "ok": true, "filename": name }))).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+        Ok(name) => {
+            state.tasks.finish(&tid, true, format!("Downloaded {name}")).await;
+            (StatusCode::CREATED, Json(json!({ "ok": true, "filename": name }))).into_response()
+        }
+        Err(e) => {
+            state.tasks.finish(&tid, false, e.clone()).await;
+            (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response()
+        }
     }
 }
 
@@ -379,22 +712,40 @@ async fn api_upload_iso(
         if let Some(raw_name) = field.file_name().map(|s| s.to_string()) {
             let clean = match sanitize_filename(&raw_name) {
                 Ok(n) => n,
-                Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+                Err(e) => {
+                    return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response()
+                }
             };
             let dest = isos_dir().join(&clean);
             let mut file = match tokio::fs::File::create(&dest).await {
                 Ok(f) => f,
-                Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
+                Err(e) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "error": e.to_string() })),
+                    )
+                        .into_response()
+                }
             };
             while let Ok(Some(chunk)) = field.chunk().await {
                 if let Err(e) = file.write_all(&chunk).await {
-                    return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response();
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "error": e.to_string() })),
+                    )
+                        .into_response();
                 }
             }
-            return (StatusCode::CREATED, Json(json!({ "ok": true, "filename": clean }))).into_response();
+            state.tasks.record_instant("iso-upload", &clean, &Ok(())).await;
+            return (StatusCode::CREATED, Json(json!({ "ok": true, "filename": clean })))
+                .into_response();
         }
     }
-    (StatusCode::BAD_REQUEST, Json(json!({ "error": "No file field provided" }))).into_response()
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "error": "No file field provided" })),
+    )
+        .into_response()
 }
 
 async fn api_delete_iso(
@@ -405,7 +756,9 @@ async fn api_delete_iso(
     if let Err(e) = require_auth(&state, &headers).await {
         return e.into_response();
     }
-    match delete_iso(&name) {
+    let res = delete_iso(&name);
+    state.tasks.record_instant("iso-delete", &name, &res).await;
+    match res {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
