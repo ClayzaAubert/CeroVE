@@ -1,5 +1,7 @@
 mod auth;
 mod backup;
+mod cluster;
+mod firewall;
 mod kvm;
 mod lxc;
 mod storage;
@@ -28,6 +30,12 @@ use tokio::net::TcpStream;
 
 use crate::auth::{extract_cookie_token, AuthStore};
 use crate::backup::{create_vm_backup, delete_backup, list_backups, restore_backup};
+use crate::cluster::{
+    add_cluster_node, create_cluster, delete_ha_resource, list_ha_resources, load_cluster,
+    remove_cluster_node, run_ha_watchdog, upsert_ha_resource, CreateClusterRequest,
+    JoinNodeRequest, UpsertHaRequest,
+};
+use crate::firewall::{add_rule, delete_rule, list_rules, AddFirewallRuleRequest};
 use crate::kvm::{
     create_snapshot, create_vm, delete_snapshot, delete_vm, get_vm_config, isos_dir,
     list_snapshots, list_vms, qmp_shutdown, rollback_snapshot, sanitize_tag, start_vm, stop_vm,
@@ -79,6 +87,8 @@ async fn main() {
         tasks: TaskStore::new(),
     };
 
+    tokio::spawn(run_ha_watchdog());
+
     let app = Router::new()
         .route("/", get(serve_index))
         .route("/assets/app.css", get(serve_css))
@@ -89,6 +99,14 @@ async fn main() {
         .route("/api/v1/auth/logout", post(api_logout))
         .route("/api/v1/node/telemetry", get(api_telemetry))
         .route("/api/v1/tasks", get(api_list_tasks))
+        .route("/api/v1/cluster", get(api_get_cluster))
+        .route("/api/v1/cluster/create", post(api_create_cluster))
+        .route("/api/v1/cluster/join", post(api_join_cluster))
+        .route("/api/v1/cluster/nodes/{name}", delete(api_remove_cluster_node))
+        .route("/api/v1/ha", get(api_list_ha).post(api_upsert_ha))
+        .route("/api/v1/ha/{vmid}", delete(api_delete_ha))
+        .route("/api/v1/firewall", get(api_list_fw).post(api_add_fw))
+        .route("/api/v1/firewall/{id}", delete(api_delete_fw))
         .route("/api/v1/shell/ws", get(ws_shell))
         .route("/api/v1/vms", get(api_list_vms).post(api_create_vm))
         .route("/api/v1/vms/{id}", put(api_update_vm).delete(api_delete_vm))
@@ -760,6 +778,142 @@ async fn api_delete_iso(
     state.tasks.record_instant("iso-delete", &name, &res).await;
     match res {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_get_cluster(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await {
+        return e.into_response();
+    }
+    Json(json!({ "data": load_cluster() })).into_response()
+}
+
+async fn api_create_cluster(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateClusterRequest>,
+) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await {
+        return e.into_response();
+    }
+    match create_cluster(req) {
+        Ok(c) => {
+            state.tasks.record_instant("cluster-create", &c.cluster_name, &Ok(())).await;
+            (StatusCode::CREATED, Json(json!({ "data": c }))).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_join_cluster(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<JoinNodeRequest>,
+) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await {
+        return e.into_response();
+    }
+    let n = req.name.clone();
+    match add_cluster_node(req) {
+        Ok(c) => {
+            state.tasks.record_instant("cluster-join", &n, &Ok(())).await;
+            Json(json!({ "data": c })).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_remove_cluster_node(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await {
+        return e.into_response();
+    }
+    match remove_cluster_node(&name) {
+        Ok(c) => {
+            state.tasks.record_instant("cluster-remove", &name, &Ok(())).await;
+            Json(json!({ "data": c })).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_list_ha(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await {
+        return e.into_response();
+    }
+    Json(json!({ "data": list_ha_resources() })).into_response()
+}
+
+async fn api_upsert_ha(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<UpsertHaRequest>,
+) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await {
+        return e.into_response();
+    }
+    let vmid = req.vmid;
+    match upsert_ha_resource(req) {
+        Ok(list) => {
+            state.tasks.record_instant("ha-policy", &format!("vm-{vmid}"), &Ok(())).await;
+            Json(json!({ "data": list })).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_delete_ha(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(vmid): Path<u32>,
+) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await {
+        return e.into_response();
+    }
+    match delete_ha_resource(vmid) {
+        Ok(list) => Json(json!({ "data": list })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_list_fw(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await {
+        return e.into_response();
+    }
+    Json(json!({ "data": list_rules() })).into_response()
+}
+
+async fn api_add_fw(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AddFirewallRuleRequest>,
+) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await {
+        return e.into_response();
+    }
+    match add_rule(req) {
+        Ok(rules) => {
+            state.tasks.record_instant("firewall-add", "datacenter", &Ok(())).await;
+            (StatusCode::CREATED, Json(json!({ "data": rules }))).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_delete_fw(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<u32>,
+) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await {
+        return e.into_response();
+    }
+    match delete_rule(id) {
+        Ok(rules) => Json(json!({ "data": rules })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
 }
