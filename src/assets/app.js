@@ -14,6 +14,12 @@ const state = {
   services: [],
   syslog: [],
   updates: [],
+  notes: {},
+  ceph: null,
+  quorum: null,
+  realms: [],
+  acme: { domain: "", email: "", enabled: false },
+  ctSnapshots: [],
   notifications: { webhook_url: "", notify_on_backup: true, notify_on_ha: true },
   telemetry: null,
   disks: [],
@@ -171,9 +177,33 @@ async function refreshAll(silent = false) {
       const updRes = await api("/node/updates").catch(() => ({ data: [] }));
       state.updates = updRes.data || [];
     }
+    if (state.scopeType === "node" && state.tab === "ceph") {
+      const cRes = await api("/ceph/status").catch(() => ({ data: null }));
+      state.ceph = cRes.data || null;
+    }
+    if (state.scopeType === "datacenter" && state.tab === "cluster") {
+      const qRes = await api("/cluster/quorum").catch(() => ({ data: null }));
+      state.quorum = qRes.data || null;
+    }
+    if (state.scopeType === "datacenter" && state.tab === "permissions") {
+      const rRes = await api("/realms").catch(() => ({ data: [] }));
+      state.realms = rRes.data || [];
+    }
+    if (state.scopeType === "datacenter" && state.tab === "acme") {
+      const aRes = await api("/acme").catch(() => ({ data: {} }));
+      state.acme = aRes.data || state.acme;
+    }
+    if (state.tab === "summary") {
+      const nRes = await api("/notes").catch(() => ({ data: {} }));
+      state.notes = nRes.data || {};
+    }
     if (state.scopeType === "vm" && state.tab === "snapshots") {
       const snaps = await api(`/vms/${state.scopeId}/snapshots`).catch(() => ({ data: [] }));
       state.snapshots = snaps.data || [];
+    }
+    if (state.scopeType === "ct" && state.tab === "snapshots") {
+      const snaps = await api(`/containers/${encodeURIComponent(state.scopeId)}/snapshots`).catch(() => ({ data: [] }));
+      state.ctSnapshots = snaps.data || [];
     }
     if (!silent) state.error = "";
     renderAuth();
@@ -233,6 +263,8 @@ const ICONS = {
   metrics: '<path d="M3 3v18h18"/><path d="m7 14 4-4 4 3 5-6"/>',
   console: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 10 3 2-3 2M12 14h5"/>',
   options: '<path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/>',
+  ceph: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4"/><path d="M12 3v5M12 16v5M3 12h5M16 12h5"/>',
+  acme: '<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
 };
 
 function ico(name, cls = "") {
@@ -266,10 +298,11 @@ function getNotesKey() {
 }
 
 function renderNotesPanel() {
-  const saved = localStorage.getItem(getNotesKey()) || "";
+  const key = getNotesKey();
+  const saved = state.notes[key] ?? localStorage.getItem(key) ?? "";
   return `<section class="panel">
-    <div class="panel-head"><h2>Notes</h2><span class="helper-text" style="margin:0;">Saved locally per object</span></div>
-    <textarea id="scope-notes" class="notes-area" placeholder="Add operational notes, IPs, or runbook reminders...">${esc(saved)}</textarea>
+    <div class="panel-head"><h2>Notes</h2><button type="button" class="btn-secondary btn-xs" id="save-notes-btn">Save Notes</button></div>
+    <textarea id="scope-notes" class="notes-area" placeholder="Add operational notes, IPs, or runbook reminders (synced to server)...">${esc(saved)}</textarea>
   </section>`;
 }
 
@@ -332,6 +365,7 @@ function getContextTabs() {
       ["firewall", "Firewall"],
       ["permissions", "Permissions"],
       ["storage", "Storage"],
+      ["acme", "ACME / TLS"],
       ["notifications", "Notifications"],
       ["metrics", "Metric Server"],
     ];
@@ -344,6 +378,7 @@ function getContextTabs() {
       ["network", "Network"],
       ["syslog", "System Log"],
       ["updates", "Updates"],
+      ["ceph", "Ceph"],
       ["pci", "PCIe / GPU"],
       ["disks", "Disks"],
     ];
@@ -364,6 +399,8 @@ function getContextTabs() {
       ["summary", "Summary"],
       ["shell", "Console"],
       ["options", "Options"],
+      ["snapshots", "Snapshots"],
+      ["backup", "Backup"],
     ];
   }
   return [
@@ -475,7 +512,7 @@ function renderMain() {
                      <input name="cluster_name" required placeholder="Cluster name (e.g. cero-prod)" style="min-height:30px;padding:0 8px;border:1px solid var(--border);border-radius:4px;background:var(--bg);" />
                      <button type="submit" class="btn-primary btn-sm">Create Cluster</button>
                    </form>`
-                : `<div class="action-row"><span class="helper-text" style="margin:0;">Join Token: <code>${esc(c.join_token)}</code></span><button type="button" class="btn-secondary btn-sm" id="sync-cluster-btn">Sync Configs</button></div>`
+                : `<div class="action-row"><span class="helper-text" style="margin:0;">Join Token: <code>${esc(c.join_token)}</code></span><button type="button" class="btn-secondary btn-sm" id="sync-cluster-btn">Sync Configs</button><button type="button" class="btn-secondary btn-sm" id="corosync-init-btn">Init Corosync</button></div>`
             }
           </div>
           ${
@@ -592,7 +629,27 @@ function renderMain() {
           </form>
           <div class="table-wrap"><table><thead><tr><th>Token ID</th><th>Role</th><th>Created</th><th>Action</th></tr></thead>
           <tbody>${state.tokens.map((tk) => `<tr><td><code>${esc(tk.id)}</code></td><td>${esc(tk.role)}</td><td>${formatTime(tk.created_at)}</td><td><button type="button" class="btn-danger btn-xs" data-token-del="${esc(tk.id)}">Revoke</button></td></tr>`).join("") || `<tr><td colspan="4">No API tokens created.</td></tr>`}</tbody></table></div>
+        </section>
+        <section class="panel">
+          <div class="panel-head"><h2>External Authentication Realms (LDAP / Active Directory / OIDC)</h2></div>
+          <form id="realm-form" class="field-row" style="margin-bottom:12px;align-items:end;">
+            <div class="field-group" style="margin:0;"><label>Realm Name</label><input name="name" required placeholder="corp-ad" /></div>
+            <div class="field-group" style="margin:0;"><label>Type</label><select name="kind"><option value="ldap">LDAP</option><option value="ad">Active Directory</option><option value="oidc">OpenID Connect (OIDC)</option></select></div>
+            <div class="field-group" style="margin:0;"><label>Server / Issuer URL</label><input name="endpoint" required placeholder="ldaps://ad.corp.local or https://sso..." /></div>
+            <div class="field-group" style="margin:0;"><label>Base DN / Client ID</label><input name="base_dn_or_client" required placeholder="dc=corp,dc=local" /></div>
+            <button type="submit" class="btn-primary">Add Realm</button>
+          </form>
+          <div class="table-wrap"><table><thead><tr><th>Realm</th><th>Type</th><th>Endpoint</th><th>Base DN / Client</th><th>Action</th></tr></thead>
+          <tbody>${state.realms.map((r) => `<tr><td><strong>${esc(r.name)}</strong></td><td><code>${esc(r.kind)}</code></td><td><code>${esc(r.endpoint)}</code></td><td><code>${esc(r.base_dn_or_client)}</code></td><td><button type="button" class="btn-danger btn-xs" data-realm-del="${esc(r.name)}">Remove</button></td></tr>`).join("") || `<tr><td colspan="5">Built-in local Argon2 realm active. No external realms configured.</td></tr>`}</tbody></table></div>
         </section>`;
+    } else if (state.tab === "acme") {
+      const a = state.acme || {};
+      html = `<section class="panel"><div class="panel-head"><h2>ACME / Let's Encrypt Automatic TLS</h2><button type="button" class="btn-primary btn-sm" id="acme-renew-btn">Order / Renew Certificate</button></div>
+        <form id="acme-form" class="field-row" style="align-items:end;">
+          <div class="field-group" style="margin:0;"><label>Domain (FQDN)</label><input name="domain" value="${esc(a.domain || "")}" placeholder="pve.example.com" required /></div>
+          <div class="field-group" style="margin:0;"><label>Email</label><input name="email" type="email" value="${esc(a.email || "")}" placeholder="admin@example.com" required /></div>
+          <button type="submit" class="btn-secondary">Save ACME Account</button>
+        </form></section>`;
     } else if (state.tab === "notifications") {
       const n = state.notifications || {};
       html = `<section class="panel"><div class="panel-head"><h2>Notifications (Webhook / Alerting)</h2></div>
@@ -684,9 +741,17 @@ function renderMain() {
       html = `<section class="panel"><div class="panel-head"><h2>System Log (journalctl)</h2><button type="button" class="btn-secondary btn-sm" id="refresh-syslog-btn">Refresh</button></div>
         <div class="shell-box" style="height:420px;">${esc((state.syslog || []).join("\n") || "Click Refresh to load journalctl entries.")}</div></section>`;
     } else if (state.tab === "updates") {
-      html = `<section class="panel"><div class="panel-head"><h2>APT Package Updates</h2><button type="button" class="btn-primary btn-sm" id="refresh-apt-btn">Refresh (apt-get update)</button></div>
+      html = `<section class="panel"><div class="panel-head"><h2>APT Package Updates</h2>
+        <div class="action-row"><button type="button" class="btn-secondary btn-sm" id="refresh-apt-btn">Refresh (apt-get update)</button><button type="button" class="btn-primary btn-sm" id="upgrade-apt-btn">Upgrade All</button></div></div>
         <div class="table-wrap"><table><thead><tr><th>Upgradable Packages (${state.updates.length})</th></tr></thead>
         <tbody>${state.updates.map((u) => `<tr><td><code>${esc(u)}</code></td></tr>`).join("") || `<tr><td>System is up to date.</td></tr>`}</tbody></table></div></section>`;
+    } else if (state.tab === "ceph") {
+      const c = state.ceph || { installed: false, health: "UNKNOWN", summary: "Loading Ceph status..." };
+      html = `<section class="panel"><div class="panel-head"><h2>Ceph Distributed Storage</h2>
+        <div class="action-row"><span class="status-tag status-${c.health === "HEALTH_OK" ? "running" : "stopped"}">${esc(c.health)}</span>${c.installed ? "" : `<button type="button" class="btn-primary btn-sm" id="ceph-install-btn">Install Ceph</button>`}</div></div>
+        <div class="shell-box" style="height:180px;">${esc(c.summary)}</div>
+        ${c.installed ? `<form id="ceph-osd-form" class="field-row" style="margin-top:10px;align-items:end;"><div class="field-group" style="margin:0;"><label>Create OSD on Block Device</label><input name="device" required placeholder="/dev/sdb" /></div><button type="submit" class="btn-primary">Create OSD</button></form>` : ""}
+        </section>`;
     } else if (state.tab === "pci") {
       html = `<section class="panel"><div class="panel-head"><h2>Host PCIe / GPU Devices (VFIO Passthrough)</h2></div>
         <div class="table-wrap"><table><thead><tr><th>BDF Address</th><th>Device</th></tr></thead>
@@ -800,6 +865,14 @@ function renderMain() {
           <tr><td>IPv4 Address</td><td><code>${esc(ct?.ipv4 || "DHCP / Stopped")}</code></td></tr>
           <tr><td>Config Path</td><td><code>/var/lib/lxc/${esc(state.scopeId)}/config</code></td></tr>
         </tbody></table></section>`;
+    } else if (state.tab === "snapshots") {
+      html = `<section class="panel"><div class="panel-head"><h2>Container Snapshots (lxc-snapshot)</h2><button type="button" class="btn-primary btn-sm" data-ct-snap-create="${esc(state.scopeId)}">Take Snapshot</button></div>
+        <div class="table-wrap"><table><thead><tr><th>Snapshot Entry</th><th>Action</th></tr></thead>
+        <tbody>${state.ctSnapshots.map((s) => { const sid = s.split(/\s+/)[0]; return `<tr><td><code>${esc(s)}</code></td><td><button type="button" class="btn-danger btn-xs" data-ct-snap-del="${esc(sid)}">Remove</button></td></tr>`; }).join("") || `<tr><td colspan="2">No container snapshots.</td></tr>`}</tbody></table></div></section>`;
+    } else if (state.tab === "backup") {
+      html = `<section class="panel"><div class="panel-head"><h2>Container Backups</h2><button type="button" class="btn-primary btn-sm" data-ct-backup="${esc(state.scopeId)}">Backup Now (zstd)</button></div>
+        <div class="table-wrap"><table><thead><tr><th>Archive</th><th>Size</th></tr></thead>
+        <tbody>${state.backups.filter((b) => b.name.includes(`ct-${state.scopeId}-`)).map((b) => `<tr><td><code>${esc(b.name)}</code></td><td>${formatBytes(b.size_bytes)}</td></tr>`).join("") || `<tr><td colspan="2">No backups for CT ${esc(state.scopeId)}.</td></tr>`}</tbody></table></div></section>`;
     } else {
       html = `<section class="panel"><div class="panel-head"><h2>Container Status</h2><span class="status-tag status-${ct?.state === "running" ? "running" : "stopped"}">${esc(ct?.state || "unknown")}</span></div>
         <div class="metric-grid">
@@ -1287,6 +1360,67 @@ function bindEvents() {
       return;
     }
 
+    if (e.target.id === "upgrade-apt-btn" && confirm("Upgrade all Debian packages now?")) {
+      flash("Upgrading packages (apt-get upgrade -y)...");
+      try { const r = await api("/node/updates/upgrade", "POST"); flash(r.message || "Packages upgraded."); await refreshAll(); }
+      catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+
+    if (e.target.id === "save-notes-btn") {
+      const txt = $("#scope-notes")?.value || "";
+      const key = getNotesKey();
+      localStorage.setItem(key, txt);
+      try { await api("/notes", "PUT", { key, text: txt }); state.notes[key] = txt; flash("Notes saved to server."); }
+      catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+
+    if (e.target.id === "corosync-init-btn") {
+      try { await api("/cluster/corosync-init", "POST"); flash("Corosync configuration written & service restarted."); await refreshAll(); }
+      catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+
+    if (e.target.id === "ceph-install-btn" && confirm("Install Ceph packages via apt-get?")) {
+      flash("Installing Ceph...");
+      try { await api("/ceph/install", "POST"); flash("Ceph installed."); await refreshAll(); }
+      catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+
+    if (e.target.id === "acme-renew-btn") {
+      flash("Requesting Let's Encrypt certificate via certbot...");
+      try { const r = await api("/acme/renew", "POST"); flash(r.message || "ACME certificate renewed."); await refreshAll(); }
+      catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+
+    const realmDel = e.target.closest("[data-realm-del]");
+    if (realmDel) { await api(`/realms/${encodeURIComponent(realmDel.dataset.realmDel)}`, "DELETE"); await refreshAll(); return; }
+
+    const ctBak = e.target.closest("[data-ct-backup]");
+    if (ctBak) {
+      flash(`Backing up CT ${ctBak.dataset.ctBackup}...`);
+      try { await api(`/containers/${encodeURIComponent(ctBak.dataset.ctBackup)}/backup`, "POST"); flash("CT backup created."); await refreshAll(); }
+      catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+
+    const ctSnapNew = e.target.closest("[data-ct-snap-create]");
+    if (ctSnapNew) {
+      try { await api(`/containers/${encodeURIComponent(ctSnapNew.dataset.ctSnapCreate)}/snapshots`, "POST"); flash("CT snapshot created."); await refreshAll(); }
+      catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+
+    const ctSnapDel = e.target.closest("[data-ct-snap-del]");
+    if (ctSnapDel) {
+      try { await api(`/containers/${encodeURIComponent(state.scopeId)}/snapshots/${encodeURIComponent(ctSnapDel.dataset.ctSnapDel)}`, "DELETE"); await refreshAll(); }
+      catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+
     const poolDel = e.target.closest("[data-pool-del]");
     if (poolDel && confirm(`Remove storage pool ${poolDel.dataset.poolDel}?`)) {
       try { await api(`/storage/pools/${encodeURIComponent(poolDel.dataset.poolDel)}`, "DELETE"); await refreshAll(); }
@@ -1404,6 +1538,42 @@ function bindEvents() {
           notify_on_ha: fd.get("notify_on_ha") === "1",
         });
         flash("Notification settings saved."); await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+    if (e.target.id === "realm-form") {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      try {
+        await api("/realms", "POST", {
+          name: String(fd.get("name")),
+          kind: String(fd.get("kind")),
+          endpoint: String(fd.get("endpoint")),
+          base_dn_or_client: String(fd.get("base_dn_or_client")),
+        });
+        e.target.reset(); flash("External auth realm added."); await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+    if (e.target.id === "acme-form") {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      try {
+        await api("/acme", "PUT", {
+          domain: String(fd.get("domain")),
+          email: String(fd.get("email")),
+          enabled: true,
+        });
+        flash("ACME configuration saved."); await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+    if (e.target.id === "ceph-osd-form") {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      try {
+        await api("/ceph/osd", "POST", { device: String(fd.get("device")) });
+        e.target.reset(); flash("Ceph OSD created."); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }

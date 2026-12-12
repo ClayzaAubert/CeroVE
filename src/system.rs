@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::process::Command;
 
@@ -7,6 +8,7 @@ use crate::lxc::list_containers;
 use crate::telemetry::collect_telemetry;
 
 const NOTIFY_FILE: &str = "/etc/cero-ve/notifications.json";
+const NOTES_FILE: &str = "/etc/cero-ve/notes.json";
 const ALLOWED_SERVICES: &[&str] = &[
     "cero-proxy",
     "cero-daemon",
@@ -124,6 +126,41 @@ pub async fn refresh_apt_updates() -> Result<usize, String> {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
     Ok(list_apt_updates().len())
+}
+
+pub async fn upgrade_apt_packages() -> Result<String, String> {
+    let out = tokio::process::Command::new("apt-get")
+        .env("DEBIAN_FRONTEND", "noninteractive")
+        .args(["upgrade", "-y"])
+        .output()
+        .await
+        .map_err(|e| format!("apt-get upgrade failed: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok("Packages upgraded successfully".into())
+}
+
+pub fn list_notes() -> HashMap<String, String> {
+    fs::read_to_string(NOTES_FILE)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_note(key: &str, text: String) -> Result<(), String> {
+    if key.len() > 120 {
+        return Err("Invalid note key".into());
+    }
+    let _ = fs::create_dir_all("/etc/cero-ve");
+    let mut map = list_notes();
+    if text.trim().is_empty() {
+        map.remove(key);
+    } else {
+        map.insert(key.to_string(), text);
+    }
+    let json = serde_json::to_string_pretty(&map).map_err(|e| e.to_string())?;
+    fs::write(NOTES_FILE, json).map_err(|e| e.to_string())
 }
 
 pub fn get_notification_config() -> NotificationConfig {

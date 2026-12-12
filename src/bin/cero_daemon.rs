@@ -24,13 +24,18 @@ use cero_core::auth::{
     list_users, AuthStore, CreateTokenRequest, CreateUserRequest, SessionInfo,
 };
 use cero_core::backup::{
-    add_schedule, create_vm_backup, delete_backup, delete_schedule, list_backups, list_schedules,
-    restore_backup, AddScheduleRequest,
+    add_schedule, create_ct_backup, create_vm_backup, delete_backup, delete_schedule, list_backups,
+    list_schedules, restore_backup, AddScheduleRequest,
 };
 use cero_core::cluster::{
     add_cluster_node, create_cluster, delete_ha_resource, list_ha_resources, load_cluster,
     migrate_vm_to_peer, remove_cluster_node, sync_cluster_configs, upsert_ha_resource,
     CreateClusterRequest, JoinNodeRequest, UpsertHaRequest,
+};
+use cero_core::enterprise::{
+    add_realm, ceph_status, create_ceph_osd, delete_realm, get_acme_config, init_corosync,
+    install_ceph, list_realms, quorum_status, renew_acme_cert, save_acme_config, AcmeConfig,
+    AddRealmRequest,
 };
 use cero_core::firewall::{add_rule, apply_nftables, delete_rule, list_rules, AddFirewallRuleRequest};
 use cero_core::kvm::{
@@ -40,7 +45,8 @@ use cero_core::kvm::{
     start_vm, stop_vm, update_vm, CloudInitConfig, CreateVmRequest, UpdateVmRequest,
 };
 use cero_core::lxc::{
-    container_action, create_container, download_lxc_template, list_containers, list_lxc_templates,
+    container_action, create_container, create_ct_snapshot, delete_ct_snapshot,
+    download_lxc_template, list_containers, list_ct_snapshots, list_lxc_templates,
     CreateContainerRequest,
 };
 use cero_core::network::{add_bridge, apply_network, list_interfaces, CreateBridgeRequest};
@@ -55,8 +61,9 @@ use cero_core::storage_pools::{
     add_pool, delete_pool, list_pools, list_zfs_pools, AddPoolRequest,
 };
 use cero_core::system::{
-    get_notification_config, list_apt_updates, list_services, read_syslog, refresh_apt_updates,
-    render_prometheus_metrics, save_notification_config, service_action, NotificationConfig,
+    get_notification_config, list_apt_updates, list_notes, list_services, read_syslog,
+    refresh_apt_updates, render_prometheus_metrics, save_note, save_notification_config,
+    service_action, upgrade_apt_packages, NotificationConfig,
 };
 use cero_core::tasks::TaskStore;
 use cero_core::telemetry::{
@@ -100,6 +107,17 @@ struct DownloadTemplateRequest {
 }
 
 #[derive(Deserialize)]
+struct CephOsdRequest {
+    device: String,
+}
+
+#[derive(Deserialize)]
+struct SaveNoteRequest {
+    key: String,
+    text: String,
+}
+
+#[derive(Deserialize)]
 struct SnapshotRequest {
     name: String,
 }
@@ -134,7 +152,18 @@ async fn main() {
         .route("/api/v1/node/syslog", get(api_syslog))
         .route("/api/v1/node/updates", get(api_list_updates))
         .route("/api/v1/node/updates/refresh", post(api_refresh_updates))
+        .route("/api/v1/node/updates/upgrade", post(api_upgrade_updates))
+        .route("/api/v1/notes", get(api_list_notes).put(api_save_note))
         .route("/api/v1/notifications", get(api_get_notifications).put(api_save_notifications))
+        .route("/api/v1/ceph/status", get(api_ceph_status))
+        .route("/api/v1/ceph/install", post(api_ceph_install))
+        .route("/api/v1/ceph/osd", post(api_ceph_osd))
+        .route("/api/v1/cluster/quorum", get(api_quorum_status))
+        .route("/api/v1/cluster/corosync-init", post(api_corosync_init))
+        .route("/api/v1/realms", get(api_list_realms).post(api_add_realm))
+        .route("/api/v1/realms/{name}", delete(api_delete_realm))
+        .route("/api/v1/acme", get(api_get_acme).put(api_save_acme))
+        .route("/api/v1/acme/renew", post(api_renew_acme))
         .route("/api/v1/network", get(api_list_network))
         .route("/api/v1/network/bridge", post(api_add_bridge))
         .route("/api/v1/network/apply", post(api_apply_network))
@@ -176,6 +205,9 @@ async fn main() {
         .route("/api/v1/vms/{id}/snapshots/{name}", delete(api_delete_snap))
         .route("/api/v1/vms/{id}/snapshots/{name}/rollback", post(api_rollback_snap))
         .route("/api/v1/containers", get(api_list_cts).post(api_create_ct))
+        .route("/api/v1/containers/{name}/backup", post(api_backup_ct))
+        .route("/api/v1/containers/{name}/snapshots", get(api_list_ct_snaps).post(api_create_ct_snap))
+        .route("/api/v1/containers/{name}/snapshots/{snap}", delete(api_delete_ct_snap))
         .route("/api/v1/containers/{name}/{action}", post(api_ct_action))
         .route("/api/v1/backups", get(api_list_backups))
         .route("/api/v1/backups/{name}", delete(api_delete_backup))
@@ -1131,6 +1163,200 @@ async fn api_resize_vm_disk(
         .await;
     match res {
         Ok(cfg) => Json(json!({ "data": cfg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_upgrade_updates(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    let res = upgrade_apt_packages().await;
+    state
+        .tasks
+        .record_instant("apt-upgrade", "node", &res.as_ref().map(|_| ()).map_err(|e| e.clone()))
+        .await;
+    match res {
+        Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_list_notes(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": list_notes() })).into_response()
+}
+
+async fn api_save_note(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<SaveNoteRequest>,
+) -> impl IntoResponse {
+    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    match save_note(&req.key, req.text) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_ceph_status(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": ceph_status() })).into_response()
+}
+
+async fn api_ceph_install(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    let res = install_ceph().await;
+    state.tasks.record_instant("ceph-install", "node", &res).await;
+    match res {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_ceph_osd(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CephOsdRequest>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    let res = create_ceph_osd(&req.device);
+    state
+        .tasks
+        .record_instant("ceph-osd-create", &req.device, &res.as_ref().map(|_| ()).map_err(|e| e.clone()))
+        .await;
+    match res {
+        Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_quorum_status(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": quorum_status() })).into_response()
+}
+
+async fn api_corosync_init(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    let res = init_corosync();
+    state
+        .tasks
+        .record_instant("corosync-init", "cluster", &res.as_ref().map(|_| ()).map_err(|e| e.clone()))
+        .await;
+    match res {
+        Ok(conf) => Json(json!({ "ok": true, "config": conf })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_list_realms(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": list_realms() })).into_response()
+}
+
+async fn api_add_realm(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AddRealmRequest>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match add_realm(req) {
+        Ok(r) => {
+            state.tasks.record_instant("realm-add", &r.name, &Ok(())).await;
+            (StatusCode::CREATED, Json(json!({ "data": r }))).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_delete_realm(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match delete_realm(&name) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_get_acme(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": get_acme_config() })).into_response()
+}
+
+async fn api_save_acme(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AcmeConfig>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match save_acme_config(req) {
+        Ok(c) => Json(json!({ "data": c })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_renew_acme(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    let res = renew_acme_cert().await;
+    state
+        .tasks
+        .record_instant("acme-renew", "tls", &res.as_ref().map(|_| ()).map_err(|e| e.clone()))
+        .await;
+    match res {
+        Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_backup_ct(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> impl IntoResponse {
+    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    let res = create_ct_backup(&name).await;
+    state
+        .tasks
+        .record_instant("ct-backup", &format!("ct/{name}"), &res.as_ref().map(|_| ()).map_err(|e| e.clone()))
+        .await;
+    match res {
+        Ok(archive) => (StatusCode::CREATED, Json(json!({ "archive": archive }))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_list_ct_snaps(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": list_ct_snapshots(&name) })).into_response()
+}
+
+async fn api_create_ct_snap(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> impl IntoResponse {
+    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    let res = create_ct_snapshot(&name);
+    state.tasks.record_instant("ct-snapshot", &format!("ct/{name}"), &res).await;
+    match res {
+        Ok(()) => (StatusCode::CREATED, Json(json!({ "ok": true }))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_delete_ct_snap(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((name, snap)): Path<(String, String)>,
+) -> impl IntoResponse {
+    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    match delete_ct_snapshot(&name, &snap) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
 }

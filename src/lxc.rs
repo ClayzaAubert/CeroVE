@@ -214,6 +214,48 @@ pub async fn download_lxc_template(dist: &str, release: &str) -> Result<String, 
     Ok(dest.to_string_lossy().to_string())
 }
 
+pub fn list_ct_snapshots(name: &str) -> Vec<String> {
+    let Ok(clean) = sanitize_tag(name) else {
+        return Vec::new();
+    };
+    let Ok(out) = Command::new("lxc-snapshot")
+        .args(["-n", &clean, "-L"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !l.starts_with("No snapshots"))
+        .map(String::from)
+        .collect()
+}
+
+pub fn create_ct_snapshot(name: &str) -> Result<(), String> {
+    let clean = sanitize_tag(name)?;
+    let out = Command::new("lxc-snapshot")
+        .args(["-n", &clean])
+        .output()
+        .map_err(|e| format!("lxc-snapshot failed: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(())
+}
+
+pub fn delete_ct_snapshot(name: &str, snap_id: &str) -> Result<(), String> {
+    let clean = sanitize_tag(name)?;
+    let sid = sanitize_tag(snap_id)?;
+    let out = Command::new("lxc-snapshot")
+        .args(["-n", &clean, "-d", &sid])
+        .output()
+        .map_err(|e| format!("lxc-snapshot -d failed: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

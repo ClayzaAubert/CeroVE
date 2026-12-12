@@ -106,6 +106,37 @@ pub async fn create_vm_backup(id: u32) -> Result<String, String> {
     Ok(archive_name)
 }
 
+pub async fn create_ct_backup(name: &str) -> Result<String, String> {
+    let clean = crate::kvm::sanitize_tag(name)?;
+    ensure_dirs()?;
+    fs::create_dir_all(backups_dir()).map_err(|e| e.to_string())?;
+    let ct_dir = format!("/var/lib/lxc/{clean}");
+    if !Path::new(&ct_dir).exists() {
+        return Err(format!("Container {clean} not found"));
+    }
+    let ts = now_secs();
+    let archive_name = format!("cero-backup-ct-{clean}-{ts}.tar.zst");
+    let archive_path = backups_dir().join(&archive_name);
+
+    let out = tokio::process::Command::new("tar")
+        .args([
+            "--zstd",
+            "-cf",
+            &archive_path.to_string_lossy(),
+            "-C",
+            "/var/lib/lxc",
+            &clean,
+        ])
+        .output()
+        .await
+        .map_err(|e| format!("tar ct backup failed: {e}"))?;
+    if !out.status.success() {
+        let _ = fs::remove_file(&archive_path);
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(archive_name)
+}
+
 pub async fn restore_backup(name: &str) -> Result<(), String> {
     let clean = sanitize_filename(name)?;
     let archive_path = backups_dir().join(&clean);
