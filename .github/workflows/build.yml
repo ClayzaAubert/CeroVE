@@ -87,7 +87,7 @@ jobs:
             build/*.iso
             build/SHA256SUMS
 
-      - name: Publish GitHub Release
+      - name: Publish Versioned GitHub Release (tags)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
@@ -96,3 +96,16 @@ jobs:
             build/*.iso
             build/SHA256SUMS
           generate_release_notes: true
+
+      - name: Publish Rolling Latest Release (main)
+        if: github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Cero VE Latest (${{ needs.build-deb.outputs.version }})
+          body: Automated build from `main` containing `cero-ve` `.deb`, bootable Debian 13 / PVE 9 `.iso`, and `SHA256SUMS`.
+          make_latest: true
+          files: |
+            build/*.deb
+            build/*.iso
+            build/SHA256SUMS
