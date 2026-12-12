@@ -1,0 +1,151 @@
+use serde::Serialize;
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NodeTelemetry {
+    pub hostname: String,
+    pub kernel: String,
+    pub kvm_available: bool,
+    pub cpu_cores: usize,
+    pub cpu_usage_pct: f64,
+    pub load_avg: [f64; 3],
+    pub mem_used_bytes: u64,
+    pub mem_total_bytes: u64,
+    pub disk_used_bytes: u64,
+    pub disk_total_bytes: u64,
+    pub uptime_secs: u64,
+    pub bridges: Vec<String>,
+}
+
+pub fn collect_telemetry() -> NodeTelemetry {
+    let hostname = fs::read_to_string("/etc/hostname")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "cerove".into());
+
+    let kernel = fs::read_to_string("/proc/sys/kernel/osrelease")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "unknown".into());
+
+    let kvm_available = Path::new("/dev/kvm").exists();
+    let cpu_cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+
+    let (mem_total_bytes, mem_used_bytes) = read_meminfo();
+    let (disk_total_bytes, disk_used_bytes) = read_root_disk();
+    let uptime_secs = read_uptime();
+    let load_avg = read_loadavg();
+    let cpu_usage_pct = ((load_avg[0] / cpu_cores as f64) * 100.0).clamp(0.0, 100.0);
+    let bridges = detect_bridges();
+
+    NodeTelemetry {
+        hostname,
+        kernel,
+        kvm_available,
+        cpu_cores,
+        cpu_usage_pct: (cpu_usage_pct * 10.0).round() / 10.0,
+        load_avg,
+        mem_used_bytes,
+        mem_total_bytes,
+        disk_used_bytes,
+        disk_total_bytes,
+        uptime_secs,
+        bridges,
+    }
+}
+
+pub fn parse_meminfo(content: &str) -> (u64, u64) {
+    let mut total_kb = 0u64;
+    let mut avail_kb = 0u64;
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            total_kb = rest.split_whitespace().next().and_then(|v| v.parse().ok()).unwrap_or(0);
+        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            avail_kb = rest.split_whitespace().next().and_then(|v| v.parse().ok()).unwrap_or(0);
+        }
+    }
+    let total = total_kb * 1024;
+    let used = total.saturating_sub(avail_kb * 1024);
+    (total, used)
+}
+
+fn read_meminfo() -> (u64, u64) {
+    fs::read_to_string("/proc/meminfo")
+        .map(|s| parse_meminfo(&s))
+        .unwrap_or((0, 0))
+}
+
+fn read_uptime() -> u64 {
+    fs::read_to_string("/proc/uptime")
+        .ok()
+        .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
+        .map(|v| v as u64)
+        .unwrap_or(0)
+}
+
+fn read_loadavg() -> [f64; 3] {
+    let Ok(s) = fs::read_to_string("/proc/loadavg") else {
+        return [0.0, 0.0, 0.0];
+    };
+    let nums: Vec<f64> = s
+        .split_whitespace()
+        .take(3)
+        .filter_map(|p| p.parse().ok())
+        .collect();
+    if nums.len() == 3 {
+        [nums[0], nums[1], nums[2]]
+    } else {
+        [0.0, 0.0, 0.0]
+    }
+}
+
+fn read_root_disk() -> (u64, u64) {
+    let Ok(out) = Command::new("df").args(["-B1", "--output=size,used", "/"]).output() else {
+        return (0, 0);
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    if let Some(line) = text.lines().nth(1) {
+        let parts: Vec<u64> = line
+            .split_whitespace()
+            .filter_map(|p| p.parse().ok())
+            .collect();
+        if parts.len() >= 2 {
+            return (parts[0], parts[1]);
+        }
+    }
+    (0, 0)
+}
+
+fn detect_bridges() -> Vec<String> {
+    let mut bridges = Vec::new();
+    if let Ok(entries) = fs::read_dir("/sys/class/net") {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.join("bridge").is_dir() {
+                if let Some(name) = entry.file_name().to_str() {
+                    bridges.push(name.to_string());
+                }
+            }
+        }
+    }
+    if bridges.is_empty() {
+        bridges.push("vmbr0".into());
+    }
+    bridges.sort();
+    bridges
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_proc_meminfo_correctly() {
+        let sample = "MemTotal:       16384000 kB\nMemFree:         2000000 kB\nMemAvailable:   12288000 kB\n";
+        let (total, used) = parse_meminfo(sample);
+        assert_eq!(total, 16384000 * 1024);
+        assert_eq!(used, (16384000 - 12288000) * 1024);
+    }
+}

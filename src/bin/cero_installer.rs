@@ -310,8 +310,8 @@ fn render_step_panel(f: &mut ratatui::Frame, area: Rect, app: &mut InstallerApp)
                     Style::default().fg(TEAL).add_modifier(Modifier::BOLD),
                 )),
                 Line::from(""),
-                Line::from("• Engine     : Debian 13 (Trixie) + Proxmox VE 9 Open-Source (No Subscription Nag)"),
-                Line::from("• Web UI     : Full Cero VE Interface (CeroSphere v1.1 Theme) on https://<IP>:8006"),
+                Line::from("• Engine     : Cero VE Native (100% Rust KVM/QEMU + LXC, ZERO Proxmox/Perl)"),
+                Line::from("• Web UI     : Embedded Responsive CeroSphere UI on http://<IP>:8006"),
                 Line::from(format!("• Hostname   : {} (fixed)", app.hostname)),
                 Line::from(format!("• Network    : Automatic vmbr0 bridge via {}", app.nic_name)),
                 Line::from("• Mode       : 100% Offline SquashFS (~2-3 minutes)"),
@@ -468,7 +468,7 @@ fn render_step_panel(f: &mut ratatui::Frame, area: Rect, app: &mut InstallerApp)
                 )),
                 Line::from(""),
                 Line::from("• Remove the ISO/USB installation media after reboot."),
-                Line::from("• Open Cero VE Web UI at https://<SERVER-IP>:8006"),
+                Line::from("• Open Cero VE Native Web UI at http://<SERVER-IP>:8006"),
                 Line::from("• Sign in using user 'root' (Linux PAM) and the password you set."),
                 Line::from(""),
                 Line::from(Span::styled("Press [Enter] to reboot now.", Style::default().fg(PAPER))),
@@ -589,6 +589,15 @@ fn perform_install(
     if !chpass_status.success() {
         return Err("Gagal mengatur password root".into());
     }
+
+    // Store admin credentials for Cero VE Native Rust Web UI (root-only 0600)
+    fs::create_dir_all("/target/etc/cero-ve").map_err(|e| e.to_string())?;
+    fs::write(
+        "/target/etc/cero-ve/admin.conf",
+        format!("user=root\npass={}\n", app.password),
+    )
+    .map_err(|e| e.to_string())?;
+    let _ = run_cmd("chmod", &["0600", "/target/etc/cero-ve/admin.conf"]);
 
     report_progress(terminal, app, 88, "Memasang bootloader GRUB (BIOS + UEFI)...");
     for bind in ["dev", "proc", "sys", "run"] {

@@ -1,17 +1,25 @@
 [package]
 name = "cero-ve"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "AGPL-3.0-or-later"
-description = "Rust TUI offline installer for Cero VE (Debian 13 / PVE 9)"
+description = "Cero VE Native: 100% Rust lightweight hypervisor (KVM/QEMU + LXC) on Debian 13"
+
+[[bin]]
+name = "cero-ve"
+path = "src/main.rs"
 
 [[bin]]
 name = "cero-installer"
 path = "src/bin/cero_installer.rs"
 
 [dependencies]
+axum = { version = "0.8", features = ["multipart"] }
 crossterm = "0.28"
 ratatui = "0.29"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "signal", "process", "fs", "io-util", "time"] }
 
 [profile.release]
 opt-level = "z"

@@ -1,0 +1,29 @@
+#!/bin/bash
+set -euo pipefail
+
+mkdir -p /var/lib/cero-ve/vms /var/lib/cero-ve/images /var/lib/cero-ve/isos /etc/cero-ve /etc/qemu
+
+# Allow qemu-bridge-helper to attach VMs to vmbr0
+if ! grep -q '^allow vmbr0' /etc/qemu/bridge.conf 2>/dev/null; then
+  echo "allow vmbr0" >> /etc/qemu/bridge.conf
+fi
+chmod 0644 /etc/qemu/bridge.conf
+
+cat <<'EOF' > /etc/issue
+
+------------------------------------------------------------------------------
+Welcome to Cero VE Native (100% Rust Hypervisor - Debian 13 Trixie)
+Manage this node via http://<node-ip>:8006
+------------------------------------------------------------------------------
+
+EOF
+
+if command -v systemctl >/dev/null 2>&1; then
+  systemctl enable cero-ve.service || true
+  if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload || true
+    systemctl restart cero-ve.service || true
+  fi
+fi
+
+exit 0

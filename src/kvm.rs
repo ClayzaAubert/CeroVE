@@ -1,0 +1,346 @@
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+pub const DATA_ROOT: &str = "/var/lib/cero-ve";
+pub const RUN_ROOT: &str = "/run/cero-ve";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VmConfig {
+    pub id: u32,
+    pub name: String,
+    pub cores: u32,
+    pub memory_mb: u64,
+    pub disk_gb: u64,
+    pub iso: Option<String>,
+    pub bridge: String,
+    pub bios: String,
+    pub machine: String,
+    pub vnc_port: u16,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VmView {
+    #[serde(flatten)]
+    pub config: VmConfig,
+    pub status: String,
+    pub pid: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateVmRequest {
+    pub id: Option<u32>,
+    pub name: String,
+    pub cores: u32,
+    pub memory_mb: u64,
+    pub disk_gb: u64,
+    pub iso: Option<String>,
+    pub bridge: Option<String>,
+    pub bios: Option<String>,
+    pub machine: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SnapshotInfo {
+    pub id: String,
+    pub tag: String,
+    pub size: String,
+    pub date: String,
+}
+
+fn vms_dir() -> PathBuf {
+    Path::new(DATA_ROOT).join("vms")
+}
+
+fn images_dir() -> PathBuf {
+    Path::new(DATA_ROOT).join("images")
+}
+
+pub fn isos_dir() -> PathBuf {
+    Path::new(DATA_ROOT).join("isos")
+}
+
+fn vm_config_path(id: u32) -> PathBuf {
+    vms_dir().join(format!("{id}.json"))
+}
+
+pub fn vm_disk_path(id: u32) -> PathBuf {
+    images_dir().join(format!("vm-{id}.qcow2"))
+}
+
+fn vm_pid_path(id: u32) -> PathBuf {
+    Path::new(RUN_ROOT).join(format!("vm-{id}.pid"))
+}
+
+fn vm_qmp_path(id: u32) -> PathBuf {
+    Path::new(RUN_ROOT).join(format!("vm-{id}.qmp"))
+}
+
+pub fn ensure_dirs() -> Result<(), String> {
+    for dir in [vms_dir(), images_dir(), isos_dir(), PathBuf::from(RUN_ROOT)] {
+        fs::create_dir_all(&dir).map_err(|e| format!("Failed to create {}: {e}", dir.display()))?;
+    }
+    Ok(())
+}
+
+fn read_running_pid(id: u32) -> Option<u32> {
+    let pid_str = fs::read_to_string(vm_pid_path(id)).ok()?;
+    let pid: u32 = pid_str.trim().parse().ok()?;
+    if Path::new(&format!("/proc/{pid}")).exists() {
+        Some(pid)
+    } else {
+        None
+    }
+}
+
+pub fn list_vms() -> Result<Vec<VmView>, String> {
+    let _ = ensure_dirs();
+    let mut out = Vec::new();
+    let entries = fs::read_dir(vms_dir()).map_err(|e| e.to_string())?;
+    for entry in entries.flatten() {
+        if entry.path().extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        if let Ok(raw) = fs::read_to_string(entry.path()) {
+            if let Ok(cfg) = serde_json::from_str::<VmConfig>(&raw) {
+                let pid = read_running_pid(cfg.id);
+                let status = if pid.is_some() { "running" } else { "stopped" }.to_string();
+                out.push(VmView {
+                    config: cfg,
+                    status,
+                    pid,
+                });
+            }
+        }
+    }
+    out.sort_by_key(|v| v.config.id);
+    Ok(out)
+}
+
+pub fn next_vm_id(existing: &[VmView]) -> u32 {
+    existing.iter().map(|v| v.config.id).max().unwrap_or(99) + 1
+}
+
+pub fn create_vm(req: CreateVmRequest) -> Result<VmView, String> {
+    ensure_dirs()?;
+    let name = req.name.trim().to_string();
+    if name.is_empty() {
+        return Err("VM name is required".into());
+    }
+    let existing = list_vms()?;
+    let id = req.id.unwrap_or_else(|| next_vm_id(&existing));
+    if vm_config_path(id).exists() {
+        return Err(format!("VM ID {id} already exists"));
+    }
+
+    let disk = vm_disk_path(id);
+    let status = Command::new("qemu-img")
+        .args(["create", "-f", "qcow2", &disk.to_string_lossy(), &format!("{}G", req.disk_gb.max(1))])
+        .output()
+        .map_err(|e| format!("qemu-img failed: {e}"))?;
+    if !status.status.success() {
+        return Err(String::from_utf8_lossy(&status.stderr).trim().to_string());
+    }
+
+    let vnc_port = 5900 + ((id % 900) as u16);
+    let cfg = VmConfig {
+        id,
+        name,
+        cores: req.cores.clamp(1, 128),
+        memory_mb: req.memory_mb.max(256),
+        disk_gb: req.disk_gb.max(1),
+        iso: req.iso.filter(|s| !s.trim().is_empty()),
+        bridge: req.bridge.unwrap_or_else(|| "vmbr0".into()),
+        bios: req.bios.unwrap_or_else(|| "seabios".into()),
+        machine: req.machine.unwrap_or_else(|| "q35".into()),
+        vnc_port,
+    };
+
+    let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
+    fs::write(vm_config_path(id), json).map_err(|e| e.to_string())?;
+
+    Ok(VmView {
+        config: cfg,
+        status: "stopped".into(),
+        pid: None,
+    })
+}
+
+pub fn start_vm(id: u32) -> Result<(), String> {
+    ensure_dirs()?;
+    if read_running_pid(id).is_some() {
+        return Ok(());
+    }
+    let raw = fs::read_to_string(vm_config_path(id)).map_err(|_| format!("VM {id} not found"))?;
+    let cfg: VmConfig = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+
+    let mut cmd = Command::new("qemu-system-x86_64");
+    cmd.args([
+        "-name", &cfg.name,
+        "-machine", &cfg.machine,
+        "-smp", &cfg.cores.to_string(),
+        "-m", &cfg.memory_mb.to_string(),
+        "-drive", &format!("file={},format=qcow2,if=virtio", vm_disk_path(id).display()),
+        "-vnc", &format!("0.0.0.0:{}", cfg.vnc_port.saturating_sub(5900)),
+        "-qmp", &format!("unix:{},server,nowait", vm_qmp_path(id).display()),
+        "-pidfile", &vm_pid_path(id).to_string_lossy(),
+        "-daemonize",
+    ]);
+
+    if Path::new("/dev/kvm").exists() {
+        cmd.args(["-enable-kvm", "-cpu", "host"]);
+    }
+
+    if cfg.bios == "ovmf" && Path::new("/usr/share/OVMF/OVMF_CODE_4M.fd").exists() {
+        cmd.args(["-bios", "/usr/share/OVMF/OVMF_CODE_4M.fd"]);
+    }
+
+    if let Some(iso_name) = &cfg.iso {
+        let iso_path = isos_dir().join(iso_name);
+        if iso_path.exists() {
+            cmd.args(["-cdrom", &iso_path.to_string_lossy(), "-boot", "d"]);
+        }
+    }
+
+    // Attach to bridge via qemu-bridge-helper if configured, else fallback to user networking
+    if Path::new("/usr/lib/qemu/qemu-bridge-helper").exists()
+        && Path::new(&format!("/sys/class/net/{}", cfg.bridge)).exists()
+    {
+        cmd.args([
+            "-netdev", &format!("bridge,id=net0,br={}", cfg.bridge),
+            "-device", "virtio-net-pci,netdev=net0",
+        ]);
+    } else {
+        cmd.args([
+            "-netdev", "user,id=net0",
+            "-device", "virtio-net-pci,netdev=net0",
+        ]);
+    }
+
+    let out = cmd
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("Failed to launch qemu-system-x86_64: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(())
+}
+
+pub fn stop_vm(id: u32, force: bool) -> Result<(), String> {
+    let Some(pid) = read_running_pid(id) else {
+        return Ok(());
+    };
+    let sig = if force { "-9" } else { "-15" };
+    let _ = Command::new("kill").args([sig, &pid.to_string()]).status();
+    if force {
+        let _ = fs::remove_file(vm_pid_path(id));
+    }
+    Ok(())
+}
+
+pub fn delete_vm(id: u32) -> Result<(), String> {
+    let _ = stop_vm(id, true);
+    let _ = fs::remove_file(vm_config_path(id));
+    let _ = fs::remove_file(vm_disk_path(id));
+    let _ = fs::remove_file(vm_qmp_path(id));
+    let _ = fs::remove_file(vm_pid_path(id));
+    Ok(())
+}
+
+pub fn list_snapshots(id: u32) -> Result<Vec<SnapshotInfo>, String> {
+    let disk = vm_disk_path(id);
+    if !disk.exists() {
+        return Ok(Vec::new());
+    }
+    let out = Command::new("qemu-img")
+        .args(["snapshot", "-l", &disk.to_string_lossy()])
+        .output()
+        .map_err(|e| format!("qemu-img snapshot -l failed: {e}"))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    Ok(parse_qemu_snapshots(&text))
+}
+
+pub fn parse_qemu_snapshots(output: &str) -> Vec<SnapshotInfo> {
+    let mut list = Vec::new();
+    for line in output.lines().skip(2) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 5 {
+            list.push(SnapshotInfo {
+                id: cols[0].to_string(),
+                tag: cols[1].to_string(),
+                size: cols[2].to_string(),
+                date: format!("{} {}", cols[3], cols[4]),
+            });
+        }
+    }
+    list
+}
+
+pub fn create_snapshot(id: u32, name: &str) -> Result<(), String> {
+    let clean = sanitize_tag(name)?;
+    let out = Command::new("qemu-img")
+        .args(["snapshot", "-c", &clean, &vm_disk_path(id).to_string_lossy()])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(())
+}
+
+pub fn rollback_snapshot(id: u32, name: &str) -> Result<(), String> {
+    if read_running_pid(id).is_some() {
+        return Err("Stop the VM before rolling back a snapshot".into());
+    }
+    let clean = sanitize_tag(name)?;
+    let out = Command::new("qemu-img")
+        .args(["snapshot", "-a", &clean, &vm_disk_path(id).to_string_lossy()])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(())
+}
+
+pub fn delete_snapshot(id: u32, name: &str) -> Result<(), String> {
+    let clean = sanitize_tag(name)?;
+    let out = Command::new("qemu-img")
+        .args(["snapshot", "-d", &clean, &vm_disk_path(id).to_string_lossy()])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(())
+}
+
+pub fn sanitize_tag(raw: &str) -> Result<String, String> {
+    let s = raw.trim();
+    if s.is_empty() || !s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return Err("Name must only contain letters, digits, '-' or '_'".into());
+    }
+    Ok(s.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_qemu_img_snapshot_table() {
+        let sample = "Snapshot list:\nID        TAG               VM SIZE                DATE       VM CLOCK\n1         before-upgrade         0 B 2026-12-12 10:00:00   00:00:00.000\n";
+        let snaps = parse_qemu_snapshots(sample);
+        assert_eq!(snaps.len(), 1);
+        assert_eq!(snaps[0].tag, "before-upgrade");
+    }
+
+    #[test]
+    fn rejects_shell_chars_in_snapshot_tag() {
+        assert!(sanitize_tag("snap-1_ok").is_ok());
+        assert!(sanitize_tag("../bad;rm").is_err());
+    }
+}
