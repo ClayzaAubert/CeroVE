@@ -1,0 +1,14 @@
+#!/bin/bash
+set -euo pipefail
+
+# Ensures /etc/hosts maps this node's hostname to a non-loopback IP before pve-cluster starts.
+HOST_SHORT=$(hostname -s)
+HOST_IP=$(hostname -I 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i !~ /^127\./ && $i !~ /:/) {print $i; exit}}')
+
+if [ -z "${HOST_IP:-}" ]; then
+  HOST_IP="10.255.255.1"
+fi
+
+sed -i "/[[:space:]]${HOST_SHORT}\(\$\|[[:space:]]\)/d" /etc/hosts
+sed -i '/^127\.0\.1\.1/d' /etc/hosts
+echo "${HOST_IP} ${HOST_SHORT}.local ${HOST_SHORT}" >> /etc/hosts

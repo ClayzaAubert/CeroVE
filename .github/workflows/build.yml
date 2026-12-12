@@ -36,6 +36,7 @@ jobs:
           chmod 0755 build/cero-installer
           chmod 0755 packaging/cero-ve/DEBIAN/postinst
           chmod 0755 packaging/cero-ve/usr/sbin/cero-ve-apply-brand
+          chmod 0755 packaging/cero-ve/usr/sbin/cero-ve-hosts-sync
 
           VERSION="${GITHUB_REF_NAME#v}"
           if [ "$GITHUB_REF_TYPE" != "tag" ]; then

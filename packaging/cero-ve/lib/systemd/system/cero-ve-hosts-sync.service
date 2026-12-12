@@ -1,0 +1,13 @@
+[Unit]
+Description=Cero VE Sync /etc/hosts before pve-cluster
+After=network-online.target
+Wants=network-online.target
+Before=pve-cluster.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/cero-ve-hosts-sync
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

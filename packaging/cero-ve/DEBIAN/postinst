@@ -2,14 +2,19 @@
 set -euo pipefail
 
 # Clean up legacy port 8080 cero-ve.service if upgrading from an earlier build
-if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
-  systemctl disable --now cero-ve.service 2>/dev/null || true
-  systemctl enable pve-cluster pvedaemon pveproxy pvestatd 2>/dev/null || true
+chmod 0755 /usr/sbin/cero-ve-apply-brand /usr/sbin/cero-ve-hosts-sync
+if command -v systemctl >/dev/null 2>&1; then
+  systemctl enable cero-ve-hosts-sync.service 2>/dev/null || true
+  if [ -d /run/systemd/system ]; then
+    systemctl disable --now cero-ve.service 2>/dev/null || true
+    systemctl daemon-reload 2>/dev/null || true
+    /usr/sbin/cero-ve-hosts-sync || true
+    systemctl enable pve-cluster pvedaemon pveproxy pvestatd 2>/dev/null || true
+  fi
 fi
 rm -f /lib/systemd/system/cero-ve.service /etc/default/cero-ve /usr/bin/cero-ve
 
 # Apply Cero VE branding, theme, and subscription-free config
-chmod 0755 /usr/sbin/cero-ve-apply-brand
 /usr/sbin/cero-ve-apply-brand
 
 exit 0
