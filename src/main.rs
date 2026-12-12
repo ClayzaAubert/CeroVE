@@ -207,6 +207,28 @@ async fn proxy_pve_api(
                 }
             }
             let bytes = resp.bytes().await.unwrap_or_default();
+
+            // PVE /access/ticket returns ticket in JSON body (not Set-Cookie); set PVEAuthCookie here
+            if path == "access/ticket" && status.is_success() {
+                if let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                    if let Some(ticket) = parsed.pointer("/data/ticket").and_then(|v| v.as_str()) {
+                        let encoded: String = ticket
+                            .bytes()
+                            .map(|b| match b {
+                                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                                    (b as char).to_string()
+                                }
+                                _ => format!("%{b:02X}"),
+                            })
+                            .collect();
+                        let cookie = format!("PVEAuthCookie={encoded}; Path=/; SameSite=Lax");
+                        if let Ok(hv) = HeaderValue::from_str(&cookie) {
+                            out_headers.append(header::SET_COOKIE, hv);
+                        }
+                    }
+                }
+            }
+
             let mut builder = Response::builder().status(status);
             if let Some(headers_mut) = builder.headers_mut() {
                 *headers_mut = out_headers;

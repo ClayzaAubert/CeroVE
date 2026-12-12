@@ -5,8 +5,9 @@ const state = {
   search: "",
   advanced: false,
   demoMode: true,
-  csrfToken: "",
-  username: "",
+  needsLogin: false,
+  csrfToken: sessionStorage.getItem("cero-csrf") || "",
+  username: sessionStorage.getItem("cero-user") || "",
   wizardStep: 1,
   error: "",
   loading: true,
@@ -54,13 +55,14 @@ function pct(used = 0, total = 0) {
 async function loadResources() {
   state.loading = true;
   state.error = "";
+  state.needsLogin = false;
   render();
 
   try {
     const url = state.demoMode ? "/cero/demo/resources" : "/api2/json/cluster/resources";
     const res = await fetch(url, { credentials: "include" });
     if (res.status === 401) {
-      state.error = "Sesi PVE belum aktif. Silakan login atau gunakan Mode Preview.";
+      state.needsLogin = true;
       state.resources = [];
       state.loading = false;
       render();
@@ -71,7 +73,7 @@ async function loadResources() {
     state.resources = Array.isArray(payload.data) ? payload.data : [];
   } catch (err) {
     if (!state.demoMode) {
-      state.error = `Gagal memuat API PVE 9 (${err.message}). Periksa koneksi node atau beralih ke Mode Preview.`;
+      state.error = `Gagal memuat API PVE 9 (${err.message}). Pastikan pveproxy berjalan di port 8006, atau gunakan Mode Preview.`;
     } else {
       state.error = `Gagal memuat data simulasi (${err.message}).`;
     }
@@ -363,6 +365,25 @@ function render() {
     return;
   }
 
+  if (state.needsLogin) {
+    main.innerHTML = `
+      <div class="state-box" style="max-width:460px;margin:32px auto;text-align:left;">
+        <h2 style="margin:0 0 8px;color:var(--text);">Masuk ke Node Cero VE</h2>
+        <p class="helper-text">Login dengan akun Linux PAM (<code>root</code>) untuk mengelola VM, Container, dan Storage pada server ini.</p>
+        <div class="action-row" style="margin-top:14px;">
+          <button type="button" class="btn-primary" id="inline-login-btn">Login Sekarang</button>
+          <button type="button" class="btn-secondary" id="inline-demo-btn">Buka Mode Preview</button>
+        </div>
+      </div>`;
+    $("#inline-login-btn")?.addEventListener("click", () => $("#login-modal").showModal());
+    $("#inline-demo-btn")?.addEventListener("click", () => {
+      state.demoMode = true;
+      state.needsLogin = false;
+      loadResources();
+    });
+    return;
+  }
+
   if (state.error) {
     main.innerHTML = `
       <div class="state-box">
@@ -608,11 +629,20 @@ function bindEvents() {
         body,
         credentials: "include",
       });
-      if (!res.ok) throw new Error("Username atau password salah, atau PVE API tidak terjangkau.");
+      if (!res.ok) {
+        const msg = await res.text();
+        throw new Error(`Login ditolak (HTTP ${res.status}): ${msg || "cek username/password atau pastikan pveproxy aktif"}`);
+      }
       const json = await res.json();
+      if (json.data?.ticket) {
+        document.cookie = `PVEAuthCookie=${encodeURIComponent(json.data.ticket)}; path=/; SameSite=Lax`;
+      }
       state.demoMode = false;
-      state.username = json.data.username;
-      state.csrfToken = json.data.CSRFPreventionToken;
+      state.needsLogin = false;
+      state.username = json.data?.username || String(fd.get("username"));
+      state.csrfToken = json.data?.CSRFPreventionToken || "";
+      sessionStorage.setItem("cero-user", state.username);
+      sessionStorage.setItem("cero-csrf", state.csrfToken);
       $("#login-modal").close();
       await loadResources();
     } catch (err) {
