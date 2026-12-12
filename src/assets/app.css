@@ -85,8 +85,7 @@ button:disabled { cursor: not-allowed; opacity: 0.55; }
 
 .pve-topbar-left, .pve-topbar-right { display: flex; align-items: center; gap: 8px; }
 .brand { display: flex; align-items: center; gap: 7px; }
-.brand-logo { display: block; object-fit: contain; border-radius: 4px; }
-[data-theme="light"] .brand-logo { mix-blend-mode: multiply; }
+.brand-logo { display: block; object-fit: contain; }
 .brand-name { font-size: 1.1rem; letter-spacing: -0.02em; }
 .brand-name strong { font-weight: 700; }
 .brand-name span { font-weight: 500; color: var(--accent); margin-left: 2px; }
