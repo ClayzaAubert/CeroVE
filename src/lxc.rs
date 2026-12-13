@@ -41,6 +41,8 @@ pub struct ContainerView {
     pub unprivileged: bool,
     pub dns: String,
     pub rootfs_path: String,
+    pub disk_gb: u64,
+    pub disk_used_bytes: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -50,6 +52,7 @@ pub struct CreateContainerRequest {
     pub release: String,
     pub arch: Option<String>,
     pub storage: Option<String>,
+    pub disk_gb: Option<u64>,
     pub cores: Option<u32>,
     pub memory_mb: Option<u64>,
     pub swap_mb: Option<u64>,
@@ -95,6 +98,7 @@ pub fn parse_lxc_ls(output: &str) -> Vec<ContainerView> {
             let name = cols[0].to_string();
             let (cores, memory_max_mb, swap_max_mb, bridge, arch, unprivileged, rootfs_path) =
                 read_ct_config_meta(&name);
+            let (disk_gb, disk_used_bytes) = read_ct_disk_usage(&rootfs_path);
             let memory_used_bytes = read_ct_cgroup_u64(&name, "memory.current");
             let swap_used_bytes = read_ct_cgroup_u64(&name, "memory.swap.current");
             let cpu_usage_usec = read_ct_cpu_usec(&name);
@@ -119,6 +123,8 @@ pub fn parse_lxc_ls(output: &str) -> Vec<ContainerView> {
                 unprivileged,
                 dns,
                 rootfs_path,
+                disk_gb,
+                disk_used_bytes,
             });
         }
     }
@@ -161,7 +167,11 @@ fn read_ct_config_meta(name: &str) -> (u32, u64, u64, String, String, bool, Stri
                     "lxc.arch" if !v.is_empty() => arch = v.to_string(),
                     "lxc.idmap" => unpriv = true,
                     "lxc.rootfs.path" if !v.is_empty() => {
-                        rootfs = v.strip_prefix("dir:").unwrap_or(v).to_string();
+                        rootfs = v
+                            .strip_prefix("dir:")
+                            .or_else(|| v.strip_prefix("loop:"))
+                            .unwrap_or(v)
+                            .to_string();
                     }
                     _ => {}
                 }
@@ -169,6 +179,23 @@ fn read_ct_config_meta(name: &str) -> (u32, u64, u64, String, String, bool, Stri
         }
     }
     (cores, mem, swap, bridge, arch, unpriv, rootfs)
+}
+
+fn read_ct_disk_usage(rootfs_path: &str) -> (u64, u64) {
+    if rootfs_path.ends_with(".raw") {
+        if let Ok(meta) = fs::metadata(rootfs_path) {
+            let total_gb = (meta.len() / (1024 * 1024 * 1024)).max(1);
+            #[cfg(unix)]
+            let used = {
+                use std::os::unix::fs::MetadataExt;
+                meta.blocks().saturating_mul(512)
+            };
+            #[cfg(not(unix))]
+            let used = meta.len();
+            return (total_gb, used);
+        }
+    }
+    (0, 0)
 }
 
 fn read_ct_cgroup_u64(name: &str, file: &str) -> u64 {
@@ -277,37 +304,80 @@ pub fn create_container(req: CreateContainerRequest) -> Result<(), String> {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
 
-    // Optional: relocate rootfs onto custom storage pool (e.g. RAID/NAS pool)
-    let mut rootfs_path = format!("/var/lib/lxc/{name}/rootfs");
-    if let Some(st) = req.storage.as_deref().map(str::trim).filter(|s| !s.is_empty() && *s != "local") {
-        let pool_rootfs = crate::storage_pools::pool_root(Some(st)).join("lxc").join(&name).join("rootfs");
-        if let Some(parent) = pool_rootfs.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let mv = Command::new("mv")
-            .args([rootfs_path.as_str(), &pool_rootfs.to_string_lossy()])
+    // Proxmox-style hard-quota sparse ext4 .raw loop image (enforces disk_gb on any pool: local, RAID/NAS, NFS)
+    let orig_rootfs = format!("/var/lib/lxc/{name}/rootfs");
+    let mut rootfs_path = orig_rootfs.clone();
+    let mut rootfs_spec = format!("dir:{orig_rootfs}");
+    let disk_gb = req.disk_gb.unwrap_or(8).clamp(1, 4096);
+    let images_dir = crate::storage_pools::pool_root(req.storage.as_deref()).join("images");
+    let _ = fs::create_dir_all(&images_dir);
+    let raw_img = images_dir.join(format!("ct-{name}.raw"));
+    let raw_str = raw_img.to_string_lossy().to_string();
+    let tmp_mnt = format!("/tmp/cero-ct-mnt-{name}");
+    let _ = fs::create_dir_all(&tmp_mnt);
+
+    // Apply DNS & root password before packing into loop image
+    if let Some(dns) = req.dns.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.contains('\n')) {
+        let _ = fs::write(format!("{orig_rootfs}/etc/resolv.conf"), format!("nameserver {dns}\n"));
+    }
+    if let Some(pw) = req.password.as_deref().filter(|p| !p.is_empty() && !p.contains('\n')) {
+        let _ = Command::new("chroot")
+            .args([&orig_rootfs, "/bin/sh", "-c", &format!("echo 'root:{pw}' | chpasswd")])
             .status();
-        if mv.map(|s| s.success()).unwrap_or(false) {
-            rootfs_path = pool_rootfs.to_string_lossy().to_string();
+    }
+
+    let made_raw = Command::new("truncate")
+        .args(["-s", &format!("{disk_gb}G"), &raw_str])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+        && Command::new("mkfs.ext4")
+            .args(["-q", "-F", &raw_str])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        && Command::new("mount")
+            .args(["-o", "loop", &raw_str, &tmp_mnt])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+
+    if made_raw {
+        let copied = Command::new("cp")
+            .args(["-a", &format!("{orig_rootfs}/."), &tmp_mnt])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        let _ = Command::new("umount").arg(&tmp_mnt).status();
+        let _ = fs::remove_dir(&tmp_mnt);
+        if copied {
+            let _ = fs::remove_dir_all(&orig_rootfs);
+            rootfs_path = raw_str.clone();
+            rootfs_spec = format!("loop:{raw_str}");
+        } else {
+            let _ = fs::remove_file(&raw_img);
         }
+    } else {
+        let _ = fs::remove_file(&raw_img);
+        let _ = fs::remove_dir(&tmp_mnt);
     }
 
     // Apply Proxmox-style CT resource, network, autostart, and DNS settings to LXC config
     let cfg_path = format!("/var/lib/lxc/{name}/config");
     if let Ok(mut cfg) = fs::read_to_string(&cfg_path) {
-        if rootfs_path != format!("/var/lib/lxc/{name}/rootfs") {
+        if rootfs_path != orig_rootfs {
             let mut lines: Vec<String> = cfg
                 .lines()
                 .map(|l| {
                     if l.trim().starts_with("lxc.rootfs.path") {
-                        format!("lxc.rootfs.path = dir:{rootfs_path}")
+                        format!("lxc.rootfs.path = {rootfs_spec}")
                     } else {
                         l.to_string()
                     }
                 })
                 .collect();
             if !lines.iter().any(|l| l.trim().starts_with("lxc.rootfs.path")) {
-                lines.push(format!("lxc.rootfs.path = dir:{rootfs_path}"));
+                lines.push(format!("lxc.rootfs.path = {rootfs_spec}"));
             }
             cfg = format!("{}\n", lines.join("\n"));
         }
@@ -336,14 +406,6 @@ pub fn create_container(req: CreateContainerRequest) -> Result<(), String> {
             cfg.push_str("lxc.apparmor.profile = unconfined\n");
         }
         let _ = fs::write(&cfg_path, cfg);
-    }
-    if let Some(dns) = req.dns.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.contains('\n')) {
-        let _ = fs::write(format!("{rootfs_path}/etc/resolv.conf"), format!("nameserver {dns}\n"));
-    }
-    if let Some(pw) = req.password.as_deref().filter(|p| !p.is_empty() && !p.contains('\n')) {
-        let _ = Command::new("chroot")
-            .args([&rootfs_path, "/bin/sh", "-c", &format!("echo 'root:{pw}' | chpasswd")])
-            .status();
     }
     Ok(())
 }
@@ -457,12 +519,22 @@ pub fn container_action(name: &str, action: &str) -> Result<(), String> {
         _ => return Err("Unsupported container action".into()),
     };
 
+    let loop_img = if action == "destroy" {
+        let (_, _, _, _, _, _, rpath) = read_ct_config_meta(&clean);
+        if rpath.ends_with(".raw") { Some(rpath) } else { None }
+    } else {
+        None
+    };
+
     let out = Command::new(bin)
         .args(&args)
         .output()
         .map_err(|e| format!("{bin} failed: {e}"))?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    if let Some(img) = loop_img {
+        let _ = fs::remove_file(img);
     }
     Ok(())
 }

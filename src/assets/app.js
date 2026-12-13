@@ -1175,7 +1175,7 @@ function renderMain() {
             <tr><td>CPU usage</td><td>${cpuPct.toFixed(1)}% of ${ct?.cores || 1} CPU(s)<div class="bar" style="margin-top:4px;"><div class="bar-fill" style="width:${Math.round(cpuPct)}%"></div></div></td></tr>
             <tr><td>Memory usage</td><td>${memPct}% (${formatBytes(memUsedB)} of ${ct?.memory_max_mb || 512} MiB)<div class="bar" style="margin-top:4px;"><div class="bar-fill" style="width:${memPct}%"></div></div></td></tr>
             <tr><td>Swap usage</td><td>${swapPct}% (${formatBytes(swapUsedB)} of ${ct?.swap_max_mb || 0} MiB)<div class="bar" style="margin-top:4px;"><div class="bar-fill" style="width:${swapPct}%"></div></div></td></tr>
-            <tr><td>Bootdisk</td><td><code>${esc(ct?.rootfs_path || `/var/lib/lxc/${state.scopeId}/rootfs`)}</code></td></tr>
+            <tr><td>Bootdisk</td><td>${ct?.disk_gb ? `${pct(ct.disk_used_bytes || 0, ct.disk_gb * 1073741824)}% (${formatBytes(ct.disk_used_bytes || 0)} of <strong>${ct.disk_gb} GiB</strong>)<div class="bar" style="margin-top:4px;"><div class="bar-fill" style="width:${pct(ct.disk_used_bytes || 0, ct.disk_gb * 1073741824)}%"></div></div>` : `<code>${esc(ct?.rootfs_path || `/var/lib/lxc/${state.scopeId}/rootfs`)}</code>`}</td></tr>
             <tr><td>IPs</td><td><code>${esc(ct?.ipv4 || "-")}</code> (<code>${esc(ct?.bridge || "vmbr0")}</code>)</td></tr>
           </tbody></table></section>
         ${renderNotesPanel()}
@@ -1704,7 +1704,8 @@ function bindEvents() {
         name,
         dist: dist || "debian",
         release: release || "trixie",
-        storage: String(fd.get("storage") || "local"),
+        storage: String(fd.get("disk_storage") || fd.get("storage") || "local"),
+        disk_gb: Number(fd.get("disk_gb") || 8),
         cores: Number(fd.get("cores") || 1),
         memory_mb: Number(fd.get("memory_mb") || 512),
         swap_mb: Number(fd.get("swap_mb") || 512),

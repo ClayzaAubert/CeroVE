@@ -509,6 +509,7 @@ pub fn start_vm(id: u32) -> Result<(), String> {
         }
     }
 
+    cmd.args(["-device", "virtio-balloon-pci"]);
     for bdf in &cfg.pci_devices {
         cmd.args(["-device", &format!("vfio-pci,host={bdf}")]);
     }
