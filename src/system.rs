@@ -136,7 +136,7 @@ pub async fn upgrade_apt_packages() -> Result<String, String> {
         .await;
     let out = tokio::process::Command::new("apt-get")
         .env("DEBIAN_FRONTEND", "noninteractive")
-        .args(["upgrade", "-y"])
+        .args(["upgrade", "--with-new-pkgs", "-y"])
         .output()
         .await
         .map_err(|e| format!("apt-get upgrade failed: {e}"))?;
