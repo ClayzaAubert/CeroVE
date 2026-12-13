@@ -132,108 +132,72 @@ async function api(path, method = "GET", body = null) {
 
 async function refreshAll(silent = false) {
   try {
-    // Check auth first via telemetry so unauthenticated login screen never spams 401s
+    // Fast core endpoints only (~10ms) so login and 2.5s polling stay instant & ultra-low CPU
     const node = await api("/node/telemetry");
-    const [vms, cts, isos, backups, tasks, cluster, ha, fw, hist, nets, scheds, users, tokens, pools, zfs, lxcTpls, sdn, reps, pcis, svcs, notif] = await Promise.all([
-      api("/vms"),
-      api("/containers"),
-      api("/storage/isos"),
-      api("/backups"),
-      api("/tasks"),
-      api("/cluster"),
-      api("/ha"),
-      api("/firewall"),
-      api("/node/history").catch(() => ({ data: [] })),
-      api("/network").catch(() => ({ data: [] })),
-      api("/schedules").catch(() => ({ data: [] })),
-      api("/users").catch(() => ({ data: [] })),
-      api("/tokens").catch(() => ({ data: [] })),
-      api("/storage/pools").catch(() => ({ data: [] })),
-      api("/storage/zfs").catch(() => ({ data: [] })),
-      api("/storage/lxc-templates").catch(() => ({ data: [] })),
-      api("/sdn").catch(() => ({ data: [] })),
-      api("/replication").catch(() => ({ data: [] })),
-      api("/node/pci").catch(() => ({ data: [] })),
-      api("/node/services").catch(() => ({ data: [] })),
-      api("/notifications").catch(() => ({ data: {} })),
-    ]);
     state.authed = true;
     state.telemetry = node.telemetry;
     state.disks = node.disks || [];
+
+    const [vms, cts, tasks, pools, hist] = await Promise.all([
+      api("/vms"),
+      api("/containers"),
+      api("/tasks"),
+      api("/storage/pools").catch(() => ({ data: [] })),
+      api("/node/history").catch(() => ({ data: [] })),
+    ]);
     state.vms = vms.data || [];
     state.containers = cts.data || [];
-    state.isos = isos.data || [];
-    state.backups = backups.data || [];
     state.tasks = tasks.data || [];
-    state.cluster = cluster.data || null;
-    state.ha = ha.data || [];
-    state.firewall = fw.data || [];
-    state.history = hist.data || [];
-    state.interfaces = nets.data || [];
-    state.schedules = scheds.data || [];
-    state.users = users.data || [];
-    state.tokens = tokens.data || [];
     state.pools = pools.data || [];
-    state.zfsPools = zfs.data || [];
-    state.lxcTemplates = lxcTpls.data || [];
-    state.localTemplates = lxcTpls.local || [];
-    state.sdn = sdn.data || [];
-    state.replications = reps.data || [];
-    state.pciDevices = pcis.data || [];
-    state.services = svcs.data || [];
-    state.notifications = notif.data || state.notifications;
-    if (state.scopeType === "node" && state.tab === "services") {
-      const siRes = await api("/node/system-info").catch(() => ({ data: {} }));
-      state.sysInfo = siRes.data || state.sysInfo;
+    state.history = hist.data || [];
+
+    // Lazy-load tab-specific endpoints only when that tab is active (avoids 14x systemctl spawns every 2.5s)
+    const sc = state.scopeType;
+    const tb = state.tab;
+    const lazy = [];
+    if (tb === "summary") lazy.push(api("/notes").then((r) => { state.notes = r.data || {}; }).catch(() => {}));
+    if (sc === "datacenter" && (tb === "summary" || tb === "cluster")) {
+      lazy.push(api("/cluster").then((r) => { state.cluster = r.data || null; }).catch(() => {}));
+      if (tb === "cluster") lazy.push(api("/cluster/quorum").then((r) => { state.quorum = r.data || null; }).catch(() => {}));
     }
-    if (state.scopeType === "node" && state.tab === "syslog") {
-      const logRes = await api("/node/syslog").catch(() => ({ data: [] }));
-      state.syslog = logRes.data || [];
+    if (sc === "datacenter" && tb === "ha") lazy.push(api("/ha").then((r) => { state.ha = r.data || []; }).catch(() => {}));
+    if (sc === "datacenter" && tb === "firewall") lazy.push(api("/firewall").then((r) => { state.firewall = r.data || []; }).catch(() => {}));
+    if (sc === "datacenter" && tb === "backup") lazy.push(api("/schedules").then((r) => { state.schedules = r.data || []; }).catch(() => {}));
+    if (sc === "datacenter" && tb === "replication") lazy.push(api("/replication").then((r) => { state.replications = r.data || []; }).catch(() => {}));
+    if (sc === "datacenter" && (tb === "summary" || tb === "sdn")) lazy.push(api("/sdn").then((r) => { state.sdn = r.data || []; }).catch(() => {}));
+    if (sc === "datacenter" && tb === "permissions") {
+      lazy.push(api("/users").then((r) => { state.users = r.data || []; }).catch(() => {}));
+      lazy.push(api("/tokens").then((r) => { state.tokens = r.data || []; }).catch(() => {}));
+      lazy.push(api("/realms").then((r) => { state.realms = r.data || []; }).catch(() => {}));
     }
-    if (state.scopeType === "node" && state.tab === "updates") {
-      const updRes = await api("/node/updates").catch(() => ({ data: [] }));
-      state.updates = updRes.data || [];
+    if (sc === "datacenter" && tb === "storage") lazy.push(api("/storage/zfs").then((r) => { state.zfsPools = r.data || []; }).catch(() => {}));
+    if (sc === "datacenter" && tb === "acme") lazy.push(api("/acme").then((r) => { state.acme = r.data || state.acme; }).catch(() => {}));
+    if (sc === "datacenter" && tb === "notifications") lazy.push(api("/notifications").then((r) => { state.notifications = r.data || state.notifications; }).catch(() => {}));
+    if (sc === "node" && tb === "services") {
+      lazy.push(api("/node/services").then((r) => { state.services = r.data || []; }).catch(() => {}));
+      lazy.push(api("/node/system-info").then((r) => { state.sysInfo = r.data || state.sysInfo; }).catch(() => {}));
     }
-    if (state.scopeType === "node" && state.tab === "disks") {
-      const [ddRes, rRes] = await Promise.all([
-        api("/disks/detailed").catch(() => ({ data: [] })),
-        api("/raid").catch(() => ({ data: [] })),
-      ]);
-      state.detailedDisks = ddRes.data || [];
-      state.raidArrays = rRes.data || [];
+    if (sc === "node" && tb === "network") lazy.push(api("/network").then((r) => { state.interfaces = r.data || []; }).catch(() => {}));
+    if (sc === "node" && tb === "syslog") lazy.push(api("/node/syslog").then((r) => { state.syslog = r.data || []; }).catch(() => {}));
+    if (sc === "node" && tb === "updates") lazy.push(api("/node/updates").then((r) => { state.updates = r.data || []; }).catch(() => {}));
+    if (sc === "node" && tb === "pci") lazy.push(api("/node/pci").then((r) => { state.pciDevices = r.data || []; }).catch(() => {}));
+    if (sc === "node" && tb === "disks") {
+      lazy.push(api("/disks/detailed").then((r) => { state.detailedDisks = r.data || []; }).catch(() => {}));
+      lazy.push(api("/raid").then((r) => { state.raidArrays = r.data || []; }).catch(() => {}));
     }
-    if (state.scopeType === "node" && state.tab === "smb") {
-      const sRes = await api("/smb").catch(() => ({ data: null }));
-      if (sRes.data) state.smb = sRes.data;
+    if (sc === "node" && tb === "smb") lazy.push(api("/smb").then((r) => { if (r.data) state.smb = r.data; }).catch(() => {}));
+    if (sc === "node" && tb === "ceph") lazy.push(api("/ceph/status").then((r) => { state.ceph = r.data || null; }).catch(() => {}));
+    if (sc === "vm" && tb === "hardware") lazy.push(api("/storage/isos").then((r) => { state.isos = r.data || []; }).catch(() => {}));
+    if (sc === "vm" && tb === "snapshots") lazy.push(api(`/vms/${state.scopeId}/snapshots`).then((r) => { state.snapshots = r.data || []; }).catch(() => {}));
+    if (sc === "ct" && tb === "snapshots") lazy.push(api(`/containers/${encodeURIComponent(state.scopeId)}/snapshots`).then((r) => { state.ctSnapshots = r.data || []; }).catch(() => {}));
+    if ((sc === "vm" || sc === "ct") && tb === "backup") lazy.push(api("/backups").then((r) => { state.backups = r.data || []; }).catch(() => {}));
+    if (sc === "storage" && tb === "isos") lazy.push(api("/storage/isos").then((r) => { state.isos = r.data || []; }).catch(() => {}));
+    if (sc === "storage" && tb === "backups") lazy.push(api("/backups").then((r) => { state.backups = r.data || []; }).catch(() => {}));
+    if (sc === "storage" && tb === "cttemplates") {
+      lazy.push(api("/storage/lxc-templates").then((r) => { state.lxcTemplates = r.data || []; state.localTemplates = r.local || []; }).catch(() => {}));
     }
-    if (state.scopeType === "node" && state.tab === "ceph") {
-      const cRes = await api("/ceph/status").catch(() => ({ data: null }));
-      state.ceph = cRes.data || null;
-    }
-    if (state.scopeType === "datacenter" && state.tab === "cluster") {
-      const qRes = await api("/cluster/quorum").catch(() => ({ data: null }));
-      state.quorum = qRes.data || null;
-    }
-    if (state.scopeType === "datacenter" && state.tab === "permissions") {
-      const rRes = await api("/realms").catch(() => ({ data: [] }));
-      state.realms = rRes.data || [];
-    }
-    if (state.scopeType === "datacenter" && state.tab === "acme") {
-      const aRes = await api("/acme").catch(() => ({ data: {} }));
-      state.acme = aRes.data || state.acme;
-    }
-    if (state.tab === "summary") {
-      const nRes = await api("/notes").catch(() => ({ data: {} }));
-      state.notes = nRes.data || {};
-    }
-    if (state.scopeType === "vm" && state.tab === "snapshots") {
-      const snaps = await api(`/vms/${state.scopeId}/snapshots`).catch(() => ({ data: [] }));
-      state.snapshots = snaps.data || [];
-    }
-    if (state.scopeType === "ct" && state.tab === "snapshots") {
-      const snaps = await api(`/containers/${encodeURIComponent(state.scopeId)}/snapshots`).catch(() => ({ data: [] }));
-      state.ctSnapshots = snaps.data || [];
-    }
+    if (lazy.length) await Promise.all(lazy);
+
     if (!silent) state.error = "";
     renderAuth();
     renderAll(silent);
@@ -1265,6 +1229,8 @@ function bindEvents() {
       });
       $("#login-totp-group").hidden = true;
       e.target.reset();
+      state.authed = true;
+      renderAuth();
       await refreshAll();
     } catch (err) {
       if (err.totpRequired) {
@@ -1321,7 +1287,11 @@ function bindEvents() {
   $("#vnc-close-btn").addEventListener("click", () => { if (activeRfb) { try { activeRfb.disconnect(); } catch {} activeRfb = null; } $("#vnc-modal").close(); });
   $("#vnc-cad-btn").addEventListener("click", () => { if (activeRfb) activeRfb.sendCtrlAltDel(); });
 
-  $("#open-vm-modal-btn").addEventListener("click", () => {
+  $("#open-vm-modal-btn").addEventListener("click", async () => {
+    if (!state.isos.length) {
+      const r = await api("/storage/isos").catch(() => ({ data: [] }));
+      state.isos = r.data || [];
+    }
     const bridges = state.telemetry?.bridges || ["vmbr0"];
     $("#vm-bridge").innerHTML = bridges.map((b) => `<option value="${esc(b)}">${esc(b)}</option>`).join("");
     const poolOpts = (state.pools.length ? state.pools : [{ id: "local" }]).map((p) => `<option value="${esc(p.id)}">${esc(p.id)}</option>`).join("");
@@ -1332,7 +1302,12 @@ function bindEvents() {
     setWizStep(0);
     $("#vm-modal").showModal();
   });
-  $("#open-ct-modal-btn").addEventListener("click", () => {
+  $("#open-ct-modal-btn").addEventListener("click", async () => {
+    if (!state.lxcTemplates.length) {
+      const r = await api("/storage/lxc-templates").catch(() => ({ data: [], local: [] }));
+      state.lxcTemplates = r.data || [];
+      state.localTemplates = r.local || [];
+    }
     const bridges = state.telemetry?.bridges || ["vmbr0"];
     $("#ct-bridge").innerHTML = bridges.map((b) => `<option value="${esc(b)}">${esc(b)}</option>`).join("");
     $("#ct-tpl-storage").innerHTML = (state.pools.length ? state.pools : [{ id: "local" }]).map((p) => `<option value="${esc(p.id)}">${esc(p.id)}</option>`).join("");
