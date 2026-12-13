@@ -7,6 +7,10 @@ use crate::kvm::{ensure_dirs, DATA_ROOT};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FirewallRule {
     pub id: u32,
+    #[serde(default = "default_scope")]
+    pub scope: String,
+    #[serde(default)]
+    pub target_ip: String,
     pub direction: String,
     pub action: String,
     pub protocol: String,
@@ -15,8 +19,14 @@ pub struct FirewallRule {
     pub enabled: bool,
 }
 
+fn default_scope() -> String {
+    "datacenter".into()
+}
+
 #[derive(Debug, Deserialize)]
 pub struct AddFirewallRuleRequest {
+    pub scope: Option<String>,
+    pub target_ip: Option<String>,
     pub direction: String,
     pub action: String,
     pub protocol: String,
@@ -51,8 +61,24 @@ pub fn add_rule(req: AddFirewallRuleRequest) -> Result<Vec<FirewallRule>, String
     };
     let mut rules = list_rules();
     let next_id = rules.iter().map(|r| r.id).max().unwrap_or(0) + 1;
+    let scope = req
+        .scope
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_')))
+        .unwrap_or("datacenter")
+        .to_string();
+    let target_ip = req
+        .target_ip
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| s.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | '/')))
+        .unwrap_or("")
+        .to_string();
     rules.push(FirewallRule {
         id: next_id,
+        scope,
+        target_ip,
         direction: dir,
         action: act,
         protocol: proto,
@@ -77,18 +103,29 @@ pub fn render_nftables_ruleset(rules: &[FirewallRule]) -> String {
     let mut out = String::from(
         "table inet cero_fw\ndelete table inet cero_fw\ntable inet cero_fw {\n  chain input {\n    type filter hook input priority 0; policy accept;\n    iif \"lo\" accept\n    ct state established,related accept\n    tcp dport { 22, 8006 } accept\n",
     );
-    for r in rules.iter().filter(|r| r.enabled && r.direction == "IN") {
-        out.push_str(&format_nft_rule(r));
+    for r in rules.iter().filter(|r| r.enabled && r.scope == "datacenter" && r.direction == "IN") {
+        out.push_str(&format_nft_rule(r, ""));
+    }
+    out.push_str("  }\n  chain forward {\n    type filter hook forward priority 0; policy accept;\n    ct state established,related accept\n");
+    for r in rules.iter().filter(|r| r.enabled && r.scope != "datacenter") {
+        let ip_match = if r.target_ip.is_empty() {
+            String::new()
+        } else if r.direction == "IN" {
+            format!("ip daddr {} ", r.target_ip)
+        } else {
+            format!("ip saddr {} ", r.target_ip)
+        };
+        out.push_str(&format_nft_rule(r, &ip_match));
     }
     out.push_str("  }\n  chain output {\n    type filter hook output priority 0; policy accept;\n");
-    for r in rules.iter().filter(|r| r.enabled && r.direction == "OUT") {
-        out.push_str(&format_nft_rule(r));
+    for r in rules.iter().filter(|r| r.enabled && r.scope == "datacenter" && r.direction == "OUT") {
+        out.push_str(&format_nft_rule(r, ""));
     }
     out.push_str("  }\n}\n");
     out
 }
 
-fn format_nft_rule(r: &FirewallRule) -> String {
+fn format_nft_rule(r: &FirewallRule, prefix: &str) -> String {
     let verdict = r.action.to_lowercase();
     let port = r.port.trim();
     if (r.protocol == "tcp" || r.protocol == "udp")
@@ -96,11 +133,11 @@ fn format_nft_rule(r: &FirewallRule) -> String {
         && port != "any"
         && port.chars().all(|c| c.is_ascii_digit() || c == ',' || c == '-')
     {
-        format!("    {} dport {{ {} }} {}\n", r.protocol, port, verdict)
+        format!("    {prefix}{} dport {{ {} }} {}\n", r.protocol, port, verdict)
     } else if r.protocol == "icmp" {
-        format!("    ip protocol icmp {}\n", verdict)
+        format!("    {prefix}ip protocol icmp {}\n", verdict)
     } else {
-        format!("    meta l4proto {} {}\n", r.protocol, verdict)
+        format!("    {prefix}meta l4proto {} {}\n", r.protocol, verdict)
     }
 }
 
@@ -126,16 +163,32 @@ mod tests {
 
     #[test]
     fn nftables_always_protects_ssh_and_ui_ports() {
-        let txt = render_nftables_ruleset(&[FirewallRule {
-            id: 1,
-            direction: "IN".into(),
-            action: "DROP".into(),
-            protocol: "tcp".into(),
-            port: "8080".into(),
-            comment: "".into(),
-            enabled: true,
-        }]);
+        let txt = render_nftables_ruleset(&[
+            FirewallRule {
+                id: 1,
+                scope: "datacenter".into(),
+                target_ip: "".into(),
+                direction: "IN".into(),
+                action: "DROP".into(),
+                protocol: "tcp".into(),
+                port: "8080".into(),
+                comment: "".into(),
+                enabled: true,
+            },
+            FirewallRule {
+                id: 2,
+                scope: "vm:100".into(),
+                target_ip: "10.0.2.50".into(),
+                direction: "IN".into(),
+                action: "ACCEPT".into(),
+                protocol: "tcp".into(),
+                port: "443".into(),
+                comment: "https".into(),
+                enabled: true,
+            },
+        ]);
         assert!(txt.contains("tcp dport { 22, 8006 } accept"));
         assert!(txt.contains("tcp dport { 8080 } drop"));
+        assert!(txt.contains("ip daddr 10.0.2.50 tcp dport { 443 } accept"));
     }
 }

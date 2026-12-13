@@ -219,3 +219,49 @@ pub fn list_zfs_pools() -> Vec<ZfsPoolInfo> {
         })
         .collect()
 }
+
+pub fn zfs_scrub(pool: &str) -> Result<String, String> {
+    let clean = sanitize_tag(pool)?;
+    let out = Command::new("zpool")
+        .args(["scrub", &clean])
+        .output()
+        .map_err(|e| format!("zpool scrub failed: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(format!("ZFS scrub started on '{clean}'"))
+}
+
+pub fn list_zfs_snapshots() -> Vec<String> {
+    let Ok(out) = Command::new("zfs")
+        .args(["list", "-H", "-t", "snapshot", "-o", "name,used,creation"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+pub fn create_zfs_snapshot(dataset: &str, snap: &str) -> Result<String, String> {
+    let ds = dataset.trim();
+    if ds.is_empty() || !ds.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.')) {
+        return Err("Invalid ZFS dataset".into());
+    }
+    let clean_snap = sanitize_tag(snap)?;
+    let target = format!("{ds}@{clean_snap}");
+    let out = Command::new("zfs")
+        .args(["snapshot", &target])
+        .output()
+        .map_err(|e| format!("zfs snapshot failed: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(format!("Created ZFS snapshot '{target}'"))
+}

@@ -20,8 +20,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use cero_core::auth::{
-    create_token, create_user, delete_token, delete_user, extract_cookie_token, list_tokens,
-    list_users, AuthStore, CreateTokenRequest, CreateUserRequest, SessionInfo,
+    add_acl, create_token, create_user, delete_acl, delete_token, delete_user,
+    extract_cookie_token, list_acls, list_tokens, list_users, AddAclRequest, AuthStore,
+    CreateTokenRequest, CreateUserRequest, SessionInfo,
 };
 use cero_core::backup::{
     add_schedule, backups_dir_for, create_ct_backup, create_vm_backup, delete_backup_in,
@@ -70,7 +71,8 @@ use cero_core::storage::{
     sanitize_filename, DownloadIsoRequest,
 };
 use cero_core::storage_pools::{
-    add_pool, delete_pool, list_pools, list_zfs_pools, AddPoolRequest,
+    add_pool, create_zfs_snapshot, delete_pool, list_pools, list_zfs_pools, list_zfs_snapshots,
+    zfs_scrub, AddPoolRequest,
 };
 use cero_core::system::{
     get_host_system_info, get_notification_config, list_apt_updates, list_notes, list_services,
@@ -79,7 +81,7 @@ use cero_core::system::{
 };
 use cero_core::tasks::TaskStore;
 use cero_core::telemetry::{
-    collect_telemetry, HistoryPoint, NodeTelemetry, HISTORY_CACHE_PATH, TELEMETRY_CACHE_PATH,
+    collect_telemetry, load_history_range, NodeTelemetry, TELEMETRY_CACHE_PATH,
 };
 
 #[derive(Clone)]
@@ -147,6 +149,22 @@ struct SnapshotRequest {
 #[derive(Deserialize)]
 struct StorageQuery {
     storage: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct HistoryQuery {
+    range: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ZfsScrubRequest {
+    pool: String,
+}
+
+#[derive(Deserialize)]
+struct ZfsSnapRequest {
+    dataset: String,
+    name: String,
 }
 
 #[derive(Deserialize)]
@@ -225,6 +243,8 @@ async fn main() {
         .route("/api/v1/users/{username}", delete(api_delete_user))
         .route("/api/v1/tokens", get(api_list_tokens).post(api_create_token))
         .route("/api/v1/tokens/{id}", delete(api_delete_token))
+        .route("/api/v1/acls", get(api_list_acls).post(api_add_acl))
+        .route("/api/v1/acls/{id}", delete(api_delete_acl))
         .route("/api/v1/shell/ws", get(ws_shell))
         .route("/api/v1/vms", get(api_list_vms).post(api_create_vm))
         .route("/api/v1/vms/{id}", put(api_update_vm).delete(api_delete_vm))
@@ -269,6 +289,8 @@ async fn main() {
         .route("/api/v1/storage/pools", get(api_list_pools).post(api_add_pool))
         .route("/api/v1/storage/pools/{id}", delete(api_delete_pool))
         .route("/api/v1/storage/zfs", get(api_list_zfs))
+        .route("/api/v1/storage/zfs/scrub", post(api_zfs_scrub))
+        .route("/api/v1/storage/zfs/snapshots", get(api_list_zfs_snaps).post(api_create_zfs_snap))
         .route("/api/v1/storage/lxc-templates", get(api_list_lxc_templates))
         .route("/api/v1/storage/lxc-templates/download", post(api_download_lxc_template))
         .route("/api/v1/storage/lxc-templates/download-url", post(api_download_lxc_template_url))
@@ -828,13 +850,14 @@ async fn api_apply_fw(State(state): State<AppState>, headers: HeaderMap) -> impl
     }
 }
 
-async fn api_history(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+async fn api_history(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<HistoryQuery>,
+) -> impl IntoResponse {
     if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
-    let points: Vec<HistoryPoint> = fs::read_to_string(HISTORY_CACHE_PATH)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
-    Json(json!({ "data": points })).into_response()
+    let range = q.range.as_deref().unwrap_or("hour");
+    Json(json!({ "data": load_history_range(range) })).into_response()
 }
 
 async fn api_list_network(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
@@ -941,6 +964,35 @@ async fn api_delete_user(
     if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
     match delete_user(&username) {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_list_acls(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": list_acls() })).into_response()
+}
+
+async fn api_add_acl(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AddAclRequest>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match add_acl(req) {
+        Ok(list) => (StatusCode::CREATED, Json(json!({ "data": list }))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_delete_acl(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<u64>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match delete_acl(id) {
+        Ok(list) => Json(json!({ "data": list })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
 }
@@ -1098,7 +1150,40 @@ async fn api_delete_pool(
 
 async fn api_list_zfs(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
-    Json(json!({ "data": list_zfs_pools() })).into_response()
+    Json(json!({ "data": list_zfs_pools(), "snapshots": list_zfs_snapshots() })).into_response()
+}
+
+async fn api_zfs_scrub(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ZfsScrubRequest>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    let res = zfs_scrub(&req.pool);
+    state.tasks.record_instant("zfs-scrub", &req.pool, &res.as_ref().map(|_| ()).map_err(|e| e.clone())).await;
+    match res {
+        Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_list_zfs_snaps(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": list_zfs_snapshots() })).into_response()
+}
+
+async fn api_create_zfs_snap(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ZfsSnapRequest>,
+) -> impl IntoResponse {
+    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    let res = create_zfs_snapshot(&req.dataset, &req.name);
+    state.tasks.record_instant("zfs-snap", &req.dataset, &res.as_ref().map(|_| ()).map_err(|e| e.clone())).await;
+    match res {
+        Ok(msg) => (StatusCode::CREATED, Json(json!({ "ok": true, "message": msg }))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
 }
 
 async fn api_list_lxc_templates(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<StorageQuery>) -> impl IntoResponse {

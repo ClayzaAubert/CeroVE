@@ -58,6 +58,14 @@ pub struct VmConfig {
     pub extra_nics: Vec<String>,
     #[serde(default)]
     pub pci_devices: Vec<String>,
+    #[serde(default)]
+    pub tpm2: bool,
+    #[serde(default = "default_true")]
+    pub agent: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -89,6 +97,7 @@ pub struct VmView {
     pub cpu_usage_usec: u64,
     pub disk_io_bytes: u64,
     pub uptime_secs: u64,
+    pub guest_ips: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -108,6 +117,8 @@ pub struct CreateVmRequest {
     pub bios: Option<String>,
     pub machine: Option<String>,
     pub onboot: Option<bool>,
+    pub tpm2: Option<bool>,
+    pub agent: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -123,6 +134,8 @@ pub struct UpdateVmRequest {
     pub onboot: Option<bool>,
     pub extra_nics: Option<Vec<String>>,
     pub pci_devices: Option<Vec<String>>,
+    pub tpm2: Option<bool>,
+    pub agent: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -176,8 +189,97 @@ fn vm_pid_path(id: u32) -> PathBuf {
     Path::new(RUN_ROOT).join(format!("vm-{id}.pid"))
 }
 
-fn vm_qmp_path(id: u32) -> PathBuf {
+pub fn vm_qmp_path(id: u32) -> PathBuf {
     Path::new(RUN_ROOT).join(format!("vm-{id}.qmp"))
+}
+
+pub fn vm_qga_path(id: u32) -> PathBuf {
+    Path::new(RUN_ROOT).join(format!("vm-{id}.qga"))
+}
+
+pub fn vm_tpm_sock_path(id: u32) -> PathBuf {
+    Path::new(RUN_ROOT).join(format!("vm-{id}.tpm"))
+}
+
+pub fn query_qga_ips(id: u32) -> Vec<String> {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream as StdUnixStream;
+    use std::time::Duration;
+
+    let path = vm_qga_path(id);
+    if !path.exists() {
+        return Vec::new();
+    }
+    let Ok(mut stream) = StdUnixStream::connect(&path) else {
+        return Vec::new();
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(120)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(120)));
+    if stream
+        .write_all(b"{\"execute\":\"guest-network-get-interfaces\"}\n")
+        .is_err()
+    {
+        return Vec::new();
+    }
+    let mut buf = [0u8; 8192];
+    let n = stream.read(&mut buf).unwrap_or(0);
+    if n == 0 {
+        return Vec::new();
+    }
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&buf[..n]) else {
+        return Vec::new();
+    };
+    let mut ips = Vec::new();
+    if let Some(ifaces) = val.get("return").and_then(|r| r.as_array()) {
+        for iface in ifaces {
+            if iface.get("name").and_then(|v| v.as_str()) == Some("lo") {
+                continue;
+            }
+            if let Some(addrs) = iface.get("ip-addresses").and_then(|v| v.as_array()) {
+                for a in addrs {
+                    if a.get("ip-address-type").and_then(|v| v.as_str()) == Some("ipv4") {
+                        if let Some(ip) = a.get("ip-address").and_then(|v| v.as_str()) {
+                            if !ip.starts_with("127.") {
+                                ips.push(ip.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ips
+}
+
+pub async fn qga_fsfreeze(id: u32, freeze: bool) -> bool {
+    let path = vm_qga_path(id);
+    if !path.exists() {
+        return false;
+    }
+    let Ok(mut stream) = UnixStream::connect(&path).await else {
+        return false;
+    };
+    let cmd = if freeze {
+        b"{\"execute\":\"guest-fsfreeze-freeze\"}\n".as_slice()
+    } else {
+        b"{\"execute\":\"guest-fsfreeze-thaw\"}\n".as_slice()
+    };
+    stream.write_all(cmd).await.is_ok()
+}
+
+pub async fn qmp_live_migrate(id: u32, target_uri: &str) -> Result<(), String> {
+    let mut stream = UnixStream::connect(vm_qmp_path(id))
+        .await
+        .map_err(|e| format!("QMP connect failed: {e}"))?;
+    let cmd = format!(
+        "{{\"execute\":\"qmp_capabilities\"}}\n{{\"execute\":\"migrate\",\"arguments\":{{\"uri\":\"{}\"}}}}\n",
+        target_uri.replace('"', "")
+    );
+    stream
+        .write_all(cmd.as_bytes())
+        .await
+        .map_err(|e| format!("QMP migrate send failed: {e}"))?;
+    Ok(())
 }
 
 pub fn ensure_dirs() -> Result<(), String> {
@@ -269,6 +371,11 @@ pub fn list_vms() -> Result<Vec<VmView>, String> {
                 let status = if pid.is_some() { "running" } else { "stopped" }.to_string();
                 let (mem_used_bytes, cpu_usage_usec, disk_io_bytes, uptime_secs) =
                     pid.map(read_proc_guest_stats).unwrap_or((0, 0, 0, 0));
+                let guest_ips = if pid.is_some() && cfg.agent {
+                    query_qga_ips(cfg.id)
+                } else {
+                    Vec::new()
+                };
                 out.push(VmView {
                     config: cfg,
                     status,
@@ -277,6 +384,7 @@ pub fn list_vms() -> Result<Vec<VmView>, String> {
                     cpu_usage_usec,
                     disk_io_bytes,
                     uptime_secs,
+                    guest_ips,
                 });
             }
         }
@@ -346,6 +454,8 @@ pub fn create_vm(req: CreateVmRequest) -> Result<VmView, String> {
         extra_disks: Vec::new(),
         extra_nics: Vec::new(),
         pci_devices: Vec::new(),
+        tpm2: req.tpm2.unwrap_or(false),
+        agent: req.agent.unwrap_or(true),
     };
 
     let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
@@ -359,6 +469,7 @@ pub fn create_vm(req: CreateVmRequest) -> Result<VmView, String> {
         cpu_usage_usec: 0,
         disk_io_bytes: 0,
         uptime_secs: 0,
+        guest_ips: Vec::new(),
     })
 }
 
@@ -410,6 +521,12 @@ pub fn update_vm(id: u32, req: UpdateVmRequest) -> Result<VmConfig, String> {
                         .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
             })
             .collect();
+    }
+    if let Some(tpm2) = req.tpm2 {
+        cfg.tpm2 = tpm2;
+    }
+    if let Some(agent) = req.agent {
+        cfg.agent = agent;
     }
 
     let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
@@ -510,6 +627,37 @@ pub fn start_vm(id: u32) -> Result<(), String> {
     }
 
     cmd.args(["-device", "virtio-balloon-pci"]);
+    if cfg.agent {
+        cmd.args([
+            "-chardev", &format!("socket,path={},server=on,wait=off,id=qga0", vm_qga_path(id).display()),
+            "-device", "virtio-serial",
+            "-device", "virtserialport,chardev=qga0,name=org.qemu.guest_agent.0",
+        ]);
+    }
+    if cfg.tpm2 && Command::new("which").arg("swtpm").output().map(|o| o.status.success()).unwrap_or(false) {
+        let tpm_dir = Path::new(DATA_ROOT).join("tpm").join(format!("vm-{id}"));
+        let _ = fs::create_dir_all(&tpm_dir);
+        let sock = vm_tpm_sock_path(id);
+        let _ = fs::remove_file(&sock);
+        let ok = Command::new("swtpm")
+            .args([
+                "socket",
+                "--tpmstate", &format!("dir={}", tpm_dir.display()),
+                "--ctrl", &format!("type=unixio,path={}", sock.display()),
+                "--tpm2",
+                "--daemon",
+            ])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok {
+            cmd.args([
+                "-chardev", &format!("socket,id=chrtpm,path={}", sock.display()),
+                "-tpmdev", "emulator,id=tpm0,chardev=chrtpm",
+                "-device", "tpm-tis,tpmdev=tpm0",
+            ]);
+        }
+    }
     for bdf in &cfg.pci_devices {
         cmd.args(["-device", &format!("vfio-pci,host={bdf}")]);
     }
@@ -556,6 +704,8 @@ pub fn delete_vm(id: u32) -> Result<(), String> {
     let _ = fs::remove_file(vm_disk_path(id));
     let _ = fs::remove_file(vm_cloudinit_path(id));
     let _ = fs::remove_file(vm_qmp_path(id));
+    let _ = fs::remove_file(vm_qga_path(id));
+    let _ = fs::remove_file(vm_tpm_sock_path(id));
     let _ = fs::remove_file(vm_pid_path(id));
     Ok(())
 }
@@ -772,6 +922,7 @@ pub fn clone_vm(source_id: u32, new_name: &str, target_id: Option<u32>) -> Resul
         cpu_usage_usec: 0,
         disk_io_bytes: 0,
         uptime_secs: 0,
+        guest_ips: Vec::new(),
     })
 }
 

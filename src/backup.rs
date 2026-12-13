@@ -3,7 +3,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::kvm::{ensure_dirs, list_vms, vm_config_path, vm_disk_path, DATA_ROOT};
+use crate::kvm::{
+    ensure_dirs, get_vm_config, list_vms, qga_fsfreeze, vm_config_path, vm_disk_path_for, DATA_ROOT,
+};
 use crate::storage::sanitize_filename;
 
 const SCHEDULES_FILE: &str = "/etc/cero-ve/backup-schedules.json";
@@ -80,9 +82,10 @@ pub fn list_backups_in(storage: Option<&str>) -> Result<Vec<BackupEntry>, String
 pub async fn create_vm_backup(id: u32) -> Result<String, String> {
     ensure_dirs()?;
     fs::create_dir_all(backups_dir()).map_err(|e| e.to_string())?;
-    let cfg = vm_config_path(id);
-    let disk = vm_disk_path(id);
-    if !cfg.exists() || !disk.exists() {
+    let cfg_path = vm_config_path(id);
+    let storage = get_vm_config(id).map(|c| c.storage).unwrap_or_else(|_| "local".into());
+    let disk = vm_disk_path_for(id, &storage);
+    if !cfg_path.exists() || !disk.exists() {
         return Err(format!("VM {id} config or disk not found"));
     }
 
@@ -93,19 +96,43 @@ pub async fn create_vm_backup(id: u32) -> Result<String, String> {
     let archive_name = format!("cero-backup-vm-{id}-{ts}.tar.zst");
     let archive_path = backups_dir().join(&archive_name);
 
+    // Live-consistent snapshot backup: freeze guest filesystem via QGA if running
+    let frozen = qga_fsfreeze(id, true).await;
+    let stage = PathBuf::from(format!("/tmp/cero-bak-vm-{id}-{ts}"));
+    let _ = fs::create_dir_all(stage.join("vms"));
+    let _ = fs::create_dir_all(stage.join("images"));
+    let _ = fs::copy(&cfg_path, stage.join(format!("vms/{id}.json")));
+    let conv = tokio::process::Command::new("qemu-img")
+        .args([
+            "convert",
+            "-O",
+            "qcow2",
+            &disk.to_string_lossy(),
+            &stage.join(format!("images/vm-{id}.qcow2")).to_string_lossy(),
+        ])
+        .output()
+        .await;
+    if frozen {
+        let _ = qga_fsfreeze(id, false).await;
+    }
+    if !conv.map(|o| o.status.success()).unwrap_or(false) {
+        let _ = fs::copy(&disk, stage.join(format!("images/vm-{id}.qcow2")));
+    }
+
     let out = tokio::process::Command::new("tar")
         .args([
             "--zstd",
             "-cf",
             &archive_path.to_string_lossy(),
             "-C",
-            DATA_ROOT,
+            &stage.to_string_lossy(),
             &format!("vms/{id}.json"),
             &format!("images/vm-{id}.qcow2"),
         ])
         .output()
         .await
         .map_err(|e| format!("tar backup failed: {e}"))?;
+    let _ = fs::remove_dir_all(&stage);
 
     if !out.status.success() {
         let _ = fs::remove_file(&archive_path);

@@ -16,6 +16,74 @@ use crate::kvm::sanitize_tag;
 const AUTH_FILE: &str = "/etc/cero-ve/admin.conf";
 const USERS_FILE: &str = "/etc/cero-ve/users.json";
 const TOKENS_FILE: &str = "/etc/cero-ve/tokens.json";
+const ACL_FILE: &str = "/etc/cero-ve/acl.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AclEntry {
+    pub id: u64,
+    pub path: String,
+    pub user: String,
+    pub role: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AddAclRequest {
+    pub path: String,
+    pub user: String,
+    pub role: String,
+}
+
+pub fn list_acls() -> Vec<AclEntry> {
+    fs::read_to_string(ACL_FILE)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn add_acl(req: AddAclRequest) -> Result<Vec<AclEntry>, String> {
+    let path = req.path.trim().to_string();
+    if !path.starts_with('/') || path.len() > 120 || path.contains("..") {
+        return Err("ACL path must start with / (e.g. /vms/100, /cts/web, /storage/local)".into());
+    }
+    let user = sanitize_tag(&req.user)?;
+    let role = match req.role.trim() {
+        "Administrator" | "PVEAdmin" | "PVEVMUser" | "PVEAuditor" => req.role.trim().to_string(),
+        _ => return Err("Role must be Administrator, PVEAdmin, PVEVMUser, or PVEAuditor".into()),
+    };
+    let mut list = list_acls();
+    let id = list.iter().map(|a| a.id).max().unwrap_or(0) + 1;
+    list.push(AclEntry { id, path, user, role });
+    let _ = fs::create_dir_all("/etc/cero-ve");
+    fs::write(ACL_FILE, serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    Ok(list)
+}
+
+pub fn delete_acl(id: u64) -> Result<Vec<AclEntry>, String> {
+    let mut list = list_acls();
+    list.retain(|a| a.id != id);
+    let _ = fs::create_dir_all("/etc/cero-ve");
+    fs::write(ACL_FILE, serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    Ok(list)
+}
+
+pub fn can_access_object(info: &SessionInfo, object_path: &str, write: bool) -> bool {
+    if info.is_admin() {
+        return true;
+    }
+    let user_acls: Vec<AclEntry> = list_acls()
+        .into_iter()
+        .filter(|a| a.user == info.username)
+        .collect();
+    if user_acls.is_empty() {
+        return if write { info.can_write() } else { true };
+    }
+    user_acls.iter().any(|a| {
+        let matches = a.path == "/" || object_path == a.path || object_path.starts_with(&format!("{}/", a.path));
+        matches && (!write || a.role != "PVEAuditor")
+    })
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SessionInfo {

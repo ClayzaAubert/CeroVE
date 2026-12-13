@@ -2,17 +2,26 @@ use std::collections::VecDeque;
 use std::fs;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use cero_core::kvm::RUN_ROOT;
+use cero_core::kvm::{DATA_ROOT, RUN_ROOT};
 use cero_core::telemetry::{
-    collect_telemetry, read_net_totals, HistoryPoint, HISTORY_CACHE_PATH, TELEMETRY_CACHE_PATH,
+    collect_telemetry, read_net_totals, HistoryPoint, HISTORY_CACHE_PATH, PERSISTENT_HISTORY_PATH,
+    TELEMETRY_CACHE_PATH,
 };
 
 #[tokio::main]
 async fn main() {
     let _ = fs::create_dir_all(RUN_ROOT);
-    println!("cero-statd v{} started (sampling /proc & history every 2s)", env!("CARGO_PKG_VERSION"));
+    let _ = fs::create_dir_all(DATA_ROOT);
+    println!("cero-statd v{} started (sampling /proc + persistent disk RRD every 2s)", env!("CARGO_PKG_VERSION"));
 
     let mut history: VecDeque<HistoryPoint> = VecDeque::with_capacity(60);
+    // Reload persistent history across reboots (1-minute granularity, up to 7 days = 10080 pts)
+    let mut persistent: VecDeque<HistoryPoint> = fs::read_to_string(PERSISTENT_HISTORY_PATH)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<HistoryPoint>>(&s).ok())
+        .map(VecDeque::from)
+        .unwrap_or_else(|| VecDeque::with_capacity(1440));
+    let mut last_persist_ts: u64 = persistent.back().map(|p| p.ts).unwrap_or(0);
     let (mut prev_rx, mut prev_tx) = read_net_totals();
     let mut interval = tokio::time::interval(Duration::from_secs(2));
 
@@ -35,16 +44,31 @@ async fn main() {
             .map(|d| d.as_secs())
             .unwrap_or(0);
 
-        if history.len() >= 60 {
-            history.pop_front();
-        }
-        history.push_back(HistoryPoint {
+        let pt = HistoryPoint {
             ts,
             cpu_pct: snap.cpu_usage_pct,
             mem_pct,
             net_rx_kbs: (rx_kbs * 10.0).round() / 10.0,
             net_tx_kbs: (tx_kbs * 10.0).round() / 10.0,
-        });
+        };
+        if history.len() >= 60 {
+            history.pop_front();
+        }
+        history.push_back(pt.clone());
+
+        if ts.saturating_sub(last_persist_ts) >= 60 {
+            last_persist_ts = ts;
+            if persistent.len() >= 10080 {
+                persistent.pop_front();
+            }
+            persistent.push_back(pt);
+            if let Ok(pjson) = serde_json::to_string(&persistent) {
+                let tmp = format!("{PERSISTENT_HISTORY_PATH}.tmp");
+                if fs::write(&tmp, pjson).is_ok() {
+                    let _ = fs::rename(&tmp, PERSISTENT_HISTORY_PATH);
+                }
+            }
+        }
 
         if let Ok(json) = serde_json::to_string(&snap) {
             let tmp = format!("{TELEMETRY_CACHE_PATH}.tmp");

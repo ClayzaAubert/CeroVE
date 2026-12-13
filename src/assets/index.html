@@ -135,7 +135,11 @@
             <div class="field-group"><label for="vm-id">VM ID (blank = auto)</label><input id="vm-id" name="id" type="number" min="100" max="999999" placeholder="Auto (e.g. 100)" /></div>
             <div class="field-group"><label for="vm-name">Name</label><input id="vm-name" name="name" type="text" required placeholder="e.g. ubuntu-srv-01" /></div>
           </div>
-          <label class="check-row"><input type="checkbox" name="onboot" value="1" /> Start at boot</label>
+          <div class="field-row" style="margin-top:6px;">
+            <label class="check-row"><input type="checkbox" name="onboot" value="1" /> Start at boot</label>
+            <label class="check-row"><input type="checkbox" name="unprivileged" value="1" /> Unprivileged container</label>
+            <label class="check-row"><input type="checkbox" name="nesting" value="1" checked /> Nesting (Docker-in-LXC)</label>
+          </div>
         </div>
         <div class="wiz-panel" data-wiz-panel="1" hidden>
           <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:10px;">
@@ -155,6 +159,10 @@
           <div class="field-row">
             <div class="field-group"><label for="vm-machine">Machine</label><select id="vm-machine" name="machine"><option value="q35">q35</option><option value="pc">pc (i440fx)</option></select></div>
             <div class="field-group"><label for="vm-bios">BIOS</label><select id="vm-bios" name="bios"><option value="seabios">SeaBIOS</option><option value="ovmf">OVMF (UEFI)</option></select></div>
+          </div>
+          <div class="field-row" style="margin-top:8px;">
+            <label class="check-row"><input type="checkbox" name="agent" value="1" checked /> QEMU Guest Agent (IP &amp; fs-freeze)</label>
+            <label class="check-row"><input type="checkbox" name="tpm2" value="1" /> Add TPM 2.0 (Windows 11)</label>
           </div>
         </div>
         <div class="wiz-panel" data-wiz-panel="3" hidden>
@@ -215,7 +223,11 @@
             <div class="field-group"><label for="ct-name">Hostname</label><input id="ct-name" name="name" type="text" required placeholder="e.g. nginx-ct-01" /></div>
             <div class="field-group"><label for="ct-pass">Root Password (optional)</label><input id="ct-pass" name="password" type="password" placeholder="Set container root password" /></div>
           </div>
-          <label class="check-row"><input type="checkbox" name="onboot" value="1" /> Start at boot</label>
+          <div class="field-row" style="margin-top:6px;">
+            <label class="check-row"><input type="checkbox" name="onboot" value="1" /> Start at boot</label>
+            <label class="check-row"><input type="checkbox" name="unprivileged" value="1" /> Unprivileged container</label>
+            <label class="check-row"><input type="checkbox" name="nesting" value="1" checked /> Nesting (Docker-in-LXC)</label>
+          </div>
         </div>
         <div class="wiz-panel" data-ctwiz-panel="1" hidden>
           <div class="field-row">

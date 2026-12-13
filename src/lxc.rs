@@ -39,6 +39,7 @@ pub struct ContainerView {
     pub bridge: String,
     pub arch: String,
     pub unprivileged: bool,
+    pub nesting: bool,
     pub dns: String,
     pub rootfs_path: String,
     pub disk_gb: u64,
@@ -62,6 +63,8 @@ pub struct CreateContainerRequest {
     pub dns: Option<String>,
     pub password: Option<String>,
     pub onboot: Option<bool>,
+    pub unprivileged: Option<bool>,
+    pub nesting: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -74,6 +77,7 @@ pub struct UpdateContainerRequest {
     pub gateway: Option<String>,
     pub dns: Option<String>,
     pub onboot: Option<bool>,
+    pub nesting: Option<bool>,
 }
 
 pub fn list_containers() -> Result<Vec<ContainerView>, String> {
@@ -96,7 +100,7 @@ pub fn parse_lxc_ls(output: &str) -> Vec<ContainerView> {
         let cols: Vec<&str> = line.split_whitespace().collect();
         if cols.len() >= 4 {
             let name = cols[0].to_string();
-            let (cores, memory_max_mb, swap_max_mb, bridge, arch, unprivileged, rootfs_path) =
+            let (cores, memory_max_mb, swap_max_mb, bridge, arch, unprivileged, nesting, rootfs_path) =
                 read_ct_config_meta(&name);
             let (disk_gb, disk_used_bytes) = read_ct_disk_usage(&rootfs_path);
             let memory_used_bytes = read_ct_cgroup_u64(&name, "memory.current");
@@ -121,6 +125,7 @@ pub fn parse_lxc_ls(output: &str) -> Vec<ContainerView> {
                 bridge,
                 arch,
                 unprivileged,
+                nesting,
                 dns,
                 rootfs_path,
                 disk_gb,
@@ -131,13 +136,14 @@ pub fn parse_lxc_ls(output: &str) -> Vec<ContainerView> {
     list
 }
 
-fn read_ct_config_meta(name: &str) -> (u32, u64, u64, String, String, bool, String) {
+fn read_ct_config_meta(name: &str) -> (u32, u64, u64, String, String, bool, bool, String) {
     let mut cores = 1u32;
     let mut mem = 512u64;
     let mut swap = 0u64;
     let mut bridge = "vmbr0".to_string();
     let mut arch = "amd64".to_string();
     let mut unpriv = false;
+    let mut nesting = false;
     let mut rootfs = format!("/var/lib/lxc/{name}/rootfs");
     if let Ok(cfg) = fs::read_to_string(format!("/var/lib/lxc/{name}/config")) {
         for line in cfg.lines() {
@@ -166,6 +172,8 @@ fn read_ct_config_meta(name: &str) -> (u32, u64, u64, String, String, bool, Stri
                     "lxc.net.0.link" if !v.is_empty() => bridge = v.to_string(),
                     "lxc.arch" if !v.is_empty() => arch = v.to_string(),
                     "lxc.idmap" => unpriv = true,
+                    "lxc.apparmor.allow_nesting" if v == "1" => nesting = true,
+                    "lxc.include" if v.contains("nesting.conf") => nesting = true,
                     "lxc.rootfs.path" if !v.is_empty() => {
                         rootfs = v
                             .strip_prefix("dir:")
@@ -178,7 +186,7 @@ fn read_ct_config_meta(name: &str) -> (u32, u64, u64, String, String, bool, Stri
             }
         }
     }
-    (cores, mem, swap, bridge, arch, unpriv, rootfs)
+    (cores, mem, swap, bridge, arch, unpriv, nesting, rootfs)
 }
 
 fn read_ct_disk_usage(rootfs_path: &str) -> (u64, u64) {
@@ -402,12 +410,38 @@ pub fn create_container(req: CreateContainerRequest) -> Result<(), String> {
         if req.onboot.unwrap_or(false) {
             cfg.push_str("lxc.start.auto = 1\n");
         }
+        if req.unprivileged.unwrap_or(false) {
+            ensure_root_subids();
+            if !cfg.contains("lxc.idmap") {
+                cfg.push_str("lxc.idmap = u 0 100000 65536\nlxc.idmap = g 0 100000 65536\n");
+            }
+        }
+        if req.nesting.unwrap_or(false) {
+            if Path::new("/usr/share/lxc/config/nesting.conf").exists() && !cfg.contains("nesting.conf") {
+                cfg.push_str("lxc.include = /usr/share/lxc/config/nesting.conf\n");
+            }
+            cfg.push_str("lxc.apparmor.allow_nesting = 1\nlxc.mount.auto = proc:mixed sys:mixed cgroup:mixed\n");
+        }
         if !has_lxc_apparmor_profile() && !cfg.contains("lxc.apparmor.profile") {
             cfg.push_str("lxc.apparmor.profile = unconfined\n");
         }
         let _ = fs::write(&cfg_path, cfg);
     }
     Ok(())
+}
+
+fn ensure_root_subids() {
+    for path in ["/etc/subuid", "/etc/subgid"] {
+        let cur = fs::read_to_string(path).unwrap_or_default();
+        if !cur.lines().any(|l| l.starts_with("root:")) {
+            let mut next = cur;
+            if !next.is_empty() && !next.ends_with('\n') {
+                next.push('\n');
+            }
+            next.push_str("root:100000:65536\n");
+            let _ = fs::write(path, next);
+        }
+    }
 }
 
 pub fn update_container(name: &str, req: UpdateContainerRequest) -> Result<(), String> {
@@ -440,6 +474,12 @@ pub fn update_container(name: &str, req: UpdateContainerRequest) -> Result<(), S
     if let Some(onboot) = req.onboot {
         updates.push(("lxc.start.auto", if onboot { "1".into() } else { "0".into() }));
     }
+    if let Some(nesting) = req.nesting {
+        updates.push(("lxc.apparmor.allow_nesting", if nesting { "1".into() } else { "0".into() }));
+        if nesting {
+            updates.push(("lxc.mount.auto", "proc:mixed sys:mixed cgroup:mixed".into()));
+        }
+    }
 
     let mut lines: Vec<String> = raw
         .lines()
@@ -455,7 +495,7 @@ pub fn update_container(name: &str, req: UpdateContainerRequest) -> Result<(), S
     fs::write(&cfg_path, format!("{}\n", lines.join("\n"))).map_err(|e| e.to_string())?;
 
     if let Some(dns) = req.dns.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.contains('\n')) {
-        let (_, _, _, _, _, _, rootfs_path) = read_ct_config_meta(&clean);
+        let (_, _, _, _, _, _, _, rootfs_path) = read_ct_config_meta(&clean);
         let content = dns
             .split(|c: char| c == ',' || c.is_whitespace())
             .filter(|s| !s.is_empty())
@@ -520,7 +560,7 @@ pub fn container_action(name: &str, action: &str) -> Result<(), String> {
     };
 
     let loop_img = if action == "destroy" {
-        let (_, _, _, _, _, _, rpath) = read_ct_config_meta(&clean);
+        let (_, _, _, _, _, _, _, rpath) = read_ct_config_meta(&clean);
         if rpath.ends_with(".raw") { Some(rpath) } else { None }
     } else {
         None

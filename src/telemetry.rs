@@ -5,6 +5,7 @@ use std::process::Command;
 
 pub const TELEMETRY_CACHE_PATH: &str = "/run/cero-ve/telemetry.json";
 pub const HISTORY_CACHE_PATH: &str = "/run/cero-ve/history.json";
+pub const PERSISTENT_HISTORY_PATH: &str = "/var/lib/cero-ve/metrics-history.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HistoryPoint {
@@ -13,6 +14,37 @@ pub struct HistoryPoint {
     pub mem_pct: f64,
     pub net_rx_kbs: f64,
     pub net_tx_kbs: f64,
+}
+
+pub fn load_history_range(range: &str) -> Vec<HistoryPoint> {
+    match range {
+        "day" | "week" => {
+            let max_age: u64 = if range == "week" { 7 * 86400 } else { 86400 };
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let pts: Vec<HistoryPoint> = fs::read_to_string(PERSISTENT_HISTORY_PATH)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            let filtered: Vec<HistoryPoint> = pts
+                .into_iter()
+                .filter(|p| now.saturating_sub(p.ts) <= max_age)
+                .collect();
+            if filtered.len() > 1 {
+                return filtered;
+            }
+            fs::read_to_string(HISTORY_CACHE_PATH)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default()
+        }
+        _ => fs::read_to_string(HISTORY_CACHE_PATH)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default(),
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

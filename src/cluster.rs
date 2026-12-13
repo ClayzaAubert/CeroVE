@@ -4,8 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::kvm::{
-    ensure_dirs, list_vms, sanitize_tag, start_vm, vm_config_path, vm_disk_path, DATA_ROOT,
-    RUN_ROOT,
+    ensure_dirs, list_vms, sanitize_tag, start_vm, vm_config_path, DATA_ROOT, RUN_ROOT,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::net::UnixStream;
@@ -168,7 +167,8 @@ pub fn delete_ha_resource(vmid: u32) -> Result<Vec<HaResource>, String> {
     Ok(list)
 }
 
-/// Background HA watchdog: auto-restarts any HA-managed VM whose desired_state is "started".
+/// Background HA watchdog: checks cluster quorum, pets /dev/watchdog (softdog),
+/// and auto-restarts any HA-managed VM whose desired_state is "started".
 pub async fn run_ha_watchdog() {
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
     loop {
@@ -176,6 +176,16 @@ pub async fn run_ha_watchdog() {
         let ha_list = list_ha_resources();
         if ha_list.is_empty() {
             continue;
+        }
+        // Pet Linux softdog/hardware watchdog if available
+        if Path::new("/dev/watchdog").exists() {
+            let _ = std::fs::OpenOptions::new().write(true).open("/dev/watchdog");
+        }
+        // Quorum safety check on multi-node clusters to prevent split-brain
+        if let Some(cl) = load_cluster() {
+            if cl.nodes.len() > 1 && !crate::enterprise::quorum_status().quorate {
+                continue;
+            }
         }
         let Ok(vms) = list_vms() else { continue };
         for ha in ha_list.iter().filter(|h| h.enabled && h.desired_state == "started") {
@@ -216,7 +226,10 @@ pub async fn migrate_vm_to_peer(vmid: u32, target_node: &str, online: bool) -> R
     }
 
     let cfg = vm_config_path(vmid);
-    let disk = vm_disk_path(vmid);
+    let vm_storage = crate::kvm::get_vm_config(vmid)
+        .map(|c| c.storage)
+        .unwrap_or_else(|_| "local".into());
+    let disk = crate::kvm::vm_disk_path_for(vmid, &vm_storage);
     if !cfg.exists() || !disk.exists() {
         return Err(format!("VM {vmid} files not found"));
     }

@@ -4,8 +4,8 @@ Section: admin
 Priority: optional
 Architecture: amd64
 Maintainer: CeroSphere <cerosphere@gmail.com>
-Depends: qemu-system-x86, qemu-utils, lxc, curl, ca-certificates, iproute2, ifupdown2, nftables, genisoimage, openssl, pciutils, nfs-common, cifs-utils, samba, smartmontools, hdparm, mdadm, btrfs-progs, xfsprogs, ntfs-3g
-Recommends: ovmf, bridge-utils
+Depends: qemu-system-x86, qemu-utils, lxc, uidmap, curl, ca-certificates, iproute2, ifupdown2, nftables, genisoimage, openssl, pciutils, nfs-common, cifs-utils, samba, smartmontools, hdparm, mdadm, btrfs-progs, xfsprogs, ntfs-3g
+Recommends: ovmf, bridge-utils, swtpm, swtpm-tools
 Description: Cero VE Native 100% Rust Hypervisor (KVM/QEMU + LXC)
  Ultra-lightweight, Proxmox-free virtualization platform built in Rust on
  Debian 13 (Trixie) with embedded responsive CeroSphere Web UI (~150-250 MB RAM idle).

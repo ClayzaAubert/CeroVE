@@ -91,7 +91,7 @@ apt-get install -y --no-install-recommends \
   linux-image-amd64 initramfs-tools zstd busybox e2fsprogs \
   ca-certificates curl jq openssh-server sudo iproute2 ifupdown2 isc-dhcp-client bridge-utils \
   grub-common grub2-common grub-pc-bin grub-efi-amd64-bin \
-  qemu-system-x86 qemu-utils ovmf lxc nftables genisoimage openssl pciutils nfs-common cifs-utils \
+  qemu-system-x86 qemu-utils ovmf swtpm swtpm-tools lxc uidmap nftables genisoimage openssl pciutils nfs-common cifs-utils \
   smartmontools hdparm mdadm btrfs-progs xfsprogs ntfs-3g samba
 
 mkdir -p /etc/ssh/sshd_config.d
