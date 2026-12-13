@@ -13,10 +13,24 @@ const SCHEDULES_FILE: &str = "/etc/cero-ve/backup-schedules.json";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackupSchedule {
     pub id: u64,
+    #[serde(default = "default_target_type")]
+    pub target_type: String,
     pub vmid: Option<u32>,
+    #[serde(default)]
+    pub ct_name: Option<String>,
+    #[serde(default = "default_local_storage")]
+    pub target_storage: String,
+    #[serde(default = "default_zstd")]
+    pub compression: String,
     pub interval_hours: u64,
     #[serde(default = "default_keep_last")]
     pub keep_last: usize,
+    #[serde(default)]
+    pub keep_daily: usize,
+    #[serde(default)]
+    pub keep_weekly: usize,
+    #[serde(default)]
+    pub keep_monthly: usize,
     pub enabled: bool,
     pub last_run: u64,
 }
@@ -24,12 +38,28 @@ pub struct BackupSchedule {
 fn default_keep_last() -> usize {
     5
 }
+fn default_target_type() -> String {
+    "vm".into()
+}
+fn default_local_storage() -> String {
+    "local".into()
+}
+fn default_zstd() -> String {
+    "zstd".into()
+}
 
 #[derive(Debug, Deserialize)]
 pub struct AddScheduleRequest {
+    pub target_type: Option<String>,
     pub vmid: Option<u32>,
+    pub ct_name: Option<String>,
+    pub target_storage: Option<String>,
+    pub compression: Option<String>,
     pub interval_hours: u64,
     pub keep_last: Option<usize>,
+    pub keep_daily: Option<usize>,
+    pub keep_weekly: Option<usize>,
+    pub keep_monthly: Option<usize>,
     pub enabled: Option<bool>,
 }
 
@@ -80,8 +110,17 @@ pub fn list_backups_in(storage: Option<&str>) -> Result<Vec<BackupEntry>, String
 }
 
 pub async fn create_vm_backup(id: u32) -> Result<String, String> {
+    create_vm_backup_in(id, None, "zstd").await
+}
+
+pub async fn create_vm_backup_in(
+    id: u32,
+    target_storage: Option<&str>,
+    compression: &str,
+) -> Result<String, String> {
     ensure_dirs()?;
-    fs::create_dir_all(backups_dir()).map_err(|e| e.to_string())?;
+    let bdir = backups_dir_for(target_storage);
+    fs::create_dir_all(&bdir).map_err(|e| e.to_string())?;
     let cfg_path = vm_config_path(id);
     let storage = get_vm_config(id).map(|c| c.storage).unwrap_or_else(|_| "local".into());
     let disk = vm_disk_path_for(id, &storage);
@@ -93,8 +132,9 @@ pub async fn create_vm_backup(id: u32) -> Result<String, String> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let archive_name = format!("cero-backup-vm-{id}-{ts}.tar.zst");
-    let archive_path = backups_dir().join(&archive_name);
+    let (flag, ext) = if compression == "gzip" { ("-z", "tar.gz") } else { ("--zstd", "tar.zst") };
+    let archive_name = format!("cero-backup-vm-{id}-{ts}.{ext}");
+    let archive_path = bdir.join(&archive_name);
 
     // Live-consistent snapshot backup: freeze guest filesystem via QGA if running
     let frozen = qga_fsfreeze(id, true).await;
@@ -121,7 +161,7 @@ pub async fn create_vm_backup(id: u32) -> Result<String, String> {
 
     let out = tokio::process::Command::new("tar")
         .args([
-            "--zstd",
+            flag,
             "-cf",
             &archive_path.to_string_lossy(),
             "-C",
@@ -142,20 +182,30 @@ pub async fn create_vm_backup(id: u32) -> Result<String, String> {
 }
 
 pub async fn create_ct_backup(name: &str) -> Result<String, String> {
+    create_ct_backup_in(name, None, "zstd").await
+}
+
+pub async fn create_ct_backup_in(
+    name: &str,
+    target_storage: Option<&str>,
+    compression: &str,
+) -> Result<String, String> {
     let clean = crate::kvm::sanitize_tag(name)?;
     ensure_dirs()?;
-    fs::create_dir_all(backups_dir()).map_err(|e| e.to_string())?;
+    let bdir = backups_dir_for(target_storage);
+    fs::create_dir_all(&bdir).map_err(|e| e.to_string())?;
     let ct_dir = format!("/var/lib/lxc/{clean}");
     if !Path::new(&ct_dir).exists() {
         return Err(format!("Container {clean} not found"));
     }
     let ts = now_secs();
-    let archive_name = format!("cero-backup-ct-{clean}-{ts}.tar.zst");
-    let archive_path = backups_dir().join(&archive_name);
+    let (flag, ext) = if compression == "gzip" { ("-z", "tar.gz") } else { ("--zstd", "tar.zst") };
+    let archive_name = format!("cero-backup-ct-{clean}-{ts}.{ext}");
+    let archive_path = bdir.join(&archive_name);
 
     let out = tokio::process::Command::new("tar")
         .args([
-            "--zstd",
+            flag,
             "-cf",
             &archive_path.to_string_lossy(),
             "-C",
@@ -181,6 +231,10 @@ pub async fn restore_backup_in(storage: Option<&str>, name: &str) -> Result<Stri
     let archive_path = backups_dir_for(storage).join(&clean);
     if !archive_path.exists() {
         return Err(format!("Backup {clean} not found"));
+    }
+
+    if clean.ends_with(".vma") || clean.ends_with(".vma.zst") || clean.ends_with(".vma.gz") {
+        return restore_proxmox_vma(&archive_path, &clean).await;
     }
 
     if clean.starts_with("cero-backup-vm-") {
@@ -390,11 +444,27 @@ fn save_schedules(list: &[BackupSchedule]) -> Result<(), String> {
 pub fn add_schedule(req: AddScheduleRequest) -> Result<BackupSchedule, String> {
     let mut list = list_schedules();
     let id = list.iter().map(|s| s.id).max().unwrap_or(0) + 1;
+    let ttype = match req.target_type.as_deref().unwrap_or("vm") {
+        "ct" => "ct".into(),
+        "all" => "all".into(),
+        _ => "vm".into(),
+    };
     let item = BackupSchedule {
         id,
+        target_type: ttype,
         vmid: req.vmid,
+        ct_name: req.ct_name.and_then(|n| crate::kvm::sanitize_tag(&n).ok()),
+        target_storage: req
+            .target_storage
+            .as_deref()
+            .and_then(|s| crate::kvm::sanitize_tag(s).ok())
+            .unwrap_or_else(|| "local".into()),
+        compression: if req.compression.as_deref() == Some("gzip") { "gzip".into() } else { "zstd".into() },
         interval_hours: req.interval_hours.clamp(1, 720),
         keep_last: req.keep_last.unwrap_or(5).clamp(1, 100),
+        keep_daily: req.keep_daily.unwrap_or(0).min(365),
+        keep_weekly: req.keep_weekly.unwrap_or(0).min(52),
+        keep_monthly: req.keep_monthly.unwrap_or(0).min(24),
         enabled: req.enabled.unwrap_or(true),
         last_run: 0,
     };
@@ -421,21 +491,48 @@ pub async fn run_due_schedules() {
         if now.saturating_sub(sched.last_run) < interval_secs {
             continue;
         }
-        let targets: Vec<u32> = match sched.vmid {
-            Some(id) => vec![id],
-            None => list_vms()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|v| v.config.id)
-                .collect(),
-        };
-        for vmid in targets {
-            let _ = create_vm_backup(vmid).await;
-            if let Ok(all) = list_backups() {
-                let prefix = format!("cero-backup-vm-{vmid}-");
-                let matching: Vec<_> = all.into_iter().filter(|b| b.name.starts_with(&prefix)).collect();
-                for old in matching.into_iter().skip(sched.keep_last.max(1)) {
-                    let _ = delete_backup(&old.name);
+        let keep = sched
+            .keep_last
+            .max(sched.keep_daily + sched.keep_weekly + sched.keep_monthly)
+            .max(1);
+        let st = Some(sched.target_storage.as_str());
+        if sched.target_type == "ct" || sched.target_type == "all" {
+            let ct_targets: Vec<String> = match &sched.ct_name {
+                Some(n) => vec![n.clone()],
+                None => crate::lxc::list_containers()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|c| c.name)
+                    .collect(),
+            };
+            for ct in ct_targets {
+                let _ = create_ct_backup_in(&ct, st, &sched.compression).await;
+                if let Ok(all) = list_backups_in(st) {
+                    let prefix = format!("cero-backup-ct-{ct}-");
+                    let matching: Vec<_> = all.into_iter().filter(|b| b.name.starts_with(&prefix)).collect();
+                    for old in matching.into_iter().skip(keep) {
+                        let _ = delete_backup_in(st, &old.name);
+                    }
+                }
+            }
+        }
+        if sched.target_type != "ct" {
+            let targets: Vec<u32> = match sched.vmid {
+                Some(id) => vec![id],
+                None => list_vms()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|v| v.config.id)
+                    .collect(),
+            };
+            for vmid in targets {
+                let _ = create_vm_backup_in(vmid, st, &sched.compression).await;
+                if let Ok(all) = list_backups_in(st) {
+                    let prefix = format!("cero-backup-vm-{vmid}-");
+                    let matching: Vec<_> = all.into_iter().filter(|b| b.name.starts_with(&prefix)).collect();
+                    for old in matching.into_iter().skip(keep) {
+                        let _ = delete_backup_in(st, &old.name);
+                    }
                 }
             }
         }
@@ -444,6 +541,235 @@ pub async fn run_due_schedules() {
     }
     if changed {
         let _ = save_schedules(&list);
+    }
+}
+
+/// Pure-Rust Proxmox VMA (.vma / .vma.zst / .vma.gz) extractor & VM restorer.
+pub async fn restore_proxmox_vma(archive_path: &Path, filename: &str) -> Result<String, String> {
+    ensure_dirs()?;
+    let ts = now_secs();
+    let work = PathBuf::from(format!("/tmp/cero-vma-{ts}"));
+    fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+    let vma_file = if filename.ends_with(".zst") {
+        let p = work.join("image.vma");
+        let out = tokio::process::Command::new("zstd")
+            .args(["-d", "-f", "-o", &p.to_string_lossy(), &archive_path.to_string_lossy()])
+            .output()
+            .await
+            .map_err(|e| format!("zstd decompress failed: {e}"))?;
+        if !out.status.success() {
+            let _ = fs::remove_dir_all(&work);
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        p
+    } else if filename.ends_with(".gz") {
+        let p = work.join("image.vma");
+        let out = tokio::process::Command::new("sh")
+            .args(["-c", &format!("gzip -dc '{}' > '{}'", archive_path.display(), p.display())])
+            .output()
+            .await
+            .map_err(|e| format!("gzip decompress failed: {e}"))?;
+        if !out.status.success() {
+            let _ = fs::remove_dir_all(&work);
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        p
+    } else {
+        archive_path.to_path_buf()
+    };
+
+    let raw_disk = work.join("disk0.raw");
+    let (qemu_conf, disk_bytes) = extract_vma_file(&vma_file, &raw_disk)?;
+    let vmid = next_available_vmid();
+    let cfg = parse_vma_qemu_conf(vmid, filename, &qemu_conf, disk_bytes);
+    let qcow2 = vm_disk_path_for(vmid, &cfg.storage);
+    if let Some(parent) = qcow2.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let conv = tokio::process::Command::new("qemu-img")
+        .args(["convert", "-f", "raw", "-O", "qcow2", &raw_disk.to_string_lossy(), &qcow2.to_string_lossy()])
+        .output()
+        .await
+        .map_err(|e| format!("qemu-img convert failed: {e}"))?;
+    let _ = fs::remove_dir_all(&work);
+    if !conv.status.success() {
+        let _ = fs::remove_file(&qcow2);
+        return Err(String::from_utf8_lossy(&conv.stderr).trim().to_string());
+    }
+    fs::write(vm_config_path(vmid), serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    Ok(format!("Restored Proxmox VMA VM {vmid} ('{}') from {filename}", cfg.name))
+}
+
+fn next_available_vmid() -> u32 {
+    let existing = list_vms().unwrap_or_default();
+    let max = existing.iter().map(|v| v.config.id).max().unwrap_or(99);
+    max.saturating_add(1).max(100)
+}
+
+pub fn extract_vma_file(vma_path: &Path, raw_disk_out: &Path) -> Result<(String, u64), String> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let mut f = fs::File::open(vma_path).map_err(|e| format!("open vma failed: {e}"))?;
+    let mut head = [0u8; 64];
+    f.read_exact(&mut head).map_err(|_| "VMA file truncated".to_string())?;
+    if &head[0..4] != b"VMA\0" {
+        return Err("Invalid VMA header magic (expected VMA\\0)".into());
+    }
+    let header_size = u32::from_be_bytes([head[44], head[45], head[46], head[47]]) as usize;
+    let blob_off = u32::from_be_bytes([head[48], head[49], head[50], head[51]]) as usize;
+    let blob_size = u32::from_be_bytes([head[52], head[53], head[54], head[55]]) as usize;
+    if header_size < 10304 || header_size > 16 * 1024 * 1024 {
+        return Err(format!("Unsupported VMA header size: {header_size}"));
+    }
+    let mut full_head = vec![0u8; header_size];
+    f.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    f.read_exact(&mut full_head).map_err(|_| "VMA header truncated".to_string())?;
+
+    let mut qemu_conf = String::new();
+    let read_blob = |ptr: u32| -> Option<&[u8]> {
+        let p = ptr as usize;
+        if p == 0 || blob_off + p + 2 > full_head.len() || p >= blob_size {
+            return None;
+        }
+        let blen = u16::from_le_bytes([full_head[blob_off + p], full_head[blob_off + p + 1]]) as usize;
+        let start = blob_off + p + 2;
+        if start + blen <= full_head.len() {
+            Some(&full_head[start..start + blen])
+        } else {
+            None
+        }
+    };
+    for i in 0..256 {
+        let noff = 64 + i * 4;
+        let doff = 1088 + i * 4;
+        let nptr = u32::from_be_bytes([full_head[noff], full_head[noff + 1], full_head[noff + 2], full_head[noff + 3]]);
+        let dptr = u32::from_be_bytes([full_head[doff], full_head[doff + 1], full_head[doff + 2], full_head[doff + 3]]);
+        if nptr == 0 || dptr == 0 {
+            continue;
+        }
+        if let (Some(nb), Some(db)) = (read_blob(nptr), read_blob(dptr)) {
+            let cname = String::from_utf8_lossy(nb).trim_end_matches('\0').to_string();
+            if cname.contains("qemu-server.conf") {
+                qemu_conf = String::from_utf8_lossy(db).to_string();
+            }
+        }
+    }
+
+    // Primary disk dev_id = 1 size is at dev_info[1] (offset 2112 + 32)
+    let d1 = 2112 + 32;
+    let mut disk_size = u64::from_be_bytes([
+        full_head[d1 + 8], full_head[d1 + 9], full_head[d1 + 10], full_head[d1 + 11],
+        full_head[d1 + 12], full_head[d1 + 13], full_head[d1 + 14], full_head[d1 + 15],
+    ]);
+    let mut out = fs::File::create(raw_disk_out).map_err(|e| e.to_string())?;
+    if disk_size > 0 {
+        let _ = out.set_len(disk_size);
+    }
+
+    // Stream VMAE extents (4096-byte extent header + 4096-byte blocks for each set mask bit)
+    let mut ext_hdr = [0u8; 4096];
+    let mut blk = [0u8; 4096];
+    while f.read_exact(&mut ext_hdr).is_ok() {
+        if &ext_hdr[0..4] != b"VMAE" {
+            break;
+        }
+        let block_count = u16::from_be_bytes([ext_hdr[6], ext_hdr[7]]) as usize;
+        let mut blocks_read = 0usize;
+        for entry in 0..59 {
+            let eoff = 32 + entry * 8;
+            let mask = u16::from_be_bytes([ext_hdr[eoff], ext_hdr[eoff + 1]]);
+            let dev_id = ext_hdr[eoff + 3];
+            let cluster_num = u32::from_be_bytes([ext_hdr[eoff + 4], ext_hdr[eoff + 5], ext_hdr[eoff + 6], ext_hdr[eoff + 7]]) as u64;
+            if dev_id == 0 {
+                continue;
+            }
+            for bit in 0..16u64 {
+                if (mask & (1 << bit)) != 0 {
+                    if blocks_read >= block_count {
+                        break;
+                    }
+                    f.read_exact(&mut blk).map_err(|_| "VMA extent truncated".to_string())?;
+                    blocks_read += 1;
+                    if dev_id == 1 {
+                        let byte_off = cluster_num * 65536 + bit * 4096;
+                        out.seek(SeekFrom::Start(byte_off)).map_err(|e| e.to_string())?;
+                        out.write_all(&blk).map_err(|e| e.to_string())?;
+                        disk_size = disk_size.max(byte_off + 4096);
+                    }
+                }
+            }
+        }
+        while blocks_read < block_count {
+            f.read_exact(&mut blk).map_err(|_| "VMA skip truncated".to_string())?;
+            blocks_read += 1;
+        }
+    }
+    Ok((qemu_conf, disk_size.max(1024 * 1024 * 1024)))
+}
+
+fn parse_vma_qemu_conf(vmid: u32, filename: &str, conf: &str, disk_bytes: u64) -> crate::kvm::VmConfig {
+    let mut name = format!("vma-vm-{vmid}");
+    let mut cores = 2u32;
+    let mut sockets = 1u32;
+    let mut memory_mb = 2048u64;
+    let mut bios = "seabios".to_string();
+    let mut machine = "q35".to_string();
+    let mut bridge = "vmbr0".to_string();
+    let mut onboot = false;
+    for line in conf.lines() {
+        if let Some((k, v)) = line.trim().split_once(':') {
+            let k = k.trim();
+            let v = v.trim();
+            match k {
+                "name" if !v.is_empty() => name = v.to_string(),
+                "cores" => if let Ok(n) = v.parse::<u32>() { cores = n.clamp(1, 128); },
+                "sockets" => if let Ok(n) = v.parse::<u32>() { sockets = n.clamp(1, 4); },
+                "memory" => if let Ok(n) = v.parse::<u64>() { memory_mb = n.max(256); },
+                "bios" if v.eq_ignore_ascii_case("ovmf") => bios = "ovmf".into(),
+                "machine" if v.starts_with("pc") => machine = "pc".into(),
+                "onboot" => onboot = v == "1",
+                "net0" => {
+                    for kv in v.split(',') {
+                        if let Some(br) = kv.trim().strip_prefix("bridge=") {
+                            if Path::new(&format!("/sys/class/net/{br}")).exists() {
+                                bridge = br.to_string();
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let _ = filename;
+    crate::kvm::VmConfig {
+        id: vmid,
+        name,
+        sockets,
+        cores,
+        cpu_type: "host".into(),
+        memory_mb,
+        disk_gb: (disk_bytes / (1024 * 1024 * 1024)).max(1),
+        storage: "local".into(),
+        disk_bus: "virtio".into(),
+        iso: None,
+        bridge,
+        vlan: None,
+        bios,
+        machine,
+        onboot,
+        vnc_port: 5900 + ((vmid % 900) as u16),
+        cloudinit: None,
+        is_template: false,
+        extra_disks: Vec::new(),
+        extra_nics: Vec::new(),
+        pci_devices: Vec::new(),
+        tpm2: false,
+        agent: true,
+        boot_order: "c".into(),
+        display: "std".into(),
+        usb_devices: Vec::new(),
+        virtiofs_shares: Vec::new(),
     }
 }
 
@@ -469,5 +795,49 @@ mod tests {
         assert!(cfg.contains("lxc.cgroup2.memory.max = 2048M"));
         assert!(cfg.contains("lxc.cgroup2.cpu.max = 400000 100000"));
         assert!(cfg.contains("lxc.start.auto = 1"));
+    }
+
+    #[test]
+    fn extracts_minimal_proxmox_vma_header_and_extent() {
+        let dir = std::env::temp_dir().join("cero_vma_unit_test");
+        let _ = fs::create_dir_all(&dir);
+        let vma = dir.join("test.vma");
+        let raw = dir.join("disk.raw");
+
+        let mut hdr = vec![0u8; 12288];
+        hdr[0..4].copy_from_slice(b"VMA\0");
+        hdr[44..48].copy_from_slice(&(12288u32).to_be_bytes());
+        let blob_off = 10304usize;
+        hdr[48..52].copy_from_slice(&(blob_off as u32).to_be_bytes());
+        hdr[52..56].copy_from_slice(&(1024u32).to_be_bytes());
+        // Write blob 1 (config name) at ptr=1, blob 2 (config body) at ptr=32
+        let cname = b"qemu-server.conf\0";
+        hdr[blob_off + 1..blob_off + 3].copy_from_slice(&(cname.len() as u16).to_le_bytes());
+        hdr[blob_off + 3..blob_off + 3 + cname.len()].copy_from_slice(cname);
+        let cbody = b"name: migrated-win\ncores: 4\nmemory: 4096\nbios: ovmf\n";
+        hdr[blob_off + 32..blob_off + 34].copy_from_slice(&(cbody.len() as u16).to_le_bytes());
+        hdr[blob_off + 34..blob_off + 34 + cbody.len()].copy_from_slice(cbody);
+        hdr[64..68].copy_from_slice(&1u32.to_be_bytes());
+        hdr[1088..1092].copy_from_slice(&32u32.to_be_bytes());
+        // dev_id = 1 size = 4096
+        hdr[2112 + 32 + 8..2112 + 32 + 16].copy_from_slice(&4096u64.to_be_bytes());
+
+        let mut ext = vec![0u8; 4096 + 4096];
+        ext[0..4].copy_from_slice(b"VMAE");
+        ext[6..8].copy_from_slice(&1u16.to_be_bytes());
+        ext[32..34].copy_from_slice(&1u16.to_be_bytes()); // mask bit 0
+        ext[35] = 1; // dev_id = 1
+        ext[4096..4100].copy_from_slice(b"CERO");
+
+        let mut bytes = hdr;
+        bytes.extend_from_slice(&ext);
+        fs::write(&vma, bytes).unwrap();
+
+        let (conf, sz) = extract_vma_file(&vma, &raw).unwrap();
+        assert!(conf.contains("name: migrated-win"));
+        assert!(sz >= 4096);
+        let disk_head = fs::read(&raw).unwrap();
+        assert_eq!(&disk_head[0..4], b"CERO");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

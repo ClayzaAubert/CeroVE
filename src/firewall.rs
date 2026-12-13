@@ -157,6 +157,99 @@ pub fn apply_nftables() -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FwAlias {
+    pub name: String,
+    pub cidr: String,
+    pub comment: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FwSecurityGroup {
+    pub name: String,
+    pub comment: String,
+    pub ports: String,
+    pub protocol: String,
+}
+
+fn aliases_path() -> PathBuf {
+    Path::new(DATA_ROOT).join("fw-aliases.json")
+}
+
+fn groups_path() -> PathBuf {
+    Path::new(DATA_ROOT).join("fw-groups.json")
+}
+
+pub fn list_aliases() -> Vec<FwAlias> {
+    fs::read_to_string(aliases_path())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn add_alias(name: &str, cidr: &str, comment: &str) -> Result<Vec<FwAlias>, String> {
+    ensure_dirs()?;
+    let n = crate::kvm::sanitize_tag(name)?;
+    let c = cidr.trim();
+    if c.is_empty() || !c.chars().all(|ch| ch.is_ascii_hexdigit() || matches!(ch, '.' | ':' | '/')) {
+        return Err("Invalid CIDR / IP".into());
+    }
+    let mut list = list_aliases();
+    list.retain(|a| a.name != n);
+    list.push(FwAlias { name: n, cidr: c.into(), comment: comment.trim().into() });
+    fs::write(aliases_path(), serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    Ok(list)
+}
+
+pub fn delete_alias(name: &str) -> Result<Vec<FwAlias>, String> {
+    let mut list = list_aliases();
+    list.retain(|a| a.name != name);
+    fs::write(aliases_path(), serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    Ok(list)
+}
+
+pub fn list_security_groups() -> Vec<FwSecurityGroup> {
+    fs::read_to_string(groups_path())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn add_security_group(name: &str, protocol: &str, ports: &str, comment: &str) -> Result<Vec<FwSecurityGroup>, String> {
+    ensure_dirs()?;
+    let n = crate::kvm::sanitize_tag(name)?;
+    let mut list = list_security_groups();
+    list.retain(|g| g.name != n);
+    list.push(FwSecurityGroup {
+        name: n,
+        protocol: protocol.trim().to_lowercase(),
+        ports: ports.trim().into(),
+        comment: comment.trim().into(),
+    });
+    fs::write(groups_path(), serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    Ok(list)
+}
+
+pub fn delete_security_group(name: &str) -> Result<Vec<FwSecurityGroup>, String> {
+    let mut list = list_security_groups();
+    list.retain(|g| g.name != name);
+    fs::write(groups_path(), serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    Ok(list)
+}
+
+pub fn read_firewall_log() -> Vec<String> {
+    std::process::Command::new("journalctl")
+        .args(["-k", "-n", "40", "--no-pager", "-g", "nft|cero_fw|DROP|REJECT"])
+        .output()
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(|l| l.to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

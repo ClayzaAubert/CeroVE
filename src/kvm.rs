@@ -62,10 +62,24 @@ pub struct VmConfig {
     pub tpm2: bool,
     #[serde(default = "default_true")]
     pub agent: bool,
+    #[serde(default = "default_boot_order")]
+    pub boot_order: String,
+    #[serde(default = "default_display")]
+    pub display: String,
+    #[serde(default)]
+    pub usb_devices: Vec<String>,
+    #[serde(default)]
+    pub virtiofs_shares: Vec<String>,
 }
 
 fn default_true() -> bool {
     true
+}
+fn default_boot_order() -> String {
+    "dc".into()
+}
+fn default_display() -> String {
+    "std".into()
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -137,6 +151,10 @@ pub struct UpdateVmRequest {
     pub pci_devices: Option<Vec<String>>,
     pub tpm2: Option<bool>,
     pub agent: Option<bool>,
+    pub boot_order: Option<String>,
+    pub display: Option<String>,
+    pub usb_devices: Option<Vec<String>>,
+    pub virtiofs_shares: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -281,6 +299,103 @@ pub async fn qmp_live_migrate(id: u32, target_uri: &str) -> Result<(), String> {
         .await
         .map_err(|e| format!("QMP migrate send failed: {e}"))?;
     Ok(())
+}
+
+pub async fn qmp_simple_action(id: u32, action: &str) -> Result<String, String> {
+    let qmp_cmd = match action {
+        "pause" => "{\"execute\":\"stop\"}\n",
+        "resume" => "{\"execute\":\"cont\"}\n",
+        "reset" => "{\"execute\":\"system_reset\"}\n",
+        "hibernate" => "{\"execute\":\"human-monitor-command\",\"arguments\":{\"command-line\":\"savevm cero-hibernate\"}}\n{\"execute\":\"quit\"}\n",
+        _ => return Err(format!("Unsupported QMP action: {action}")),
+    };
+    let mut stream = UnixStream::connect(vm_qmp_path(id))
+        .await
+        .map_err(|e| format!("VM {id} is not running / QMP unavailable: {e}"))?;
+    stream
+        .write_all(b"{\"execute\":\"qmp_capabilities\"}\n")
+        .await
+        .map_err(|e| e.to_string())?;
+    stream
+        .write_all(qmp_cmd.as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(format!("VM {id} {action} executed"))
+}
+
+pub async fn qmp_monitor_command(id: u32, command_line: &str) -> Result<String, String> {
+    use tokio::io::AsyncReadExt;
+    let clean = command_line.trim();
+    if clean.is_empty() || clean.len() > 240 || clean.contains('\n') {
+        return Err("Invalid QEMU monitor command".into());
+    }
+    let mut stream = UnixStream::connect(vm_qmp_path(id))
+        .await
+        .map_err(|e| format!("VM {id} QMP unavailable: {e}"))?;
+    let mut buf = [0u8; 8192];
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(250), stream.read(&mut buf)).await;
+    stream
+        .write_all(b"{\"execute\":\"qmp_capabilities\"}\n")
+        .await
+        .map_err(|e| e.to_string())?;
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(250), stream.read(&mut buf)).await;
+    let payload = serde_json::json!({
+        "execute": "human-monitor-command",
+        "arguments": { "command-line": clean }
+    });
+    stream
+        .write_all(format!("{payload}\n").as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    let n = tokio::time::timeout(std::time::Duration::from_millis(800), stream.read(&mut buf))
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .unwrap_or(0);
+    let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+    for line in raw.lines() {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+            if let Some(ret) = v.get("return").and_then(|r| r.as_str()) {
+                return Ok(ret.to_string());
+            }
+            if let Some(err) = v.get("error").and_then(|e| e.get("desc")).and_then(|d| d.as_str()) {
+                return Err(err.to_string());
+            }
+        }
+    }
+    Ok(raw)
+}
+
+pub fn move_vm_disk(id: u32, target_storage: &str) -> Result<String, String> {
+    if read_running_pid(id).is_some() {
+        return Err("Stop VM before moving disk between storage pools".into());
+    }
+    let mut cfg = get_vm_config(id)?;
+    let dst_pool = sanitize_tag(target_storage)?;
+    if cfg.storage == dst_pool {
+        return Err(format!("VM {id} disk is already on '{dst_pool}'"));
+    }
+    let src = vm_disk_path_for(id, &cfg.storage);
+    let dst = vm_disk_path_for(id, &dst_pool);
+    if !src.exists() {
+        return Err(format!("Source disk {} not found", src.display()));
+    }
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let out = Command::new("qemu-img")
+        .args(["convert", "-O", "qcow2", &src.to_string_lossy(), &dst.to_string_lossy()])
+        .output()
+        .map_err(|e| format!("qemu-img convert failed: {e}"))?;
+    if !out.status.success() {
+        let _ = fs::remove_file(&dst);
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    let _ = fs::remove_file(&src);
+    cfg.storage = dst_pool.clone();
+    fs::write(vm_config_path(id), serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    Ok(format!("Moved VM {id} disk to '{dst_pool}'"))
 }
 
 pub fn ensure_dirs() -> Result<(), String> {
@@ -456,6 +571,10 @@ pub fn create_vm(req: CreateVmRequest) -> Result<VmView, String> {
         pci_devices: Vec::new(),
         tpm2: req.tpm2.unwrap_or(false),
         agent: req.agent.unwrap_or(true),
+        boot_order: default_boot_order(),
+        display: default_display(),
+        usb_devices: Vec::new(),
+        virtiofs_shares: Vec::new(),
     };
 
     let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
@@ -529,6 +648,31 @@ pub fn update_vm(id: u32, req: UpdateVmRequest) -> Result<VmConfig, String> {
     if let Some(agent) = req.agent {
         cfg.agent = agent;
     }
+    if let Some(bo) = req.boot_order {
+        let clean: String = bo.chars().filter(|c| matches!(c, 'c' | 'd' | 'n')).collect();
+        if !clean.is_empty() {
+            cfg.boot_order = clean;
+        }
+    }
+    if let Some(disp) = req.display {
+        if matches!(disp.as_str(), "std" | "virtio" | "qxl" | "serial0") {
+            cfg.display = disp;
+        }
+    }
+    if let Some(usbs) = req.usb_devices {
+        cfg.usb_devices = usbs
+            .into_iter()
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty() && u.chars().all(|c| c.is_ascii_hexdigit() || c == ':'))
+            .collect();
+    }
+    if let Some(shares) = req.virtiofs_shares {
+        cfg.virtiofs_shares = shares
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| s.starts_with('/') && !s.contains("..") && !s.contains('\n'))
+            .collect();
+    }
 
     let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
     fs::write(vm_config_path(id), json).map_err(|e| e.to_string())?;
@@ -568,15 +712,35 @@ pub fn start_vm(id: u32) -> Result<(), String> {
     }
 
     if cfg.bios == "ovmf" && Path::new("/usr/share/OVMF/OVMF_CODE_4M.fd").exists() {
-        cmd.args(["-bios", "/usr/share/OVMF/OVMF_CODE_4M.fd"]);
+        let vars_src = "/usr/share/OVMF/OVMF_VARS_4M.fd";
+        let vars_dst = Path::new(DATA_ROOT).join("vms").join(format!("vm-{id}-efivars.fd"));
+        if Path::new(vars_src).exists() {
+            if !vars_dst.exists() {
+                let _ = fs::copy(vars_src, &vars_dst);
+            }
+            cmd.args([
+                "-drive", "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd",
+                "-drive", &format!("if=pflash,format=raw,file={}", vars_dst.display()),
+            ]);
+        } else {
+            cmd.args(["-bios", "/usr/share/OVMF/OVMF_CODE_4M.fd"]);
+        }
+    }
+
+    match cfg.display.as_str() {
+        "virtio" => { cmd.args(["-vga", "virtio"]); }
+        "qxl" => { cmd.args(["-vga", "qxl"]); }
+        "serial0" => { cmd.args(["-vga", "none", "-serial", &format!("unix:{}/vm-{id}.serial,server,nowait", RUN_ROOT)]); }
+        _ => { cmd.args(["-vga", "std"]); }
     }
 
     if let Some(iso_name) = &cfg.iso {
         let iso_path = isos_dir().join(iso_name);
         if iso_path.exists() {
-            cmd.args(["-cdrom", &iso_path.to_string_lossy(), "-boot", "d"]);
+            cmd.args(["-cdrom", &iso_path.to_string_lossy()]);
         }
     }
+    cmd.args(["-boot", &format!("order={}", if cfg.boot_order.is_empty() { "dc" } else { &cfg.boot_order })]);
 
     let ci_iso = vm_cloudinit_path(id);
     if ci_iso.exists() {
@@ -662,6 +826,22 @@ pub fn start_vm(id: u32) -> Result<(), String> {
     for bdf in &cfg.pci_devices {
         cmd.args(["-device", &format!("vfio-pci,host={bdf}")]);
     }
+    if !cfg.usb_devices.is_empty() {
+        cmd.args(["-device", "qemu-xhci"]);
+        for usb in &cfg.usb_devices {
+            if let Some((vid, pid)) = usb.split_once(':') {
+                cmd.args(["-device", &format!("usb-host,vendorid=0x{vid},productid=0x{pid}")]);
+            }
+        }
+    }
+    for (idx, path) in cfg.virtiofs_shares.iter().enumerate() {
+        if Path::new(path).exists() {
+            cmd.args([
+                "-virtfs",
+                &format!("local,path={path},mount_tag=cero_share_{idx},security_model=mapped-xattr"),
+            ]);
+        }
+    }
 
     let out = cmd
         .stdout(Stdio::null())
@@ -744,8 +924,11 @@ pub fn parse_qemu_snapshots(output: &str) -> Vec<SnapshotInfo> {
 
 pub fn create_snapshot(id: u32, name: &str) -> Result<(), String> {
     let clean = sanitize_tag(name)?;
+    let disk = get_vm_config(id)
+        .map(|c| vm_disk_path_for(id, &c.storage))
+        .unwrap_or_else(|_| vm_disk_path(id));
     let out = Command::new("qemu-img")
-        .args(["snapshot", "-c", &clean, &vm_disk_path(id).to_string_lossy()])
+        .args(["snapshot", "-c", &clean, &disk.to_string_lossy()])
         .output()
         .map_err(|e| e.to_string())?;
     if !out.status.success() {
@@ -759,8 +942,11 @@ pub fn rollback_snapshot(id: u32, name: &str) -> Result<(), String> {
         return Err("Stop the VM before rolling back a snapshot".into());
     }
     let clean = sanitize_tag(name)?;
+    let disk = get_vm_config(id)
+        .map(|c| vm_disk_path_for(id, &c.storage))
+        .unwrap_or_else(|_| vm_disk_path(id));
     let out = Command::new("qemu-img")
-        .args(["snapshot", "-a", &clean, &vm_disk_path(id).to_string_lossy()])
+        .args(["snapshot", "-a", &clean, &disk.to_string_lossy()])
         .output()
         .map_err(|e| e.to_string())?;
     if !out.status.success() {
@@ -771,8 +957,11 @@ pub fn rollback_snapshot(id: u32, name: &str) -> Result<(), String> {
 
 pub fn delete_snapshot(id: u32, name: &str) -> Result<(), String> {
     let clean = sanitize_tag(name)?;
+    let disk = get_vm_config(id)
+        .map(|c| vm_disk_path_for(id, &c.storage))
+        .unwrap_or_else(|_| vm_disk_path(id));
     let out = Command::new("qemu-img")
-        .args(["snapshot", "-d", &clean, &vm_disk_path(id).to_string_lossy()])
+        .args(["snapshot", "-d", &clean, &disk.to_string_lossy()])
         .output()
         .map_err(|e| e.to_string())?;
     if !out.status.success() {

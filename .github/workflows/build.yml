@@ -35,7 +35,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p build packaging/cero-ve-native/usr/bin
-          for bin in cero-proxy cero-daemon cero-statd cero-ha cero-guests; do
+          for bin in cero cero-proxy cero-daemon cero-statd cero-ha cero-guests; do
             cp "target/release/${bin}" "packaging/cero-ve-native/usr/bin/${bin}"
             chmod 0755 "packaging/cero-ve-native/usr/bin/${bin}"
           done

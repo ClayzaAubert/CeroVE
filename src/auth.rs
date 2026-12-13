@@ -17,6 +17,84 @@ const AUTH_FILE: &str = "/etc/cero-ve/admin.conf";
 const USERS_FILE: &str = "/etc/cero-ve/users.json";
 const TOKENS_FILE: &str = "/etc/cero-ve/tokens.json";
 const ACL_FILE: &str = "/etc/cero-ve/acl.json";
+const RPOOLS_FILE: &str = "/etc/cero-ve/resource-pools.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResourcePool {
+    pub id: String,
+    #[serde(default)]
+    pub comment: String,
+    #[serde(default)]
+    pub vms: Vec<u32>,
+    #[serde(default)]
+    pub cts: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpsertResourcePoolRequest {
+    pub id: String,
+    pub comment: Option<String>,
+    pub vms: Option<Vec<u32>>,
+    pub cts: Option<Vec<String>>,
+}
+
+pub fn list_resource_pools() -> Vec<ResourcePool> {
+    fs::read_to_string(RPOOLS_FILE)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn upsert_resource_pool(req: UpsertResourcePoolRequest) -> Result<Vec<ResourcePool>, String> {
+    let id = sanitize_tag(&req.id)?;
+    let mut list = list_resource_pools();
+    let entry = ResourcePool {
+        id: id.clone(),
+        comment: req.comment.unwrap_or_default(),
+        vms: req.vms.unwrap_or_default(),
+        cts: req.cts.unwrap_or_default(),
+    };
+    if let Some(ex) = list.iter_mut().find(|p| p.id == id) {
+        *ex = entry;
+    } else {
+        list.push(entry);
+    }
+    let _ = fs::create_dir_all("/etc/cero-ve");
+    fs::write(RPOOLS_FILE, serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    Ok(list)
+}
+
+pub fn delete_resource_pool(id: &str) -> Result<Vec<ResourcePool>, String> {
+    let mut list = list_resource_pools();
+    list.retain(|p| p.id != id);
+    let _ = fs::create_dir_all("/etc/cero-ve");
+    fs::write(RPOOLS_FILE, serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    Ok(list)
+}
+
+/// Optional live LDAP/OIDC external realm check when configured under Realms.
+pub fn verify_external_realm(username: &str, password: &str) -> Option<String> {
+    for realm in crate::enterprise::list_realms() {
+        if realm.kind == "ldap" || realm.kind == "ad" {
+            let bind_dn = if realm.kind == "ad" {
+                format!("{username}@{}", realm.base_dn_or_client)
+            } else {
+                format!("uid={username},{}", realm.base_dn_or_client)
+            };
+            if let Ok(out) = std::process::Command::new("ldapwhoami")
+                .args(["-x", "-H", &realm.endpoint, "-D", &bind_dn, "-w", password])
+                .output()
+            {
+                if out.status.success() {
+                    return Some("PVEAdmin".into());
+                }
+            }
+        }
+    }
+    None
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AclEntry {
@@ -209,7 +287,7 @@ impl AuthStore {
                 return Some(u.role);
             }
         }
-        None
+        verify_external_realm(user, pass)
     }
 
     pub async fn create_session(&self, username: &str, role: &str) -> String {

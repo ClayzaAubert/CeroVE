@@ -20,6 +20,24 @@ pub struct CreateBridgeRequest {
     pub ports: Option<String>,
     pub cidr: Option<String>,
     pub gateway: Option<String>,
+    pub vlan_aware: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateBondRequest {
+    pub name: String,
+    pub slaves: String,
+    pub mode: Option<String>,
+    pub cidr: Option<String>,
+    pub gateway: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateVlanRequest {
+    pub name: String,
+    pub raw_device: Option<String>,
+    pub cidr: Option<String>,
+    pub gateway: Option<String>,
 }
 
 pub fn list_interfaces() -> Vec<NetInterfaceView> {
@@ -100,11 +118,98 @@ pub fn add_bridge(req: CreateBridgeRequest) -> Result<(), String> {
     stanza.push_str(&format!(
         "    bridge-ports {ports_clean}\n    bridge-stp off\n    bridge-fd 0\n"
     ));
+    if req.vlan_aware.unwrap_or(false) {
+        stanza.push_str("    bridge-vlan-aware yes\n    bridge-vids 2-4094\n");
+    }
 
     let mut updated = existing;
     updated.push_str(&stanza);
     fs::write(path, updated).map_err(|e| format!("Failed writing {path}: {e}"))?;
     Ok(())
+}
+
+pub fn add_bond(req: CreateBondRequest) -> Result<(), String> {
+    let name = sanitize_tag(&req.name)?;
+    if !name.starts_with("bond") {
+        return Err("Bond name must start with 'bond' (e.g. bond0)".into());
+    }
+    let mode = match req.mode.as_deref().unwrap_or("802.3ad") {
+        m @ ("802.3ad" | "active-backup" | "balance-rr" | "balance-xor" | "balance-tlb" | "balance-alb") => m,
+        _ => return Err("Unsupported bond mode".into()),
+    };
+    let slaves = req.slaves.trim();
+    if slaves.is_empty() || !slaves.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.')) {
+        return Err("Invalid bond slaves list".into());
+    }
+    let path = "/etc/network/interfaces";
+    let existing = fs::read_to_string(path).unwrap_or_default();
+    if existing.contains(&format!("iface {name} ")) {
+        return Err(format!("Interface {name} already exists"));
+    }
+    let mut stanza = format!("\nauto {name}\n");
+    if let Some(cidr) = req.cidr.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        stanza.push_str(&format!("iface {name} inet static\n    address {cidr}\n"));
+        if let Some(gw) = req.gateway.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            stanza.push_str(&format!("    gateway {gw}\n"));
+        }
+    } else {
+        stanza.push_str(&format!("iface {name} inet manual\n"));
+    }
+    stanza.push_str(&format!("    bond-slaves {slaves}\n    bond-miimon 100\n    bond-mode {mode}\n"));
+    fs::write(path, format!("{existing}{stanza}")).map_err(|e| e.to_string())
+}
+
+pub fn add_vlan(req: CreateVlanRequest) -> Result<(), String> {
+    let name = req.name.trim();
+    if name.is_empty() || !name.contains('.') || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')) {
+        return Err("VLAN interface must look like vmbr0.10 or enp0s3.20".into());
+    }
+    let path = "/etc/network/interfaces";
+    let existing = fs::read_to_string(path).unwrap_or_default();
+    if existing.contains(&format!("iface {name} ")) {
+        return Err(format!("Interface {name} already exists"));
+    }
+    let mut stanza = format!("\nauto {name}\n");
+    if let Some(cidr) = req.cidr.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        stanza.push_str(&format!("iface {name} inet static\n    address {cidr}\n"));
+        if let Some(gw) = req.gateway.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            stanza.push_str(&format!("    gateway {gw}\n"));
+        }
+    } else {
+        stanza.push_str(&format!("iface {name} inet manual\n"));
+    }
+    if let Some(raw) = req.raw_device.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        stanza.push_str(&format!("    vlan-raw-device {raw}\n"));
+    }
+    fs::write(path, format!("{existing}{stanza}")).map_err(|e| e.to_string())
+}
+
+pub fn delete_interface(name: &str) -> Result<(), String> {
+    let clean = name.trim();
+    if clean.is_empty() || clean == "lo" || clean == "vmbr0" {
+        return Err("Refusing to delete primary management interface (lo/vmbr0)".into());
+    }
+    let path = "/etc/network/interfaces";
+    let existing = fs::read_to_string(path).unwrap_or_default();
+    let mut out = Vec::new();
+    let mut skip = false;
+    for line in existing.lines() {
+        let t = line.trim();
+        if t == format!("auto {clean}") {
+            continue;
+        }
+        if t.starts_with(&format!("iface {clean} ")) {
+            skip = true;
+            continue;
+        }
+        if skip && (t.starts_with("auto ") || t.starts_with("iface ") || t.starts_with("source")) {
+            skip = false;
+        }
+        if !skip {
+            out.push(line);
+        }
+    }
+    fs::write(path, format!("{}\n", out.join("\n"))).map_err(|e| e.to_string())
 }
 
 pub fn apply_network() -> Result<(), String> {

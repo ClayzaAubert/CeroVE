@@ -227,6 +227,35 @@ pub fn get_host_system_info() -> HostSystemInfo {
     HostSystemInfo { dns, hosts, time }
 }
 
+pub fn update_host_dns(dns_text: &str) -> Result<(), String> {
+    if dns_text.len() > 4096 {
+        return Err("DNS config too large".into());
+    }
+    fs::write("/etc/resolv.conf", dns_text).map_err(|e| format!("write /etc/resolv.conf failed: {e}"))
+}
+
+pub fn update_host_hosts(hosts_text: &str) -> Result<(), String> {
+    if hosts_text.len() > 16384 || !hosts_text.contains("127.0.0.1") {
+        return Err("Hosts file must keep 127.0.0.1 localhost entry".into());
+    }
+    fs::write("/etc/hosts", hosts_text).map_err(|e| format!("write /etc/hosts failed: {e}"))
+}
+
+pub fn set_host_timezone(tz: &str) -> Result<String, String> {
+    let clean = tz.trim();
+    if clean.is_empty() || !clean.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '+')) {
+        return Err("Invalid timezone (e.g. Asia/Jakarta or UTC)".into());
+    }
+    let out = Command::new("timedatectl")
+        .args(["set-timezone", clean])
+        .output()
+        .map_err(|e| format!("timedatectl failed: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(format!("Timezone updated to {clean}"))
+}
+
 pub fn node_power_action(action: &str) -> Result<(), String> {
     let cmd = match action {
         "reboot" => "reboot",

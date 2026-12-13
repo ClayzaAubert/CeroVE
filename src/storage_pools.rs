@@ -265,3 +265,88 @@ pub fn create_zfs_snapshot(dataset: &str, snap: &str) -> Result<String, String> 
     }
     Ok(format!("Created ZFS snapshot '{target}'"))
 }
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LvmThinView {
+    pub vg: String,
+    pub lv: String,
+    pub size: String,
+    pub data_pct: String,
+}
+
+pub fn create_zfs_pool(name: &str, raid_level: &str, devices: &[String]) -> Result<String, String> {
+    let clean = sanitize_tag(name)?;
+    if devices.is_empty() {
+        return Err("Select at least one block device".into());
+    }
+    let mut args = vec!["create".to_string(), "-f".to_string(), clean.clone()];
+    match raid_level {
+        "mirror" | "raidz" | "raidz2" => args.push(raid_level.to_string()),
+        _ => {}
+    }
+    for d in devices {
+        if !d.starts_with("/dev/") || d.contains("..") {
+            return Err(format!("Invalid device path: {d}"));
+        }
+        args.push(d.clone());
+    }
+    let out = Command::new("zpool")
+        .args(&args)
+        .output()
+        .map_err(|e| format!("zpool create failed: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(format!("Created ZFS pool '{clean}' ({raid_level})"))
+}
+
+pub fn list_lvm_thin() -> Vec<LvmThinView> {
+    let Ok(out) = Command::new("lvs")
+        .args(["--noheadings", "--separator", "|", "-o", "vg_name,lv_name,lv_size,data_percent,lv_attr"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| {
+            let c: Vec<&str> = l.trim().split('|').collect();
+            if c.len() >= 5 && c[4].starts_with('t') {
+                Some(LvmThinView {
+                    vg: c[0].trim().into(),
+                    lv: c[1].trim().into(),
+                    size: c[2].trim().into(),
+                    data_pct: c[3].trim().into(),
+                })
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+pub fn create_lvm_thin(name: &str, device: &str) -> Result<String, String> {
+    let clean = sanitize_tag(name)?;
+    if !device.starts_with("/dev/") || device.contains("..") {
+        return Err("Invalid block device".into());
+    }
+    let pv = Command::new("pvcreate").args(["-f", "-y", device]).output().map_err(|e| format!("pvcreate failed: {e}"))?;
+    if !pv.status.success() {
+        return Err(String::from_utf8_lossy(&pv.stderr).trim().to_string());
+    }
+    let vg = Command::new("vgcreate").args([&clean, device]).output().map_err(|e| format!("vgcreate failed: {e}"))?;
+    if !vg.status.success() {
+        return Err(String::from_utf8_lossy(&vg.stderr).trim().to_string());
+    }
+    let lv = Command::new("lvcreate")
+        .args(["-l", "95%FREE", "-T", &format!("{clean}/thinpool")])
+        .output()
+        .map_err(|e| format!("lvcreate failed: {e}"))?;
+    if !lv.status.success() {
+        return Err(String::from_utf8_lossy(&lv.stderr).trim().to_string());
+    }
+    Ok(format!("Created LVM-Thin pool '{clean}/thinpool' on {device}"))
+}
