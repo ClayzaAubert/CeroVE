@@ -1195,14 +1195,16 @@ pub fn list_snapshots(id: u32) -> Result<Vec<SnapshotInfo>, String> {
         .map_err(|e| format!("qemu-img snapshot -l failed: {e}"))?;
     let text = String::from_utf8_lossy(&out.stdout);
     let mut snaps = parse_qemu_snapshots(&text);
-    for (idx, s) in snaps.iter_mut().enumerate() {
+    let mut prev_tag = String::new();
+    for s in &mut snaps {
         if let Some(m) = meta.iter().find(|x| x.tag == s.tag) {
-            s.parent = m.parent.clone();
+            s.parent = if m.parent.is_empty() { prev_tag.clone() } else { m.parent.clone() };
             s.description = m.description.clone();
             s.include_ram = m.include_ram;
-        } else if idx > 0 {
-            s.parent = snaps[idx - 1].tag.clone();
+        } else if s.parent.is_empty() {
+            s.parent = prev_tag.clone();
         }
+        prev_tag = s.tag.clone();
     }
     Ok(snaps)
 }
