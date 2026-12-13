@@ -217,7 +217,7 @@ pub fn create_container(req: CreateContainerRequest) -> Result<(), String> {
             let _ = fs::create_dir_all(parent);
         }
         let mv = Command::new("mv")
-            .args([&rootfs_path, &pool_rootfs.to_string_lossy()])
+            .args([rootfs_path.as_str(), &pool_rootfs.to_string_lossy()])
             .status();
         if mv.map(|s| s.success()).unwrap_or(false) {
             rootfs_path = pool_rootfs.to_string_lossy().to_string();

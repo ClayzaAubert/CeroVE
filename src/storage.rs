@@ -2,8 +2,6 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::process::Command;
 
-use crate::kvm::{ensure_dirs, isos_dir};
-
 #[derive(Debug, Clone, Serialize)]
 pub struct IsoEntry {
     pub name: String,
