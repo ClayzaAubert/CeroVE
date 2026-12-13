@@ -313,6 +313,9 @@ pub fn build_lxc_config_from_pct(ct_name: &str, pct_conf: &str) -> String {
     if onboot {
         cfg.push_str("lxc.start.auto = 1\n");
     }
+    if !crate::lxc::has_lxc_apparmor_profile() {
+        cfg.push_str("lxc.apparmor.profile = unconfined\n");
+    }
     cfg
 }
 

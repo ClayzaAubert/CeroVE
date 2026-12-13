@@ -123,6 +123,9 @@ pub fn create_container(req: CreateContainerRequest) -> Result<(), String> {
         if req.onboot.unwrap_or(false) {
             cfg.push_str("lxc.start.auto = 1\n");
         }
+        if !has_lxc_apparmor_profile() && !cfg.contains("lxc.apparmor.profile") {
+            cfg.push_str("lxc.apparmor.profile = unconfined\n");
+        }
         let _ = fs::write(&cfg_path, cfg);
     }
     if let Some(dns) = req.dns.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.contains('\n')) {
@@ -134,6 +137,12 @@ pub fn create_container(req: CreateContainerRequest) -> Result<(), String> {
             .status();
     }
     Ok(())
+}
+
+pub fn has_lxc_apparmor_profile() -> bool {
+    fs::read_to_string("/sys/kernel/security/apparmor/profiles")
+        .map(|s| s.contains("lxc-container-default"))
+        .unwrap_or(false)
 }
 
 pub fn container_action(name: &str, action: &str) -> Result<(), String> {
@@ -161,6 +170,10 @@ pub fn container_action(name: &str, action: &str) -> Result<(), String> {
                     }
                 }
                 out_lines.push(line.to_string());
+            }
+            if !has_lxc_apparmor_profile() && !cfg.contains("lxc.apparmor.profile") {
+                out_lines.push("lxc.apparmor.profile = unconfined".to_string());
+                changed = true;
             }
             if changed {
                 let _ = fs::write(&cfg_path, format!("{}\n", out_lines.join("\n")));

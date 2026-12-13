@@ -129,6 +129,24 @@ pub async fn refresh_apt_updates() -> Result<usize, String> {
 }
 
 pub async fn upgrade_apt_packages() -> Result<String, String> {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let unit = format!("cero-apt-upgrade-{ts}");
+    // Run inside an independent transient systemd unit so restarting cero-daemon during
+    // self-upgrade does not kill apt-get/dpkg inside cero-daemon.service's cgroup.
+    let cmd = "dpkg --configure -a; DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get upgrade --with-new-pkgs -y";
+    let out = tokio::process::Command::new("systemd-run")
+        .args(["--quiet", "--no-block", "--unit", &unit, "/bin/sh", "-c", cmd])
+        .output()
+        .await;
+    if let Ok(o) = out {
+        if o.status.success() {
+            return Ok(format!("Upgrade scheduled in background ({unit}); reconnect in ~15s"));
+        }
+    }
+    // Fallback when systemd-run is unavailable (e.g. non-systemd container)
     let _ = tokio::process::Command::new("dpkg")
         .env("DEBIAN_FRONTEND", "noninteractive")
         .args(["--configure", "-a"])
