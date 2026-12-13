@@ -138,6 +138,35 @@ pub fn create_container(req: CreateContainerRequest) -> Result<(), String> {
 
 pub fn container_action(name: &str, action: &str) -> Result<(), String> {
     let clean = sanitize_tag(name)?;
+    if action == "start" {
+        // Auto-remap missing bridge (e.g. br0 from migrated vzdump) to host vmbr0/lxcbr0
+        let cfg_path = format!("/var/lib/lxc/{clean}/config");
+        if let Ok(cfg) = fs::read_to_string(&cfg_path) {
+            let mut changed = false;
+            let mut out_lines = Vec::new();
+            for line in cfg.lines() {
+                if let Some(rest) = line.trim().strip_prefix("lxc.net.0.link") {
+                    if let Some((_, br)) = rest.split_once('=') {
+                        let br = br.trim();
+                        if !br.is_empty() && !Path::new(&format!("/sys/class/net/{br}")).exists() {
+                            if let Some(fallback) = ["vmbr0", "lxcbr0"]
+                                .into_iter()
+                                .find(|c| Path::new(&format!("/sys/class/net/{c}")).exists())
+                            {
+                                out_lines.push(format!("lxc.net.0.link = {fallback}"));
+                                changed = true;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                out_lines.push(line.to_string());
+            }
+            if changed {
+                let _ = fs::write(&cfg_path, format!("{}\n", out_lines.join("\n")));
+            }
+        }
+    }
     let (bin, args): (&str, Vec<&str>) = match action {
         "start" => ("lxc-start", vec!["-n", &clean, "-d"]),
         "stop" => ("lxc-stop", vec!["-n", &clean]),

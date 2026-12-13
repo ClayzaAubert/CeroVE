@@ -64,9 +64,11 @@ button:disabled { cursor: not-allowed; opacity: 0.55; }
   --ctx-w: 180px;
   --dock-h: 130px;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: 46px 1fr 4px var(--dock-h);
   height: 100vh;
   width: 100vw;
+  overflow: hidden;
 }
 
 .pve-shell.dock-collapsed {
@@ -121,6 +123,9 @@ button:disabled { cursor: not-allowed; opacity: 0.55; }
   display: flex;
   flex-direction: column;
   min-height: 0;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
 }
 
 .pane-header {
@@ -204,6 +209,9 @@ button:disabled { cursor: not-allowed; opacity: 0.55; }
   display: flex;
   flex-direction: column;
   min-height: 0;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
 }
 
 .dock-header {
@@ -221,8 +229,10 @@ button:disabled { cursor: not-allowed; opacity: 0.55; }
   flex-shrink: 0;
 }
 
-.dock-body { flex: 1; overflow-y: auto; font-size: 0.82rem; }
+.dock-body { flex: 1; min-width: 0; overflow: auto; font-size: 0.82rem; }
+.dock-body table { table-layout: auto; width: 100%; }
 .dock-body table th, .dock-body table td { padding: 4px 10px; }
+.dock-body table td:last-child { max-width: 52vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* Panels, Metrics, Tables */
 .panel { background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 14px 16px; min-width: 0; max-width: 100%; }

@@ -21,6 +21,8 @@ jobs:
       tag: ${{ steps.pkg.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Run Rust unit tests (native hypervisor + installer)
         run: cargo test
@@ -75,6 +77,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Free runner disk space
         run: |
@@ -120,20 +124,38 @@ jobs:
           gh release delete native-latest --yes --cleanup-tag 2>/dev/null || true
           gh release delete latest --yes --cleanup-tag 2>/dev/null || true
 
+      - name: Generate Release Changelog
+        id: changelog
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          TAG="${{ needs.build-deb.outputs.tag }}"
+          PREV_TAG=$(git tag --sort=-v:refname | grep -v "^${TAG}$" | head -n1 || true)
+          {
+            echo "## Cero VE ${TAG}"
+            echo ""
+            if [ -n "$PREV_TAG" ]; then
+              echo "### Changes since \`${PREV_TAG}\`"
+              git log "${PREV_TAG}..HEAD" --no-merges --pretty=format:"- %s (%h)" || true
+            else
+              echo "### Changes"
+              git log -n 15 --no-merges --pretty=format:"- %s (%h)" || true
+            fi
+            echo ""
+            echo ""
+            echo "### Artifacts"
+            echo "- \`cero-ve-native_${{ needs.build-deb.outputs.version }}_amd64.deb\` (also published to the official APT repo)"
+            echo "- \`cero-ve-native-${{ needs.build-deb.outputs.version }}-amd64.iso\` (offline SquashFS installer)"
+          } > build/RELEASE_NOTES.md
+
       - name: Publish Stable Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.build-deb.outputs.tag }}
           name: Cero VE ${{ needs.build-deb.outputs.tag }}
-          body: |
-            ## Cero VE ${{ needs.build-deb.outputs.tag }} — 100% Rust Hypervisor & Built-in NAS (Debian 13 Trixie)
-            - **Zero Proxmox, Zero Perl, Zero Subscription** (GNU AGPL-3.0)
-            - **Multi-Daemon Rust Architecture**: `cero-proxy` (:8006 HTTPS/HTTP), `cero-daemon`, `cero-statd`, `cero-ha`, `cero-guests`, `cero-installer`
-            - **1:1 Proxmox-style 3-Pane Web UI** (CeroSphere v1.1, Light/Dark Mode, inline noVNC & real PTY `xterm.js` Shell)
-            - **Compute**: KVM/QEMU (SeaBIOS/OVMF, Cloud-Init, Snapshots, Clone/Template, Live Disk Resize, Virtual Disk Import, PCIe/GPU Passthrough) + LXC (14-distro CT Templates)
-            - **Built-in NAS**: SMB/CIFS Server (Samba), `mdadm` / `Btrfs` / `ZFS` RAID + Multi-Format Disk Import (TrueNAS / ZimaOS / FygoOS), S.M.A.R.T Health/Temp & HDD Spindown
-            - **Enterprise**: Cluster Mesh, Corosync Quorum, HA Watchdog, Live/Offline VM Migration, Ceph Manager, SDN VXLAN, Live `nftables` Firewall, Argon2id + 2FA TOTP, RBAC + API Tokens, ACME TLS, Prometheus `/metrics`, Official APT Repo (`gh-pages`)
+          body_path: build/RELEASE_NOTES.md
+          generate_release_notes: false
           prerelease: false
           make_latest: true
           files: |

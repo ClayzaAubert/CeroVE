@@ -286,6 +286,15 @@ pub fn build_lxc_config_from_pct(ct_name: &str, pct_conf: &str) -> String {
         }
     }
 
+    if !Path::new(&format!("/sys/class/net/{bridge}")).exists() {
+        for cand in ["vmbr0", "lxcbr0"] {
+            if Path::new(&format!("/sys/class/net/{cand}")).exists() {
+                bridge = cand.to_string();
+                break;
+            }
+        }
+    }
+
     let mut cfg = format!(
         "lxc.include = /usr/share/lxc/config/common.conf\n\
          lxc.arch = {arch}\n\
