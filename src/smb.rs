@@ -96,6 +96,16 @@ pub fn smb_status() -> SmbStatus {
 }
 
 pub async fn install_samba() -> Result<(), String> {
+    let _ = tokio::process::Command::new("dpkg")
+        .env("DEBIAN_FRONTEND", "noninteractive")
+        .args(["--configure", "-a"])
+        .status()
+        .await;
+    let _ = tokio::process::Command::new("apt-get")
+        .env("DEBIAN_FRONTEND", "noninteractive")
+        .args(["update", "-q"])
+        .status()
+        .await;
     let out = tokio::process::Command::new("apt-get")
         .env("DEBIAN_FRONTEND", "noninteractive")
         .args(["install", "-y", "samba"])
