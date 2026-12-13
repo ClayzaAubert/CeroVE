@@ -24,8 +24,8 @@ use cero_core::auth::{
     list_users, AuthStore, CreateTokenRequest, CreateUserRequest, SessionInfo,
 };
 use cero_core::backup::{
-    add_schedule, backups_dir, create_ct_backup, create_vm_backup, delete_backup, delete_schedule,
-    list_backups, list_schedules, restore_backup, AddScheduleRequest,
+    add_schedule, backups_dir_for, create_ct_backup, create_vm_backup, delete_backup_in,
+    delete_schedule, list_backups_in, list_schedules, restore_backup_in, AddScheduleRequest,
 };
 use cero_core::cluster::{
     add_cluster_node, create_cluster, delete_ha_resource, list_ha_resources, load_cluster,
@@ -46,9 +46,9 @@ use cero_core::kvm::{
 };
 use cero_core::lxc::{
     container_action, create_container, create_ct_snapshot, delete_ct_snapshot,
-    delete_lxc_template, download_lxc_template, download_lxc_template_url, list_containers,
-    list_ct_snapshots, list_local_lxc_templates, list_lxc_templates, templates_cache_dir,
-    CreateContainerRequest,
+    delete_lxc_template_in, download_lxc_template_in, download_lxc_template_url_in,
+    list_containers, list_ct_snapshots, list_local_lxc_templates_in, list_lxc_templates,
+    templates_cache_dir_for, update_container, CreateContainerRequest, UpdateContainerRequest,
 };
 use cero_core::network::{add_bridge, apply_network, list_interfaces, CreateBridgeRequest};
 use cero_core::raid::{
@@ -66,7 +66,8 @@ use cero_core::smb::{
     AddShareRequest, SetSmbUserRequest,
 };
 use cero_core::storage::{
-    delete_iso, download_iso, list_block_disks, list_isos, sanitize_filename, DownloadIsoRequest,
+    delete_iso_in, download_iso_in, isos_dir_for, list_block_disks, list_isos_in,
+    sanitize_filename, DownloadIsoRequest,
 };
 use cero_core::storage_pools::{
     add_pool, delete_pool, list_pools, list_zfs_pools, AddPoolRequest,
@@ -141,6 +142,11 @@ struct ImportDiskRequest {
 #[derive(Deserialize)]
 struct SnapshotRequest {
     name: String,
+}
+
+#[derive(Deserialize)]
+struct StorageQuery {
+    storage: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -251,6 +257,7 @@ async fn main() {
         .route("/api/v1/vms/{id}/snapshots/{name}", delete(api_delete_snap))
         .route("/api/v1/vms/{id}/snapshots/{name}/rollback", post(api_rollback_snap))
         .route("/api/v1/containers", get(api_list_cts).post(api_create_ct))
+        .route("/api/v1/containers/{name}", put(api_update_ct))
         .route("/api/v1/containers/{name}/backup", post(api_backup_ct))
         .route("/api/v1/containers/{name}/snapshots", get(api_list_ct_snaps).post(api_create_ct_snap))
         .route("/api/v1/containers/{name}/snapshots/{snap}", delete(api_delete_ct_snap))
@@ -565,9 +572,9 @@ async fn api_delete_snap(State(state): State<AppState>, headers: HeaderMap, Path
     }
 }
 
-async fn api_list_backups(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+async fn api_list_backups(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<StorageQuery>) -> impl IntoResponse {
     if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
-    match list_backups() {
+    match list_backups_in(q.storage.as_deref()) {
         Ok(list) => Json(json!({ "data": list })).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
     }
@@ -589,10 +596,11 @@ async fn api_backup_vm(State(state): State<AppState>, headers: HeaderMap, Path(i
 async fn api_upload_backup(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Query(q): Query<StorageQuery>,
     mut multipart: Multipart,
 ) -> impl IntoResponse {
     if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
-    let dir = backups_dir();
+    let dir = backups_dir_for(q.storage.as_deref());
     let _ = fs::create_dir_all(&dir);
     while let Ok(Some(mut field)) = multipart.next_field().await {
         let Some(fname) = field.file_name().map(String::from) else { continue };
@@ -615,10 +623,10 @@ async fn api_upload_backup(
     (StatusCode::BAD_REQUEST, Json(json!({ "error": "No backup file uploaded" }))).into_response()
 }
 
-async fn api_restore_backup(State(state): State<AppState>, headers: HeaderMap, Path(name): Path<String>) -> impl IntoResponse {
+async fn api_restore_backup(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<StorageQuery>, Path(name): Path<String>) -> impl IntoResponse {
     if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
     let tid = state.tasks.start("restore", &name).await;
-    match restore_backup(&name).await {
+    match restore_backup_in(q.storage.as_deref(), &name).await {
         Ok(msg) => {
             state.tasks.finish(&tid, true, msg.clone()).await;
             Json(json!({ "ok": true, "message": msg })).into_response()
@@ -630,9 +638,9 @@ async fn api_restore_backup(State(state): State<AppState>, headers: HeaderMap, P
     }
 }
 
-async fn api_delete_backup(State(state): State<AppState>, headers: HeaderMap, Path(name): Path<String>) -> impl IntoResponse {
+async fn api_delete_backup(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<StorageQuery>, Path(name): Path<String>) -> impl IntoResponse {
     if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
-    match delete_backup(&name) {
+    match delete_backup_in(q.storage.as_deref(), &name) {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
@@ -657,6 +665,21 @@ async fn api_create_ct(State(state): State<AppState>, headers: HeaderMap, Json(r
     }
 }
 
+async fn api_update_ct(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(req): Json<UpdateContainerRequest>,
+) -> impl IntoResponse {
+    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    let res = update_container(&name, req);
+    state.tasks.record_instant("ct-config", &name, &res).await;
+    match res {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
 async fn api_ct_action(State(state): State<AppState>, headers: HeaderMap, Path((name, action)): Path<(String, String)>) -> impl IntoResponse {
     if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
     let res = container_action(&name, &action);
@@ -667,34 +690,35 @@ async fn api_ct_action(State(state): State<AppState>, headers: HeaderMap, Path((
     }
 }
 
-async fn api_list_isos(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+async fn api_list_isos(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<StorageQuery>) -> impl IntoResponse {
     if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
-    match list_isos() {
+    match list_isos_in(q.storage.as_deref()) {
         Ok(isos) => Json(json!({ "data": isos })).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
     }
 }
 
-async fn api_download_iso(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<DownloadIsoRequest>) -> impl IntoResponse {
+async fn api_download_iso(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<StorageQuery>, Json(req): Json<DownloadIsoRequest>) -> impl IntoResponse {
     if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
     let fname = req.filename.clone();
     let tid = state.tasks.start("iso-download", &fname).await;
-    match download_iso(req).await {
+    match download_iso_in(q.storage.as_deref(), req).await {
         Ok(name) => { state.tasks.finish(&tid, true, format!("Downloaded {name}")).await; (StatusCode::CREATED, Json(json!({ "ok": true, "filename": name }))).into_response() }
         Err(e) => { state.tasks.finish(&tid, false, e.clone()).await; (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response() }
     }
 }
 
-async fn api_upload_iso(State(state): State<AppState>, headers: HeaderMap, mut multipart: Multipart) -> impl IntoResponse {
+async fn api_upload_iso(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<StorageQuery>, mut multipart: Multipart) -> impl IntoResponse {
     if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
-    let _ = ensure_dirs();
+    let dir = isos_dir_for(q.storage.as_deref());
+    let _ = fs::create_dir_all(&dir);
     while let Ok(Some(mut field)) = multipart.next_field().await {
         if let Some(raw_name) = field.file_name().map(|s| s.to_string()) {
             let clean = match sanitize_filename(&raw_name) {
                 Ok(n) => n,
                 Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
             };
-            let dest = isos_dir().join(&clean);
+            let dest = dir.join(&clean);
             let mut file = match tokio::fs::File::create(&dest).await {
                 Ok(f) => f,
                 Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
@@ -711,9 +735,9 @@ async fn api_upload_iso(State(state): State<AppState>, headers: HeaderMap, mut m
     (StatusCode::BAD_REQUEST, Json(json!({ "error": "No file field provided" }))).into_response()
 }
 
-async fn api_delete_iso(State(state): State<AppState>, headers: HeaderMap, Path(name): Path<String>) -> impl IntoResponse {
+async fn api_delete_iso(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<StorageQuery>, Path(name): Path<String>) -> impl IntoResponse {
     if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
-    let res = delete_iso(&name);
+    let res = delete_iso_in(q.storage.as_deref(), &name);
     state.tasks.record_instant("iso-delete", &name, &res).await;
     match res {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
@@ -1077,21 +1101,22 @@ async fn api_list_zfs(State(state): State<AppState>, headers: HeaderMap) -> impl
     Json(json!({ "data": list_zfs_pools() })).into_response()
 }
 
-async fn api_list_lxc_templates(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+async fn api_list_lxc_templates(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<StorageQuery>) -> impl IntoResponse {
     if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
     Json(json!({
         "data": list_lxc_templates(),
-        "local": list_local_lxc_templates()
+        "local": list_local_lxc_templates_in(q.storage.as_deref())
     })).into_response()
 }
 
 async fn api_download_lxc_template_url(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Query(q): Query<StorageQuery>,
     Json(req): Json<DownloadIsoRequest>,
 ) -> impl IntoResponse {
     if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
-    let res = download_lxc_template_url(&req.url, &req.filename).await;
+    let res = download_lxc_template_url_in(q.storage.as_deref(), &req.url, &req.filename).await;
     state
         .tasks
         .record_instant("lxc-template-url", &req.filename, &res.as_ref().map(|_| ()).map_err(|e| e.clone()))
@@ -1105,10 +1130,11 @@ async fn api_download_lxc_template_url(
 async fn api_upload_lxc_template(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Query(q): Query<StorageQuery>,
     mut multipart: Multipart,
 ) -> impl IntoResponse {
     if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
-    let dir = templates_cache_dir();
+    let dir = templates_cache_dir_for(q.storage.as_deref());
     let _ = fs::create_dir_all(&dir);
     while let Ok(Some(mut field)) = multipart.next_field().await {
         let Some(fname) = field.file_name().map(String::from) else { continue };
@@ -1134,10 +1160,11 @@ async fn api_upload_lxc_template(
 async fn api_delete_lxc_template(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Query(q): Query<StorageQuery>,
     Path(name): Path<String>,
 ) -> impl IntoResponse {
     if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
-    match delete_lxc_template(&name) {
+    match delete_lxc_template_in(q.storage.as_deref(), &name) {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
@@ -1146,10 +1173,11 @@ async fn api_delete_lxc_template(
 async fn api_download_lxc_template(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Query(q): Query<StorageQuery>,
     Json(req): Json<DownloadTemplateRequest>,
 ) -> impl IntoResponse {
     if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
-    let res = download_lxc_template(&req.dist, &req.release).await;
+    let res = download_lxc_template_in(q.storage.as_deref(), &req.dist, &req.release).await;
     state
         .tasks
         .record_instant("lxc-template-dl", &format!("{}/{}", req.dist, req.release), &res.as_ref().map(|_| ()).map_err(|e| e.clone()))

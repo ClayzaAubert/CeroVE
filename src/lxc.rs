@@ -36,6 +36,7 @@ pub struct ContainerView {
     pub arch: String,
     pub unprivileged: bool,
     pub dns: String,
+    pub rootfs_path: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -44,6 +45,7 @@ pub struct CreateContainerRequest {
     pub dist: String,
     pub release: String,
     pub arch: Option<String>,
+    pub storage: Option<String>,
     pub cores: Option<u32>,
     pub memory_mb: Option<u64>,
     pub swap_mb: Option<u64>,
@@ -52,6 +54,18 @@ pub struct CreateContainerRequest {
     pub gateway: Option<String>,
     pub dns: Option<String>,
     pub password: Option<String>,
+    pub onboot: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateContainerRequest {
+    pub cores: Option<u32>,
+    pub memory_mb: Option<u64>,
+    pub swap_mb: Option<u64>,
+    pub bridge: Option<String>,
+    pub ip_cidr: Option<String>,
+    pub gateway: Option<String>,
+    pub dns: Option<String>,
     pub onboot: Option<bool>,
 }
 
@@ -75,10 +89,10 @@ pub fn parse_lxc_ls(output: &str) -> Vec<ContainerView> {
         let cols: Vec<&str> = line.split_whitespace().collect();
         if cols.len() >= 4 {
             let name = cols[0].to_string();
-            let (cores, memory_max_mb, swap_max_mb, bridge, arch, unprivileged) =
+            let (cores, memory_max_mb, swap_max_mb, bridge, arch, unprivileged, rootfs_path) =
                 read_ct_config_meta(&name);
             let memory_used_bytes = read_ct_memory_used(&name);
-            let dns = read_ct_dns(&name);
+            let dns = read_ct_dns(&name, &rootfs_path);
             list.push(ContainerView {
                 name,
                 state: cols[1].to_lowercase(),
@@ -92,19 +106,21 @@ pub fn parse_lxc_ls(output: &str) -> Vec<ContainerView> {
                 arch,
                 unprivileged,
                 dns,
+                rootfs_path,
             });
         }
     }
     list
 }
 
-fn read_ct_config_meta(name: &str) -> (u32, u64, u64, String, String, bool) {
+fn read_ct_config_meta(name: &str) -> (u32, u64, u64, String, String, bool, String) {
     let mut cores = 1u32;
     let mut mem = 512u64;
     let mut swap = 0u64;
     let mut bridge = "vmbr0".to_string();
     let mut arch = "amd64".to_string();
     let mut unpriv = false;
+    let mut rootfs = format!("/var/lib/lxc/{name}/rootfs");
     if let Ok(cfg) = fs::read_to_string(format!("/var/lib/lxc/{name}/config")) {
         for line in cfg.lines() {
             let line = line.trim();
@@ -132,12 +148,15 @@ fn read_ct_config_meta(name: &str) -> (u32, u64, u64, String, String, bool) {
                     "lxc.net.0.link" if !v.is_empty() => bridge = v.to_string(),
                     "lxc.arch" if !v.is_empty() => arch = v.to_string(),
                     "lxc.idmap" => unpriv = true,
+                    "lxc.rootfs.path" if !v.is_empty() => {
+                        rootfs = v.strip_prefix("dir:").unwrap_or(v).to_string();
+                    }
                     _ => {}
                 }
             }
         }
     }
-    (cores, mem, swap, bridge, arch, unpriv)
+    (cores, mem, swap, bridge, arch, unpriv, rootfs)
 }
 
 fn read_ct_memory_used(name: &str) -> u64 {
@@ -154,8 +173,8 @@ fn read_ct_memory_used(name: &str) -> u64 {
     0
 }
 
-fn read_ct_dns(name: &str) -> String {
-    fs::read_to_string(format!("/var/lib/lxc/{name}/rootfs/etc/resolv.conf"))
+fn read_ct_dns(_name: &str, rootfs_path: &str) -> String {
+    fs::read_to_string(format!("{rootfs_path}/etc/resolv.conf"))
         .ok()
         .map(|s| {
             s.lines()
@@ -190,9 +209,40 @@ pub fn create_container(req: CreateContainerRequest) -> Result<(), String> {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
 
+    // Optional: relocate rootfs onto custom storage pool (e.g. RAID/NAS pool)
+    let mut rootfs_path = format!("/var/lib/lxc/{name}/rootfs");
+    if let Some(st) = req.storage.as_deref().map(str::trim).filter(|s| !s.is_empty() && *s != "local") {
+        let pool_rootfs = crate::storage_pools::pool_root(Some(st)).join("lxc").join(&name).join("rootfs");
+        if let Some(parent) = pool_rootfs.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let mv = Command::new("mv")
+            .args([&rootfs_path, &pool_rootfs.to_string_lossy()])
+            .status();
+        if mv.map(|s| s.success()).unwrap_or(false) {
+            rootfs_path = pool_rootfs.to_string_lossy().to_string();
+        }
+    }
+
     // Apply Proxmox-style CT resource, network, autostart, and DNS settings to LXC config
     let cfg_path = format!("/var/lib/lxc/{name}/config");
     if let Ok(mut cfg) = fs::read_to_string(&cfg_path) {
+        if rootfs_path != format!("/var/lib/lxc/{name}/rootfs") {
+            let mut lines: Vec<String> = cfg
+                .lines()
+                .map(|l| {
+                    if l.trim().starts_with("lxc.rootfs.path") {
+                        format!("lxc.rootfs.path = dir:{rootfs_path}")
+                    } else {
+                        l.to_string()
+                    }
+                })
+                .collect();
+            if !lines.iter().any(|l| l.trim().starts_with("lxc.rootfs.path")) {
+                lines.push(format!("lxc.rootfs.path = dir:{rootfs_path}"));
+            }
+            cfg = format!("{}\n", lines.join("\n"));
+        }
         if let Some(mem) = req.memory_mb {
             cfg.push_str(&format!("\nlxc.cgroup2.memory.max = {}M\n", mem.max(128)));
         }
@@ -220,12 +270,71 @@ pub fn create_container(req: CreateContainerRequest) -> Result<(), String> {
         let _ = fs::write(&cfg_path, cfg);
     }
     if let Some(dns) = req.dns.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.contains('\n')) {
-        let _ = fs::write(format!("/var/lib/lxc/{name}/rootfs/etc/resolv.conf"), format!("nameserver {dns}\n"));
+        let _ = fs::write(format!("{rootfs_path}/etc/resolv.conf"), format!("nameserver {dns}\n"));
     }
     if let Some(pw) = req.password.as_deref().filter(|p| !p.is_empty() && !p.contains('\n')) {
         let _ = Command::new("chroot")
-            .args([&format!("/var/lib/lxc/{name}/rootfs"), "/bin/sh", "-c", &format!("echo 'root:{pw}' | chpasswd")])
+            .args([&rootfs_path, "/bin/sh", "-c", &format!("echo 'root:{pw}' | chpasswd")])
             .status();
+    }
+    Ok(())
+}
+
+pub fn update_container(name: &str, req: UpdateContainerRequest) -> Result<(), String> {
+    let clean = sanitize_tag(name)?;
+    let cfg_path = format!("/var/lib/lxc/{clean}/config");
+    let raw = fs::read_to_string(&cfg_path).map_err(|_| format!("Container '{clean}' config not found"))?;
+    let mut updates: Vec<(&str, String)> = Vec::new();
+    if let Some(mem) = req.memory_mb {
+        updates.push(("lxc.cgroup2.memory.max", format!("{}M", mem.max(128))));
+    }
+    if let Some(swap) = req.swap_mb {
+        updates.push(("lxc.cgroup2.memory.swap.max", format!("{swap}M")));
+    }
+    if let Some(cores) = req.cores {
+        updates.push(("lxc.cgroup2.cpu.max", format!("{}00000 100000", cores.clamp(1, 64))));
+    }
+    if let Some(br) = req.bridge.as_deref().and_then(|b| sanitize_tag(b).ok()) {
+        updates.push(("lxc.net.0.link", br));
+    }
+    if let Some(ip) = req.ip_cidr.as_deref().map(str::trim).filter(|s| !s.contains('\n')) {
+        if !ip.is_empty() {
+            updates.push(("lxc.net.0.ipv4.address", ip.to_string()));
+        }
+    }
+    if let Some(gw) = req.gateway.as_deref().map(str::trim).filter(|s| !s.contains('\n')) {
+        if !gw.is_empty() {
+            updates.push(("lxc.net.0.ipv4.gateway", gw.to_string()));
+        }
+    }
+    if let Some(onboot) = req.onboot {
+        updates.push(("lxc.start.auto", if onboot { "1".into() } else { "0".into() }));
+    }
+
+    let mut lines: Vec<String> = raw
+        .lines()
+        .filter(|l| {
+            let t = l.trim();
+            !updates.iter().any(|(k, _)| t.starts_with(k) && t[k.len()..].trim_start().starts_with('='))
+        })
+        .map(String::from)
+        .collect();
+    for (k, v) in &updates {
+        lines.push(format!("{k} = {v}"));
+    }
+    fs::write(&cfg_path, format!("{}\n", lines.join("\n"))).map_err(|e| e.to_string())?;
+
+    if let Some(dns) = req.dns.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.contains('\n')) {
+        let (_, _, _, _, _, _, rootfs_path) = read_ct_config_meta(&clean);
+        let content = dns
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("nameserver {s}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !content.is_empty() {
+            let _ = fs::write(format!("{rootfs_path}/etc/resolv.conf"), format!("{content}\n"));
+        }
     }
     Ok(())
 }
@@ -294,6 +403,10 @@ pub fn templates_cache_dir() -> std::path::PathBuf {
     Path::new(DATA_ROOT).join("template/cache")
 }
 
+pub fn templates_cache_dir_for(storage: Option<&str>) -> std::path::PathBuf {
+    crate::storage_pools::pool_root(storage).join("template/cache")
+}
+
 pub fn list_lxc_templates() -> Vec<LxcTemplateView> {
     let cache_dir = templates_cache_dir();
     let catalog = [
@@ -331,7 +444,11 @@ pub fn list_lxc_templates() -> Vec<LxcTemplateView> {
 }
 
 pub fn list_local_lxc_templates() -> Vec<LocalTemplateView> {
-    let dir = templates_cache_dir();
+    list_local_lxc_templates_in(None)
+}
+
+pub fn list_local_lxc_templates_in(storage: Option<&str>) -> Vec<LocalTemplateView> {
+    let dir = templates_cache_dir_for(storage);
     let _ = fs::create_dir_all(&dir);
     let Ok(entries) = fs::read_dir(&dir) else {
         return Vec::new();
@@ -363,16 +480,24 @@ pub fn list_local_lxc_templates() -> Vec<LocalTemplateView> {
 }
 
 pub fn delete_lxc_template(name: &str) -> Result<(), String> {
+    delete_lxc_template_in(None, name)
+}
+
+pub fn delete_lxc_template_in(storage: Option<&str>, name: &str) -> Result<(), String> {
     let clean = crate::storage::sanitize_filename(name)?;
-    fs::remove_file(templates_cache_dir().join(clean)).map_err(|e| e.to_string())
+    fs::remove_file(templates_cache_dir_for(storage).join(clean)).map_err(|e| e.to_string())
 }
 
 pub async fn download_lxc_template_url(url: &str, filename: &str) -> Result<String, String> {
+    download_lxc_template_url_in(None, url, filename).await
+}
+
+pub async fn download_lxc_template_url_in(storage: Option<&str>, url: &str, filename: &str) -> Result<String, String> {
     let clean = crate::storage::sanitize_filename(filename)?;
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return Err("URL must start with http:// or https://".into());
     }
-    let dir = templates_cache_dir();
+    let dir = templates_cache_dir_for(storage);
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let dest = dir.join(&clean);
     let out = tokio::process::Command::new("curl")
@@ -388,12 +513,16 @@ pub async fn download_lxc_template_url(url: &str, filename: &str) -> Result<Stri
 }
 
 pub async fn download_lxc_template(dist: &str, release: &str) -> Result<String, String> {
+    download_lxc_template_in(None, dist, release).await
+}
+
+pub async fn download_lxc_template_in(storage: Option<&str>, dist: &str, release: &str) -> Result<String, String> {
     let d = sanitize_tag(dist)?;
     let r = release.trim();
     if r.is_empty() || !r.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_') {
         return Err("Invalid release name".into());
     }
-    let cache_dir = Path::new(DATA_ROOT).join("template/cache");
+    let cache_dir = templates_cache_dir_for(storage);
     fs::create_dir_all(&cache_dir).map_err(|e| e.to_string())?;
     let dest = cache_dir.join(format!("{d}-{r}-amd64.tar.xz"));
     // Fetch latest build path from images.linuxcontainers.org meta index

@@ -31,10 +31,19 @@ pub fn sanitize_filename(raw: &str) -> Result<String, String> {
     Ok(base.to_string())
 }
 
+pub fn isos_dir_for(storage: Option<&str>) -> std::path::PathBuf {
+    crate::storage_pools::pool_root(storage).join("isos")
+}
+
 pub fn list_isos() -> Result<Vec<IsoEntry>, String> {
-    let _ = ensure_dirs();
+    list_isos_in(None)
+}
+
+pub fn list_isos_in(storage: Option<&str>) -> Result<Vec<IsoEntry>, String> {
+    let dir = isos_dir_for(storage);
+    let _ = fs::create_dir_all(&dir);
     let mut out = Vec::new();
-    let entries = fs::read_dir(isos_dir()).map_err(|e| e.to_string())?;
+    let entries = fs::read_dir(&dir).map_err(|e| e.to_string())?;
     for entry in entries.flatten() {
         if let Ok(meta) = entry.metadata() {
             if meta.is_file() {
@@ -52,17 +61,26 @@ pub fn list_isos() -> Result<Vec<IsoEntry>, String> {
 }
 
 pub fn delete_iso(name: &str) -> Result<(), String> {
+    delete_iso_in(None, name)
+}
+
+pub fn delete_iso_in(storage: Option<&str>, name: &str) -> Result<(), String> {
     let clean = sanitize_filename(name)?;
-    fs::remove_file(isos_dir().join(clean)).map_err(|e| e.to_string())
+    fs::remove_file(isos_dir_for(storage).join(clean)).map_err(|e| e.to_string())
 }
 
 pub async fn download_iso(req: DownloadIsoRequest) -> Result<String, String> {
-    ensure_dirs()?;
+    download_iso_in(None, req).await
+}
+
+pub async fn download_iso_in(storage: Option<&str>, req: DownloadIsoRequest) -> Result<String, String> {
+    let dir = isos_dir_for(storage);
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     if !req.url.starts_with("http://") && !req.url.starts_with("https://") {
         return Err("URL must start with http:// or https://".into());
     }
     let filename = sanitize_filename(&req.filename)?;
-    let target = isos_dir().join(&filename);
+    let target = dir.join(&filename);
 
     let out = tokio::process::Command::new("curl")
         .args(["-fsSL", "-o", &target.to_string_lossy(), &req.url])

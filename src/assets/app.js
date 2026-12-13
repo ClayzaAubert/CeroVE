@@ -108,6 +108,12 @@ function flash(msg) {
   }, 4500);
 }
 
+function storageQS() {
+  return state.scopeType === "storage" && state.scopeId
+    ? `?storage=${encodeURIComponent(state.scopeId)}`
+    : "";
+}
+
 async function api(path, method = "GET", body = null) {
   const opts = { method, credentials: "include", headers: {} };
   if (body) {
@@ -196,10 +202,10 @@ async function refreshAll(silent = false) {
     if (sc === "vm" && tb === "snapshots") lazy.push(api(`/vms/${state.scopeId}/snapshots`).then((r) => { state.snapshots = r.data || []; }).catch(() => {}));
     if (sc === "ct" && tb === "snapshots") lazy.push(api(`/containers/${encodeURIComponent(state.scopeId)}/snapshots`).then((r) => { state.ctSnapshots = r.data || []; }).catch(() => {}));
     if ((sc === "vm" || sc === "ct") && tb === "backup") lazy.push(api("/backups").then((r) => { state.backups = r.data || []; }).catch(() => {}));
-    if (sc === "storage" && tb === "isos") lazy.push(api("/storage/isos").then((r) => { state.isos = r.data || []; }).catch(() => {}));
-    if (sc === "storage" && tb === "backups") lazy.push(api("/backups").then((r) => { state.backups = r.data || []; }).catch(() => {}));
+    if (sc === "storage" && tb === "isos") lazy.push(api(`/storage/isos${storageQS()}`).then((r) => { state.isos = r.data || []; }).catch(() => {}));
+    if (sc === "storage" && tb === "backups") lazy.push(api(`/backups${storageQS()}`).then((r) => { state.backups = r.data || []; }).catch(() => {}));
     if (sc === "storage" && tb === "cttemplates") {
-      lazy.push(api("/storage/lxc-templates").then((r) => { state.lxcTemplates = r.data || []; state.localTemplates = r.local || []; }).catch(() => {}));
+      lazy.push(api(`/storage/lxc-templates${storageQS()}`).then((r) => { state.lxcTemplates = r.data || []; state.localTemplates = r.local || []; }).catch(() => {}));
     }
     if (lazy.length) await Promise.all(lazy);
 
@@ -1018,26 +1024,47 @@ function renderMain() {
       const memMax = ct?.memory_max_mb || 512;
       const swapMax = ct?.swap_max_mb || 0;
       const cores = ct?.cores || 1;
-      html = `<section class="panel"><div class="panel-head"><h2>Container Resources</h2></div>
+      html = `<section class="panel"><div class="panel-head"><h2>Container Resources</h2><button type="button" class="btn-secondary btn-sm" data-toggle-drawer="ct-res">Edit</button></div>
+        ${state.openDrawer === "ct-res" ? `<form id="ct-edit-form" class="drawer-form field-row" style="align-items:end;">
+          <div class="field-group" style="margin:0;"><label>Memory (MiB)</label><input name="memory_mb" type="number" min="128" step="128" value="${memMax}" /></div>
+          <div class="field-group" style="margin:0;"><label>Swap (MiB)</label><input name="swap_mb" type="number" min="0" step="128" value="${swapMax}" /></div>
+          <div class="field-group" style="margin:0;"><label>Cores</label><input name="cores" type="number" min="1" max="64" value="${cores}" /></div>
+          <button type="submit" class="btn-primary">Save</button>
+        </form>` : ""}
         <div class="table-wrap"><table><thead><tr><th>Resource</th><th>Value</th></tr></thead><tbody>
           <tr><td>Memory</td><td><strong>${memMax} MiB</strong></td></tr>
           <tr><td>Swap</td><td>${swapMax} MiB</td></tr>
           <tr><td>Cores</td><td><strong>${cores}</strong></td></tr>
-          <tr><td>Root Disk</td><td><code>dir:/var/lib/lxc/${esc(state.scopeId)}/rootfs</code></td></tr>
+          <tr><td>Root Disk</td><td><code>dir:${esc(ct?.rootfs_path || `/var/lib/lxc/${state.scopeId}/rootfs`)}</code></td></tr>
         </tbody></table></div></section>`;
     } else if (state.tab === "network") {
-      html = `<section class="panel"><div class="panel-head"><h2>Container Network</h2></div>
+      const bridges = t?.bridges || ["vmbr0"];
+      html = `<section class="panel"><div class="panel-head"><h2>Container Network</h2><button type="button" class="btn-secondary btn-sm" data-toggle-drawer="ct-net">Edit</button></div>
+        ${state.openDrawer === "ct-net" ? `<form id="ct-edit-form" class="drawer-form field-row" style="align-items:end;">
+          <div class="field-group" style="margin:0;"><label>Bridge</label><select name="bridge">${bridges.map((b) => `<option value="${esc(b)}" ${(ct?.bridge || "vmbr0") === b ? "selected" : ""}>${esc(b)}</option>`).join("")}</select></div>
+          <div class="field-group" style="margin:0;"><label>IPv4 / CIDR</label><input name="ip_cidr" placeholder="192.168.1.50/24 (blank = DHCP)" /></div>
+          <div class="field-group" style="margin:0;"><label>Gateway</label><input name="gateway" placeholder="192.168.1.1" /></div>
+          <button type="submit" class="btn-primary">Save</button>
+        </form>` : ""}
         <div class="table-wrap"><table><thead><tr><th>ID</th><th>Name</th><th>Bridge</th><th>IPv4</th><th>Type</th><th>State</th></tr></thead><tbody>
           <tr><td><code>net0</code></td><td><code>eth0</code></td><td><code>${esc(ct?.bridge || "vmbr0")}</code></td><td><code>${esc(ct?.ipv4 || "DHCP / -")}</code></td><td><code>veth</code></td><td><span class="status-tag status-${ct?.state === "running" ? "running" : "stopped"}">${ct?.state === "running" ? "up" : "down"}</span></td></tr>
         </tbody></table></div></section>`;
     } else if (state.tab === "dns") {
-      html = `<section class="panel"><div class="panel-head"><h2>DNS Settings</h2></div>
+      html = `<section class="panel"><div class="panel-head"><h2>DNS Settings</h2><button type="button" class="btn-secondary btn-sm" data-toggle-drawer="ct-dns">Edit</button></div>
+        ${state.openDrawer === "ct-dns" ? `<form id="ct-edit-form" class="drawer-form field-row" style="align-items:end;">
+          <div class="field-group" style="margin:0;"><label>DNS Servers (comma-separated)</label><input name="dns" value="${esc(ct?.dns === "use host settings" ? "" : (ct?.dns || ""))}" placeholder="1.1.1.1, 8.8.8.8" /></div>
+          <button type="submit" class="btn-primary">Save</button>
+        </form>` : ""}
         <table class="kv-table"><tbody>
           <tr><td>Hostname</td><td><strong>${esc(ct?.name || state.scopeId)}</strong></td></tr>
           <tr><td>DNS Servers</td><td><code>${esc(ct?.dns || "use host settings")}</code></td></tr>
         </tbody></table></section>`;
     } else if (state.tab === "options") {
-      html = `<section class="panel"><div class="panel-head"><h2>Container Options</h2></div>
+      html = `<section class="panel"><div class="panel-head"><h2>Container Options</h2><button type="button" class="btn-secondary btn-sm" data-toggle-drawer="ct-opt">Edit</button></div>
+        ${state.openDrawer === "ct-opt" ? `<form id="ct-edit-form" class="drawer-form field-row" style="align-items:end;">
+          <div class="field-group" style="margin:0;"><label>Start at Boot</label><select name="onboot"><option value="1" ${ct?.autostart ? "selected" : ""}>Yes</option><option value="0" ${!ct?.autostart ? "selected" : ""}>No</option></select></div>
+          <button type="submit" class="btn-primary">Save</button>
+        </form>` : ""}
         <table class="kv-table"><tbody>
           <tr><td>Start at boot</td><td>${ct?.autostart ? "Yes" : "No"}</td></tr>
           <tr><td>Architecture</td><td><code>${esc(ct?.arch || "amd64")}</code></td></tr>
@@ -1112,7 +1139,9 @@ function renderMain() {
         ${state.openDrawer === "bak-upload" ? `<form id="upload-bak-form" class="drawer-form field-row" style="align-items:end;"><div class="field-group" style="margin:0;"><label>Upload Backup (.tar.zst / .tar.gz / .tar.xz — Proxmox vzdump-lxc &amp; Cero VE)</label><input id="bak-file" name="file" type="file" accept=".zst,.gz,.xz,.tar,.tgz,.lzo" required /></div><button type="submit" id="upload-bak-btn" class="btn-primary">Upload</button></form><div id="bak-upload-bar-wrap" hidden style="margin:8px 0;"><div class="progress-bar"><div id="bak-upload-bar-fill" class="progress-fill" style="width:0%"></div></div><span id="bak-upload-bar-pct" class="muted">0%</span></div>` : ""}
         <div class="table-wrap"><table><thead><tr><th>Archive</th><th>Size</th><th>Actions</th></tr></thead><tbody>${state.backups.map((b) => `<tr><td><code>${esc(b.name)}</code></td><td>${formatBytes(b.size_bytes)}</td><td><div class="action-row"><button type="button" class="btn-primary btn-xs" data-bak-restore="${esc(b.name)}">Restore</button><button type="button" class="btn-danger btn-xs" data-bak-del="${esc(b.name)}">Remove</button></div></td></tr>`).join("") || `<tr><td colspan="3">No backups. Upload a <code>.tar.zst</code> / <code>vzdump-lxc-*.tar.zst</code> archive or run a backup from a VM/CT.</td></tr>`}</tbody></table></div></section>`;
     } else {
-      const diskPct = pct(t?.disk_used_bytes, t?.disk_total_bytes);
+      const poolUsed = pool.total_bytes ? pool.used_bytes : (t?.disk_used_bytes || 0);
+      const poolTotal = pool.total_bytes ? pool.total_bytes : (t?.disk_total_bytes || 0);
+      const diskPct = pct(poolUsed, poolTotal);
       html = `<section class="panel"><div class="panel-head"><h2>Storage '${esc(pool.id)}' Summary</h2><span class="status-tag status-running">${esc(pool.kind)}</span></div>
         <div class="spec-grid" style="margin-bottom:12px;">
           <table class="kv-table"><tbody>
@@ -1123,7 +1152,7 @@ function renderMain() {
           <table class="kv-table"><tbody>
             <tr><td>Target / Export</td><td><code>${esc(pool.target)}</code></td></tr>
             <tr><td>Mountpoint</td><td><code>${esc(pool.mountpoint)}</code></td></tr>
-            <tr><td>Usage</td><td>${formatBytes(t?.disk_used_bytes)} / ${formatBytes(t?.disk_total_bytes)} (${diskPct}%)</td></tr>
+            <tr><td>Usage</td><td>${formatBytes(poolUsed)} / ${formatBytes(poolTotal)} (${diskPct}%)</td></tr>
           </tbody></table>
         </div>
         <div class="bar"><div class="bar-fill" style="width:${diskPct}%"></div></div></section>`;
@@ -1594,6 +1623,7 @@ function bindEvents() {
         name,
         dist: dist || "debian",
         release: release || "trixie",
+        storage: String(fd.get("storage") || "local"),
         cores: Number(fd.get("cores") || 1),
         memory_mb: Number(fd.get("memory_mb") || 512),
         swap_mb: Number(fd.get("swap_mb") || 512),
@@ -1820,10 +1850,10 @@ function bindEvents() {
     if (vmBak) { await api(`/vms/${vmBak.dataset.vmBackup}/backup`, "POST"); flash(`Backup started for VM ${vmBak.dataset.vmBackup}`); await refreshAll(); return; }
 
     const bakRes = e.target.closest("[data-bak-restore]");
-    if (bakRes && confirm(`Restore ${bakRes.dataset.bakRestore}?`)) { await api(`/backups/${encodeURIComponent(bakRes.dataset.bakRestore)}/restore`, "POST"); flash("Backup restored."); await refreshAll(); return; }
+    if (bakRes && confirm(`Restore ${bakRes.dataset.bakRestore}?`)) { await api(`/backups/${encodeURIComponent(bakRes.dataset.bakRestore)}/restore${storageQS()}`, "POST"); flash("Backup restored."); await refreshAll(); return; }
 
     const bakDel = e.target.closest("[data-bak-del]");
-    if (bakDel && confirm(`Delete ${bakDel.dataset.bakDel}?`)) { await api(`/backups/${encodeURIComponent(bakDel.dataset.bakDel)}`, "DELETE"); await refreshAll(); return; }
+    if (bakDel && confirm(`Delete ${bakDel.dataset.bakDel}?`)) { await api(`/backups/${encodeURIComponent(bakDel.dataset.bakDel)}${storageQS()}`, "DELETE"); await refreshAll(); return; }
 
     const snapRb = e.target.closest("[data-snap-rb]");
     if (snapRb && confirm(`Rollback to ${snapRb.dataset.snapRb}?`)) { await api(`/vms/${state.scopeId}/snapshots/${encodeURIComponent(snapRb.dataset.snapRb)}/rollback`, "POST"); flash("Rollback complete."); return; }
@@ -1835,7 +1865,7 @@ function bindEvents() {
     if (ctAct) { await api(`/containers/${encodeURIComponent(ctAct.dataset.ctName)}/${ctAct.dataset.ctAct}`, "POST"); await refreshAll(); return; }
 
     const isoDel = e.target.closest("[data-iso-del]");
-    if (isoDel && confirm(`Delete ${isoDel.dataset.isoDel}?`)) { await api(`/storage/isos/${encodeURIComponent(isoDel.dataset.isoDel)}`, "DELETE"); await refreshAll(); return; }
+    if (isoDel && confirm(`Delete ${isoDel.dataset.isoDel}?`)) { await api(`/storage/isos/${encodeURIComponent(isoDel.dataset.isoDel)}${storageQS()}`, "DELETE"); await refreshAll(); return; }
 
     const cRm = e.target.closest("[data-cluster-rm]");
     if (cRm) { await api(`/cluster/nodes/${encodeURIComponent(cRm.dataset.clusterRm)}`, "DELETE"); await refreshAll(); return; }
@@ -1987,7 +2017,7 @@ function bindEvents() {
       const [dist, release] = tplDl.dataset.tplDl.split("|");
       $("#ct-tpl-modal")?.close();
       flash(`Downloading LXC template ${dist}/${release}...`);
-      try { await api("/storage/lxc-templates/download", "POST", { dist, release }); flash(`Downloaded ${dist}/${release}.`); await refreshAll(); }
+      try { await api(`/storage/lxc-templates/download${storageQS()}`, "POST", { dist, release }); flash(`Downloaded ${dist}/${release}.`); await refreshAll(); }
       catch (err) { state.error = err.message; renderMain(); }
       return;
     }
@@ -2002,7 +2032,7 @@ function bindEvents() {
 
     const localTplDel = e.target.closest("[data-local-tpl-del]");
     if (localTplDel && confirm(`Delete template ${localTplDel.dataset.localTplDel}?`)) {
-      try { await api(`/storage/lxc-templates/${encodeURIComponent(localTplDel.dataset.localTplDel)}`, "DELETE"); await refreshAll(); }
+      try { await api(`/storage/lxc-templates/${encodeURIComponent(localTplDel.dataset.localTplDel)}${storageQS()}`, "DELETE"); await refreshAll(); }
       catch (err) { state.error = err.message; renderMain(); }
       return;
     }
@@ -2327,11 +2357,31 @@ function bindEvents() {
       await api(`/vms/${state.scopeId}/snapshots`, "POST", { name: String(fd.get("name")) });
       e.target.reset(); flash("Snapshot created."); await refreshAll(); return;
     }
+    if (e.target.id === "ct-edit-form") {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      const body = {};
+      if (fd.has("memory_mb")) body.memory_mb = Number(fd.get("memory_mb"));
+      if (fd.has("swap_mb")) body.swap_mb = Number(fd.get("swap_mb"));
+      if (fd.has("cores")) body.cores = Number(fd.get("cores"));
+      if (fd.has("bridge")) body.bridge = String(fd.get("bridge"));
+      if (fd.has("ip_cidr")) body.ip_cidr = String(fd.get("ip_cidr"));
+      if (fd.has("gateway")) body.gateway = String(fd.get("gateway"));
+      if (fd.has("dns")) body.dns = String(fd.get("dns"));
+      if (fd.has("onboot")) body.onboot = fd.get("onboot") === "1";
+      try {
+        await api(`/containers/${encodeURIComponent(state.scopeId)}`, "PUT", body);
+        state.openDrawer = "";
+        flash(`Updated CT ${state.scopeId} config (restart CT to apply resource/network changes).`);
+        await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
     if (e.target.id === "download-iso-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       flash("Downloading ISO...");
-      await api("/storage/isos/download", "POST", { url: String(fd.get("url")), filename: String(fd.get("filename")) });
+      await api(`/storage/isos/download${storageQS()}`, "POST", { url: String(fd.get("url")), filename: String(fd.get("filename")) });
       e.target.reset(); flash("ISO downloaded."); await refreshAll(); return;
     }
     if (e.target.id === "download-tpl-url-form") {
@@ -2339,7 +2389,7 @@ function bindEvents() {
       const fd = new FormData(e.target);
       flash("Downloading CT template from URL...");
       try {
-        await api("/storage/lxc-templates/download-url", "POST", { url: String(fd.get("url")), filename: String(fd.get("filename")) });
+        await api(`/storage/lxc-templates/download-url${storageQS()}`, "POST", { url: String(fd.get("url")), filename: String(fd.get("filename")) });
         e.target.reset(); state.openDrawer = ""; flash("CT template downloaded."); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
       return;
@@ -2358,7 +2408,7 @@ function bindEvents() {
       const fd = new FormData();
       fd.append("file", file, file.name);
       const xhr = new XMLHttpRequest();
-      xhr.open("POST", "/api/v1/backups/upload", true);
+      xhr.open("POST", `/api/v1/backups/upload${storageQS()}`, true);
       xhr.withCredentials = true;
       xhr.upload.onprogress = (ev) => {
         if (ev.lengthComputable) {
@@ -2397,7 +2447,7 @@ function bindEvents() {
       const fd = new FormData();
       fd.append("file", file, file.name);
       flash(`Uploading ${file.name}...`);
-      const res = await fetch("/api/v1/storage/lxc-templates/upload", { method: "POST", credentials: "include", body: fd });
+      const res = await fetch(`/api/v1/storage/lxc-templates/upload${storageQS()}`, { method: "POST", credentials: "include", body: fd });
       if (res.ok) { e.target.reset(); state.openDrawer = ""; flash(`Uploaded ${file.name}`); await refreshAll(); }
       else { const j = await res.json().catch(() => ({})); state.error = j.error || "Upload failed"; renderMain(); }
       return;
@@ -2412,7 +2462,7 @@ function bindEvents() {
       const fd = new FormData();
       fd.append("file", file, file.name);
       const xhr = new XMLHttpRequest();
-      xhr.open("POST", "/api/v1/storage/isos/upload", true);
+      xhr.open("POST", `/api/v1/storage/isos/upload${storageQS()}`, true);
       xhr.withCredentials = true;
       xhr.upload.onprogress = (ev) => {
         if (ev.lengthComputable) {

@@ -42,11 +42,19 @@ pub fn backups_dir() -> PathBuf {
     Path::new(DATA_ROOT).join("backups")
 }
 
+pub fn backups_dir_for(storage: Option<&str>) -> PathBuf {
+    crate::storage_pools::pool_root(storage).join("backups")
+}
+
 pub fn list_backups() -> Result<Vec<BackupEntry>, String> {
-    ensure_dirs()?;
-    fs::create_dir_all(backups_dir()).map_err(|e| e.to_string())?;
+    list_backups_in(None)
+}
+
+pub fn list_backups_in(storage: Option<&str>) -> Result<Vec<BackupEntry>, String> {
+    let dir = backups_dir_for(storage);
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let mut out = Vec::new();
-    let entries = fs::read_dir(backups_dir()).map_err(|e| e.to_string())?;
+    let entries = fs::read_dir(&dir).map_err(|e| e.to_string())?;
     for entry in entries.flatten() {
         if let Ok(meta) = entry.metadata() {
             if meta.is_file() {
@@ -138,8 +146,12 @@ pub async fn create_ct_backup(name: &str) -> Result<String, String> {
 }
 
 pub async fn restore_backup(name: &str) -> Result<String, String> {
+    restore_backup_in(None, name).await
+}
+
+pub async fn restore_backup_in(storage: Option<&str>, name: &str) -> Result<String, String> {
     let clean = sanitize_filename(name)?;
-    let archive_path = backups_dir().join(&clean);
+    let archive_path = backups_dir_for(storage).join(&clean);
     if !archive_path.exists() {
         return Err(format!("Backup {clean} not found"));
     }
@@ -320,8 +332,12 @@ pub fn build_lxc_config_from_pct(ct_name: &str, pct_conf: &str) -> String {
 }
 
 pub fn delete_backup(name: &str) -> Result<(), String> {
+    delete_backup_in(None, name)
+}
+
+pub fn delete_backup_in(storage: Option<&str>, name: &str) -> Result<(), String> {
     let clean = sanitize_filename(name)?;
-    fs::remove_file(backups_dir().join(clean)).map_err(|e| e.to_string())
+    fs::remove_file(backups_dir_for(storage).join(clean)).map_err(|e| e.to_string())
 }
 
 fn now_secs() -> u64 {

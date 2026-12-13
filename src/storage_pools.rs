@@ -14,6 +14,10 @@ pub struct StoragePool {
     pub target: String,
     pub mountpoint: String,
     pub content: String,
+    #[serde(default)]
+    pub used_bytes: u64,
+    #[serde(default)]
+    pub total_bytes: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -48,6 +52,37 @@ fn save_custom_pools(list: &[StoragePool]) -> Result<(), String> {
     fs::write(POOLS_FILE, json).map_err(|e| e.to_string())
 }
 
+pub fn pool_root(storage_id: Option<&str>) -> std::path::PathBuf {
+    let id = storage_id.map(str::trim).unwrap_or("local");
+    if id.is_empty() || id == "local" {
+        return std::path::PathBuf::from(DATA_ROOT);
+    }
+    if let Some(p) = load_custom_pools().into_iter().find(|p| p.id == id) {
+        if !p.mountpoint.is_empty() && !p.mountpoint.starts_with("/dev/") {
+            return std::path::PathBuf::from(p.mountpoint);
+        }
+    }
+    std::path::PathBuf::from(DATA_ROOT)
+}
+
+fn mount_usage(path: &str) -> (u64, u64) {
+    let Ok(out) = Command::new("df").args(["-B1", "--output=used,size", path]).output() else {
+        return (0, 0);
+    };
+    if !out.status.success() {
+        return (0, 0);
+    }
+    if let Some(line) = String::from_utf8_lossy(&out.stdout).lines().nth(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 2 {
+            let u = cols[0].parse::<u64>().unwrap_or(0);
+            let t = cols[1].parse::<u64>().unwrap_or(0);
+            return (u, t);
+        }
+    }
+    (0, 0)
+}
+
 pub fn list_pools() -> Vec<StoragePool> {
     let mut out = vec![StoragePool {
         id: "local".into(),
@@ -55,8 +90,15 @@ pub fn list_pools() -> Vec<StoragePool> {
         target: DATA_ROOT.into(),
         mountpoint: DATA_ROOT.into(),
         content: "images, isos, backups, templates".into(),
+        used_bytes: 0,
+        total_bytes: 0,
     }];
     out.extend(load_custom_pools());
+    for p in &mut out {
+        let (u, t) = mount_usage(&p.mountpoint);
+        p.used_bytes = u;
+        p.total_bytes = t;
+    }
     out
 }
 
@@ -127,6 +169,8 @@ pub fn add_pool(req: AddPoolRequest) -> Result<StoragePool, String> {
             .content
             .filter(|c| !c.trim().is_empty())
             .unwrap_or_else(|| "images, backups".into()),
+        used_bytes: 0,
+        total_bytes: 0,
     };
     list.push(pool.clone());
     save_custom_pools(&list)?;
