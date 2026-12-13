@@ -264,6 +264,9 @@ const ICONS = {
   ceph: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4"/><path d="M12 3v5M12 16v5M3 12h5M16 12h5"/>',
   acme: '<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
   smb: '<path d="M4 12h16M4 6h16M4 18h10"/><circle cx="18" cy="18" r="2.5"/>',
+  resources: '<rect x="6" y="6" width="12" height="12" rx="1"/><path d="M9 3v3M15 3v3M9 18v3M15 18v3M3 9h3M3 15h3M18 9h3M18 15h3"/>',
+  dns: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18"/>',
+  tasks: '<path d="M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01"/>',
 };
 
 function ico(name, cls = "") {
@@ -398,9 +401,14 @@ function getContextTabs() {
     return [
       ["summary", "Summary"],
       ["shell", "Console"],
+      ["resources", "Resources"],
+      ["network", "Network"],
+      ["dns", "DNS"],
       ["options", "Options"],
-      ["snapshots", "Snapshots"],
+      ["tasks", "Task History"],
       ["backup", "Backup"],
+      ["snapshots", "Snapshots"],
+      ["firewall", "Firewall"],
     ];
   }
   return [
@@ -966,37 +974,86 @@ function renderMain() {
     }
   } else if (state.scopeType === "ct") {
     const ct = state.containers.find((c) => c.name === state.scopeId);
-    heading = `CT '${state.scopeId}' - ${state.tab[0].toUpperCase() + state.tab.slice(1)}`;
+    const ctLabels = { summary: "Summary", shell: "Console", resources: "Resources", network: "Network", dns: "DNS", options: "Options", tasks: "Task History", backup: "Backup", snapshots: "Snapshots", firewall: "Firewall" };
+    heading = `CT '${state.scopeId}' - ${ctLabels[state.tab] || state.tab}`;
     if (ct) {
       toolbar.innerHTML = ct.state === "running"
-        ? `<button type="button" class="btn-danger btn-sm" data-ct-act="stop" data-ct-name="${esc(ct.name)}">Stop</button>`
+        ? `<button type="button" class="btn-secondary btn-sm" id="open-ct-console-btn">Console</button>
+           <button type="button" class="btn-secondary btn-sm" data-ct-act="reboot" data-ct-name="${esc(ct.name)}">Reboot</button>
+           <button type="button" class="btn-danger btn-sm" data-ct-act="stop" data-ct-name="${esc(ct.name)}">Shutdown</button>
+           <button type="button" class="btn-danger btn-sm" data-ct-act="kill" data-ct-name="${esc(ct.name)}">Stop</button>`
         : `<button type="button" class="btn-primary btn-sm" data-ct-act="start" data-ct-name="${esc(ct.name)}">Start</button>
+           <button type="button" class="btn-secondary btn-sm" id="open-ct-console-btn">Console</button>
            <button type="button" class="btn-danger btn-sm" data-ct-act="destroy" data-ct-name="${esc(ct.name)}">Remove</button>`;
     }
     if (state.tab === "shell") {
       html = renderShellPane(`lxc:${state.scopeId}`);
+    } else if (state.tab === "resources") {
+      const memMax = ct?.memory_max_mb || 512;
+      const swapMax = ct?.swap_max_mb || 0;
+      const cores = ct?.cores || 1;
+      html = `<section class="panel"><div class="panel-head"><h2>Container Resources</h2></div>
+        <div class="table-wrap"><table><thead><tr><th>Resource</th><th>Value</th></tr></thead><tbody>
+          <tr><td>Memory</td><td><strong>${memMax} MiB</strong></td></tr>
+          <tr><td>Swap</td><td>${swapMax} MiB</td></tr>
+          <tr><td>Cores</td><td><strong>${cores}</strong></td></tr>
+          <tr><td>Root Disk</td><td><code>dir:/var/lib/lxc/${esc(state.scopeId)}/rootfs</code></td></tr>
+        </tbody></table></div></section>`;
+    } else if (state.tab === "network") {
+      html = `<section class="panel"><div class="panel-head"><h2>Container Network</h2></div>
+        <div class="table-wrap"><table><thead><tr><th>ID</th><th>Name</th><th>Bridge</th><th>IPv4</th><th>Type</th><th>State</th></tr></thead><tbody>
+          <tr><td><code>net0</code></td><td><code>eth0</code></td><td><code>${esc(ct?.bridge || "vmbr0")}</code></td><td><code>${esc(ct?.ipv4 || "DHCP / -")}</code></td><td><code>veth</code></td><td><span class="status-tag status-${ct?.state === "running" ? "running" : "stopped"}">${ct?.state === "running" ? "up" : "down"}</span></td></tr>
+        </tbody></table></div></section>`;
+    } else if (state.tab === "dns") {
+      html = `<section class="panel"><div class="panel-head"><h2>DNS Settings</h2></div>
+        <table class="kv-table"><tbody>
+          <tr><td>Hostname</td><td><strong>${esc(ct?.name || state.scopeId)}</strong></td></tr>
+          <tr><td>DNS Servers</td><td><code>${esc(ct?.dns || "use host settings")}</code></td></tr>
+        </tbody></table></section>`;
     } else if (state.tab === "options") {
       html = `<section class="panel"><div class="panel-head"><h2>Container Options</h2></div>
         <table class="kv-table"><tbody>
-          <tr><td>Hostname</td><td><strong>${esc(ct?.name || state.scopeId)}</strong></td></tr>
-          <tr><td>Start at Boot</td><td>${ct?.autostart ? "Yes" : "No"}</td></tr>
-          <tr><td>IPv4 Address</td><td><code>${esc(ct?.ipv4 || "DHCP / Stopped")}</code></td></tr>
+          <tr><td>Start at boot</td><td>${ct?.autostart ? "Yes" : "No"}</td></tr>
+          <tr><td>Architecture</td><td><code>${esc(ct?.arch || "amd64")}</code></td></tr>
+          <tr><td>Unprivileged container</td><td>${ct?.unprivileged ? "Yes" : "No"}</td></tr>
+          <tr><td>Console mode</td><td><code>/bin/login (TTY)</code></td></tr>
           <tr><td>Config Path</td><td><code>/var/lib/lxc/${esc(state.scopeId)}/config</code></td></tr>
         </tbody></table></section>`;
+    } else if (state.tab === "tasks") {
+      const ctTasks = state.tasks.filter((tk) => tk.target === state.scopeId || (tk.message || "").includes(state.scopeId));
+      html = `<section class="panel"><div class="panel-head"><h2>Task History</h2></div>
+        <div class="table-wrap"><table><thead><tr><th>Time</th><th>Action</th><th>Status</th><th>Message</th></tr></thead><tbody>
+          ${ctTasks.map((tk) => `<tr><td>${new Date((tk.started_at || 0) * 1000).toLocaleTimeString()}</td><td><code>${esc(tk.kind)}</code></td><td><span class="status-tag status-${tk.status === "ok" ? "running" : "stopped"}">${esc(tk.status)}</span></td><td>${esc(tk.message || "")}</td></tr>`).join("") || `<tr><td colspan="4">No task history for CT ${esc(state.scopeId)}.</td></tr>`}
+        </tbody></table></div></section>`;
+    } else if (state.tab === "firewall") {
+      html = `<section class="panel"><div class="panel-head"><h2>Container Firewall (nftables)</h2><span class="status-tag status-running">Host Policy</span></div>
+        <p class="muted">Container traffic is filtered by host <code>nftables</code> rules. Manage global rules under <strong>Datacenter → Firewall</strong>.</p></section>`;
     } else if (state.tab === "snapshots") {
       html = `<section class="panel"><div class="panel-head"><h2>Container Snapshots (lxc-snapshot)</h2><button type="button" class="btn-primary btn-sm" data-ct-snap-create="${esc(state.scopeId)}">Take Snapshot</button></div>
         <div class="table-wrap"><table><thead><tr><th>Snapshot Entry</th><th>Action</th></tr></thead>
         <tbody>${state.ctSnapshots.map((s) => { const sid = s.split(/\s+/)[0]; return `<tr><td><code>${esc(s)}</code></td><td><button type="button" class="btn-danger btn-xs" data-ct-snap-del="${esc(sid)}">Remove</button></td></tr>`; }).join("") || `<tr><td colspan="2">No container snapshots.</td></tr>`}</tbody></table></div></section>`;
     } else if (state.tab === "backup") {
       html = `<section class="panel"><div class="panel-head"><h2>Container Backups</h2><button type="button" class="btn-primary btn-sm" data-ct-backup="${esc(state.scopeId)}">Backup Now (zstd)</button></div>
-        <div class="table-wrap"><table><thead><tr><th>Archive</th><th>Size</th></tr></thead>
-        <tbody>${state.backups.filter((b) => b.name.includes(`ct-${state.scopeId}-`)).map((b) => `<tr><td><code>${esc(b.name)}</code></td><td>${formatBytes(b.size_bytes)}</td></tr>`).join("") || `<tr><td colspan="2">No backups for CT ${esc(state.scopeId)}.</td></tr>`}</tbody></table></div></section>`;
+        <div class="table-wrap"><table><thead><tr><th>Archive</th><th>Size</th><th>Actions</th></tr></thead>
+        <tbody>${state.backups.filter((b) => b.name.includes(`ct-${state.scopeId}-`) || b.name.includes(`lxc-${state.scopeId}-`)).map((b) => `<tr><td><code>${esc(b.name)}</code></td><td>${formatBytes(b.size_bytes)}</td><td><button type="button" class="btn-primary btn-xs" data-bak-restore="${esc(b.name)}">Restore</button></td></tr>`).join("") || `<tr><td colspan="3">No backups for CT ${esc(state.scopeId)}.</td></tr>`}</tbody></table></div></section>`;
     } else {
-      html = `<section class="panel"><div class="panel-head"><h2>Container Status</h2><span class="status-tag status-${ct?.state === "running" ? "running" : "stopped"}">${esc(ct?.state || "unknown")}</span></div>
-        <div class="metric-grid">
-          <div class="metric-block"><div class="metric-label"><span>IPv4</span><span>Network</span></div><div class="metric-value">${esc(ct?.ipv4 || "-")}</div></div>
-          <div class="metric-block"><div class="metric-label"><span>Start at Boot</span><span>LXC</span></div><div class="metric-value">${ct?.autostart ? "Enabled" : "Disabled"}</div></div>
-        </div></section>${renderNotesPanel()}`;
+      const memMaxB = (ct?.memory_max_mb || 512) * 1024 * 1024;
+      const memUsedB = ct?.memory_used_bytes || 0;
+      const memPct = pct(memUsedB, memMaxB);
+      html = `<div class="spec-grid" style="margin-bottom:12px;">
+        <section class="panel"><div class="panel-head"><h2>Status</h2><span class="status-tag status-${ct?.state === "running" ? "running" : "stopped"}">${esc(ct?.state || "unknown")}</span></div>
+          <table class="kv-table"><tbody>
+            <tr><td>Status</td><td><strong>${esc(ct?.state || "stopped")}</strong></td></tr>
+            <tr><td>Node</td><td><code>${esc(t?.hostname || "cerove")}</code></td></tr>
+            <tr><td>CPU Limit</td><td>${ct?.cores || 1} Core(s)</td></tr>
+            <tr><td>Memory Usage</td><td>${memPct}% (${formatBytes(memUsedB)} of ${ct?.memory_max_mb || 512} MiB)<div class="bar" style="margin-top:4px;"><div class="bar-fill" style="width:${memPct}%"></div></div></td></tr>
+            <tr><td>Swap Limit</td><td>${ct?.swap_max_mb || 0} MiB</td></tr>
+            <tr><td>IPs</td><td><code>${esc(ct?.ipv4 || "-")}</code></td></tr>
+            <tr><td>Bridge</td><td><code>${esc(ct?.bridge || "vmbr0")}</code></td></tr>
+            <tr><td>Start at boot</td><td>${ct?.autostart ? "Yes" : "No"}</td></tr>
+          </tbody></table></section>
+        ${renderNotesPanel()}
+      </div>`;
     }
   } else {
     const pool = state.pools.find((p) => p.id === state.scopeId) || { id: state.scopeId || "local", kind: "dir", target: "/var/lib/cero-ve", mountpoint: "/var/lib/cero-ve", content: "images, isos, backups, templates" };
@@ -1588,6 +1645,12 @@ function bindEvents() {
 
     const inlineVncBtn = e.target.closest("[data-inline-vnc]");
     if (inlineVncBtn) { connectInlineVnc(Number(inlineVncBtn.dataset.inlineVnc)); return; }
+    if (e.target.id === "open-ct-console-btn") {
+      state.tab = "shell";
+      renderContextNav();
+      renderMain();
+      return;
+    }
     if (e.target.id === "inline-vnc-cad") { if (inlineRfb) inlineRfb.sendCtrlAltDel(); return; }
 
     const drawerBtn = e.target.closest("[data-toggle-drawer]");

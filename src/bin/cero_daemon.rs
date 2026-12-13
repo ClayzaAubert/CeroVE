@@ -430,7 +430,8 @@ async fn ws_shell(
 async fn handle_shell_socket(ws: WebSocket, target: String, cols: u16, rows: u16) {
     let shell_cmd = if let Some(ct) = target.strip_prefix("lxc:") {
         let Ok(clean) = sanitize_tag(ct) else { return };
-        format!("stty cols {cols} rows {rows} 2>/dev/null; exec lxc-attach -n {clean}")
+        // Proxmox-style CT console: prompt for container root/user login via /bin/login
+        format!("stty cols {cols} rows {rows} 2>/dev/null; exec lxc-attach -n {clean} -- /bin/sh -c 'if [ -x /bin/login ]; then exec /bin/login; else exec /bin/sh -l; fi'")
     } else {
         format!("stty cols {cols} rows {rows} 2>/dev/null; exec /bin/bash -l")
     };

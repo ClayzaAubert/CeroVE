@@ -28,6 +28,14 @@ pub struct ContainerView {
     pub state: String,
     pub ipv4: String,
     pub autostart: bool,
+    pub cores: u32,
+    pub memory_max_mb: u64,
+    pub swap_max_mb: u64,
+    pub memory_used_bytes: u64,
+    pub bridge: String,
+    pub arch: String,
+    pub unprivileged: bool,
+    pub dns: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -66,15 +74,98 @@ pub fn parse_lxc_ls(output: &str) -> Vec<ContainerView> {
     for line in output.lines().skip(1) {
         let cols: Vec<&str> = line.split_whitespace().collect();
         if cols.len() >= 4 {
+            let name = cols[0].to_string();
+            let (cores, memory_max_mb, swap_max_mb, bridge, arch, unprivileged) =
+                read_ct_config_meta(&name);
+            let memory_used_bytes = read_ct_memory_used(&name);
+            let dns = read_ct_dns(&name);
             list.push(ContainerView {
-                name: cols[0].to_string(),
+                name,
                 state: cols[1].to_lowercase(),
                 ipv4: cols[2].to_string(),
                 autostart: cols[3] == "1" || cols[3].eq_ignore_ascii_case("yes"),
+                cores,
+                memory_max_mb,
+                swap_max_mb,
+                memory_used_bytes,
+                bridge,
+                arch,
+                unprivileged,
+                dns,
             });
         }
     }
     list
+}
+
+fn read_ct_config_meta(name: &str) -> (u32, u64, u64, String, String, bool) {
+    let mut cores = 1u32;
+    let mut mem = 512u64;
+    let mut swap = 0u64;
+    let mut bridge = "vmbr0".to_string();
+    let mut arch = "amd64".to_string();
+    let mut unpriv = false;
+    if let Ok(cfg) = fs::read_to_string(format!("/var/lib/lxc/{name}/config")) {
+        for line in cfg.lines() {
+            let line = line.trim();
+            if let Some((k, v)) = line.split_once('=') {
+                let k = k.trim();
+                let v = v.trim();
+                match k {
+                    "lxc.cgroup2.memory.max" => {
+                        if let Ok(n) = v.trim_end_matches('M').parse::<u64>() {
+                            mem = n;
+                        }
+                    }
+                    "lxc.cgroup2.memory.swap.max" => {
+                        if let Ok(n) = v.trim_end_matches('M').parse::<u64>() {
+                            swap = n;
+                        }
+                    }
+                    "lxc.cgroup2.cpu.max" => {
+                        if let Some(first) = v.split_whitespace().next() {
+                            if let Ok(quota) = first.parse::<u32>() {
+                                cores = (quota / 100_000).max(1);
+                            }
+                        }
+                    }
+                    "lxc.net.0.link" if !v.is_empty() => bridge = v.to_string(),
+                    "lxc.arch" if !v.is_empty() => arch = v.to_string(),
+                    "lxc.idmap" => unpriv = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    (cores, mem, swap, bridge, arch, unpriv)
+}
+
+fn read_ct_memory_used(name: &str) -> u64 {
+    for p in [
+        format!("/sys/fs/cgroup/lxc.payload.{name}/memory.current"),
+        format!("/sys/fs/cgroup/lxc/{name}/memory.current"),
+    ] {
+        if let Ok(raw) = fs::read_to_string(p) {
+            if let Ok(b) = raw.trim().parse::<u64>() {
+                return b;
+            }
+        }
+    }
+    0
+}
+
+fn read_ct_dns(name: &str) -> String {
+    fs::read_to_string(format!("/var/lib/lxc/{name}/rootfs/etc/resolv.conf"))
+        .ok()
+        .map(|s| {
+            s.lines()
+                .filter_map(|l| l.trim().strip_prefix("nameserver "))
+                .map(str::trim)
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "use host settings".into())
 }
 
 pub fn create_container(req: CreateContainerRequest) -> Result<(), String> {
@@ -183,6 +274,7 @@ pub fn container_action(name: &str, action: &str) -> Result<(), String> {
     let (bin, args): (&str, Vec<&str>) = match action {
         "start" => ("lxc-start", vec!["-n", &clean, "-d"]),
         "stop" => ("lxc-stop", vec!["-n", &clean]),
+        "reboot" => ("lxc-stop", vec!["-n", &clean, "-r"]),
         "kill" => ("lxc-stop", vec!["-n", &clean, "-k"]),
         "destroy" => ("lxc-destroy", vec!["-n", &clean, "-f"]),
         _ => return Err("Unsupported container action".into()),
