@@ -67,6 +67,11 @@ fi
 
 echo "=== [1/4] Bootstrapping Cero VE Native Base OS (Debian 13 + KVM/QEMU + LXC, NO Proxmox) ==="
 debootstrap --arch=amd64 trixie "$BASE_ROOT" http://deb.debian.org/debian
+cat <<'EOF' > "${BASE_ROOT}/etc/apt/sources.list"
+deb http://deb.debian.org/debian trixie main contrib non-free-firmware
+deb http://deb.debian.org/debian trixie-updates main contrib non-free-firmware
+deb http://security.debian.org/debian-security trixie-security main contrib non-free-firmware
+EOF
 echo 'Acquire::ForceIPv4 "true";' > "${BASE_ROOT}/etc/apt/apt.conf.d/99force-ipv4"
 echo "cerove" > "${BASE_ROOT}/etc/hostname"
 cat <<'EOF' > "${BASE_ROOT}/etc/hosts"
