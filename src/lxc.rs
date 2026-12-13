@@ -33,6 +33,8 @@ pub struct ContainerView {
     pub swap_max_mb: u64,
     pub memory_used_bytes: u64,
     pub swap_used_bytes: u64,
+    pub cpu_usage_usec: u64,
+    pub disk_io_bytes: u64,
     pub uptime_secs: u64,
     pub bridge: String,
     pub arch: String,
@@ -95,6 +97,8 @@ pub fn parse_lxc_ls(output: &str) -> Vec<ContainerView> {
                 read_ct_config_meta(&name);
             let memory_used_bytes = read_ct_cgroup_u64(&name, "memory.current");
             let swap_used_bytes = read_ct_cgroup_u64(&name, "memory.swap.current");
+            let cpu_usage_usec = read_ct_cpu_usec(&name);
+            let disk_io_bytes = read_ct_io_bytes(&name);
             let uptime_secs = read_ct_uptime(&name);
             let dns = read_ct_dns(&name, &rootfs_path);
             list.push(ContainerView {
@@ -107,6 +111,8 @@ pub fn parse_lxc_ls(output: &str) -> Vec<ContainerView> {
                 swap_max_mb,
                 memory_used_bytes,
                 swap_used_bytes,
+                cpu_usage_usec,
+                disk_io_bytes,
                 uptime_secs,
                 bridge,
                 arch,
@@ -174,6 +180,42 @@ fn read_ct_cgroup_u64(name: &str, file: &str) -> u64 {
             if let Ok(b) = raw.trim().parse::<u64>() {
                 return b;
             }
+        }
+    }
+    0
+}
+
+fn read_ct_cpu_usec(name: &str) -> u64 {
+    for p in [
+        format!("/sys/fs/cgroup/lxc.payload.{name}/cpu.stat"),
+        format!("/sys/fs/cgroup/lxc/{name}/cpu.stat"),
+    ] {
+        if let Ok(raw) = fs::read_to_string(p) {
+            for line in raw.lines() {
+                if let Some(rest) = line.strip_prefix("usage_usec ") {
+                    if let Ok(v) = rest.trim().parse::<u64>() {
+                        return v;
+                    }
+                }
+            }
+        }
+    }
+    0
+}
+
+fn read_ct_io_bytes(name: &str) -> u64 {
+    for p in [
+        format!("/sys/fs/cgroup/lxc.payload.{name}/io.stat"),
+        format!("/sys/fs/cgroup/lxc/{name}/io.stat"),
+    ] {
+        if let Ok(raw) = fs::read_to_string(p) {
+            let mut total = 0u64;
+            for tok in raw.split_whitespace() {
+                if let Some(v) = tok.strip_prefix("rbytes=").or_else(|| tok.strip_prefix("wbytes=")) {
+                    total = total.saturating_add(v.parse::<u64>().unwrap_or(0));
+                }
+            }
+            return total;
         }
     }
     0

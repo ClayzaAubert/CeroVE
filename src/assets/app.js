@@ -40,6 +40,7 @@ const state = {
   firewall: [],
   history: [],
   ctHistory: {},
+  vmHistory: {},
   interfaces: [],
   schedules: [],
   users: [],
@@ -157,16 +158,56 @@ async function refreshAll(silent = false) {
       api("/storage/pools").catch(() => ({ data: [] })),
       api("/node/history").catch(() => ({ data: [] })),
     ]);
+    const nowMs = Date.now();
     state.vms = vms.data || [];
+    for (const v of state.vms) {
+      const h = (state.vmHistory[v.id] ||= { cpu: [], mem: [], io: [], lastCpu: null, lastIo: null, lastMs: 0, cpuPct: 0 });
+      const running = v.status === "running";
+      const dtMs = h.lastMs ? Math.max(200, nowMs - h.lastMs) : 0;
+      const vcpus = Math.max(1, (v.sockets || 1) * (v.cores || 1));
+      let cpuPct = 0;
+      let ioKbps = 0;
+      if (running && dtMs && h.lastCpu !== null && (v.cpu_usage_usec || 0) >= h.lastCpu) {
+        cpuPct = Math.min(100, Number((((v.cpu_usage_usec - h.lastCpu) / (dtMs * 10 * vcpus))).toFixed(1)));
+      }
+      if (running && dtMs && h.lastIo !== null && (v.disk_io_bytes || 0) >= h.lastIo) {
+        ioKbps = Number((((v.disk_io_bytes - h.lastIo) / (dtMs / 1000)) / 1024).toFixed(1));
+      }
+      h.lastCpu = running ? (v.cpu_usage_usec || 0) : null;
+      h.lastIo = running ? (v.disk_io_bytes || 0) : null;
+      h.lastMs = nowMs;
+      h.cpuPct = cpuPct;
+      const mMax = (v.memory_mb || 512) * 1024 * 1024;
+      h.cpu.push(cpuPct);
+      h.mem.push(running ? Math.min(100, pct(v.mem_used_bytes || 0, mMax)) : 0);
+      h.io.push(ioKbps);
+      if (h.cpu.length > 40) { h.cpu.shift(); h.mem.shift(); h.io.shift(); }
+    }
     state.containers = cts.data || [];
     for (const c of state.containers) {
-      const h = (state.ctHistory[c.name] ||= { mem: [], swap: [] });
+      const h = (state.ctHistory[c.name] ||= { cpu: [], mem: [], swap: [], io: [], lastCpu: null, lastIo: null, lastMs: 0, cpuPct: 0 });
+      const running = c.state === "running";
+      const dtMs = h.lastMs ? Math.max(200, nowMs - h.lastMs) : 0;
+      const cores = Math.max(1, c.cores || 1);
+      let cpuPct = 0;
+      let ioKbps = 0;
+      if (running && dtMs && h.lastCpu !== null && (c.cpu_usage_usec || 0) >= h.lastCpu) {
+        cpuPct = Math.min(100, Number((((c.cpu_usage_usec - h.lastCpu) / (dtMs * 10 * cores))).toFixed(1)));
+      }
+      if (running && dtMs && h.lastIo !== null && (c.disk_io_bytes || 0) >= h.lastIo) {
+        ioKbps = Number((((c.disk_io_bytes - h.lastIo) / (dtMs / 1000)) / 1024).toFixed(1));
+      }
+      h.lastCpu = running ? (c.cpu_usage_usec || 0) : null;
+      h.lastIo = running ? (c.disk_io_bytes || 0) : null;
+      h.lastMs = nowMs;
+      h.cpuPct = cpuPct;
       const mMax = (c.memory_max_mb || 512) * 1024 * 1024;
       const sMax = (c.swap_max_mb || 0) * 1024 * 1024;
-      h.mem.push(c.state === "running" ? pct(c.memory_used_bytes || 0, mMax) : 0);
-      h.swap.push(c.state === "running" && sMax > 0 ? pct(c.swap_used_bytes || 0, sMax) : 0);
-      if (h.mem.length > 40) h.mem.shift();
-      if (h.swap.length > 40) h.swap.shift();
+      h.cpu.push(cpuPct);
+      h.mem.push(running ? Math.min(100, pct(c.memory_used_bytes || 0, mMax)) : 0);
+      h.swap.push(running && sMax > 0 ? Math.min(100, pct(c.swap_used_bytes || 0, sMax)) : 0);
+      h.io.push(ioKbps);
+      if (h.cpu.length > 40) { h.cpu.shift(); h.mem.shift(); h.swap.shift(); h.io.shift(); }
     }
     state.tasks = tasks.data || [];
     state.pools = pools.data || [];
@@ -897,32 +938,32 @@ function renderMain() {
       if (state.tab === "summary") {
         const vmStore = vm.storage || "local";
         const running = vm.status === "running";
-        const hostCpu = (state.history || []).map((p) => Number((p.cpu_percent || 0).toFixed(1)));
-        const hostMem = (state.history || []).map((p) => Number((p.mem_percent || 0).toFixed(1)));
+        const vh = state.vmHistory[vm.id] || { cpu: [0], mem: [0], io: [0], cpuPct: 0 };
         const hostNet = (state.history || []).map((p) => Number((p.net_rx_kbps || 0).toFixed(1)));
         const vcpuCount = (vm.sockets || 1) * vm.cores;
-        const cpuPct = running ? Math.min(100, Number((t?.cpu_percent || 0).toFixed(1))) : 0;
-        const memPct = running ? Math.min(100, pct(t?.mem_used_bytes || 0, t?.mem_total_bytes || 1)) : 0;
+        const cpuPct = running ? (vh.cpuPct || 0) : 0;
+        const memUsedB = running ? (vm.mem_used_bytes || 0) : 0;
+        const memPct = running ? Math.min(100, pct(memUsedB, vm.memory_mb * 1024 * 1024)) : 0;
         html = `<div class="spec-grid" style="margin-bottom:12px;">
           <section class="panel"><div class="panel-head"><h2>Status</h2><span class="status-tag status-${esc(vm.status)}">${running ? "Running" : "Stopped"}</span></div>
             <table class="kv-table"><tbody>
               <tr><td>Status</td><td><strong>${running ? "running" : "stopped"}</strong></td></tr>
               <tr><td>HA State</td><td>none</td></tr>
               <tr><td>Node</td><td><code>${esc(t?.hostname || "cerove")}</code></td></tr>
+              <tr><td>Uptime</td><td>${running ? formatUptime(vm.uptime_secs || 0) : "-"}</td></tr>
               <tr><td>CPU usage</td><td>${cpuPct.toFixed(1)}% of ${vcpuCount} CPU(s) (<code>${esc(vm.cpu_type)}</code>)<div class="bar" style="margin-top:4px;"><div class="bar-fill" style="width:${Math.round(cpuPct)}%"></div></div></td></tr>
-              <tr><td>Memory usage</td><td>${running ? `${memPct}%` : "0%"} of <strong>${vm.memory_mb} MiB</strong><div class="bar" style="margin-top:4px;"><div class="bar-fill" style="width:${memPct}%"></div></div></td></tr>
+              <tr><td>Memory usage</td><td>${memPct}% (${formatBytes(memUsedB)} of <strong>${vm.memory_mb} MiB</strong>)<div class="bar" style="margin-top:4px;"><div class="bar-fill" style="width:${memPct}%"></div></div></td></tr>
               <tr><td>Bootdisk</td><td><code>${esc(vmStore)}:vm-${vm.id}.qcow2</code> (${vm.disk_gb} GiB, ${esc(vm.disk_bus)})</td></tr>
-              <tr><td>Network</td><td><code>${esc(vm.bridge)}</code>${vm.vlan ? ` (VLAN ${vm.vlan})` : ""}</td></tr>
-              <tr><td>BIOS / Machine</td><td><code>${esc(vm.bios)} / ${esc(vm.machine)}</code> · VNC <code>${vm.vnc_port}</code></td></tr>
+              <tr><td>Network</td><td><code>${esc(vm.bridge)}</code>${vm.vlan ? ` (VLAN ${vm.vlan})` : ""} · VNC <code>${vm.vnc_port}</code></td></tr>
             </tbody></table></section>
           ${renderNotesPanel()}
         </div>
-        <section class="panel"><div class="panel-head"><h2>Performance Graphs</h2><span class="helper-text" style="margin:0;">Real-time VM &amp; host telemetry</span></div>
+        <section class="panel"><div class="panel-head"><h2>Performance Graphs</h2><span class="helper-text" style="margin:0;">Real-time per-VM telemetry (/proc/${vm.pid || "-"})</span></div>
           <div class="spec-grid">
-            ${renderSvgChart("CPU usage (%)", running && hostCpu.length ? hostCpu : [0, 0], 100, "#007368", "%")}
-            ${renderSvgChart("Memory usage (%)", running && hostMem.length ? hostMem : [0, 0], 100, "#2563eb", "%")}
+            ${renderSvgChart("CPU usage (%)", vh.cpu.length > 1 ? vh.cpu : [cpuPct, cpuPct], 100, "#007368", "%")}
+            ${renderSvgChart("Memory usage (%)", vh.mem.length > 1 ? vh.mem : [memPct, memPct], 100, "#2563eb", "%")}
+            ${renderSvgChart("Disk IO (KB/s)", vh.io.length > 1 ? vh.io : [0, 0], 0, "#7c3aed", " KB/s")}
             ${renderSvgChart("Network traffic (KB/s)", running && hostNet.length ? hostNet : [0, 0], 0, "#d97706", " KB/s")}
-            ${renderSvgChart("Disk allocation (GiB)", [vm.disk_gb, vm.disk_gb], Math.max(vm.disk_gb, 10), "#7c3aed", " GiB")}
           </div>
         </section>`;
       } else if (state.tab === "console") {
@@ -1122,9 +1163,8 @@ function renderMain() {
       const swapUsedB = ct?.swap_used_bytes || 0;
       const swapPct = swapMaxB > 0 ? pct(swapUsedB, swapMaxB) : 0;
       const running = ct?.state === "running";
-      const ch = state.ctHistory[state.scopeId] || { mem: [memPct], swap: [swapPct] };
-      const hostNet = (state.history || []).map((p) => Number((p.net_rx_kbps || 0).toFixed(1)));
-      const hostCpu = (state.history || []).map((p) => Number((p.cpu_percent || 0).toFixed(1)));
+      const ch = state.ctHistory[state.scopeId] || { cpu: [0], mem: [memPct], swap: [swapPct], io: [0], cpuPct: 0 };
+      const cpuPct = running ? (ch.cpuPct || 0) : 0;
       html = `<div class="spec-grid" style="margin-bottom:12px;">
         <section class="panel"><div class="panel-head"><h2>Status</h2><span class="status-tag status-${running ? "running" : "stopped"}">${esc(ct?.state || "stopped")}</span></div>
           <table class="kv-table"><tbody>
@@ -1132,7 +1172,7 @@ function renderMain() {
             <tr><td>HA State</td><td>none</td></tr>
             <tr><td>Node</td><td><code>${esc(t?.hostname || "cerove")}</code></td></tr>
             <tr><td>Uptime</td><td>${running ? formatUptime(ct?.uptime_secs || 0) : "-"}</td></tr>
-            <tr><td>CPU usage</td><td>${running ? `${(t?.cpu_percent || 0).toFixed(1)}%` : "0.0%"} of ${ct?.cores || 1} CPU(s)<div class="bar" style="margin-top:4px;"><div class="bar-fill" style="width:${running ? Math.min(100, Math.round(t?.cpu_percent || 0)) : 0}%"></div></div></td></tr>
+            <tr><td>CPU usage</td><td>${cpuPct.toFixed(1)}% of ${ct?.cores || 1} CPU(s)<div class="bar" style="margin-top:4px;"><div class="bar-fill" style="width:${Math.round(cpuPct)}%"></div></div></td></tr>
             <tr><td>Memory usage</td><td>${memPct}% (${formatBytes(memUsedB)} of ${ct?.memory_max_mb || 512} MiB)<div class="bar" style="margin-top:4px;"><div class="bar-fill" style="width:${memPct}%"></div></div></td></tr>
             <tr><td>Swap usage</td><td>${swapPct}% (${formatBytes(swapUsedB)} of ${ct?.swap_max_mb || 0} MiB)<div class="bar" style="margin-top:4px;"><div class="bar-fill" style="width:${swapPct}%"></div></div></td></tr>
             <tr><td>Bootdisk</td><td><code>${esc(ct?.rootfs_path || `/var/lib/lxc/${state.scopeId}/rootfs`)}</code></td></tr>
@@ -1140,12 +1180,12 @@ function renderMain() {
           </tbody></table></section>
         ${renderNotesPanel()}
       </div>
-      <section class="panel"><div class="panel-head"><h2>Performance Graphs</h2><span class="helper-text" style="margin:0;">Real-time cgroup2 &amp; host telemetry</span></div>
+      <section class="panel"><div class="panel-head"><h2>Performance Graphs</h2><span class="helper-text" style="margin:0;">Real-time per-CT cgroup2 telemetry</span></div>
         <div class="spec-grid">
-          ${renderSvgChart("CPU usage (%)", running ? hostCpu : [0, 0], 100, "#007368", "%")}
+          ${renderSvgChart("CPU usage (%)", ch.cpu.length > 1 ? ch.cpu : [cpuPct, cpuPct], 100, "#007368", "%")}
           ${renderSvgChart("Memory usage (%)", ch.mem.length > 1 ? ch.mem : [memPct, memPct], 100, "#2563eb", "%")}
           ${renderSvgChart("Swap usage (%)", ch.swap.length > 1 ? ch.swap : [swapPct, swapPct], 100, "#7c3aed", "%")}
-          ${renderSvgChart("Network traffic (KB/s)", running && hostNet.length ? hostNet : [0, 0], 0, "#d97706", " KB/s")}
+          ${renderSvgChart("Disk IO (KB/s)", ch.io.length > 1 ? ch.io : [0, 0], 0, "#d97706", " KB/s")}
         </div>
       </section>`;
     }

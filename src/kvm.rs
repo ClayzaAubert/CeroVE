@@ -85,6 +85,10 @@ pub struct VmView {
     pub config: VmConfig,
     pub status: String,
     pub pid: Option<u32>,
+    pub mem_used_bytes: u64,
+    pub cpu_usage_usec: u64,
+    pub disk_io_bytes: u64,
+    pub uptime_secs: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -204,6 +208,53 @@ pub fn get_vm_config(id: u32) -> Result<VmConfig, String> {
     serde_json::from_str(&raw).map_err(|e| e.to_string())
 }
 
+fn read_proc_guest_stats(pid: u32) -> (u64, u64, u64, u64) {
+    let mem_bytes = fs::read_to_string(format!("/proc/{pid}/status"))
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("VmRSS:"))
+                .and_then(|v| v.split_whitespace().next())
+                .and_then(|n| n.parse::<u64>().ok())
+        })
+        .unwrap_or(0)
+        .saturating_mul(1024);
+
+    // /proc/<pid>/stat: fields after ')' have utime at index 11 and stime at index 12 (100Hz ticks -> 10_000 usec)
+    let cpu_usec = fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|s| s.rsplit_once(')').map(|(_, rest)| rest.to_string()))
+        .map(|rest| {
+            let f: Vec<&str> = rest.split_whitespace().collect();
+            let utime = f.get(11).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+            let stime = f.get(12).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+            utime.saturating_add(stime).saturating_mul(10_000)
+        })
+        .unwrap_or(0);
+
+    let io_bytes = fs::read_to_string(format!("/proc/{pid}/io"))
+        .ok()
+        .map(|s| {
+            let mut total = 0u64;
+            for l in s.lines() {
+                if let Some(v) = l.strip_prefix("read_bytes:").or_else(|| l.strip_prefix("write_bytes:")) {
+                    total = total.saturating_add(v.trim().parse::<u64>().unwrap_or(0));
+                }
+            }
+            total
+        })
+        .unwrap_or(0);
+
+    let uptime = fs::metadata(format!("/proc/{pid}"))
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| std::time::SystemTime::now().duration_since(t).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    (mem_bytes, cpu_usec, io_bytes, uptime)
+}
+
 pub fn list_vms() -> Result<Vec<VmView>, String> {
     let _ = ensure_dirs();
     let mut out = Vec::new();
@@ -216,10 +267,16 @@ pub fn list_vms() -> Result<Vec<VmView>, String> {
             if let Ok(cfg) = serde_json::from_str::<VmConfig>(&raw) {
                 let pid = read_running_pid(cfg.id);
                 let status = if pid.is_some() { "running" } else { "stopped" }.to_string();
+                let (mem_used_bytes, cpu_usage_usec, disk_io_bytes, uptime_secs) =
+                    pid.map(read_proc_guest_stats).unwrap_or((0, 0, 0, 0));
                 out.push(VmView {
                     config: cfg,
                     status,
                     pid,
+                    mem_used_bytes,
+                    cpu_usage_usec,
+                    disk_io_bytes,
+                    uptime_secs,
                 });
             }
         }
