@@ -499,14 +499,9 @@ pub fn delete_vm(id: u32) -> Result<(), String> {
 }
 
 pub fn list_snapshots(id: u32) -> Result<Vec<SnapshotInfo>, String> {
-    let storage_id = req
-        .storage
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("local")
-        .to_string();
-    let disk = vm_disk_path_for(id, &storage_id);
+    let disk = get_vm_config(id)
+        .map(|c| vm_disk_path_for(id, &c.storage))
+        .unwrap_or_else(|_| vm_disk_path(id));
     if !disk.exists() {
         return Ok(Vec::new());
     }
@@ -741,14 +736,7 @@ pub fn add_vm_disk(id: u32, size_gb: u64) -> Result<VmConfig, String> {
 pub fn resize_vm_disk(id: u32, add_gb: u64) -> Result<VmConfig, String> {
     let add = add_gb.clamp(1, 10240);
     let mut cfg = get_vm_config(id)?;
-    let storage_id = req
-        .storage
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("local")
-        .to_string();
-    let disk = vm_disk_path_for(id, &storage_id);
+    let disk = vm_disk_path_for(id, &cfg.storage);
     if !disk.exists() {
         return Err(format!("Disk for VM {id} not found"));
     }
