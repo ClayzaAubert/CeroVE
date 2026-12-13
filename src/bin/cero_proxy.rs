@@ -103,10 +103,10 @@ where
     let head = String::from_utf8_lossy(&buf[..n]);
     let first_line = head.lines().next().unwrap_or("");
 
-    // Serve embedded static UI directly from non-root cero-proxy
+    // Serve embedded static UI directly from non-root cero-proxy (no-cache so updates apply instantly)
     if let Some((ct, body)) = match_static_asset(first_line) {
         let resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nCache-Control: no-store, no-cache, must-revalidate\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         );
         let _ = client.write_all(resp.as_bytes()).await;
