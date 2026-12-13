@@ -159,6 +159,7 @@
         </div>
         <div class="wiz-panel" data-wiz-panel="3" hidden>
           <div class="field-row">
+            <div class="field-group"><label for="vm-disk-storage">Storage Pool</label><select id="vm-disk-storage" name="storage"><option value="local">local</option></select></div>
             <div class="field-group"><label for="vm-bus">Bus / Device</label><select id="vm-bus" name="disk_bus"><option value="virtio">VirtIO Block</option><option value="scsi">SCSI / IDE</option></select></div>
             <div class="field-group"><label for="vm-disk">Disk size (GiB)</label><input id="vm-disk" name="disk_gb" type="number" min="1" value="20" required /></div>
           </div>
@@ -276,6 +277,21 @@
             <thead><tr><th>Package</th><th>Distribution</th><th>Release</th><th>Status</th><th>Action</th></tr></thead>
             <tbody id="ct-tpl-catalog-body"></tbody>
           </table>
+        </div>
+      </div>
+    </dialog>
+
+    <!-- Disk Detail Modal (S.M.A.R.T + Temperature + Drive Standby HDD Spindown) -->
+    <dialog class="modal modal-wizard" id="disk-detail-modal" aria-labelledby="dd-title">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h2 id="dd-title">Disk detail</h2>
+          <button type="button" class="icon-btn" data-close-modal="disk-detail-modal" aria-label="Close">&times;</button>
+        </div>
+        <div id="dd-body">Loading S.M.A.R.T telemetry...</div>
+        <div class="modal-footer">
+          <div class="spacer"></div>
+          <button type="button" class="btn-secondary" data-close-modal="disk-detail-modal">Close</button>
         </div>
       </div>
     </dialog>

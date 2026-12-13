@@ -332,6 +332,14 @@ th { font-family: var(--font-mono); font-size: 0.72rem; text-transform: uppercas
 .spec-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
 .kv-table td:first-child { color: var(--text-muted); font-family: var(--font-mono); font-size: 0.78rem; width: 42%; }
 .notes-area { width: 100%; min-height: 88px; resize: vertical; font-family: var(--font-mono); font-size: 0.8rem; }
+.sub-tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--border); margin-bottom: 12px; }
+.sub-tab { background: transparent; border: none; border-bottom: 2px solid transparent; padding: 6px 12px; font-size: 0.83rem; color: var(--text-muted); }
+.sub-tab.active { color: var(--accent); border-bottom-color: var(--accent); font-weight: 600; }
+.dd-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
+.dd-metrics { display: flex; gap: 28px; margin-bottom: 12px; }
+.dd-metric-lbl { font-size: 0.76rem; color: var(--text-muted); }
+.dd-metric-val { font-family: var(--font-mono); font-size: 1.05rem; font-weight: 600; }
+.dd-standby { border-top: 1px solid var(--border); padding-top: 12px; margin-top: 12px; }
 
 .mobile-only { display: none; }
 

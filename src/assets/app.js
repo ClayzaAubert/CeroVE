@@ -10,6 +10,11 @@ const state = {
   dockTab: "tasks",
   dockCollapsed: false,
   openDrawer: "",
+  diskSubTab: "physical",
+  detailedDisks: [],
+  raidArrays: [],
+  smb: { installed: false, active: false, shares: [], users: [] },
+  activeDiskDevice: "",
   wizStep: 0,
   ctWizStep: 0,
   services: [],
@@ -189,6 +194,18 @@ async function refreshAll(silent = false) {
       const updRes = await api("/node/updates").catch(() => ({ data: [] }));
       state.updates = updRes.data || [];
     }
+    if (state.scopeType === "node" && state.tab === "disks") {
+      const [ddRes, rRes] = await Promise.all([
+        api("/disks/detailed").catch(() => ({ data: [] })),
+        api("/raid").catch(() => ({ data: [] })),
+      ]);
+      state.detailedDisks = ddRes.data || [];
+      state.raidArrays = rRes.data || [];
+    }
+    if (state.scopeType === "node" && state.tab === "smb") {
+      const sRes = await api("/smb").catch(() => ({ data: null }));
+      if (sRes.data) state.smb = sRes.data;
+    }
     if (state.scopeType === "node" && state.tab === "ceph") {
       const cRes = await api("/ceph/status").catch(() => ({ data: null }));
       state.ceph = cRes.data || null;
@@ -277,6 +294,7 @@ const ICONS = {
   options: '<path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/>',
   ceph: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4"/><path d="M12 3v5M12 16v5M3 12h5M16 12h5"/>',
   acme: '<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
+  smb: '<path d="M4 12h16M4 6h16M4 18h10"/><circle cx="18" cy="18" r="2.5"/>',
 };
 
 function ico(name, cls = "") {
@@ -393,6 +411,7 @@ function getContextTabs() {
       ["ceph", "Ceph"],
       ["pci", "PCIe / GPU"],
       ["disks", "Disks"],
+      ["smb", "NAS / SMB Shares"],
     ];
   }
   if (state.scopeType === "vm") {
@@ -681,7 +700,9 @@ function renderMain() {
         <form id="pool-form" class="field-row" style="margin-bottom:12px;align-items:end;">
           <div class="field-group" style="margin:0;"><label>Pool ID</label><input name="id" required placeholder="nas-nfs" /></div>
           <div class="field-group" style="margin:0;"><label>Type</label><select name="kind"><option value="dir">Directory</option><option value="nfs">NFS</option><option value="cifs">SMB / CIFS</option><option value="zfs">ZFS Pool</option><option value="lvmthin">LVM-Thin</option></select></div>
-          <div class="field-group" style="margin:0;"><label>Target / Export</label><input name="target" required placeholder="192.168.1.10:/export or rpool" /></div>
+          <div class="field-group" style="margin:0;"><label>Target / Export</label><input name="target" required placeholder="192.168.1.10:/export or //ip/share" /></div>
+          <div class="field-group" style="margin:0;"><label>Username (SMB opt.)</label><input name="username" placeholder="Optional" /></div>
+          <div class="field-group" style="margin:0;"><label>Password (SMB opt.)</label><input name="password" type="password" placeholder="Optional" /></div>
           <div class="field-group" style="margin:0;"><label>Content</label><input name="content" value="images, backups" /></div>
           <button type="submit" class="btn-primary">Add Storage</button>
         </form>
@@ -777,9 +798,81 @@ function renderMain() {
       html = `<section class="panel"><div class="panel-head"><h2>Host PCIe / GPU Devices (VFIO Passthrough)</h2></div>
         <div class="table-wrap"><table><thead><tr><th>BDF Address</th><th>Device</th></tr></thead>
         <tbody>${state.pciDevices.map((d) => `<tr><td><code>${esc(d.bdf)}</code></td><td>${esc(d.description)}</td></tr>`).join("") || `<tr><td colspan="2">No PCI devices reported (lspci).</td></tr>`}</tbody></table></div></section>`;
+    } else if (state.tab === "smb") {
+      const s = state.smb || { installed: false, active: false, shares: [], users: [] };
+      const hostIp = window.location.hostname || "cerove";
+      html = `<section class="panel">
+        <div class="panel-head">
+          <h2>NAS / SMB Shares (Samba)</h2>
+          <div class="action-row">
+            <span class="status-tag status-${s.active ? "running" : "stopped"}">${s.installed ? (s.active ? "Samba Active" : "Samba Stopped") : "Not Installed"}</span>
+            ${s.installed ? "" : `<button type="button" class="btn-primary btn-sm" id="smb-install-btn">Install Samba</button>`}
+            <button type="button" class="btn-primary btn-sm" data-toggle-drawer="smb-add">+ Add Share</button>
+            <button type="button" class="btn-secondary btn-sm" data-toggle-drawer="smb-user">+ SMB User</button>
+          </div>
+        </div>
+        <p class="helper-text">Windows / Mac / Mobile Path: <code>\\\\${esc(hostIp)}\\&lt;share-name&gt;</code> &nbsp;|&nbsp; Workgroup: <code>WORKGROUP</code></p>
+        ${state.openDrawer === "smb-add" ? `<form id="smb-share-form" class="drawer-form field-row" style="align-items:end;">
+          <div class="field-group" style="margin:0;"><label>Share Name</label><input name="name" required placeholder="media" /></div>
+          <div class="field-group" style="margin:0;"><label>Directory / Mounted Disk</label><input name="path" required placeholder="/mnt/cero-disks/media" list="mounted-paths-list" /><datalist id="mounted-paths-list">${state.pools.map((p) => `<option value="${esc(p.mountpoint)}"></option>`).join("")}</datalist></div>
+          <div class="field-group" style="margin:0;"><label>Access</label><select name="guest_ok"><option value="1">Public (Guest)</option><option value="0">Private (SMB User)</option></select></div>
+          <div class="field-group" style="margin:0;"><label>Permission</label><select name="read_only"><option value="0">Read / Write</option><option value="1">Read Only</option></select></div>
+          <div class="field-group" style="margin:0;"><label>Valid Users (if Private)</label><input name="valid_users" placeholder="nasadmin" /></div>
+          <button type="submit" class="btn-primary">Create Share</button>
+        </form>` : ""}
+        ${state.openDrawer === "smb-user" ? `<form id="smb-user-form" class="drawer-form field-row" style="align-items:end;">
+          <div class="field-group" style="margin:0;"><label>SMB Username</label><input name="username" required placeholder="nasadmin" /></div>
+          <div class="field-group" style="margin:0;"><label>Password</label><input name="password" type="password" required minlength="4" /></div>
+          <button type="submit" class="btn-primary">Save SMB User</button>
+        </form>` : ""}
+        <div class="table-wrap"><table><thead><tr><th>Share Name</th><th>Path</th><th>Access</th><th>Permission</th><th>Action</th></tr></thead>
+        <tbody>${(s.shares || []).map((sh) => `<tr><td><strong>${esc(sh.name)}</strong></td><td><code>${esc(sh.path)}</code></td><td>${sh.guest_ok ? "Public (Guest)" : `Private (${esc(sh.valid_users || "auth")})`}</td><td>${sh.read_only ? "Read Only" : "Read / Write"}</td><td><button type="button" class="btn-danger btn-xs" data-smb-del="${esc(sh.name)}">Remove</button></td></tr>`).join("") || `<tr><td colspan="5">No SMB shares yet. Click <strong>+ Add Share</strong> to turn any disk or folder into a NAS share.</td></tr>`}</tbody></table></div>
+      </section>
+      <section class="panel">
+        <div class="panel-head"><h2>SMB Users (Windows / Mac Authentication)</h2></div>
+        <div class="table-wrap"><table><thead><tr><th>Username</th><th>Status</th><th>Action</th></tr></thead>
+        <tbody>${(s.users || []).map((u) => `<tr><td><strong>${esc(u)}</strong></td><td><span class="status-tag status-running">Active</span></td><td><button type="button" class="btn-danger btn-xs" data-smb-user-del="${esc(u)}">Remove</button></td></tr>`).join("") || `<tr><td colspan="3">No private SMB users created.</td></tr>`}</tbody></table></div>
+      </section>`;
     } else {
-      html = `<section class="panel"><div class="panel-head"><h2>Host Disks</h2></div>
-        <ul style="margin:0;padding-left:18px;font-family:var(--font-mono);font-size:0.84rem;">${state.disks.map((d) => `<li>${esc(d)}</li>`).join("") || "<li>No block disks</li>"}</ul></section>`;
+      const sub = state.diskSubTab || "physical";
+      const unmounted = state.detailedDisks.filter((d) => d.mountpoint === "-" || !d.mountpoint);
+      html = `<section class="panel">
+        <div class="panel-head">
+          <h2>Disks, S.M.A.R.T &amp; RAID Storage</h2>
+          <div class="action-row">
+            <button type="button" class="btn-secondary btn-sm" id="scan-raid-btn">Scan &amp; Import RAID</button>
+            <button type="button" class="btn-primary btn-sm" data-toggle-drawer="raid-create">+ Create RAID</button>
+          </div>
+        </div>
+        <div class="sub-tabs">
+          <button type="button" class="sub-tab ${sub === "physical" ? "active" : ""}" data-disk-sub="physical">Physical Disks &amp; Import</button>
+          <button type="button" class="sub-tab ${sub === "raid" ? "active" : ""}" data-disk-sub="raid">RAID Arrays (mdadm / Btrfs / ZFS)</button>
+          <button type="button" class="sub-tab ${sub === "mounted" ? "active" : ""}" data-disk-sub="mounted">Mounted Storage Pools</button>
+        </div>
+        ${state.openDrawer === "raid-create" ? `<form id="raid-create-form" class="drawer-form field-row" style="align-items:end;">
+          <div class="field-group" style="margin:0;"><label>Array / Pool Name</label><input name="name" required placeholder="nas-raid1" /></div>
+          <div class="field-group" style="margin:0;"><label>Engine</label><select name="engine"><option value="mdadm">mdadm (Linux RAID)</option><option value="btrfs">Btrfs Native RAID</option><option value="zfs">ZFS Pool</option></select></div>
+          <div class="field-group" style="margin:0;"><label>RAID Level</label><select name="level"><option value="raid1">RAID 1 / Mirror</option><option value="raid0">RAID 0 (Stripe)</option><option value="raid5">RAID 5 / RAIDZ</option><option value="raid6">RAID 6 / RAIDZ2</option><option value="raid10">RAID 10</option><option value="mirror">ZFS Mirror</option><option value="raidz">ZFS RAIDZ1</option></select></div>
+          <div class="field-group" style="margin:0;"><label>Devices (comma, min 2)</label><input name="devices" required placeholder="/dev/sdb,/dev/sdc" /></div>
+          <button type="submit" class="btn-primary">Create RAID</button>
+        </form>` : ""}
+        ${
+          sub === "raid"
+            ? `<div class="table-wrap"><table><thead><tr><th>Array / Pool</th><th>Engine</th><th>Level</th><th>Devices</th><th>Capacity</th><th>Status</th></tr></thead>
+               <tbody>${state.raidArrays.map((r) => `<tr><td><strong>${esc(r.name)}</strong></td><td><code>${esc(r.engine)}</code></td><td>${esc(r.level)}</td><td><code>${esc(r.devices)}</code></td><td>${esc(r.capacity)}</td><td><span class="status-tag status-running">${esc(r.status)}</span></td></tr>`).join("") || `<tr><td colspan="6">No RAID arrays detected. Click <strong>Scan &amp; Import RAID</strong> (TrueNAS / ZimaOS / FygoOS) or <strong>+ Create RAID</strong>.</td></tr>`}</tbody></table></div>`
+            : sub === "mounted"
+            ? `<div class="table-wrap"><table><thead><tr><th>Pool ID</th><th>Type</th><th>Mountpoint</th><th>Content</th><th>Action</th></tr></thead>
+               <tbody>${state.pools.map((p) => `<tr><td><strong>${esc(p.id)}</strong></td><td><code>${esc(p.kind)}</code></td><td><code>${esc(p.mountpoint)}</code></td><td>${esc(p.content)}</td><td><button type="button" class="btn-secondary btn-xs" data-quick-smb="${esc(p.id)}|${esc(p.mountpoint)}">Share via SMB</button></td></tr>`).join("")}</tbody></table></div>`
+            : `<div class="table-wrap"><table><thead><tr><th>Device</th><th>Size</th><th>Type</th><th>Format</th><th>Mountpoint</th><th>Model</th><th>Actions</th></tr></thead>
+               <tbody>${state.detailedDisks.map((d) => `<tr>
+                 <td><code>${esc(d.path)}</code></td><td>${esc(d.size)}</td><td>${esc(d.disk_type)}</td><td><code>${esc(d.fstype)}</code></td><td><code>${esc(d.mountpoint)}</code></td><td>${esc(d.model)}</td>
+                 <td><div class="action-row">
+                   ${d.kind === "disk" ? `<button type="button" class="btn-secondary btn-xs" data-disk-detail="${esc(d.path)}">Detail / SMART</button>` : ""}
+                   ${d.mountpoint === "-" && d.fstype !== "-" ? `<button type="button" class="btn-primary btn-xs" data-disk-mount="${esc(d.path)}|${esc(d.name)}">Import &amp; Mount</button>` : ""}
+                   ${d.mountpoint === "-" ? `<button type="button" class="btn-danger btn-xs" data-disk-fmt="${esc(d.path)}">Format</button>` : ""}
+                 </div></td></tr>`).join("") || `<tr><td colspan="7">No block disks detected (${unmounted.length}).</td></tr>`}</tbody></table></div>`
+        }
+      </section>`;
     }
   } else if (state.scopeType === "vm") {
     const vm = state.vms.find((v) => String(v.id) === String(state.scopeId));
@@ -839,6 +932,7 @@ function renderMain() {
             <button type="button" class="btn-primary btn-sm" data-toggle-drawer="vm-hw">Edit</button>
             <button type="button" class="btn-secondary btn-sm" data-toggle-drawer="vm-disk">Add Disk</button>
             <button type="button" class="btn-secondary btn-sm" data-toggle-drawer="vm-resize">Resize Disk</button>
+            <button type="button" class="btn-secondary btn-sm" data-toggle-drawer="vm-import">Import Disk</button>
           </div></div>
           ${state.openDrawer === "vm-hw" ? `<form id="edit-vm-form" class="drawer-form field-row" style="align-items:end;">
             <div class="field-group" style="margin:0;"><label>Cores</label><input name="cores" type="number" min="1" max="128" value="${vm.cores}" /></div>
@@ -857,6 +951,10 @@ function renderMain() {
           ${state.openDrawer === "vm-resize" ? `<form id="resize-disk-form" class="drawer-form field-row" style="align-items:end;">
             <div class="field-group" style="margin:0;"><label>Increment Primary Disk (+GiB)</label><input name="size_gb" type="number" min="1" value="10" /></div>
             <button type="submit" class="btn-primary">Resize</button>
+          </form>` : ""}
+          ${state.openDrawer === "vm-import" ? `<form id="import-disk-form" class="drawer-form field-row" style="align-items:end;">
+            <div class="field-group" style="margin:0;"><label>Source Disk Path (.vmdk / .vdi / .vhdx / .raw / .img)</label><input name="source_path" required placeholder="/mnt/cero-disks/nas/vm.vmdk" /></div>
+            <button type="submit" class="btn-primary">Convert &amp; Attach</button>
           </form>` : ""}
           <div class="table-wrap"><table class="kv-table"><tbody>
             <tr><td>Memory</td><td><strong>${vm.memory_mb} MiB</strong></td></tr>
@@ -1226,7 +1324,9 @@ function bindEvents() {
   $("#open-vm-modal-btn").addEventListener("click", () => {
     const bridges = state.telemetry?.bridges || ["vmbr0"];
     $("#vm-bridge").innerHTML = bridges.map((b) => `<option value="${esc(b)}">${esc(b)}</option>`).join("");
-    $("#vm-iso-storage").innerHTML = (state.pools.length ? state.pools : [{ id: "local" }]).map((p) => `<option value="${esc(p.id)}">${esc(p.id)}</option>`).join("");
+    const poolOpts = (state.pools.length ? state.pools : [{ id: "local" }]).map((p) => `<option value="${esc(p.id)}">${esc(p.id)}</option>`).join("");
+    $("#vm-iso-storage").innerHTML = poolOpts;
+    if ($("#vm-disk-storage")) $("#vm-disk-storage").innerHTML = poolOpts;
     $("#vm-iso").innerHTML = [`<option value="">-- Select ISO image --</option>`, ...state.isos.map((i) => `<option value="${esc(i.name)}">${esc(i.name)} (${formatBytes(i.size_bytes)})</option>`)].join("");
     $("#vm-error").hidden = true;
     setWizStep(0);
@@ -1326,6 +1426,11 @@ function bindEvents() {
       if (isoSel) isoSel.disabled = noMedia;
       if (stSel) stSel.disabled = noMedia;
     }
+    if (e.target.id === "dd-spindown-sel" && state.activeDiskDevice) {
+      api("/disks/spindown", "POST", { device: state.activeDiskDevice, timeout_mins: Number(e.target.value) })
+        .then((r) => flash(r.message || "Spindown timeout updated."))
+        .catch((err) => alert(err.message));
+    }
     if (e.target.id === "vm-ostype") {
       const verSel = $("#vm-osver");
       if (!verSel) return;
@@ -1393,6 +1498,7 @@ function bindEvents() {
         id: idRaw ? Number(idRaw) : null,
         name: String(fd.get("name")), sockets: Number(fd.get("sockets")), cores: Number(fd.get("cores")),
         cpu_type: String(fd.get("cpu_type")), memory_mb: Number(fd.get("memory_mb")), disk_gb: Number(fd.get("disk_gb")),
+        storage: String(fd.get("storage") || "local"),
         disk_bus: String(fd.get("disk_bus")), machine: String(fd.get("machine")), bios: String(fd.get("bios")),
         bridge: String(fd.get("bridge")), vlan: vlanRaw ? Number(vlanRaw) : null,
         iso: fd.get("os_media") === "none" ? null : (String(fd.get("iso")) || null),
@@ -1508,6 +1614,119 @@ function bindEvents() {
       const name = drawerBtn.dataset.toggleDrawer;
       state.openDrawer = state.openDrawer === name ? "" : name;
       renderMain();
+      return;
+    }
+
+    const dSub = e.target.closest("[data-disk-sub]");
+    if (dSub) {
+      state.diskSubTab = dSub.dataset.diskSub;
+      renderMain();
+      return;
+    }
+
+    const dDet = e.target.closest("[data-disk-detail]");
+    if (dDet) {
+      const dev = dDet.dataset.diskDetail;
+      state.activeDiskDevice = dev;
+      $("#dd-body").innerHTML = "Loading S.M.A.R.T &amp; HDD Standby telemetry...";
+      $("#disk-detail-modal").showModal();
+      try {
+        const res = await api(`/disks/detail?device=${encodeURIComponent(dev)}`);
+        const d = res.data;
+        const tempColor = d.temperature_c == null ? "var(--text-muted)" : d.temperature_c >= 55 ? "var(--danger)" : d.temperature_c >= 45 ? "#d97706" : "var(--ok)";
+        const healthCls = d.health === "Healthy" ? "running" : "stopped";
+        const timeouts = [[0, "Disabled"], [5, "5 Minutes"], [10, "10 Minutes"], [15, "15 Minutes"], [30, "30 Minutes"], [60, "1 Hour"], [120, "2 Hours"]];
+        $("#dd-body").innerHTML = `
+          <div class="dd-head">
+            <div><strong style="font-size:1.02rem;">${esc(d.model)}</strong><div class="helper-text" style="margin:0;"><code>${esc(d.device)}</code></div></div>
+            <div class="action-row"><span class="helper-text" style="margin:0;">Disk state</span><span class="status-tag status-${healthCls}">${esc(d.health)}</span></div>
+          </div>
+          <div class="dd-metrics">
+            <div><div class="dd-metric-lbl">Power-on hours (S.M.A.R.T)</div><div class="dd-metric-val">${d.power_on_hours != null ? `${d.power_on_hours} hours` : "N/A"}</div></div>
+            <div><div class="dd-metric-lbl">Temperature</div><div class="dd-metric-val" style="color:${tempColor};">${d.temperature_c != null ? `${d.temperature_c}°C` : "N/A"}</div></div>
+          </div>
+          <div class="table-wrap"><table class="kv-table"><tbody>
+            <tr><td>Disk capacity</td><td><strong>${esc(d.capacity)}</strong></td></tr>
+            <tr><td>Disk type</td><td><strong>${esc(d.disk_type)}</strong></td></tr>
+            <tr><td>Used by</td><td>${esc(d.used_by)}</td></tr>
+            <tr><td>Disk brand / Model</td><td>${esc(d.model)}</td></tr>
+            <tr><td>SN Number</td><td><code>${esc(d.serial)}</code></td></tr>
+          </tbody></table></div>
+          <div class="dd-standby">
+            <div class="dd-head" style="margin-bottom:8px;">
+              <div><strong>Drive Standby (HDD Spindown)</strong><div class="helper-text" style="margin:0;">Puts idle drive to sleep to save power and reduce wear.</div></div>
+              <span class="status-tag status-${d.standby_state.includes("ACTIVE") ? "running" : "stopped"}">${esc(d.standby_state)}</span>
+            </div>
+            <div class="action-row">
+              <label for="dd-spindown-sel" style="font-size:0.82rem;color:var(--text-muted);">Idle Timeout:</label>
+              <select id="dd-spindown-sel" style="min-height:32px;padding:4px 10px;border:1px solid var(--border);border-radius:4px;background:var(--bg);">${timeouts.map(([v, l]) => `<option value="${v}" ${d.idle_timeout_mins === v ? "selected" : ""}>${l}</option>`).join("")}</select>
+              <button type="button" class="btn-secondary btn-sm" id="dd-sleep-now-btn">Sleep Now</button>
+            </div>
+          </div>`;
+      } catch (err) {
+        $("#dd-body").innerHTML = `<div class="error-inline">${esc(err.message)}</div>`;
+      }
+      return;
+    }
+
+    if (e.target.id === "dd-sleep-now-btn" && state.activeDiskDevice) {
+      try { const r = await api("/disks/sleep", "POST", { device: state.activeDiskDevice }); flash(r.message || "Drive put to sleep."); $("#disk-detail-modal").close(); }
+      catch (err) { alert(err.message); }
+      return;
+    }
+
+    const dMount = e.target.closest("[data-disk-mount]");
+    if (dMount) {
+      const [dev, defLabel] = dMount.dataset.diskMount.split("|");
+      const label = prompt(`Mount ${dev} without erasing data. Enter Storage Pool label:`, defLabel || "nas-disk");
+      if (!label) return;
+      try { await api("/disks/mount", "POST", { device: dev, label, register_pool: true }); flash(`Mounted ${dev} as Storage Pool '${label}'.`); await refreshAll(); }
+      catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+
+    const dFmt = e.target.closest("[data-disk-fmt]");
+    if (dFmt) {
+      const dev = dFmt.dataset.diskFmt;
+      const fs = prompt(`WARNING: ERASES ALL DATA on ${dev}! Enter filesystem (btrfs, ext4, or xfs):`, "btrfs");
+      if (!fs) return;
+      try { const r = await api("/disks/format", "POST", { device: dev, fstype: fs }); flash(r.message || "Disk formatted."); await refreshAll(); }
+      catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+
+    if (e.target.id === "scan-raid-btn") {
+      try { const r = await api("/raid/scan", "POST"); flash(r.message || "RAID scan completed."); await refreshAll(); }
+      catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+
+    if (e.target.id === "smb-install-btn" && confirm("Install Samba NAS Server via apt-get?")) {
+      flash("Installing Samba...");
+      try { await api("/smb/install", "POST"); flash("Samba installed and active."); await refreshAll(); }
+      catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+
+    const smbDel = e.target.closest("[data-smb-del]");
+    if (smbDel && confirm(`Remove SMB share '${smbDel.dataset.smbDel}'?`)) {
+      try { await api(`/smb/shares/${encodeURIComponent(smbDel.dataset.smbDel)}`, "DELETE"); await refreshAll(); }
+      catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+
+    const smbUDel = e.target.closest("[data-smb-user-del]");
+    if (smbUDel && confirm(`Remove SMB user '${smbUDel.dataset.smbUserDel}'?`)) {
+      try { await api(`/smb/users/${encodeURIComponent(smbUDel.dataset.smbUserDel)}`, "DELETE"); await refreshAll(); }
+      catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+
+    const qSmb = e.target.closest("[data-quick-smb]");
+    if (qSmb) {
+      const [name, path] = qSmb.dataset.quickSmb.split("|");
+      try { await api("/smb/shares", "POST", { name, path, guest_ok: true, read_only: false }); flash(`Shared '${name}' via SMB (${path}).`); state.tab = "smb"; await refreshAll(); }
+      catch (err) { state.error = err.message; renderMain(); }
       return;
     }
 
@@ -1869,9 +2088,56 @@ function bindEvents() {
           id: String(fd.get("id")),
           kind: String(fd.get("kind")),
           target: String(fd.get("target")),
+          username: String(fd.get("username") || "") || null,
+          password: String(fd.get("password") || "") || null,
           content: String(fd.get("content") || "images, backups"),
         });
         e.target.reset(); flash("Storage pool added."); await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+    if (e.target.id === "raid-create-form") {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      const devs = String(fd.get("devices") || "").split(",").map((s) => s.trim()).filter(Boolean);
+      if (!confirm(`WARNING: Creating RAID will erase ${devs.join(", ")}. Continue?`)) return;
+      try {
+        const r = await api("/raid/create", "POST", { name: String(fd.get("name")), engine: String(fd.get("engine")), level: String(fd.get("level")), devices: devs });
+        state.openDrawer = ""; flash(r.message || "RAID array created."); await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+    if (e.target.id === "smb-share-form") {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      try {
+        await api("/smb/shares", "POST", {
+          name: String(fd.get("name")),
+          path: String(fd.get("path")),
+          guest_ok: String(fd.get("guest_ok")) === "1",
+          read_only: String(fd.get("read_only")) === "1",
+          valid_users: String(fd.get("valid_users") || ""),
+        });
+        state.openDrawer = ""; flash("SMB share created & Samba reloaded."); await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+    if (e.target.id === "smb-user-form") {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      try {
+        await api("/smb/users", "POST", { username: String(fd.get("username")), password: String(fd.get("password")) });
+        state.openDrawer = ""; flash("SMB user saved."); await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+    if (e.target.id === "import-disk-form") {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      flash("Converting & importing virtual disk (qemu-img convert)...");
+      try {
+        await api(`/vms/${state.scopeId}/import-disk`, "POST", { source_path: String(fd.get("source_path")) });
+        state.openDrawer = ""; flash("Virtual disk imported & attached to VM."); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }

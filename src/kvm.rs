@@ -35,6 +35,8 @@ pub struct VmConfig {
     pub cpu_type: String,
     pub memory_mb: u64,
     pub disk_gb: u64,
+    #[serde(default = "default_storage")]
+    pub storage: String,
     #[serde(default = "default_disk_bus")]
     pub disk_bus: String,
     pub iso: Option<String>,
@@ -73,6 +75,9 @@ fn default_cpu_type() -> String {
 fn default_disk_bus() -> String {
     "virtio".into()
 }
+fn default_storage() -> String {
+    "local".into()
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct VmView {
@@ -91,6 +96,7 @@ pub struct CreateVmRequest {
     pub cpu_type: Option<String>,
     pub memory_mb: u64,
     pub disk_gb: u64,
+    pub storage: Option<String>,
     pub disk_bus: Option<String>,
     pub iso: Option<String>,
     pub bridge: Option<String>,
@@ -141,6 +147,21 @@ pub fn vm_config_path(id: u32) -> PathBuf {
 
 pub fn vm_disk_path(id: u32) -> PathBuf {
     images_dir().join(format!("vm-{id}.qcow2"))
+}
+
+pub fn vm_disk_path_for(id: u32, storage_id: &str) -> PathBuf {
+    if storage_id.is_empty() || storage_id == "local" {
+        return vm_disk_path(id);
+    }
+    if let Some(pool) = crate::storage_pools::list_pools()
+        .into_iter()
+        .find(|p| p.id == storage_id)
+    {
+        let dir = Path::new(&pool.mountpoint).join("images");
+        let _ = fs::create_dir_all(&dir);
+        return dir.join(format!("vm-{id}.qcow2"));
+    }
+    vm_disk_path(id)
 }
 
 pub fn vm_cloudinit_path(id: u32) -> PathBuf {
@@ -223,7 +244,14 @@ pub fn create_vm(req: CreateVmRequest) -> Result<VmView, String> {
         return Err(format!("VM ID {id} already exists"));
     }
 
-    let disk = vm_disk_path(id);
+    let storage_id = req
+        .storage
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("local")
+        .to_string();
+    let disk = vm_disk_path_for(id, &storage_id);
     let status = Command::new("qemu-img")
         .args([
             "create",
@@ -247,6 +275,7 @@ pub fn create_vm(req: CreateVmRequest) -> Result<VmView, String> {
         cpu_type: req.cpu_type.unwrap_or_else(default_cpu_type),
         memory_mb: req.memory_mb.max(256),
         disk_gb: req.disk_gb.max(1),
+        storage: storage_id,
         disk_bus: req.disk_bus.unwrap_or_else(default_disk_bus),
         iso: req.iso.filter(|s| !s.trim().is_empty()),
         bridge: req.bridge.unwrap_or_else(|| "vmbr0".into()),
@@ -348,7 +377,7 @@ pub fn start_vm(id: u32) -> Result<(), String> {
         "-machine", &cfg.machine,
         "-smp", &format!("{total_vcpus},sockets={},cores={}", cfg.sockets, cfg.cores),
         "-m", &cfg.memory_mb.to_string(),
-        "-drive", &format!("file={},format=qcow2,if={drive_if}", vm_disk_path(id).display()),
+        "-drive", &format!("file={},format=qcow2,if={drive_if}", vm_disk_path_for(id, &cfg.storage).display()),
         "-vnc", &format!("127.0.0.1:{}", cfg.vnc_port.saturating_sub(5900)),
         "-qmp", &format!("unix:{},server,nowait", vm_qmp_path(id).display()),
         "-pidfile", &vm_pid_path(id).to_string_lossy(),
@@ -470,7 +499,14 @@ pub fn delete_vm(id: u32) -> Result<(), String> {
 }
 
 pub fn list_snapshots(id: u32) -> Result<Vec<SnapshotInfo>, String> {
-    let disk = vm_disk_path(id);
+    let storage_id = req
+        .storage
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("local")
+        .to_string();
+    let disk = vm_disk_path_for(id, &storage_id);
     if !disk.exists() {
         return Ok(Vec::new());
     }
@@ -705,7 +741,14 @@ pub fn add_vm_disk(id: u32, size_gb: u64) -> Result<VmConfig, String> {
 pub fn resize_vm_disk(id: u32, add_gb: u64) -> Result<VmConfig, String> {
     let add = add_gb.clamp(1, 10240);
     let mut cfg = get_vm_config(id)?;
-    let disk = vm_disk_path(id);
+    let storage_id = req
+        .storage
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("local")
+        .to_string();
+    let disk = vm_disk_path_for(id, &storage_id);
     if !disk.exists() {
         return Err(format!("Disk for VM {id} not found"));
     }
@@ -717,6 +760,31 @@ pub fn resize_vm_disk(id: u32, add_gb: u64) -> Result<VmConfig, String> {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
     cfg.disk_gb = cfg.disk_gb.saturating_add(add);
+    let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
+    fs::write(vm_config_path(id), json).map_err(|e| e.to_string())?;
+    Ok(cfg)
+}
+
+pub fn import_vm_disk(id: u32, source_path: &str) -> Result<VmConfig, String> {
+    ensure_dirs()?;
+    let src = source_path.trim();
+    if !src.starts_with('/') || src.contains("..") || !Path::new(src).exists() {
+        return Err(format!("Source disk file not found: {src}"));
+    }
+    let mut cfg = get_vm_config(id)?;
+    let idx = cfg.extra_disks.len() + 1;
+    let dst = images_dir().join(format!("vm-{id}-disk-{idx}.qcow2"));
+    let out = Command::new("qemu-img")
+        .args(["convert", "-O", "qcow2", src, &dst.to_string_lossy()])
+        .output()
+        .map_err(|e| format!("qemu-img convert failed: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    let size_gb = fs::metadata(&dst)
+        .map(|m| (m.len() / (1024 * 1024 * 1024)).max(1))
+        .unwrap_or(1);
+    cfg.extra_disks.push(size_gb);
     let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
     fs::write(vm_config_path(id), json).map_err(|e| e.to_string())?;
     Ok(cfg)

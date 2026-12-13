@@ -40,9 +40,9 @@ use cero_core::enterprise::{
 use cero_core::firewall::{add_rule, apply_nftables, delete_rule, list_rules, AddFirewallRuleRequest};
 use cero_core::kvm::{
     add_vm_disk, clone_vm, convert_to_template, create_snapshot, create_vm, delete_snapshot,
-    delete_vm, ensure_dirs, generate_cloudinit_iso, get_vm_config, isos_dir, list_pci_devices,
-    list_snapshots, list_vms, qmp_shutdown, resize_vm_disk, rollback_snapshot, sanitize_tag,
-    start_vm, stop_vm, update_vm, CloudInitConfig, CreateVmRequest, UpdateVmRequest,
+    delete_vm, ensure_dirs, generate_cloudinit_iso, get_vm_config, import_vm_disk, isos_dir,
+    list_pci_devices, list_snapshots, list_vms, qmp_shutdown, resize_vm_disk, rollback_snapshot,
+    sanitize_tag, start_vm, stop_vm, update_vm, CloudInitConfig, CreateVmRequest, UpdateVmRequest,
 };
 use cero_core::lxc::{
     container_action, create_container, create_ct_snapshot, delete_ct_snapshot,
@@ -51,9 +51,19 @@ use cero_core::lxc::{
     CreateContainerRequest,
 };
 use cero_core::network::{add_bridge, apply_network, list_interfaces, CreateBridgeRequest};
+use cero_core::raid::{
+    create_raid_array, format_physical_disk, get_disk_detail, list_disks_detailed,
+    list_raid_arrays, mount_physical_disk, scan_and_import_raid, set_disk_spindown,
+    sleep_disk_now, CreateRaidRequest, DeviceRequest, FormatDiskRequest, MountDiskRequest,
+    SpindownRequest,
+};
 use cero_core::sdn::{
     add_replication_job, add_vnet, apply_sdn, delete_replication_job, delete_vnet,
     list_replication_jobs, list_vnets, AddReplicationRequest, AddVnetRequest,
+};
+use cero_core::smb::{
+    add_share, delete_share, delete_smb_user, install_samba, set_smb_user, smb_status,
+    AddShareRequest, SetSmbUserRequest,
 };
 use cero_core::storage::{
     delete_iso, download_iso, list_block_disks, list_isos, sanitize_filename, DownloadIsoRequest,
@@ -116,6 +126,16 @@ struct CephOsdRequest {
 struct SaveNoteRequest {
     key: String,
     text: String,
+}
+
+#[derive(Deserialize)]
+struct DiskDetailQuery {
+    device: String,
+}
+
+#[derive(Deserialize)]
+struct ImportDiskRequest {
+    source_path: String,
 }
 
 #[derive(Deserialize)]
@@ -206,7 +226,23 @@ async fn main() {
         .route("/api/v1/vms/{id}/template", post(api_template_vm))
         .route("/api/v1/vms/{id}/disks", post(api_add_vm_disk))
         .route("/api/v1/vms/{id}/resize", post(api_resize_vm_disk))
+        .route("/api/v1/vms/{id}/import-disk", post(api_import_vm_disk))
         .route("/api/v1/vms/{id}/migrate", post(api_migrate_vm))
+        .route("/api/v1/disks/detailed", get(api_disks_detailed))
+        .route("/api/v1/disks/detail", get(api_disk_detail))
+        .route("/api/v1/disks/mount", post(api_disk_mount))
+        .route("/api/v1/disks/format", post(api_disk_format))
+        .route("/api/v1/disks/spindown", post(api_disk_spindown))
+        .route("/api/v1/disks/sleep", post(api_disk_sleep))
+        .route("/api/v1/raid", get(api_list_raid))
+        .route("/api/v1/raid/create", post(api_create_raid))
+        .route("/api/v1/raid/scan", post(api_scan_raid))
+        .route("/api/v1/smb", get(api_smb_status))
+        .route("/api/v1/smb/install", post(api_smb_install))
+        .route("/api/v1/smb/shares", post(api_smb_add_share))
+        .route("/api/v1/smb/shares/{name}", delete(api_smb_del_share))
+        .route("/api/v1/smb/users", post(api_smb_set_user))
+        .route("/api/v1/smb/users/{username}", delete(api_smb_del_user))
         .route("/api/v1/vms/{id}/cloudinit", post(api_vm_cloudinit))
         .route("/api/v1/vms/{id}/vnc", get(ws_vnc_proxy))
         .route("/api/v1/vms/{id}/backup", post(api_backup_vm))
@@ -1454,6 +1490,206 @@ async fn api_node_power(
     let res = node_power_action(&action);
     state.tasks.record_instant(&format!("node-{action}"), "host", &res).await;
     match res {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_import_vm_disk(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<u32>,
+    Json(req): Json<ImportDiskRequest>,
+) -> impl IntoResponse {
+    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    let res = import_vm_disk(id, &req.source_path);
+    state
+        .tasks
+        .record_instant("vm-import-disk", &format!("vm/{id}"), &res.as_ref().map(|_| ()).map_err(|e| e.clone()))
+        .await;
+    match res {
+        Ok(cfg) => Json(json!({ "data": cfg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_disks_detailed(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": list_disks_detailed() })).into_response()
+}
+
+async fn api_disk_detail(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<DiskDetailQuery>,
+) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    match get_disk_detail(&q.device) {
+        Ok(detail) => Json(json!({ "data": detail })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_disk_mount(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<MountDiskRequest>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    let res = mount_physical_disk(&req.device, &req.label, req.register_pool.unwrap_or(true));
+    state
+        .tasks
+        .record_instant("disk-mount", &req.device, &res.as_ref().map(|_| ()).map_err(|e| e.clone()))
+        .await;
+    match res {
+        Ok(pool) => (StatusCode::CREATED, Json(json!({ "ok": true, "pool": pool }))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_disk_format(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<FormatDiskRequest>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    let res = format_physical_disk(&req.device, &req.fstype);
+    state
+        .tasks
+        .record_instant("disk-format", &format!("{} ({})", req.device, req.fstype), &res.as_ref().map(|_| ()).map_err(|e| e.clone()))
+        .await;
+    match res {
+        Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_disk_spindown(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<SpindownRequest>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match set_disk_spindown(&req.device, req.timeout_mins) {
+        Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_disk_sleep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<DeviceRequest>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match sleep_disk_now(&req.device) {
+        Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_list_raid(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": list_raid_arrays() })).into_response()
+}
+
+async fn api_create_raid(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateRaidRequest>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    let label = format!("{}/{}", req.engine, req.name);
+    let res = create_raid_array(req);
+    state
+        .tasks
+        .record_instant("raid-create", &label, &res.as_ref().map(|_| ()).map_err(|e| e.clone()))
+        .await;
+    match res {
+        Ok(msg) => (StatusCode::CREATED, Json(json!({ "ok": true, "message": msg }))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_scan_raid(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    let res = scan_and_import_raid();
+    state
+        .tasks
+        .record_instant("raid-scan", "host", &res.as_ref().map(|_| ()).map_err(|e| e.clone()))
+        .await;
+    match res {
+        Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_smb_status(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": smb_status() })).into_response()
+}
+
+async fn api_smb_install(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    let res = install_samba().await;
+    state.tasks.record_instant("smb-install", "samba", &res).await;
+    match res {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_smb_add_share(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AddShareRequest>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    let name = req.name.clone();
+    let res = add_share(req);
+    state
+        .tasks
+        .record_instant("smb-share-add", &name, &res.as_ref().map(|_| ()).map_err(|e| e.clone()))
+        .await;
+    match res {
+        Ok(s) => (StatusCode::CREATED, Json(json!({ "data": s }))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_smb_del_share(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match delete_share(&name) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_smb_set_user(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<SetSmbUserRequest>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    let res = set_smb_user(&req.username, &req.password);
+    state.tasks.record_instant("smb-user-set", &req.username, &res).await;
+    match res {
+        Ok(()) => (StatusCode::CREATED, Json(json!({ "ok": true }))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_smb_del_user(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(username): Path<String>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match delete_smb_user(&username) {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
