@@ -118,14 +118,27 @@ pub async fn create_vm_backup_in(
     target_storage: Option<&str>,
     compression: &str,
 ) -> Result<String, String> {
+    create_vm_backup_opts(id, target_storage, compression, "snapshot").await
+}
+
+pub async fn create_vm_backup_opts(
+    id: u32,
+    target_storage: Option<&str>,
+    compression: &str,
+    mode: &str,
+) -> Result<String, String> {
     ensure_dirs()?;
     let bdir = backups_dir_for(target_storage);
     fs::create_dir_all(&bdir).map_err(|e| e.to_string())?;
     let cfg_path = vm_config_path(id);
-    let storage = get_vm_config(id).map(|c| c.storage).unwrap_or_else(|_| "local".into());
-    let disk = vm_disk_path_for(id, &storage);
-    if !cfg_path.exists() || !disk.exists() {
-        return Err(format!("VM {id} config or disk not found"));
+    let vm_cfg = get_vm_config(id)?;
+    let disk = if !vm_cfg.volume_uri.is_empty() {
+        PathBuf::from(&vm_cfg.volume_uri)
+    } else {
+        vm_disk_path_for(id, &vm_cfg.storage)
+    };
+    if !cfg_path.exists() {
+        return Err(format!("VM {id} config not found"));
     }
 
     let ts = SystemTime::now()
@@ -136,27 +149,95 @@ pub async fn create_vm_backup_in(
     let archive_name = format!("cero-backup-vm-{id}-{ts}.{ext}");
     let archive_path = bdir.join(&archive_name);
 
-    // Live-consistent snapshot backup: freeze guest filesystem via QGA if running
-    let frozen = qga_fsfreeze(id, true).await;
+    let was_running = crate::kvm::list_vms()
+        .ok()
+        .and_then(|l| l.into_iter().find(|v| v.config.id == id))
+        .map(|v| v.status == "running")
+        .unwrap_or(false);
+
+    if was_running && mode == "stop" {
+        let _ = crate::kvm::qmp_shutdown(id).await;
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        let _ = crate::kvm::stop_vm(id, false);
+    } else if was_running && mode == "suspend" {
+        let _ = crate::kvm::qmp_simple_action(id, "pause").await;
+    }
+
     let stage = PathBuf::from(format!("/tmp/cero-bak-vm-{id}-{ts}"));
     let _ = fs::create_dir_all(stage.join("vms"));
     let _ = fs::create_dir_all(stage.join("images"));
     let _ = fs::copy(&cfg_path, stage.join(format!("vms/{id}.json")));
-    let conv = tokio::process::Command::new("qemu-img")
-        .args([
-            "convert",
-            "-O",
-            "qcow2",
-            &disk.to_string_lossy(),
-            &stage.join(format!("images/vm-{id}.qcow2")).to_string_lossy(),
-        ])
-        .output()
-        .await;
-    if frozen {
-        let _ = qga_fsfreeze(id, false).await;
+    let staged_qcow2 = stage.join(format!("images/vm-{id}.qcow2"));
+
+    // Live point-in-time QMP drive-backup when VM is running in snapshot mode
+    let mut used_qmp_backup = false;
+    if was_running && mode == "snapshot" {
+        let frozen = qga_fsfreeze(id, true).await;
+        let dev_id = match vm_cfg.disk_bus.as_str() {
+            "scsi" => "drive-scsi0",
+            "sata" => "drive-sata0",
+            _ => "drive-virtio0",
+        };
+        let qmp_cmd = serde_json::json!({
+            "execute": "drive-backup",
+            "arguments": {
+                "device": dev_id,
+                "target": staged_qcow2.to_string_lossy(),
+                "sync": "full",
+                "format": "qcow2"
+            }
+        });
+        if let Ok(mut stream) = tokio::net::UnixStream::connect(format!("/run/cero-ve/vm-{id}.qmp")).await {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut buf = [0u8; 4096];
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(200), stream.read(&mut buf)).await;
+            let _ = stream.write_all(b"{\"execute\":\"qmp_capabilities\"}\n").await;
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(200), stream.read(&mut buf)).await;
+            if stream.write_all(format!("{qmp_cmd}\n").as_bytes()).await.is_ok() {
+                if frozen {
+                    let _ = qga_fsfreeze(id, false).await;
+                }
+                // Wait until QMP emits BLOCK_JOB_COMPLETED (or job finishes writing file)
+                for _ in 0..120 {
+                    if let Ok(Ok(n)) = tokio::time::timeout(std::time::Duration::from_millis(500), stream.read(&mut buf)).await {
+                        let txt = String::from_utf8_lossy(&buf[..n]);
+                        if txt.contains("BLOCK_JOB_COMPLETED") {
+                            used_qmp_backup = staged_qcow2.exists();
+                            break;
+                        }
+                        if txt.contains("\"error\"") {
+                            break;
+                        }
+                    }
+                }
+            } else if frozen {
+                let _ = qga_fsfreeze(id, false).await;
+            }
+        } else if frozen {
+            let _ = qga_fsfreeze(id, false).await;
+        }
     }
-    if !conv.map(|o| o.status.success()).unwrap_or(false) {
-        let _ = fs::copy(&disk, stage.join(format!("images/vm-{id}.qcow2")));
+
+    if !used_qmp_backup {
+        let conv = tokio::process::Command::new("qemu-img")
+            .args([
+                "convert",
+                "-O",
+                "qcow2",
+                &disk.to_string_lossy(),
+                &staged_qcow2.to_string_lossy(),
+            ])
+            .output()
+            .await;
+        if !conv.map(|o| o.status.success()).unwrap_or(false) && disk.exists() {
+            let _ = fs::copy(&disk, &staged_qcow2);
+        }
+    }
+
+    if was_running && mode == "suspend" {
+        let _ = crate::kvm::qmp_simple_action(id, "resume").await;
+    } else if was_running && mode == "stop" {
+        let _ = crate::kvm::start_vm(id);
     }
 
     let out = tokio::process::Command::new("tar")
@@ -222,11 +303,27 @@ pub async fn create_ct_backup_in(
     Ok(archive_name)
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct RestoreOptions {
+    pub target_storage: Option<String>,
+    pub target_id: Option<u32>,
+    pub target_name: Option<String>,
+    pub bridge: Option<String>,
+}
+
 pub async fn restore_backup(name: &str) -> Result<String, String> {
     restore_backup_in(None, name).await
 }
 
 pub async fn restore_backup_in(storage: Option<&str>, name: &str) -> Result<String, String> {
+    restore_backup_opts(storage, name, RestoreOptions::default()).await
+}
+
+pub async fn restore_backup_opts(
+    storage: Option<&str>,
+    name: &str,
+    opts: RestoreOptions,
+) -> Result<String, String> {
     let clean = sanitize_filename(name)?;
     let archive_path = backups_dir_for(storage).join(&clean);
     if !archive_path.exists() {
@@ -259,13 +356,28 @@ pub async fn restore_backup_in(storage: Option<&str>, name: &str) -> Result<Stri
         }
         let target_copy = backups_dir_for(storage).join(&dec_name);
         let _ = fs::rename(&dec_file, &target_copy);
-        let res = Box::pin(restore_backup_in(storage, &dec_name)).await;
+        let res = Box::pin(restore_backup_opts(storage, &dec_name, opts)).await;
         let _ = fs::remove_file(&target_copy);
         return res;
     }
 
     if clean.ends_with(".vma") || clean.ends_with(".vma.zst") || clean.ends_with(".vma.gz") {
-        return restore_proxmox_vma(&archive_path, &clean).await;
+        let msg = restore_proxmox_vma(&archive_path, &clean).await?;
+        // Apply post-restore overrides if requested
+        if let Some(last_vm) = list_vms().ok().and_then(|mut l| l.pop()) {
+            let mut cfg = last_vm.config;
+            if let Some(n) = opts.target_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                cfg.name = n.to_string();
+            }
+            if let Some(br) = opts.bridge.as_deref().and_then(|b| crate::kvm::sanitize_tag(b).ok()) {
+                cfg.bridge = br;
+            }
+            let _ = fs::write(vm_config_path(cfg.id), serde_json::to_string_pretty(&cfg).unwrap_or_default());
+            if let Some(dst_st) = opts.target_storage.as_deref().filter(|s| !s.is_empty() && *s != "local") {
+                let _ = crate::kvm::move_vm_disk(cfg.id, dst_st);
+            }
+        }
+        return Ok(msg);
     }
 
     let zflag = if clean.ends_with(".gz") { "-z" } else { "--zstd" };
@@ -295,11 +407,15 @@ pub async fn restore_backup_in(storage: Option<&str>, name: &str) -> Result<Stri
     }
 
     // Proxmox vzdump-lxc-*.tar.{zst,gz,xz} or generic LXC rootfs archive
-    let ct_name = derive_vzdump_ct_name(&clean);
+    let ct_name = opts
+        .target_name
+        .as_deref()
+        .and_then(|n| crate::kvm::sanitize_tag(n).ok())
+        .unwrap_or_else(|| derive_vzdump_ct_name(&clean));
     let ct_dir = PathBuf::from("/var/lib/lxc").join(&ct_name);
     let rootfs_dir = ct_dir.join("rootfs");
     if ct_dir.exists() {
-        return Err(format!("Container '{ct_name}' already exists; destroy it first to restore"));
+        return Err(format!("Container '{ct_name}' already exists; destroy it first or specify a new Target Name"));
     }
     fs::create_dir_all(&rootfs_dir).map_err(|e| format!("mkdir rootfs failed: {e}"))?;
 
@@ -322,7 +438,13 @@ pub async fn restore_backup_in(storage: Option<&str>, name: &str) -> Result<Stri
 
     let pct_conf_path = rootfs_dir.join("etc/vzdump/pct.conf");
     let pct_raw = fs::read_to_string(&pct_conf_path).unwrap_or_default();
-    let cfg = build_lxc_config_from_pct(&ct_name, &pct_raw);
+    let mut cfg = build_lxc_config_from_pct(&ct_name, &pct_raw);
+    if let Some(cid) = opts.target_id {
+        cfg.push_str(&format!("# cero-ctid: {cid}\nlxc.net.0.veth.pair = veth{cid}i0\n"));
+    }
+    if let Some(br) = opts.bridge.as_deref().and_then(|b| crate::kvm::sanitize_tag(b).ok()) {
+        cfg.push_str(&format!("lxc.net.0.link = {br}\n"));
+    }
     fs::write(ct_dir.join("config"), cfg).map_err(|e| format!("write lxc config failed: {e}"))?;
     let _ = fs::remove_dir_all(rootfs_dir.join("etc/vzdump"));
 
@@ -805,6 +927,15 @@ fn parse_vma_qemu_conf(vmid: u32, filename: &str, conf: &str, disk_bytes: u64) -
         discard: true,
         io_mbps: 0,
         io_iops: 0,
+        volume_uri: String::new(),
+        disk_cache: String::new(),
+        iothread: true,
+        nic_model: "virtio".into(),
+        mac_addr: crate::kvm::default_mac_for_id(vmid, 0),
+        startup_order: 0,
+        startup_delay: 0,
+        tags: Vec::new(),
+        pending: std::collections::BTreeMap::new(),
     }
 }
 

@@ -108,8 +108,8 @@ pub fn add_pool(req: AddPoolRequest) -> Result<StoragePool, String> {
         return Err("Cannot overwrite built-in 'local' pool".into());
     }
     let kind = match req.kind.trim() {
-        "dir" | "nfs" | "cifs" | "zfs" | "lvmthin" => req.kind.trim().to_string(),
-        _ => return Err("Storage type must be dir, nfs, cifs, zfs, or lvmthin".into()),
+        "dir" | "nfs" | "cifs" | "zfs" | "lvmthin" | "rbd" => req.kind.trim().to_string(),
+        _ => return Err("Storage type must be dir, nfs, cifs, zfs, lvmthin, or rbd".into()),
     };
     let target = req.target.trim().to_string();
     if target.is_empty() || target.contains('\n') || target.contains('\r') {
@@ -157,6 +157,7 @@ pub fn add_pool(req: AddPoolRequest) -> Result<StoragePool, String> {
             mp
         }
         "zfs" => format!("/{target}"),
+        "rbd" => format!("rbd:{target}"),
         _ => format!("/dev/{target}"),
     };
 
@@ -426,4 +427,112 @@ pub fn logout_iscsi(portal: &str, iqn: &str) -> Result<(), String> {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
     Ok(())
+}
+
+pub fn get_pool(storage_id: &str) -> Option<StoragePool> {
+    list_pools().into_iter().find(|p| p.id == storage_id)
+}
+
+/// Provision a native block volume (ZFS zvol, LVM-Thin LV, or Ceph RBD image) when pool is block-backed.
+/// Returns Ok(Some(volume_uri)) for block pools, or Ok(None) for directory/NFS/CIFS pools (use qcow2).
+pub fn provision_block_volume(storage_id: &str, vol_name: &str, size_gb: u64) -> Result<Option<String>, String> {
+    let Some(pool) = load_custom_pools().into_iter().find(|p| p.id == storage_id) else {
+        return Ok(None);
+    };
+    let gb = size_gb.max(1);
+    match pool.kind.as_str() {
+        "zfs" => {
+            let ds = format!("{}/{vol_name}", pool.target.trim_matches('/'));
+            let out = Command::new("zfs")
+                .args(["create", "-V", &format!("{gb}G"), &ds])
+                .output()
+                .map_err(|e| format!("zfs create zvol failed: {e}"))?;
+            if !out.status.success() {
+                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+            }
+            Ok(Some(format!("/dev/zvol/{ds}")))
+        }
+        "lvmthin" => {
+            let (vg, thin) = pool.target.split_once('/').unwrap_or((pool.target.as_str(), "thinpool"));
+            let out = Command::new("lvcreate")
+                .args(["-V", &format!("{gb}G"), "-T", &format!("{vg}/{thin}"), "-n", vol_name])
+                .output()
+                .map_err(|e| format!("lvcreate thin failed: {e}"))?;
+            if !out.status.success() {
+                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+            }
+            Ok(Some(format!("/dev/{vg}/{vol_name}")))
+        }
+        "rbd" => {
+            let mb = gb * 1024;
+            let spec = format!("{}/{vol_name}", pool.target.trim());
+            let out = Command::new("rbd")
+                .args(["create", "--size", &mb.to_string(), &spec])
+                .output()
+                .map_err(|e| format!("rbd create failed: {e}"))?;
+            if !out.status.success() {
+                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+            }
+            Ok(Some(format!("rbd:{spec}")))
+        }
+        _ => Ok(None),
+    }
+}
+
+pub fn destroy_block_volume(volume_uri: &str) {
+    if let Some(ds) = volume_uri.strip_prefix("/dev/zvol/") {
+        let _ = Command::new("zfs").args(["destroy", "-r", ds]).status();
+    } else if let Some(spec) = volume_uri.strip_prefix("rbd:") {
+        let _ = Command::new("rbd").args(["rm", "--no-progress", spec]).status();
+    } else if volume_uri.starts_with("/dev/") {
+        let _ = Command::new("lvremove").args(["-f", volume_uri]).status();
+    }
+}
+
+pub fn block_volume_snapshot(volume_uri: &str, snap: &str, action: &str) -> Result<(), String> {
+    if let Some(ds) = volume_uri.strip_prefix("/dev/zvol/") {
+        let target = format!("{ds}@{snap}");
+        let args: Vec<&str> = match action {
+            "create" => vec!["snapshot", &target],
+            "rollback" => vec!["rollback", "-r", &target],
+            "delete" => vec!["destroy", &target],
+            _ => return Err("Invalid block snapshot action".into()),
+        };
+        let out = Command::new("zfs").args(&args).output().map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        return Ok(());
+    }
+    if let Some(spec) = volume_uri.strip_prefix("rbd:") {
+        let target = format!("{spec}@{snap}");
+        let args: Vec<&str> = match action {
+            "create" => vec!["snap", "create", &target],
+            "rollback" => vec!["snap", "rollback", &target],
+            "delete" => vec!["snap", "rm", &target],
+            _ => return Err("Invalid rbd snapshot action".into()),
+        };
+        let out = Command::new("rbd").args(&args).output().map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        return Ok(());
+    }
+    if let Some(rest) = volume_uri.strip_prefix("/dev/") {
+        if let Some((vg, lv)) = rest.split_once('/') {
+            let snap_lv = format!("{lv}_snap_{snap}");
+            let out = match action {
+                "create" => Command::new("lvcreate").args(["-s", "-n", &snap_lv, volume_uri]).output(),
+                "rollback" => Command::new("lvconvert").args(["--merge", &format!("{vg}/{snap_lv}")]).output(),
+                "delete" => Command::new("lvremove").args(["-f", &format!("{vg}/{snap_lv}")]).output(),
+                _ => return Err("Invalid lvm snapshot action".into()),
+            }
+            .map_err(|e| e.to_string())?;
+            if !out.status.success() {
+                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+            }
+            return Ok(());
+        }
+    }
+    Err("Unsupported block volume URI".into())
 }

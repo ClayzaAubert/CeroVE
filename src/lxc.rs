@@ -24,6 +24,7 @@ pub struct LocalTemplateView {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ContainerView {
+    pub ctid: u32,
     pub name: String,
     pub state: String,
     pub ipv4: String,
@@ -45,6 +46,8 @@ pub struct ContainerView {
     pub is_template: bool,
     pub mounts: Vec<String>,
     pub devices: Vec<String>,
+    pub tags: Vec<String>,
+    pub startup_order: u32,
     pub dns: String,
     pub rootfs_path: String,
     pub disk_gb: u64,
@@ -54,6 +57,7 @@ pub struct ContainerView {
 
 #[derive(Debug, Deserialize)]
 pub struct CreateContainerRequest {
+    pub ctid: Option<u32>,
     pub name: String,
     pub dist: String,
     pub release: String,
@@ -71,10 +75,13 @@ pub struct CreateContainerRequest {
     pub onboot: Option<bool>,
     pub unprivileged: Option<bool>,
     pub nesting: Option<bool>,
+    pub tags: Option<Vec<String>>,
+    pub startup_order: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct UpdateContainerRequest {
+    pub ctid: Option<u32>,
     pub cores: Option<u32>,
     pub memory_mb: Option<u64>,
     pub swap_mb: Option<u64>,
@@ -90,6 +97,9 @@ pub struct UpdateContainerRequest {
     pub features_keyctl: Option<bool>,
     pub features_fuse: Option<bool>,
     pub io_mbps: Option<u64>,
+    pub tags: Option<Vec<String>>,
+    pub startup_order: Option<u32>,
+    pub remove_mount_idx: Option<usize>,
 }
 
 pub fn list_containers() -> Result<Vec<ContainerView>, String> {
@@ -123,8 +133,9 @@ pub fn parse_lxc_ls(output: &str) -> Vec<ContainerView> {
             } else {
                 ("-".to_string(), cols[3], None)
             };
-            let (cores, memory_max_mb, swap_max_mb, bridge, arch, unprivileged, nesting, is_template, mounts, devices, rootfs_path) =
+            let (ctid_opt, cores, memory_max_mb, swap_max_mb, bridge, arch, unprivileged, nesting, is_template, mounts, devices, tags, startup_order, rootfs_path) =
                 read_ct_config_meta(&name);
+            let ctid = ctid_opt.unwrap_or(100 + (list.len() as u32));
             let (disk_gb, disk_used_bytes, disk_total_bytes) = read_ct_disk_usage(&rootfs_path);
             let memory_used_bytes = read_ct_cgroup_u64(&name, "memory.current");
             let swap_used_bytes = read_ct_cgroup_u64(&name, "memory.swap.current");
@@ -135,6 +146,7 @@ pub fn parse_lxc_ls(output: &str) -> Vec<ContainerView> {
             let net_bytes = pid.map(read_proc_net_bytes).unwrap_or(0);
             let dns = read_ct_dns(&name, &rootfs_path);
             list.push(ContainerView {
+                ctid,
                 name,
                 state,
                 ipv4,
@@ -156,6 +168,8 @@ pub fn parse_lxc_ls(output: &str) -> Vec<ContainerView> {
                 is_template,
                 mounts,
                 devices,
+                tags,
+                startup_order,
                 dns,
                 rootfs_path,
                 disk_gb,
@@ -164,10 +178,12 @@ pub fn parse_lxc_ls(output: &str) -> Vec<ContainerView> {
             });
         }
     }
+    list.sort_by_key(|c| c.ctid);
     list
 }
 
-fn read_ct_config_meta(name: &str) -> (u32, u64, u64, String, String, bool, bool, bool, Vec<String>, Vec<String>, String) {
+fn read_ct_config_meta(name: &str) -> (Option<u32>, u32, u64, u64, String, String, bool, bool, bool, Vec<String>, Vec<String>, Vec<String>, u32, String) {
+    let mut ctid = name.parse::<u32>().ok();
     let mut cores = 1u32;
     let mut mem = 512u64;
     let mut swap = 0u64;
@@ -178,12 +194,28 @@ fn read_ct_config_meta(name: &str) -> (u32, u64, u64, String, String, bool, bool
     let mut is_template = false;
     let mut mounts = Vec::new();
     let mut devices = Vec::new();
+    let mut tags = Vec::new();
+    let mut startup_order = 0u32;
     let mut rootfs = format!("/var/lib/lxc/{name}/rootfs");
     if let Ok(cfg) = fs::read_to_string(format!("/var/lib/lxc/{name}/config")) {
         for line in cfg.lines() {
             let line = line.trim();
             if line == "# cero-template" {
                 is_template = true;
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("# cero-ctid:") {
+                if let Ok(id) = rest.trim().parse::<u32>() {
+                    ctid = Some(id);
+                }
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("# cero-tags:") {
+                tags = rest.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect();
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("# cero-order:") {
+                startup_order = rest.trim().parse::<u32>().unwrap_or(0);
                 continue;
             }
             if let Some((k, v)) = line.split_once('=') {
@@ -231,7 +263,7 @@ fn read_ct_config_meta(name: &str) -> (u32, u64, u64, String, String, bool, bool
             }
         }
     }
-    (cores, mem, swap, bridge, arch, unpriv, nesting, is_template, mounts, devices, rootfs)
+    (ctid, cores, mem, swap, bridge, arch, unpriv, nesting, is_template, mounts, devices, tags, startup_order, rootfs)
 }
 
 fn read_ct_disk_usage(rootfs_path: &str) -> (u64, u64, u64) {
@@ -530,6 +562,21 @@ pub fn create_container(req: CreateContainerRequest) -> Result<(), String> {
         if !has_lxc_apparmor_profile() && !cfg.contains("lxc.apparmor.profile") {
             cfg.push_str("lxc.apparmor.profile = unconfined\n");
         }
+        let assigned_id = req.ctid.unwrap_or_else(|| {
+            let vms = crate::kvm::list_vms().unwrap_or_default();
+            crate::kvm::next_vm_id(&vms)
+        });
+        cfg.push_str(&format!("# cero-ctid: {assigned_id}\n"));
+        cfg.push_str(&format!("lxc.net.0.veth.pair = veth{assigned_id}i0\n"));
+        if let Some(ord) = req.startup_order {
+            cfg.push_str(&format!("# cero-order: {ord}\n"));
+        }
+        if let Some(tags) = &req.tags {
+            let clean_tags: Vec<String> = tags.iter().filter_map(|t| sanitize_tag(t).ok()).collect();
+            if !clean_tags.is_empty() {
+                cfg.push_str(&format!("# cero-tags: {}\n", clean_tags.join(",")));
+            }
+        }
         let _ = fs::write(&cfg_path, cfg);
     }
     Ok(())
@@ -672,10 +719,38 @@ pub fn update_container(name: &str, req: UpdateContainerRequest) -> Result<(), S
             lines.push(format!("lxc.cgroup2.io.max = {dev_mm} rbps={bps} wbps={bps}"));
         }
     }
+    if let Some(cid) = req.ctid {
+        lines.retain(|l| !l.trim().starts_with("# cero-ctid:") && !l.trim().starts_with("lxc.net.0.veth.pair"));
+        lines.push(format!("# cero-ctid: {cid}"));
+        lines.push(format!("lxc.net.0.veth.pair = veth{cid}i0"));
+    }
+    if let Some(ord) = req.startup_order {
+        lines.retain(|l| !l.trim().starts_with("# cero-order:"));
+        lines.push(format!("# cero-order: {ord}"));
+    }
+    if let Some(tags) = &req.tags {
+        lines.retain(|l| !l.trim().starts_with("# cero-tags:"));
+        let clean_tags: Vec<String> = tags.iter().filter_map(|t| sanitize_tag(t).ok()).collect();
+        if !clean_tags.is_empty() {
+            lines.push(format!("# cero-tags: {}", clean_tags.join(",")));
+        }
+    }
+    if let Some(rm_idx) = req.remove_mount_idx {
+        let mut cur_mp = 0usize;
+        lines.retain(|l| {
+            if l.trim().starts_with("lxc.mount.entry") {
+                let keep = cur_mp != rm_idx;
+                cur_mp += 1;
+                keep
+            } else {
+                true
+            }
+        });
+    }
     fs::write(&cfg_path, format!("{}\n", lines.join("\n"))).map_err(|e| e.to_string())?;
 
     if let Some(dns) = req.dns.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.contains('\n')) {
-        let (_, _, _, _, _, _, _, _, _, _, rootfs_path) = read_ct_config_meta(&clean);
+        let (_, _, _, _, _, _, _, _, _, _, _, _, _, rootfs_path) = read_ct_config_meta(&clean);
         let content = dns
             .split(|c: char| c == ',' || c.is_whitespace())
             .filter(|s| !s.is_empty())
@@ -692,7 +767,7 @@ pub fn update_container(name: &str, req: UpdateContainerRequest) -> Result<(), S
 pub fn resize_ct_disk(name: &str, add_gb: u64) -> Result<String, String> {
     let clean = sanitize_tag(name)?;
     let add = add_gb.clamp(1, 2048);
-    let (_, _, _, _, _, _, _, _, _, _, rootfs_path) = read_ct_config_meta(&clean);
+    let (_, _, _, _, _, _, _, _, _, _, _, _, _, rootfs_path) = read_ct_config_meta(&clean);
     if !rootfs_path.ends_with(".raw") || !Path::new(&rootfs_path).exists() {
         return Err("CT uses directory rootfs (unbounded); resize applies to .raw loop disk images".into());
     }
@@ -803,7 +878,7 @@ pub fn container_action(name: &str, action: &str) -> Result<(), String> {
     };
 
     let loop_img = if action == "destroy" {
-        let (_, _, _, _, _, _, _, _, _, _, rpath) = read_ct_config_meta(&clean);
+        let (_, _, _, _, _, _, _, _, _, _, _, _, _, rpath) = read_ct_config_meta(&clean);
         if rpath.ends_with(".raw") { Some(rpath) } else { None }
     } else {
         None

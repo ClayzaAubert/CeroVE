@@ -12,19 +12,32 @@ const REPLICATION_FILE: &str = "/etc/cero-ve/replication.json";
 pub struct SdnVnet {
     pub name: String,
     pub zone: String,
+    #[serde(default = "default_vxlan_kind")]
+    pub zone_kind: String, // "vxlan" | "simple" | "vlan"
     pub vni: u32,
     pub peers: String,
     #[serde(default)]
     pub cidr: String,
+    #[serde(default)]
+    pub dhcp_range: String,
+    #[serde(default)]
+    pub snat: bool,
+}
+
+fn default_vxlan_kind() -> String {
+    "vxlan".into()
 }
 
 #[derive(Debug, Deserialize)]
 pub struct AddVnetRequest {
     pub name: String,
     pub zone: Option<String>,
-    pub vni: u32,
+    pub zone_kind: Option<String>,
+    pub vni: Option<u32>,
     pub peers: Option<String>,
     pub cidr: Option<String>,
+    pub dhcp_range: Option<String>,
+    pub snat: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,8 +76,17 @@ fn save_vnets(list: &[SdnVnet]) -> Result<(), String> {
 
 pub fn add_vnet(req: AddVnetRequest) -> Result<SdnVnet, String> {
     let name = sanitize_tag(&req.name)?;
-    if req.vni == 0 || req.vni > 16_777_215 {
+    let zone_kind = match req.zone_kind.as_deref().unwrap_or("vxlan") {
+        "simple" => "simple".into(),
+        "vlan" => "vlan".into(),
+        _ => "vxlan".into(),
+    };
+    let vni = req.vni.unwrap_or(100);
+    if zone_kind == "vxlan" && (vni == 0 || vni > 16_777_215) {
         return Err("VXLAN VNI must be between 1 and 16777215".into());
+    }
+    if zone_kind == "vlan" && (vni == 0 || vni > 4094) {
+        return Err("VLAN Tag must be between 1 and 4094".into());
     }
     let mut list = list_vnets();
     if list.iter().any(|v| v.name == name) {
@@ -75,10 +97,13 @@ pub fn add_vnet(req: AddVnetRequest) -> Result<SdnVnet, String> {
         zone: req
             .zone
             .filter(|z| !z.trim().is_empty())
-            .unwrap_or_else(|| "vxlan-zone".into()),
-        vni: req.vni,
+            .unwrap_or_else(|| format!("{zone_kind}-zone")),
+        zone_kind,
+        vni,
         peers: req.peers.unwrap_or_default().trim().to_string(),
         cidr: req.cidr.unwrap_or_default().trim().to_string(),
+        dhcp_range: req.dhcp_range.unwrap_or_default().trim().to_string(),
+        snat: req.snat.unwrap_or(false),
     };
     list.push(item.clone());
     save_vnets(&list)?;
@@ -100,21 +125,59 @@ pub fn delete_vnet(name: &str) -> Result<(), String> {
 
 pub fn apply_sdn() -> Result<(), String> {
     for v in list_vnets() {
-        let vx = format!("vxlan{}", v.vni);
         let _ = Command::new("ip").args(["link", "add", &v.name, "type", "bridge"]).status();
-        let _ = Command::new("ip")
-            .args(["link", "add", &vx, "type", "vxlan", "id", &v.vni.to_string(), "dstport", "4789"])
-            .status();
-        let _ = Command::new("ip").args(["link", "set", &vx, "master", &v.name]).status();
-        let _ = Command::new("ip").args(["link", "set", &vx, "up"]).status();
         let _ = Command::new("ip").args(["link", "set", &v.name, "up"]).status();
         if !v.cidr.is_empty() {
             let _ = Command::new("ip").args(["addr", "replace", &v.cidr, "dev", &v.name]).status();
         }
-        for peer in v.peers.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            let _ = Command::new("bridge")
-                .args(["fdb", "append", "00:00:00:00:00:00", "dev", &vx, "dst", peer])
-                .status();
+        match v.zone_kind.as_str() {
+            "simple" => {
+                let _ = fs::write("/proc/sys/net/ipv4/ip_forward", "1\n");
+                if v.snat && !v.cidr.is_empty() {
+                    let nft = format!(
+                        "table ip cero_sdn_nat\ndelete table ip cero_sdn_nat\ntable ip cero_sdn_nat {{\n  chain postrouting {{\n    type nat hook postrouting priority 100;\n    oifname != \"{}\" ip saddr {} masquerade\n  }}\n}}\n",
+                        v.name, v.cidr
+                    );
+                    let _ = fs::write("/etc/cero-ve/sdn-nat.nft", nft);
+                    let _ = Command::new("nft").args(["-f", "/etc/cero-ve/sdn-nat.nft"]).status();
+                }
+                if !v.dhcp_range.is_empty() {
+                    let pidf = format!("/run/cero-dnsmasq-{}.pid", v.name);
+                    if let Ok(old_pid) = fs::read_to_string(&pidf) {
+                        let _ = Command::new("kill").arg(old_pid.trim()).status();
+                    }
+                    let _ = Command::new("dnsmasq")
+                        .args([
+                            &format!("--interface={}", v.name),
+                            "--bind-interfaces",
+                            &format!("--dhcp-range={},12h", v.dhcp_range),
+                            &format!("--pid-file={pidf}"),
+                        ])
+                        .status();
+                }
+            }
+            "vlan" => {
+                let raw = if v.peers.is_empty() { "vmbr0" } else { v.peers.as_str() };
+                let sub = format!("{raw}.{}", v.vni);
+                let _ = Command::new("ip")
+                    .args(["link", "add", "link", raw, "name", &sub, "type", "vlan", "id", &v.vni.to_string()])
+                    .status();
+                let _ = Command::new("ip").args(["link", "set", &sub, "master", &v.name]).status();
+                let _ = Command::new("ip").args(["link", "set", &sub, "up"]).status();
+            }
+            _ => {
+                let vx = format!("vxlan{}", v.vni);
+                let _ = Command::new("ip")
+                    .args(["link", "add", &vx, "type", "vxlan", "id", &v.vni.to_string(), "dstport", "4789"])
+                    .status();
+                let _ = Command::new("ip").args(["link", "set", &vx, "master", &v.name]).status();
+                let _ = Command::new("ip").args(["link", "set", &vx, "up"]).status();
+                for peer in v.peers.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    let _ = Command::new("bridge")
+                        .args(["fdb", "append", "00:00:00:00:00:00", "dev", &vx, "dst", peer])
+                        .status();
+                }
+            }
         }
     }
     Ok(())

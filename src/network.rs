@@ -79,15 +79,45 @@ pub fn list_interfaces() -> Vec<NetInterfaceView> {
     list
 }
 
+const NET_ACTIVE: &str = "/etc/network/interfaces";
+const NET_STAGED: &str = "/etc/network/interfaces.new";
+
+fn read_staged_or_active() -> String {
+    if std::path::Path::new(NET_STAGED).exists() {
+        fs::read_to_string(NET_STAGED).unwrap_or_default()
+    } else {
+        fs::read_to_string(NET_ACTIVE).unwrap_or_default()
+    }
+}
+
+pub fn get_network_pending_diff() -> String {
+    if !std::path::Path::new(NET_STAGED).exists() {
+        return String::new();
+    }
+    if let Ok(out) = Command::new("diff").args(["-u", NET_ACTIVE, NET_STAGED]).output() {
+        let txt = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !txt.is_empty() {
+            return txt;
+        }
+    }
+    fs::read_to_string(NET_STAGED).unwrap_or_default()
+}
+
+pub fn revert_network_pending() -> Result<(), String> {
+    if std::path::Path::new(NET_STAGED).exists() {
+        fs::remove_file(NET_STAGED).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 pub fn add_bridge(req: CreateBridgeRequest) -> Result<(), String> {
     let name = sanitize_tag(&req.name)?;
     if !name.starts_with("vmbr") && !name.starts_with("br") {
         return Err("Bridge name must start with 'vmbr' or 'br' (e.g. vmbr1)".into());
     }
-    let path = "/etc/network/interfaces";
-    let existing = fs::read_to_string(path).unwrap_or_default();
+    let existing = read_staged_or_active();
     if existing.contains(&format!("iface {name} ")) {
-        return Err(format!("Interface {name} already exists in {path}"));
+        return Err(format!("Interface {name} already exists"));
     }
 
     let ports = req.ports.as_deref().unwrap_or("none").trim();
@@ -124,7 +154,7 @@ pub fn add_bridge(req: CreateBridgeRequest) -> Result<(), String> {
 
     let mut updated = existing;
     updated.push_str(&stanza);
-    fs::write(path, updated).map_err(|e| format!("Failed writing {path}: {e}"))?;
+    fs::write(NET_STAGED, updated).map_err(|e| format!("Failed writing {NET_STAGED}: {e}"))?;
     Ok(())
 }
 
@@ -141,8 +171,7 @@ pub fn add_bond(req: CreateBondRequest) -> Result<(), String> {
     if slaves.is_empty() || !slaves.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.')) {
         return Err("Invalid bond slaves list".into());
     }
-    let path = "/etc/network/interfaces";
-    let existing = fs::read_to_string(path).unwrap_or_default();
+    let existing = read_staged_or_active();
     if existing.contains(&format!("iface {name} ")) {
         return Err(format!("Interface {name} already exists"));
     }
@@ -156,7 +185,7 @@ pub fn add_bond(req: CreateBondRequest) -> Result<(), String> {
         stanza.push_str(&format!("iface {name} inet manual\n"));
     }
     stanza.push_str(&format!("    bond-slaves {slaves}\n    bond-miimon 100\n    bond-mode {mode}\n"));
-    fs::write(path, format!("{existing}{stanza}")).map_err(|e| e.to_string())
+    fs::write(NET_STAGED, format!("{existing}{stanza}")).map_err(|e| e.to_string())
 }
 
 pub fn add_vlan(req: CreateVlanRequest) -> Result<(), String> {
@@ -164,8 +193,7 @@ pub fn add_vlan(req: CreateVlanRequest) -> Result<(), String> {
     if name.is_empty() || !name.contains('.') || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')) {
         return Err("VLAN interface must look like vmbr0.10 or enp0s3.20".into());
     }
-    let path = "/etc/network/interfaces";
-    let existing = fs::read_to_string(path).unwrap_or_default();
+    let existing = read_staged_or_active();
     if existing.contains(&format!("iface {name} ")) {
         return Err(format!("Interface {name} already exists"));
     }
@@ -181,7 +209,7 @@ pub fn add_vlan(req: CreateVlanRequest) -> Result<(), String> {
     if let Some(raw) = req.raw_device.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         stanza.push_str(&format!("    vlan-raw-device {raw}\n"));
     }
-    fs::write(path, format!("{existing}{stanza}")).map_err(|e| e.to_string())
+    fs::write(NET_STAGED, format!("{existing}{stanza}")).map_err(|e| e.to_string())
 }
 
 pub fn delete_interface(name: &str) -> Result<(), String> {
@@ -189,8 +217,7 @@ pub fn delete_interface(name: &str) -> Result<(), String> {
     if clean.is_empty() || clean == "lo" || clean == "vmbr0" {
         return Err("Refusing to delete primary management interface (lo/vmbr0)".into());
     }
-    let path = "/etc/network/interfaces";
-    let existing = fs::read_to_string(path).unwrap_or_default();
+    let existing = read_staged_or_active();
     let mut out = Vec::new();
     let mut skip = false;
     for line in existing.lines() {
@@ -209,10 +236,14 @@ pub fn delete_interface(name: &str) -> Result<(), String> {
             out.push(line);
         }
     }
-    fs::write(path, format!("{}\n", out.join("\n"))).map_err(|e| e.to_string())
+    fs::write(NET_STAGED, format!("{}\n", out.join("\n"))).map_err(|e| e.to_string())
 }
 
 pub fn apply_network() -> Result<(), String> {
+    if std::path::Path::new(NET_STAGED).exists() {
+        fs::copy(NET_STAGED, NET_ACTIVE).map_err(|e| format!("Failed promoting {NET_STAGED}: {e}"))?;
+        let _ = fs::remove_file(NET_STAGED);
+    }
     let out = Command::new("ifreload")
         .arg("-a")
         .output()

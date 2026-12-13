@@ -11,6 +11,10 @@ pub struct FirewallRule {
     pub scope: String,
     #[serde(default)]
     pub target_ip: String,
+    #[serde(default)]
+    pub iface: String,
+    #[serde(default)]
+    pub security_group: String,
     pub direction: String,
     pub action: String,
     pub protocol: String,
@@ -27,6 +31,8 @@ fn default_scope() -> String {
 pub struct AddFirewallRuleRequest {
     pub scope: Option<String>,
     pub target_ip: Option<String>,
+    pub iface: Option<String>,
+    pub security_group: Option<String>,
     pub direction: String,
     pub action: String,
     pub protocol: String,
@@ -56,8 +62,8 @@ pub fn add_rule(req: AddFirewallRuleRequest) -> Result<Vec<FirewallRule>, String
         _ => return Err("Action must be ACCEPT, DROP, or REJECT".into()),
     };
     let proto = match req.protocol.to_lowercase().as_str() {
-        "tcp" | "udp" | "icmp" => req.protocol.to_lowercase(),
-        _ => return Err("Protocol must be tcp, udp, or icmp".into()),
+        "tcp" | "udp" | "icmp" | "icmpv6" => req.protocol.to_lowercase(),
+        _ => return Err("Protocol must be tcp, udp, icmp, or icmpv6".into()),
     };
     let mut rules = list_rules();
     let next_id = rules.iter().map(|r| r.id).max().unwrap_or(0) + 1;
@@ -72,13 +78,28 @@ pub fn add_rule(req: AddFirewallRuleRequest) -> Result<Vec<FirewallRule>, String
         .target_ip
         .as_deref()
         .map(str::trim)
-        .filter(|s| s.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | '/')))
+        .filter(|s| {
+            s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '/' | '-' | '_'))
+        })
         .unwrap_or("")
         .to_string();
+    let iface = req
+        .iface
+        .as_deref()
+        .and_then(|i| crate::kvm::sanitize_tag(i).ok())
+        .unwrap_or_default();
+    let security_group = req
+        .security_group
+        .as_deref()
+        .and_then(|g| crate::kvm::sanitize_tag(g).ok())
+        .unwrap_or_default();
     rules.push(FirewallRule {
         id: next_id,
         scope,
         target_ip,
+        iface,
+        security_group,
         direction: dir,
         action: act,
         protocol: proto,
@@ -100,26 +121,69 @@ pub fn delete_rule(id: u32) -> Result<Vec<FirewallRule>, String> {
 }
 
 pub fn render_nftables_ruleset(rules: &[FirewallRule]) -> String {
+    render_nftables_ruleset_full(rules, &[], &[])
+}
+
+pub fn render_nftables_ruleset_full(
+    rules: &[FirewallRule],
+    aliases: &[FwAlias],
+    groups: &[FwSecurityGroup],
+) -> String {
+    let expand_rule = |r: &FirewallRule| -> FirewallRule {
+        let mut cloned = r.clone();
+        if !cloned.target_ip.is_empty() {
+            if let Some(al) = aliases.iter().find(|a| a.name == cloned.target_ip) {
+                cloned.target_ip = al.cidr.clone();
+            }
+        }
+        if !cloned.security_group.is_empty() {
+            if let Some(g) = groups.iter().find(|x| x.name == cloned.security_group) {
+                cloned.protocol = g.protocol.clone();
+                cloned.port = g.ports.clone();
+            }
+        }
+        cloned
+    };
+
+    let build_prefix = |r: &FirewallRule| -> String {
+        let mut p = String::new();
+        if !r.iface.is_empty() {
+            if r.direction == "IN" {
+                p.push_str(&format!("oifname \"{}\" ", r.iface));
+            } else {
+                p.push_str(&format!("iifname \"{}\" ", r.iface));
+            }
+        }
+        if !r.target_ip.is_empty() {
+            let fam = if r.target_ip.contains(':') { "ip6" } else { "ip" };
+            let dir_kw = if r.direction == "IN" { "daddr" } else { "saddr" };
+            p.push_str(&format!("{fam} {dir_kw} {} ", r.target_ip));
+        }
+        p
+    };
+
     let mut out = String::from(
         "table inet cero_fw\ndelete table inet cero_fw\ntable inet cero_fw {\n  chain input {\n    type filter hook input priority 0; policy accept;\n    iif \"lo\" accept\n    ct state established,related accept\n    tcp dport { 22, 8006 } accept\n",
     );
-    for r in rules.iter().filter(|r| r.enabled && r.scope == "datacenter" && r.direction == "IN") {
-        out.push_str(&format_nft_rule(r, ""));
+    for raw in rules.iter().filter(|r| r.enabled && r.scope == "datacenter" && r.direction == "IN") {
+        let r = expand_rule(raw);
+        let p = if !r.target_ip.is_empty() {
+            let fam = if r.target_ip.contains(':') { "ip6" } else { "ip" };
+            format!("{fam} saddr {} ", r.target_ip)
+        } else {
+            String::new()
+        };
+        out.push_str(&format_nft_rule(&r, &p));
     }
     out.push_str("  }\n  chain forward {\n    type filter hook forward priority 0; policy accept;\n    ct state established,related accept\n");
-    for r in rules.iter().filter(|r| r.enabled && r.scope != "datacenter") {
-        let ip_match = if r.target_ip.is_empty() {
-            String::new()
-        } else if r.direction == "IN" {
-            format!("ip daddr {} ", r.target_ip)
-        } else {
-            format!("ip saddr {} ", r.target_ip)
-        };
-        out.push_str(&format_nft_rule(r, &ip_match));
+    for raw in rules.iter().filter(|r| r.enabled && r.scope != "datacenter") {
+        let r = expand_rule(raw);
+        out.push_str(&format_nft_rule(&r, &build_prefix(&r)));
     }
     out.push_str("  }\n  chain output {\n    type filter hook output priority 0; policy accept;\n");
-    for r in rules.iter().filter(|r| r.enabled && r.scope == "datacenter" && r.direction == "OUT") {
-        out.push_str(&format_nft_rule(r, ""));
+    for raw in rules.iter().filter(|r| r.enabled && r.scope == "datacenter" && r.direction == "OUT") {
+        let r = expand_rule(raw);
+        out.push_str(&format_nft_rule(&r, ""));
     }
     out.push_str("  }\n}\n");
     out
@@ -131,11 +195,13 @@ fn format_nft_rule(r: &FirewallRule, prefix: &str) -> String {
     if (r.protocol == "tcp" || r.protocol == "udp")
         && !port.is_empty()
         && port != "any"
-        && port.chars().all(|c| c.is_ascii_digit() || c == ',' || c == '-')
+        && port.chars().all(|c| c.is_ascii_digit() || c == ',' || c == '-' || c == ' ')
     {
         format!("    {prefix}{} dport {{ {} }} {}\n", r.protocol, port, verdict)
     } else if r.protocol == "icmp" {
         format!("    {prefix}ip protocol icmp {}\n", verdict)
+    } else if r.protocol == "icmpv6" {
+        format!("    {prefix}ip6 nexthdr icmpv6 {}\n", verdict)
     } else {
         format!("    {prefix}meta l4proto {} {}\n", r.protocol, verdict)
     }
@@ -143,7 +209,9 @@ fn format_nft_rule(r: &FirewallRule, prefix: &str) -> String {
 
 pub fn apply_nftables() -> Result<(), String> {
     let rules = list_rules();
-    let nft_text = render_nftables_ruleset(&rules);
+    let aliases = list_aliases();
+    let groups = list_security_groups();
+    let nft_text = render_nftables_ruleset_full(&rules, &aliases, &groups);
     let nft_file = "/etc/cero-ve/firewall.nft";
     let _ = fs::create_dir_all("/etc/cero-ve");
     fs::write(nft_file, nft_text).map_err(|e| e.to_string())?;
@@ -256,32 +324,49 @@ mod tests {
 
     #[test]
     fn nftables_always_protects_ssh_and_ui_ports() {
-        let txt = render_nftables_ruleset(&[
-            FirewallRule {
-                id: 1,
-                scope: "datacenter".into(),
-                target_ip: "".into(),
-                direction: "IN".into(),
-                action: "DROP".into(),
-                protocol: "tcp".into(),
-                port: "8080".into(),
+        let txt = render_nftables_ruleset_full(
+            &[
+                FirewallRule {
+                    id: 1,
+                    scope: "datacenter".into(),
+                    target_ip: "".into(),
+                    iface: "".into(),
+                    security_group: "".into(),
+                    direction: "IN".into(),
+                    action: "DROP".into(),
+                    protocol: "tcp".into(),
+                    port: "8080".into(),
+                    comment: "".into(),
+                    enabled: true,
+                },
+                FirewallRule {
+                    id: 2,
+                    scope: "ct:Hermes-Agent".into(),
+                    target_ip: "lan_net".into(),
+                    iface: "veth100i0".into(),
+                    security_group: "web".into(),
+                    direction: "IN".into(),
+                    action: "ACCEPT".into(),
+                    protocol: "tcp".into(),
+                    port: "any".into(),
+                    comment: "https".into(),
+                    enabled: true,
+                },
+            ],
+            &[FwAlias {
+                name: "lan_net".into(),
+                cidr: "10.0.2.0/24".into(),
                 comment: "".into(),
-                enabled: true,
-            },
-            FirewallRule {
-                id: 2,
-                scope: "vm:100".into(),
-                target_ip: "10.0.2.50".into(),
-                direction: "IN".into(),
-                action: "ACCEPT".into(),
+            }],
+            &[FwSecurityGroup {
+                name: "web".into(),
                 protocol: "tcp".into(),
-                port: "443".into(),
-                comment: "https".into(),
-                enabled: true,
-            },
-        ]);
+                ports: "80,443".into(),
+                comment: "".into(),
+            }],
+        );
         assert!(txt.contains("tcp dport { 22, 8006 } accept"));
         assert!(txt.contains("tcp dport { 8080 } drop"));
-        assert!(txt.contains("ip daddr 10.0.2.50 tcp dport { 443 } accept"));
+        assert!(txt.contains("oifname \"veth100i0\" ip daddr 10.0.2.0/24 tcp dport { 80,443 } accept"));
     }
 }

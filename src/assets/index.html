@@ -34,6 +34,22 @@
           <label for="login-totp">2FA TOTP Code</label>
           <input id="login-totp" name="totp_code" type="text" inputmode="numeric" maxlength="6" placeholder="6-digit code from Authenticator app" />
         </div>
+        <div class="field-row">
+          <div class="field-group" style="margin:0;">
+            <label for="login-realm">Realm</label>
+            <select id="login-realm" name="realm">
+              <option value="pam">Linux PAM / Local Argon2</option>
+            </select>
+          </div>
+          <div class="field-group" style="margin:0;">
+            <label for="login-lang">Language</label>
+            <select id="login-lang" name="lang">
+              <option value="en">English</option>
+              <option value="id">Bahasa Indonesia</option>
+            </select>
+          </div>
+        </div>
+        <label class="check-row" style="margin:6px 0 10px;"><input type="checkbox" id="login-save-user" checked /> Save User name</label>
         <p class="error-inline" id="login-error" hidden></p>
         <button type="submit" class="btn-primary" style="width:100%;">Login</button>
         <div id="oidc-login-wrap" style="margin-top:10px;display:flex;flex-direction:column;gap:6px;"></div>
@@ -48,11 +64,12 @@
           <div class="brand">
             <img src="/assets/logo.png" alt="CeroSphere" width="28" height="22" class="brand-logo" />
             <span class="brand-name"><strong>cero</strong><span>ve</span></span>
-            <span class="version-tag">v1.0</span>
+            <span class="version-tag">v1.1.6</span>
           </div>
-          <label class="pve-search">
-            <input type="search" id="tree-search" placeholder="Search VM, CT, or node..." />
-          </label>
+          <div class="pve-search">
+            <input type="search" id="tree-search" placeholder="Search VM, CT, ID, tag, or node..." autocomplete="off" />
+            <div id="global-search-popover" class="search-popover" hidden></div>
+          </div>
         </div>
 
         <div class="pve-topbar-right">
@@ -70,6 +87,7 @@
           <div class="pane-header">
             <select id="tree-view-select" class="tree-view-select" aria-label="Resource Tree View">
               <option value="server">Server View</option>
+              <option value="folder">Folder View</option>
               <option value="storage">Storage View</option>
               <option value="pool">Pool View</option>
             </select>
@@ -136,11 +154,15 @@
           <div class="field-row">
             <div class="field-group"><label for="vm-id">VM ID (blank = auto)</label><input id="vm-id" name="id" type="number" min="100" max="999999" placeholder="Auto (e.g. 100)" /></div>
             <div class="field-group"><label for="vm-name">Name</label><input id="vm-name" name="name" type="text" required placeholder="e.g. ubuntu-srv-01" /></div>
+            <div class="field-group"><label for="vm-rpool">Resource Pool</label><select id="vm-rpool" name="resource_pool"><option value="">None</option></select></div>
           </div>
-          <div class="field-row" style="margin-top:6px;">
+          <div class="field-row">
+            <div class="field-group"><label for="vm-order">Start/Shutdown Order</label><input id="vm-order" name="startup_order" type="number" min="0" value="0" placeholder="any" /></div>
+            <div class="field-group"><label for="vm-delay">Startup Delay (s)</label><input id="vm-delay" name="startup_delay" type="number" min="0" value="0" /></div>
+            <div class="field-group"><label for="vm-tags">Tags (comma)</label><input id="vm-tags" name="tags" placeholder="prod,linux" /></div>
+          </div>
+          <div class="field-row" style="margin-top:4px;">
             <label class="check-row"><input type="checkbox" name="onboot" value="1" /> Start at boot</label>
-            <label class="check-row"><input type="checkbox" name="unprivileged" value="1" /> Unprivileged container</label>
-            <label class="check-row"><input type="checkbox" name="nesting" value="1" checked /> Nesting (Docker-in-LXC)</label>
           </div>
         </div>
         <div class="wiz-panel" data-wiz-panel="1" hidden>
@@ -170,8 +192,12 @@
         <div class="wiz-panel" data-wiz-panel="3" hidden>
           <div class="field-row">
             <div class="field-group"><label for="vm-disk-storage">Storage Pool</label><select id="vm-disk-storage" name="storage"><option value="local">local</option></select></div>
-            <div class="field-group"><label for="vm-bus">Bus / Device</label><select id="vm-bus" name="disk_bus"><option value="virtio">VirtIO Block</option><option value="scsi">SCSI / IDE</option></select></div>
+            <div class="field-group"><label for="vm-bus">Bus / Device</label><select id="vm-bus" name="disk_bus"><option value="scsi">VirtIO SCSI Single</option><option value="virtio">VirtIO Block</option><option value="sata">SATA (AHCI)</option></select></div>
             <div class="field-group"><label for="vm-disk">Disk size (GiB)</label><input id="vm-disk" name="disk_gb" type="number" min="1" value="20" required /></div>
+          </div>
+          <div class="field-row" style="margin-top:6px;">
+            <div class="field-group"><label for="vm-cache">Cache</label><select id="vm-cache" name="disk_cache"><option value="">Default (No cache)</option><option value="none">Direct / AIO (none)</option><option value="writeback">Write back</option><option value="writethrough">Write through</option></select></div>
+            <label class="check-row" style="align-self:end;margin-bottom:8px;"><input type="checkbox" name="iothread" value="1" checked /> IO thread</label>
           </div>
         </div>
         <div class="wiz-panel" data-wiz-panel="4" hidden>
@@ -187,7 +213,9 @@
         <div class="wiz-panel" data-wiz-panel="6" hidden>
           <div class="field-row">
             <div class="field-group"><label for="vm-bridge">Bridge</label><select id="vm-bridge" name="bridge"></select></div>
-            <div class="field-group"><label for="vm-vlan">VLAN Tag (optional)</label><input id="vm-vlan" name="vlan" type="number" min="1" max="4094" placeholder="no VLAN" /></div>
+            <div class="field-group"><label for="vm-nic-model">Model</label><select id="vm-nic-model" name="nic_model"><option value="virtio">VirtIO (paravirtualized)</option><option value="e1000">Intel E1000</option><option value="vmxnet3">VMware vmxnet3</option><option value="rtl8139">Realtek RTL8139</option></select></div>
+            <div class="field-group"><label for="vm-vlan">VLAN Tag</label><input id="vm-vlan" name="vlan" type="number" min="1" max="4094" placeholder="no VLAN" /></div>
+            <div class="field-group"><label for="vm-mac">MAC Address</label><input id="vm-mac" name="mac_addr" placeholder="auto (52:54:00:...)" /></div>
           </div>
         </div>
         <div class="wiz-panel" data-wiz-panel="7" hidden>
@@ -222,8 +250,14 @@
         </div>
         <div class="wiz-panel" data-ctwiz-panel="0">
           <div class="field-row">
+            <div class="field-group"><label for="ct-id">CT ID (blank = auto)</label><input id="ct-id" name="ctid" type="number" min="100" max="999999" placeholder="Auto (e.g. 101)" /></div>
             <div class="field-group"><label for="ct-name">Hostname</label><input id="ct-name" name="name" type="text" required placeholder="e.g. nginx-ct-01" /></div>
-            <div class="field-group"><label for="ct-pass">Root Password (optional)</label><input id="ct-pass" name="password" type="password" placeholder="Set container root password" /></div>
+            <div class="field-group"><label for="ct-pass">Root Password</label><input id="ct-pass" name="password" type="password" placeholder="Set root password" /></div>
+          </div>
+          <div class="field-row">
+            <div class="field-group"><label for="ct-rpool">Resource Pool</label><select id="ct-rpool" name="resource_pool"><option value="">None</option></select></div>
+            <div class="field-group"><label for="ct-order">Start Order</label><input id="ct-order" name="startup_order" type="number" min="0" value="0" /></div>
+            <div class="field-group"><label for="ct-tags">Tags (comma)</label><input id="ct-tags" name="tags" placeholder="prod,docker" /></div>
           </div>
           <div class="field-row" style="margin-top:6px;">
             <label class="check-row"><input type="checkbox" name="onboot" value="1" /> Start at boot</label>
@@ -323,6 +357,45 @@
         <div id="vnc-screen" class="vnc-screen"></div>
         <p class="helper-text" id="vnc-status" style="margin:0;">Connecting...</p>
       </div>
+    </dialog>
+
+    <!-- Proxmox 1:1 Task Viewer Modal (Output / Status + Stop Task) -->
+    <dialog class="modal modal-wizard" id="task-viewer-modal" aria-labelledby="tv-title">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h2 id="tv-title">Task Viewer</h2>
+          <div class="action-row">
+            <button type="button" class="btn-danger btn-sm" id="tv-stop-btn" hidden>Stop Task</button>
+            <button type="button" class="icon-btn" data-close-modal="task-viewer-modal" aria-label="Close">&times;</button>
+          </div>
+        </div>
+        <div id="tv-body">Loading task output...</div>
+      </div>
+    </dialog>
+
+    <!-- Proxmox 1:1 Restore Backup Modal (Target Storage, ID, Name, Bridge) -->
+    <dialog class="modal modal-wizard" id="restore-modal" aria-labelledby="rm-title">
+      <form id="restore-modal-form" class="modal-card">
+        <div class="modal-header">
+          <h2 id="rm-title">Restore: VM / Container Backup</h2>
+          <button type="button" class="icon-btn" data-close-modal="restore-modal" aria-label="Close">&times;</button>
+        </div>
+        <input type="hidden" name="archive" id="rm-archive" />
+        <p class="helper-text">Archive: <code id="rm-archive-label"></code></p>
+        <div class="field-row">
+          <div class="field-group"><label for="rm-storage">Target Storage Pool</label><select id="rm-storage" name="target_storage"><option value="local">local</option></select></div>
+          <div class="field-group"><label for="rm-id">Target VM/CT ID (optional)</label><input id="rm-id" name="target_id" type="number" min="100" placeholder="Auto" /></div>
+        </div>
+        <div class="field-row">
+          <div class="field-group"><label for="rm-name">Target Name / Hostname (optional)</label><input id="rm-name" name="target_name" placeholder="Default from archive" /></div>
+          <div class="field-group"><label for="rm-bridge">Override Network Bridge (optional)</label><input id="rm-bridge" name="bridge" placeholder="vmbr0" /></div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn-secondary" data-close-modal="restore-modal">Cancel</button>
+          <div class="spacer"></div>
+          <button type="submit" class="btn-primary">Restore Now</button>
+        </div>
+      </form>
     </dialog>
 
     <script src="/assets/app.js" defer></script>

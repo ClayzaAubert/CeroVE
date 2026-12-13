@@ -27,15 +27,17 @@ use cero_core::auth::{
     CreateUserRequest, SecurityPolicy, SessionInfo, UpsertResourcePoolRequest,
 };
 use cero_core::backup::{
-    add_schedule, backups_dir_for, create_ct_backup_in, create_vm_backup_in, delete_backup_in,
+    add_schedule, backups_dir_for, create_ct_backup_in, create_vm_backup_opts, delete_backup_in,
     delete_schedule, encrypt_backup_in, extract_backup_file, get_remote_backup_config,
-    list_backup_files, list_backups_in, list_schedules, restore_backup_in,
+    list_backup_files, list_backups_in, list_schedules, restore_backup_opts,
     save_remote_backup_config, sync_backup_to_remote, AddScheduleRequest, RemoteBackupConfig,
+    RestoreOptions,
 };
 use cero_core::cluster::{
-    add_cluster_node, create_cluster, delete_ha_resource, fetch_cluster_peers, list_ha_resources,
-    load_cluster, migrate_ct_to_peer, migrate_vm_to_peer, proxy_peer_api, remove_cluster_node,
-    sync_cluster_configs, upsert_ha_resource, CreateClusterRequest, JoinNodeRequest,
+    add_cluster_node, create_cluster, delete_ha_group, delete_ha_resource, fetch_cluster_peers,
+    list_ha_groups, list_ha_resources, load_cluster, migrate_ct_to_peer, migrate_vm_to_peer,
+    proxy_peer_api, remove_cluster_node, sync_cluster_configs, upsert_ha_group,
+    upsert_ha_resource, CreateClusterRequest, JoinNodeRequest, UpsertHaGroupRequest,
     UpsertHaRequest,
 };
 use cero_core::enterprise::{
@@ -52,9 +54,9 @@ use cero_core::kvm::{
     add_vm_disk, clone_vm, convert_to_template, create_snapshot, create_vm, delete_snapshot,
     delete_vm, ensure_dirs, generate_cloudinit_iso, get_vm_config, import_vm_disk,
     list_pci_devices, list_snapshots, list_vms, move_vm_disk, qmp_hotplug_memory, qmp_hotplug_vcpu,
-    qmp_monitor_command, qmp_shutdown, qmp_simple_action, resize_vm_disk, rollback_snapshot,
-    sanitize_tag, start_vm, stop_vm, update_vm, vm_serial_path, CloudInitConfig, CreateVmRequest,
-    UpdateVmRequest,
+    qmp_monitor_command, qmp_shutdown, qmp_simple_action, record_snapshot_meta, resize_vm_disk,
+    rollback_snapshot, sanitize_tag, start_vm, stop_vm, update_vm, vm_serial_path,
+    CloudInitConfig, CreateVmRequest, UpdateVmRequest,
 };
 use cero_core::lxc::{
     clone_container, container_action, convert_ct_to_template, create_container,
@@ -64,8 +66,9 @@ use cero_core::lxc::{
     CreateContainerRequest, UpdateContainerRequest,
 };
 use cero_core::network::{
-    add_bond, add_bridge, add_vlan, apply_network, delete_interface, list_interfaces,
-    CreateBondRequest, CreateBridgeRequest, CreateVlanRequest,
+    add_bond, add_bridge, add_vlan, apply_network, delete_interface, get_network_pending_diff,
+    list_interfaces, revert_network_pending, CreateBondRequest, CreateBridgeRequest,
+    CreateVlanRequest,
 };
 use cero_core::raid::{
     create_raid_array, format_physical_disk, get_disk_detail, list_disks_detailed,
@@ -162,6 +165,8 @@ struct ImportDiskRequest {
 #[derive(Deserialize)]
 struct SnapshotRequest {
     name: String,
+    description: Option<String>,
+    include_ram: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -212,6 +217,7 @@ struct MoveDiskRequest {
 struct BackupOptsQuery {
     storage: Option<String>,
     compression: Option<String>,
+    mode: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -308,6 +314,9 @@ async fn main() {
         auth: AuthStore::new(),
         tasks: TaskStore::new(),
     };
+    if !list_vnets().is_empty() {
+        let _ = apply_sdn();
+    }
 
     let app = Router::new()
         .route("/", get(|| async { ([(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-store, no-cache, must-revalidate")], include_bytes!("../assets/index.html").as_slice()) }))
@@ -354,8 +363,11 @@ async fn main() {
         .route("/api/v1/network/bond", post(api_add_bond))
         .route("/api/v1/network/vlan", post(api_add_vlan))
         .route("/api/v1/network/apply", post(api_apply_network))
+        .route("/api/v1/network/revert", post(api_revert_network))
         .route("/api/v1/network/{name}", delete(api_delete_interface))
         .route("/api/v1/tasks", get(api_list_tasks))
+        .route("/api/v1/tasks/{id}", get(api_task_detail))
+        .route("/api/v1/tasks/{id}/cancel", post(api_task_cancel))
         .route("/api/v1/cluster", get(api_get_cluster))
         .route("/api/v1/cluster/peers", get(api_cluster_peers))
         .route("/api/v1/cluster/proxy", post(api_cluster_proxy))
@@ -364,6 +376,8 @@ async fn main() {
         .route("/api/v1/cluster/sync", post(api_sync_cluster))
         .route("/api/v1/cluster/nodes/{name}", delete(api_remove_cluster_node))
         .route("/api/v1/ha", get(api_list_ha).post(api_upsert_ha))
+        .route("/api/v1/ha/groups", get(api_list_ha_groups).post(api_upsert_ha_group))
+        .route("/api/v1/ha/groups/{name}", delete(api_delete_ha_group))
         .route("/api/v1/ha/{vmid}", delete(api_delete_ha))
         .route("/api/v1/firewall", get(api_list_fw).post(api_add_fw))
         .route("/api/v1/firewall/apply", post(api_apply_fw))
@@ -794,11 +808,23 @@ async fn api_create_snap(State(state): State<AppState>, headers: HeaderMap, Path
     if !can_access_object(&info, &format!("/vms/{id}"), true) {
         return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /vms/{id}") }))).into_response();
     }
+    let inc_ram = req.include_ram.unwrap_or(true);
+    let desc = req.description.unwrap_or_default();
     let res = match sanitize_tag(&req.name) {
-        Ok(clean) => match qmp_monitor_command(id, &format!("savevm {clean}")).await {
-            Ok(_) => Ok(()),
-            Err(_) => create_snapshot(id, &clean),
-        },
+        Ok(clean) => {
+            let r = if inc_ram {
+                match qmp_monitor_command(id, &format!("savevm {clean}")).await {
+                    Ok(_) => Ok(()),
+                    Err(_) => create_snapshot(id, &clean),
+                }
+            } else {
+                create_snapshot(id, &clean)
+            };
+            if r.is_ok() {
+                record_snapshot_meta(id, &clean, &desc, inc_ram);
+            }
+            r
+        }
         Err(e) => Err(e),
     };
     state.tasks.record_instant("snapshot-create", &format!("vm-{id}@{}", req.name), &res).await;
@@ -850,9 +876,10 @@ async fn api_backup_vm(
     let tid = tasks.start("backup", &format!("vm-{id}")).await;
     let st = q.storage;
     let comp = q.compression.unwrap_or_else(|| "zstd".into());
+    let mode = q.mode.unwrap_or_else(|| "snapshot".into());
     tokio::spawn(async move {
-        match create_vm_backup_in(id, st.as_deref(), &comp).await {
-            Ok(archive) => tasks.finish(&tid, true, format!("Created {archive}")).await,
+        match create_vm_backup_opts(id, st.as_deref(), &comp, &mode).await {
+            Ok(archive) => tasks.finish(&tid, true, format!("Created {archive} ({mode})")).await,
             Err(e) => tasks.finish(&tid, false, e).await,
         }
     });
@@ -889,10 +916,17 @@ async fn api_upload_backup(
     (StatusCode::BAD_REQUEST, Json(json!({ "error": "No backup file uploaded" }))).into_response()
 }
 
-async fn api_restore_backup(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<StorageQuery>, Path(name): Path<String>) -> impl IntoResponse {
+async fn api_restore_backup(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<StorageQuery>,
+    Path(name): Path<String>,
+    opts: Option<Json<RestoreOptions>>,
+) -> impl IntoResponse {
     if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
     let tid = state.tasks.start("restore", &name).await;
-    match restore_backup_in(q.storage.as_deref(), &name).await {
+    let ropts = opts.map(|Json(o)| o).unwrap_or_default();
+    match restore_backup_opts(q.storage.as_deref(), &name, ropts).await {
         Ok(msg) => {
             state.tasks.finish(&tid, true, msg.clone()).await;
             Json(json!({ "ok": true, "message": msg })).into_response()
@@ -1151,7 +1185,15 @@ async fn api_history(
 
 async fn api_list_network(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
-    Json(json!({ "data": list_interfaces() })).into_response()
+    Json(json!({ "data": list_interfaces(), "pending_diff": get_network_pending_diff() })).into_response()
+}
+
+async fn api_revert_network(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match revert_network_pending() {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
 }
 
 async fn api_add_bridge(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<CreateBridgeRequest>) -> impl IntoResponse {
@@ -2454,12 +2496,48 @@ async fn api_download_backup_file(State(state): State<AppState>, headers: Header
 }
 
 async fn api_realms_public() -> impl IntoResponse {
-    let oidc: Vec<serde_json::Value> = list_realms()
+    let realms: Vec<serde_json::Value> = list_realms()
         .into_iter()
-        .filter(|r| r.kind == "oidc")
-        .map(|r| json!({ "name": r.name }))
+        .map(|r| json!({ "name": r.name, "kind": r.kind }))
         .collect();
-    Json(json!({ "data": oidc }))
+    Json(json!({ "data": realms, "version": env!("CARGO_PKG_VERSION") }))
+}
+
+async fn api_task_detail(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    match state.tasks.get_detail(&id).await {
+        Some((entry, log)) => Json(json!({ "data": entry, "log": log })).into_response(),
+        None => (StatusCode::NOT_FOUND, Json(json!({ "error": "Task not found" }))).into_response(),
+    }
+}
+
+async fn api_task_cancel(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> impl IntoResponse {
+    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    match state.tasks.cancel(&id).await {
+        Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_list_ha_groups(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": list_ha_groups() })).into_response()
+}
+
+async fn api_upsert_ha_group(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<UpsertHaGroupRequest>) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match upsert_ha_group(req) {
+        Ok(list) => (StatusCode::CREATED, Json(json!({ "data": list }))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_delete_ha_group(State(state): State<AppState>, headers: HeaderMap, Path(name): Path<String>) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match delete_ha_group(&name) {
+        Ok(list) => Json(json!({ "data": list })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
 }
 
 fn infer_redirect_uri(headers: &HeaderMap) -> String {

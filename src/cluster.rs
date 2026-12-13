@@ -28,9 +28,39 @@ pub struct ClusterState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HaResource {
     pub vmid: u32,
+    #[serde(default = "default_vm_kind")]
+    pub resource_type: String, // "vm" | "ct"
+    #[serde(default)]
+    pub ct_name: String,
+    #[serde(default)]
+    pub group: String,
+    #[serde(default)]
+    pub owner_node: String,
     pub desired_state: String,
     pub max_restart: u32,
     pub enabled: bool,
+}
+
+fn default_vm_kind() -> String {
+    "vm".into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HaGroup {
+    pub name: String,
+    pub nodes: Vec<String>,
+    #[serde(default)]
+    pub restricted: bool,
+    #[serde(default)]
+    pub comment: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpsertHaGroupRequest {
+    pub name: String,
+    pub nodes: Vec<String>,
+    pub restricted: Option<bool>,
+    pub comment: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -48,6 +78,10 @@ pub struct JoinNodeRequest {
 #[derive(Debug, Deserialize)]
 pub struct UpsertHaRequest {
     pub vmid: u32,
+    pub resource_type: Option<String>,
+    pub ct_name: Option<String>,
+    pub group: Option<String>,
+    pub owner_node: Option<String>,
     pub desired_state: String,
     pub max_restart: Option<u32>,
     pub enabled: Option<bool>,
@@ -136,11 +170,54 @@ pub fn list_ha_resources() -> Vec<HaResource> {
         .unwrap_or_default()
 }
 
+fn ha_groups_path() -> PathBuf {
+    Path::new(DATA_ROOT).join("ha-groups.json")
+}
+
+pub fn list_ha_groups() -> Vec<HaGroup> {
+    fs::read_to_string(ha_groups_path())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn upsert_ha_group(req: UpsertHaGroupRequest) -> Result<Vec<HaGroup>, String> {
+    ensure_dirs()?;
+    let name = sanitize_tag(&req.name)?;
+    let mut list = list_ha_groups();
+    list.retain(|g| g.name != name);
+    list.push(HaGroup {
+        name,
+        nodes: req.nodes.into_iter().filter_map(|n| sanitize_tag(&n).ok()).collect(),
+        restricted: req.restricted.unwrap_or(false),
+        comment: req.comment.unwrap_or_default(),
+    });
+    fs::write(ha_groups_path(), serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    Ok(list)
+}
+
+pub fn delete_ha_group(name: &str) -> Result<Vec<HaGroup>, String> {
+    let mut list = list_ha_groups();
+    list.retain(|g| g.name != name);
+    fs::write(ha_groups_path(), serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    Ok(list)
+}
+
 pub fn upsert_ha_resource(req: UpsertHaRequest) -> Result<Vec<HaResource>, String> {
     ensure_dirs()?;
     let mut list = list_ha_resources();
+    let local_host = fs::read_to_string("/etc/hostname")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "cerove".into());
+    let rtype = if req.resource_type.as_deref() == Some("ct") { "ct" } else { "vm" };
     let entry = HaResource {
         vmid: req.vmid,
+        resource_type: rtype.into(),
+        ct_name: req.ct_name.unwrap_or_default(),
+        group: req.group.unwrap_or_default(),
+        owner_node: req.owner_node.filter(|s| !s.trim().is_empty()).unwrap_or(local_host),
         desired_state: if req.desired_state == "stopped" {
             "stopped".into()
         } else {
@@ -149,7 +226,7 @@ pub fn upsert_ha_resource(req: UpsertHaRequest) -> Result<Vec<HaResource>, Strin
         max_restart: req.max_restart.unwrap_or(3).min(10),
         enabled: req.enabled.unwrap_or(true),
     };
-    if let Some(existing) = list.iter_mut().find(|r| r.vmid == req.vmid) {
+    if let Some(existing) = list.iter_mut().find(|r| r.vmid == req.vmid && r.resource_type == entry.resource_type) {
         *existing = entry;
     } else {
         list.push(entry);
@@ -168,28 +245,92 @@ pub fn delete_ha_resource(vmid: u32) -> Result<Vec<HaResource>, String> {
 }
 
 /// Background HA watchdog: checks cluster quorum, pets /dev/watchdog (softdog),
-/// and auto-restarts any HA-managed VM whose desired_state is "started".
+/// auto-restarts local HA VMs & LXC CTs, and performs cross-node failover for dead peers on shared storage.
 pub async fn run_ha_watchdog() {
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
+    let mut dead_streaks: std::collections::HashMap<String, u8> = std::collections::HashMap::new();
     loop {
         interval.tick().await;
         let ha_list = list_ha_resources();
         if ha_list.is_empty() {
             continue;
         }
-        // Pet Linux softdog/hardware watchdog if available
         if Path::new("/dev/watchdog").exists() {
             let _ = std::fs::OpenOptions::new().write(true).open("/dev/watchdog");
         }
-        // Quorum safety check on multi-node clusters to prevent split-brain
-        if let Some(cl) = load_cluster() {
-            if cl.nodes.len() > 1 && !crate::enterprise::quorum_status().quorate {
-                continue;
+        let local_host = fs::read_to_string("/etc/hostname")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|_| "cerove".into());
+
+        let mut fenced_peers: Vec<String> = Vec::new();
+        if let Some(mut cl) = load_cluster() {
+            if cl.nodes.len() > 1 {
+                if !crate::enterprise::quorum_status().quorate {
+                    continue;
+                }
+                for peer in &cl.nodes {
+                    if peer.name == local_host || peer.endpoint.contains("127.0.0.1") {
+                        continue;
+                    }
+                    let alive = peer_http_get(&peer.endpoint, "/api/v1/health", None, None).await.is_some();
+                    if alive {
+                        dead_streaks.insert(peer.name.clone(), 0);
+                    } else {
+                        let cnt = dead_streaks.entry(peer.name.clone()).or_insert(0);
+                        *cnt = cnt.saturating_add(1);
+                        if *cnt >= 3 {
+                            fenced_peers.push(peer.name.clone());
+                        }
+                    }
+                }
+                // Automatic primary promotion if primary is fenced and this node is first surviving member
+                if let Some(prim) = cl.nodes.iter().find(|n| n.role == "primary").map(|n| n.name.clone()) {
+                    if fenced_peers.contains(&prim) {
+                        if let Some(first_alive) = cl.nodes.iter().find(|n| !fenced_peers.contains(&n.name)).map(|n| n.name.clone()) {
+                            if first_alive == local_host {
+                                for n in &mut cl.nodes {
+                                    n.role = if n.name == local_host { "primary".into() } else { "member".into() };
+                                }
+                                let _ = fs::write(cluster_path(), serde_json::to_string_pretty(&cl).unwrap_or_default());
+                            }
+                        }
+                    }
+                }
             }
         }
-        let Ok(vms) = list_vms() else { continue };
+
+        let groups = list_ha_groups();
+        let vms = list_vms().unwrap_or_default();
+        let cts = crate::lxc::list_containers().unwrap_or_default();
         for ha in ha_list.iter().filter(|h| h.enabled && h.desired_state == "started") {
-            if let Some(vm) = vms.iter().find(|v| v.config.id == ha.vmid) {
+            let group_allows = if ha.group.is_empty() {
+                true
+            } else {
+                groups
+                    .iter()
+                    .find(|g| g.name == ha.group)
+                    .map(|g| !g.restricted || g.nodes.contains(&local_host))
+                    .unwrap_or(true)
+            };
+            if !group_allows {
+                continue;
+            }
+            let is_mine = ha.owner_node.is_empty() || ha.owner_node == local_host || fenced_peers.contains(&ha.owner_node);
+            if !is_mine {
+                continue;
+            }
+            if ha.resource_type == "ct" {
+                let target_ct = if !ha.ct_name.is_empty() {
+                    cts.iter().find(|c| c.name == ha.ct_name)
+                } else {
+                    cts.iter().find(|c| c.ctid == ha.vmid)
+                };
+                if let Some(ct) = target_ct {
+                    if ct.state != "running" {
+                        let _ = crate::lxc::container_action(&ct.name, "start");
+                    }
+                }
+            } else if let Some(vm) = vms.iter().find(|v| v.config.id == ha.vmid) {
                 if vm.status == "stopped" {
                     let _ = start_vm(ha.vmid);
                 }
@@ -465,9 +606,20 @@ pub async fn migrate_vm_to_peer(vmid: u32, target_node: &str, online: bool) -> R
 
 pub async fn sync_cluster_configs() -> Result<usize, String> {
     let state = load_cluster().ok_or_else(|| "Cluster not configured".to_string())?;
+    // Refresh global guest ID registry to prevent VMID/CTID collisions across nodes
+    let mut guest_ids: Vec<u32> = list_vms().unwrap_or_default().into_iter().map(|v| v.config.id).collect();
+    if let Ok(cts) = crate::lxc::list_containers() {
+        guest_ids.extend(cts.into_iter().map(|c| c.ctid));
+    }
+    guest_ids.sort_unstable();
+    guest_ids.dedup();
+    let _ = fs::write("/var/lib/cero-ve/cluster-guests.json", serde_json::to_string(&guest_ids).unwrap_or_default());
+
     let sync_files = [
         ("/var/lib/cero-ve/cluster.json", "/var/lib/cero-ve/cluster.json"),
+        ("/var/lib/cero-ve/cluster-guests.json", "/var/lib/cero-ve/cluster-guests.json"),
         ("/var/lib/cero-ve/ha.json", "/var/lib/cero-ve/ha.json"),
+        ("/var/lib/cero-ve/ha-groups.json", "/var/lib/cero-ve/ha-groups.json"),
         ("/var/lib/cero-ve/firewall.json", "/var/lib/cero-ve/firewall.json"),
         ("/var/lib/cero-ve/fw-aliases.json", "/var/lib/cero-ve/fw-aliases.json"),
         ("/var/lib/cero-ve/fw-groups.json", "/var/lib/cero-ve/fw-groups.json"),
