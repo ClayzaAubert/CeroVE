@@ -369,7 +369,7 @@ async fn api_telemetry(State(state): State<AppState>, headers: HeaderMap) -> imp
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_else(collect_telemetry);
-    Json(json!({ "telemetry": telemetry, "disks": list_block_disks() })).into_response()
+    Json(json!({ "version": env!("CARGO_PKG_VERSION"), "telemetry": telemetry, "disks": list_block_disks() })).into_response()
 }
 
 async fn api_list_tasks(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {

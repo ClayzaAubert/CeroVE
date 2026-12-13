@@ -135,6 +135,11 @@ async function refreshAll(silent = false) {
     // Fast core endpoints only (~10ms) so login and 2.5s polling stay instant & ultra-low CPU
     const node = await api("/node/telemetry");
     state.authed = true;
+    if (node.version) {
+      state.version = node.version;
+      const vt = $(".version-tag");
+      if (vt) vt.textContent = `v${node.version}`;
+    }
     state.telemetry = node.telemetry;
     state.disks = node.disks || [];
 
@@ -695,7 +700,7 @@ function renderMain() {
           <div class="spec-grid">
             <table class="kv-table"><tbody>
               <tr><td>Kernel Version</td><td><code>${esc(t?.kernel || "-")}</code></td></tr>
-              <tr><td>Cero VE Version</td><td><code>cero-ve 1.0.0 (100% Rust)</code></td></tr>
+              <tr><td>Cero VE Version</td><td><code>cero-ve ${esc(state.version || "1.0.2")} (100% Rust)</code></td></tr>
               <tr><td>Uptime</td><td>${formatUptime(t?.uptime_secs)}</td></tr>
             </tbody></table>
             <table class="kv-table"><tbody>
@@ -1014,7 +1019,7 @@ function renderMain() {
         <div class="table-wrap"><table><thead><tr><th>Name</th><th>Format</th><th>Size</th><th>Action</th></tr></thead>
         <tbody>${state.localTemplates.map((lt) => `<tr><td><code>${esc(lt.name)}</code></td><td><code>${esc(lt.format)}</code></td><td>${formatBytes(lt.size_bytes)}</td><td><button type="button" class="btn-danger btn-xs" data-local-tpl-del="${esc(lt.name)}">Remove</button></td></tr>`).join("") || `<tr><td colspan="4">No CT templates downloaded yet. Click <strong>Templates</strong> to browse &amp; download.</td></tr>`}</tbody></table></div></section>`;
     } else if (state.tab === "backups") {
-      html = `<section class="panel"><div class="panel-head"><h2>All Backups</h2><div class="action-row"><button type="button" class="btn-primary btn-xs" data-drawer="bak-upload">Upload Backup</button></div></div>
+      html = `<section class="panel"><div class="panel-head"><h2>All Backups</h2><div class="action-row"><button type="button" class="btn-primary btn-xs" data-toggle-drawer="bak-upload">Upload Backup</button></div></div>
         ${state.openDrawer === "bak-upload" ? `<form id="upload-bak-form" class="drawer-form field-row" style="align-items:end;"><div class="field-group" style="margin:0;"><label>Upload Backup (.tar.zst / .tar.gz / .tar.xz — Proxmox vzdump-lxc &amp; Cero VE)</label><input id="bak-file" name="file" type="file" accept=".zst,.gz,.xz,.tar,.tgz,.lzo" required /></div><button type="submit" id="upload-bak-btn" class="btn-primary">Upload</button></form><div id="bak-upload-bar-wrap" hidden style="margin:8px 0;"><div class="progress-bar"><div id="bak-upload-bar-fill" class="progress-fill" style="width:0%"></div></div><span id="bak-upload-bar-pct" class="muted">0%</span></div>` : ""}
         <div class="table-wrap"><table><thead><tr><th>Archive</th><th>Size</th><th>Actions</th></tr></thead><tbody>${state.backups.map((b) => `<tr><td><code>${esc(b.name)}</code></td><td>${formatBytes(b.size_bytes)}</td><td><div class="action-row"><button type="button" class="btn-primary btn-xs" data-bak-restore="${esc(b.name)}">Restore</button><button type="button" class="btn-danger btn-xs" data-bak-del="${esc(b.name)}">Remove</button></div></td></tr>`).join("") || `<tr><td colspan="3">No backups. Upload a <code>.tar.zst</code> / <code>vzdump-lxc-*.tar.zst</code> archive or run a backup from a VM/CT.</td></tr>`}</tbody></table></div></section>`;
     } else {
