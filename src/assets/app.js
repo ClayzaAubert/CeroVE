@@ -39,6 +39,7 @@ const state = {
   ha: [],
   firewall: [],
   history: [],
+  ctHistory: {},
   interfaces: [],
   schedules: [],
   users: [],
@@ -158,6 +159,15 @@ async function refreshAll(silent = false) {
     ]);
     state.vms = vms.data || [];
     state.containers = cts.data || [];
+    for (const c of state.containers) {
+      const h = (state.ctHistory[c.name] ||= { mem: [], swap: [] });
+      const mMax = (c.memory_max_mb || 512) * 1024 * 1024;
+      const sMax = (c.swap_max_mb || 0) * 1024 * 1024;
+      h.mem.push(c.state === "running" ? pct(c.memory_used_bytes || 0, mMax) : 0);
+      h.swap.push(c.state === "running" && sMax > 0 ? pct(c.swap_used_bytes || 0, sMax) : 0);
+      if (h.mem.length > 40) h.mem.shift();
+      if (h.swap.length > 40) h.swap.shift();
+    }
     state.tasks = tasks.data || [];
     state.pools = pools.data || [];
     state.history = hist.data || [];
@@ -1093,20 +1103,36 @@ function renderMain() {
       const memMaxB = (ct?.memory_max_mb || 512) * 1024 * 1024;
       const memUsedB = ct?.memory_used_bytes || 0;
       const memPct = pct(memUsedB, memMaxB);
+      const swapMaxB = (ct?.swap_max_mb || 0) * 1024 * 1024;
+      const swapUsedB = ct?.swap_used_bytes || 0;
+      const swapPct = swapMaxB > 0 ? pct(swapUsedB, swapMaxB) : 0;
+      const running = ct?.state === "running";
+      const ch = state.ctHistory[state.scopeId] || { mem: [memPct], swap: [swapPct] };
+      const hostNet = (state.history || []).map((p) => Number((p.net_rx_kbps || 0).toFixed(1)));
+      const hostCpu = (state.history || []).map((p) => Number((p.cpu_percent || 0).toFixed(1)));
       html = `<div class="spec-grid" style="margin-bottom:12px;">
-        <section class="panel"><div class="panel-head"><h2>Status</h2><span class="status-tag status-${ct?.state === "running" ? "running" : "stopped"}">${esc(ct?.state || "unknown")}</span></div>
+        <section class="panel"><div class="panel-head"><h2>Status</h2><span class="status-tag status-${running ? "running" : "stopped"}">${esc(ct?.state || "stopped")}</span></div>
           <table class="kv-table"><tbody>
             <tr><td>Status</td><td><strong>${esc(ct?.state || "stopped")}</strong></td></tr>
+            <tr><td>HA State</td><td>none</td></tr>
             <tr><td>Node</td><td><code>${esc(t?.hostname || "cerove")}</code></td></tr>
-            <tr><td>CPU Limit</td><td>${ct?.cores || 1} Core(s)</td></tr>
-            <tr><td>Memory Usage</td><td>${memPct}% (${formatBytes(memUsedB)} of ${ct?.memory_max_mb || 512} MiB)<div class="bar" style="margin-top:4px;"><div class="bar-fill" style="width:${memPct}%"></div></div></td></tr>
-            <tr><td>Swap Limit</td><td>${ct?.swap_max_mb || 0} MiB</td></tr>
-            <tr><td>IPs</td><td><code>${esc(ct?.ipv4 || "-")}</code></td></tr>
-            <tr><td>Bridge</td><td><code>${esc(ct?.bridge || "vmbr0")}</code></td></tr>
-            <tr><td>Start at boot</td><td>${ct?.autostart ? "Yes" : "No"}</td></tr>
+            <tr><td>Uptime</td><td>${running ? formatUptime(ct?.uptime_secs || 0) : "-"}</td></tr>
+            <tr><td>CPU usage</td><td>${running ? `${(t?.cpu_percent || 0).toFixed(1)}%` : "0.0%"} of ${ct?.cores || 1} CPU(s)<div class="bar" style="margin-top:4px;"><div class="bar-fill" style="width:${running ? Math.min(100, Math.round(t?.cpu_percent || 0)) : 0}%"></div></div></td></tr>
+            <tr><td>Memory usage</td><td>${memPct}% (${formatBytes(memUsedB)} of ${ct?.memory_max_mb || 512} MiB)<div class="bar" style="margin-top:4px;"><div class="bar-fill" style="width:${memPct}%"></div></div></td></tr>
+            <tr><td>Swap usage</td><td>${swapPct}% (${formatBytes(swapUsedB)} of ${ct?.swap_max_mb || 0} MiB)<div class="bar" style="margin-top:4px;"><div class="bar-fill" style="width:${swapPct}%"></div></div></td></tr>
+            <tr><td>Bootdisk</td><td><code>${esc(ct?.rootfs_path || `/var/lib/lxc/${state.scopeId}/rootfs`)}</code></td></tr>
+            <tr><td>IPs</td><td><code>${esc(ct?.ipv4 || "-")}</code> (<code>${esc(ct?.bridge || "vmbr0")}</code>)</td></tr>
           </tbody></table></section>
         ${renderNotesPanel()}
-      </div>`;
+      </div>
+      <section class="panel"><div class="panel-head"><h2>Performance Graphs</h2><span class="helper-text" style="margin:0;">Real-time cgroup2 &amp; host telemetry</span></div>
+        <div class="spec-grid">
+          ${renderSvgChart("CPU usage (%)", running ? hostCpu : [0, 0], 100, "#007368", "%")}
+          ${renderSvgChart("Memory usage (%)", ch.mem.length > 1 ? ch.mem : [memPct, memPct], 100, "#2563eb", "%")}
+          ${renderSvgChart("Swap usage (%)", ch.swap.length > 1 ? ch.swap : [swapPct, swapPct], 100, "#7c3aed", "%")}
+          ${renderSvgChart("Network traffic (KB/s)", running && hostNet.length ? hostNet : [0, 0], 0, "#d97706", " KB/s")}
+        </div>
+      </section>`;
     }
   } else {
     const pool = state.pools.find((p) => p.id === state.scopeId) || { id: state.scopeId || "local", kind: "dir", target: "/var/lib/cero-ve", mountpoint: "/var/lib/cero-ve", content: "images, isos, backups, templates" };

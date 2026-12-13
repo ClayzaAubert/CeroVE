@@ -32,6 +32,8 @@ pub struct ContainerView {
     pub memory_max_mb: u64,
     pub swap_max_mb: u64,
     pub memory_used_bytes: u64,
+    pub swap_used_bytes: u64,
+    pub uptime_secs: u64,
     pub bridge: String,
     pub arch: String,
     pub unprivileged: bool,
@@ -91,7 +93,9 @@ pub fn parse_lxc_ls(output: &str) -> Vec<ContainerView> {
             let name = cols[0].to_string();
             let (cores, memory_max_mb, swap_max_mb, bridge, arch, unprivileged, rootfs_path) =
                 read_ct_config_meta(&name);
-            let memory_used_bytes = read_ct_memory_used(&name);
+            let memory_used_bytes = read_ct_cgroup_u64(&name, "memory.current");
+            let swap_used_bytes = read_ct_cgroup_u64(&name, "memory.swap.current");
+            let uptime_secs = read_ct_uptime(&name);
             let dns = read_ct_dns(&name, &rootfs_path);
             list.push(ContainerView {
                 name,
@@ -102,6 +106,8 @@ pub fn parse_lxc_ls(output: &str) -> Vec<ContainerView> {
                 memory_max_mb,
                 swap_max_mb,
                 memory_used_bytes,
+                swap_used_bytes,
+                uptime_secs,
                 bridge,
                 arch,
                 unprivileged,
@@ -159,14 +165,34 @@ fn read_ct_config_meta(name: &str) -> (u32, u64, u64, String, String, bool, Stri
     (cores, mem, swap, bridge, arch, unpriv, rootfs)
 }
 
-fn read_ct_memory_used(name: &str) -> u64 {
+fn read_ct_cgroup_u64(name: &str, file: &str) -> u64 {
     for p in [
-        format!("/sys/fs/cgroup/lxc.payload.{name}/memory.current"),
-        format!("/sys/fs/cgroup/lxc/{name}/memory.current"),
+        format!("/sys/fs/cgroup/lxc.payload.{name}/{file}"),
+        format!("/sys/fs/cgroup/lxc/{name}/{file}"),
     ] {
         if let Ok(raw) = fs::read_to_string(p) {
             if let Ok(b) = raw.trim().parse::<u64>() {
                 return b;
+            }
+        }
+    }
+    0
+}
+
+fn read_ct_uptime(name: &str) -> u64 {
+    for p in [
+        format!("/sys/fs/cgroup/lxc.payload.{name}/cgroup.procs"),
+        format!("/sys/fs/cgroup/lxc/{name}/cgroup.procs"),
+    ] {
+        if let Ok(raw) = fs::read_to_string(p) {
+            if let Some(pid) = raw.lines().next().map(str::trim).filter(|s| !s.is_empty()) {
+                if let Ok(meta) = fs::metadata(format!("/proc/{pid}")) {
+                    if let Ok(created) = meta.modified() {
+                        if let Ok(dur) = std::time::SystemTime::now().duration_since(created) {
+                            return dur.as_secs();
+                        }
+                    }
+                }
             }
         }
     }
