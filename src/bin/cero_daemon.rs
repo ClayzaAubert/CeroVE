@@ -24,8 +24,8 @@ use cero_core::auth::{
     list_users, AuthStore, CreateTokenRequest, CreateUserRequest, SessionInfo,
 };
 use cero_core::backup::{
-    add_schedule, create_ct_backup, create_vm_backup, delete_backup, delete_schedule, list_backups,
-    list_schedules, restore_backup, AddScheduleRequest,
+    add_schedule, backups_dir, create_ct_backup, create_vm_backup, delete_backup, delete_schedule,
+    list_backups, list_schedules, restore_backup, AddScheduleRequest,
 };
 use cero_core::cluster::{
     add_cluster_node, create_cluster, delete_ha_resource, list_ha_resources, load_cluster,
@@ -256,6 +256,7 @@ async fn main() {
         .route("/api/v1/containers/{name}/snapshots/{snap}", delete(api_delete_ct_snap))
         .route("/api/v1/containers/{name}/{action}", post(api_ct_action))
         .route("/api/v1/backups", get(api_list_backups))
+        .route("/api/v1/backups/upload", post(api_upload_backup).layer(DefaultBodyLimit::disable()))
         .route("/api/v1/backups/{name}", delete(api_delete_backup))
         .route("/api/v1/backups/{name}/restore", post(api_restore_backup))
         .route("/api/v1/storage/pools", get(api_list_pools).post(api_add_pool))
@@ -584,12 +585,47 @@ async fn api_backup_vm(State(state): State<AppState>, headers: HeaderMap, Path(i
     (StatusCode::ACCEPTED, Json(json!({ "ok": true }))).into_response()
 }
 
+async fn api_upload_backup(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    mut multipart: Multipart,
+) -> impl IntoResponse {
+    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    let dir = backups_dir();
+    let _ = fs::create_dir_all(&dir);
+    while let Ok(Some(mut field)) = multipart.next_field().await {
+        let Some(fname) = field.file_name().map(String::from) else { continue };
+        let Ok(clean) = sanitize_filename(&fname) else {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Invalid backup filename" }))).into_response();
+        };
+        let dest = dir.join(&clean);
+        let Ok(mut f) = tokio::fs::File::create(&dest).await else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "Failed creating backup file" }))).into_response();
+        };
+        while let Ok(Some(chunk)) = field.chunk().await {
+            if f.write_all(&chunk).await.is_err() {
+                let _ = fs::remove_file(&dest);
+                return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "Backup write failed" }))).into_response();
+            }
+        }
+        state.tasks.record_instant("backup-upload", &clean, &Ok(())).await;
+        return (StatusCode::CREATED, Json(json!({ "ok": true, "name": clean }))).into_response();
+    }
+    (StatusCode::BAD_REQUEST, Json(json!({ "error": "No backup file uploaded" }))).into_response()
+}
+
 async fn api_restore_backup(State(state): State<AppState>, headers: HeaderMap, Path(name): Path<String>) -> impl IntoResponse {
-    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
     let tid = state.tasks.start("restore", &name).await;
     match restore_backup(&name).await {
-        Ok(()) => { state.tasks.finish(&tid, true, format!("Restored {name}")).await; Json(json!({ "ok": true })).into_response() }
-        Err(e) => { state.tasks.finish(&tid, false, e.clone()).await; (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response() }
+        Ok(msg) => {
+            state.tasks.finish(&tid, true, msg.clone()).await;
+            Json(json!({ "ok": true, "message": msg })).into_response()
+        }
+        Err(e) => {
+            state.tasks.finish(&tid, false, e.clone()).await;
+            (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response()
+        }
     }
 }
 

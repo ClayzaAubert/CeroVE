@@ -1014,8 +1014,9 @@ function renderMain() {
         <div class="table-wrap"><table><thead><tr><th>Name</th><th>Format</th><th>Size</th><th>Action</th></tr></thead>
         <tbody>${state.localTemplates.map((lt) => `<tr><td><code>${esc(lt.name)}</code></td><td><code>${esc(lt.format)}</code></td><td>${formatBytes(lt.size_bytes)}</td><td><button type="button" class="btn-danger btn-xs" data-local-tpl-del="${esc(lt.name)}">Remove</button></td></tr>`).join("") || `<tr><td colspan="4">No CT templates downloaded yet. Click <strong>Templates</strong> to browse &amp; download.</td></tr>`}</tbody></table></div></section>`;
     } else if (state.tab === "backups") {
-      html = `<section class="panel"><div class="panel-head"><h2>All Backups</h2></div>
-        <div class="table-wrap"><table><thead><tr><th>Archive</th><th>Size</th><th>Actions</th></tr></thead><tbody>${state.backups.map((b) => `<tr><td><code>${esc(b.name)}</code></td><td>${formatBytes(b.size_bytes)}</td><td><div class="action-row"><button type="button" class="btn-primary btn-xs" data-bak-restore="${esc(b.name)}">Restore</button><button type="button" class="btn-danger btn-xs" data-bak-del="${esc(b.name)}">Remove</button></div></td></tr>`).join("") || `<tr><td colspan="3">No backups.</td></tr>`}</tbody></table></div></section>`;
+      html = `<section class="panel"><div class="panel-head"><h2>All Backups</h2><div class="action-row"><button type="button" class="btn-primary btn-xs" data-drawer="bak-upload">Upload Backup</button></div></div>
+        ${state.openDrawer === "bak-upload" ? `<form id="upload-bak-form" class="drawer-form field-row" style="align-items:end;"><div class="field-group" style="margin:0;"><label>Upload Backup (.tar.zst / .tar.gz / .tar.xz — Proxmox vzdump-lxc &amp; Cero VE)</label><input id="bak-file" name="file" type="file" accept=".zst,.gz,.xz,.tar,.tgz,.lzo" required /></div><button type="submit" id="upload-bak-btn" class="btn-primary">Upload</button></form><div id="bak-upload-bar-wrap" hidden style="margin:8px 0;"><div class="progress-bar"><div id="bak-upload-bar-fill" class="progress-fill" style="width:0%"></div></div><span id="bak-upload-bar-pct" class="muted">0%</span></div>` : ""}
+        <div class="table-wrap"><table><thead><tr><th>Archive</th><th>Size</th><th>Actions</th></tr></thead><tbody>${state.backups.map((b) => `<tr><td><code>${esc(b.name)}</code></td><td>${formatBytes(b.size_bytes)}</td><td><div class="action-row"><button type="button" class="btn-primary btn-xs" data-bak-restore="${esc(b.name)}">Restore</button><button type="button" class="btn-danger btn-xs" data-bak-del="${esc(b.name)}">Remove</button></div></td></tr>`).join("") || `<tr><td colspan="3">No backups. Upload a <code>.tar.zst</code> / <code>vzdump-lxc-*.tar.zst</code> archive or run a backup from a VM/CT.</td></tr>`}</tbody></table></div></section>`;
     } else {
       const diskPct = pct(t?.disk_used_bytes, t?.disk_total_bytes);
       html = `<section class="panel"><div class="panel-head"><h2>Storage '${esc(pool.id)}' Summary</h2><span class="status-tag status-running">${esc(pool.kind)}</span></div>
@@ -2243,6 +2244,52 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
+    if (e.target.id === "upload-bak-form") {
+      e.preventDefault();
+      const file = e.target.querySelector("#bak-file")?.files?.[0];
+      if (!file) return;
+      state.uploading = true;
+      const barWrap = $("#bak-upload-bar-wrap");
+      const barFill = $("#bak-upload-bar-fill");
+      const barPct = $("#bak-upload-bar-pct");
+      const btn = $("#upload-bak-btn");
+      if (barWrap) barWrap.hidden = false;
+      if (btn) btn.disabled = true;
+      const fd = new FormData();
+      fd.append("file", file, file.name);
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", "/api/v1/backups/upload", true);
+      xhr.withCredentials = true;
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable) {
+          const p = Math.round((ev.loaded / ev.total) * 100);
+          if (barFill) barFill.style.width = `${p}%`;
+          if (barPct) barPct.textContent = `${p}%`;
+        }
+      };
+      xhr.onload = async () => {
+        state.uploading = false;
+        if (btn) btn.disabled = false;
+        if (xhr.status >= 200 && xhr.status < 300) {
+          e.target.reset();
+          state.openDrawer = "";
+          if (barWrap) barWrap.hidden = true;
+          flash(`Uploaded ${file.name}`);
+          await refreshAll();
+        } else {
+          state.error = `Backup upload failed (HTTP ${xhr.status})`;
+          renderMain();
+        }
+      };
+      xhr.onerror = () => {
+        state.uploading = false;
+        if (btn) btn.disabled = false;
+        state.error = "Backup upload network error";
+        renderMain();
+      };
+      xhr.send(fd);
+      return;
+    }
     if (e.target.id === "upload-tpl-form") {
       e.preventDefault();
       const file = e.target.querySelector("#tpl-file")?.files?.[0];
@@ -2292,7 +2339,7 @@ async function boot() {
   initSplitters();
   await refreshAll();
   setInterval(() => {
-    if (!state.authed || document.hidden || state.uploading || document.querySelector("dialog[open]")) return;
+    if (!state.authed || document.hidden || state.uploading || state.openDrawer || document.querySelector("dialog[open]")) return;
     const tag = document.activeElement?.tagName;
     if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
     refreshAll(true);

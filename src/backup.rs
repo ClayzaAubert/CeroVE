@@ -137,29 +137,174 @@ pub async fn create_ct_backup(name: &str) -> Result<String, String> {
     Ok(archive_name)
 }
 
-pub async fn restore_backup(name: &str) -> Result<(), String> {
+pub async fn restore_backup(name: &str) -> Result<String, String> {
     let clean = sanitize_filename(name)?;
     let archive_path = backups_dir().join(&clean);
     if !archive_path.exists() {
         return Err(format!("Backup {clean} not found"));
     }
 
+    if clean.starts_with("cero-backup-vm-") {
+        let out = tokio::process::Command::new("tar")
+            .args(["--zstd", "-xf", &archive_path.to_string_lossy(), "-C", DATA_ROOT])
+            .output()
+            .await
+            .map_err(|e| format!("tar restore failed: {e}"))?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        return Ok(format!("Restored VM backup {clean}"));
+    }
+
+    if clean.starts_with("cero-backup-ct-") {
+        let _ = fs::create_dir_all("/var/lib/lxc");
+        let out = tokio::process::Command::new("tar")
+            .args(["--numeric-owner", "--zstd", "-xf", &archive_path.to_string_lossy(), "-C", "/var/lib/lxc"])
+            .output()
+            .await
+            .map_err(|e| format!("tar ct restore failed: {e}"))?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        return Ok(format!("Restored LXC backup {clean}"));
+    }
+
+    // Proxmox vzdump-lxc-*.tar.{zst,gz,xz} or generic LXC rootfs archive
+    let ct_name = derive_vzdump_ct_name(&clean);
+    let ct_dir = PathBuf::from("/var/lib/lxc").join(&ct_name);
+    let rootfs_dir = ct_dir.join("rootfs");
+    if ct_dir.exists() {
+        return Err(format!("Container '{ct_name}' already exists; destroy it first to restore"));
+    }
+    fs::create_dir_all(&rootfs_dir).map_err(|e| format!("mkdir rootfs failed: {e}"))?;
+
     let out = tokio::process::Command::new("tar")
         .args([
-            "--zstd",
-            "-xf",
+            "--numeric-owner",
+            "-xaf",
             &archive_path.to_string_lossy(),
             "-C",
-            DATA_ROOT,
+            &rootfs_dir.to_string_lossy(),
         ])
         .output()
         .await
-        .map_err(|e| format!("tar restore failed: {e}"))?;
+        .map_err(|e| format!("tar vzdump restore failed: {e}"))?;
 
     if !out.status.success() {
+        let _ = fs::remove_dir_all(&ct_dir);
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
-    Ok(())
+
+    let pct_conf_path = rootfs_dir.join("etc/vzdump/pct.conf");
+    let pct_raw = fs::read_to_string(&pct_conf_path).unwrap_or_default();
+    let cfg = build_lxc_config_from_pct(&ct_name, &pct_raw);
+    fs::write(ct_dir.join("config"), cfg).map_err(|e| format!("write lxc config failed: {e}"))?;
+    let _ = fs::remove_dir_all(rootfs_dir.join("etc/vzdump"));
+
+    Ok(format!("Restored LXC container '{ct_name}' from {clean}"))
+}
+
+pub fn derive_vzdump_ct_name(filename: &str) -> String {
+    let mut s = filename.trim();
+    for ext in [".tar.zst", ".tar.gz", ".tar.xz", ".tar.lzo", ".tgz", ".tar"] {
+        if let Some(stripped) = s.strip_suffix(ext) {
+            s = stripped;
+            break;
+        }
+    }
+    if let Some(rest) = s.strip_prefix("vzdump-lxc-") {
+        s = rest;
+    }
+    // Strip trailing -YYYY_MM_DD-HH_MM_SS timestamp if present
+    let parts: Vec<&str> = s.rsplitn(3, '-').collect();
+    if parts.len() == 3
+        && parts[0].len() == 8
+        && parts[1].len() == 10
+        && parts[0].chars().all(|c| c.is_ascii_digit() || c == '_')
+        && parts[1].chars().all(|c| c.is_ascii_digit() || c == '_')
+    {
+        s = parts[2];
+    }
+    crate::kvm::sanitize_tag(s).unwrap_or_else(|_| "ct-restored".into())
+}
+
+pub fn build_lxc_config_from_pct(ct_name: &str, pct_conf: &str) -> String {
+    let mut hostname = ct_name.to_string();
+    let mut arch = "amd64".to_string();
+    let mut memory_mb: u64 = 512;
+    let mut swap_mb: Option<u64> = None;
+    let mut cores: u32 = 2;
+    let mut bridge = "vmbr0".to_string();
+    let mut onboot = false;
+
+    for line in pct_conf.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let k = k.trim();
+            let v = v.trim();
+            match k {
+                "hostname" => {
+                    if let Ok(clean) = crate::kvm::sanitize_tag(v) {
+                        hostname = clean;
+                    }
+                }
+                "arch" => {
+                    if let Ok(clean) = crate::kvm::sanitize_tag(v) {
+                        arch = clean;
+                    }
+                }
+                "memory" => {
+                    if let Ok(m) = v.parse::<u64>() {
+                        memory_mb = m.max(128);
+                    }
+                }
+                "swap" => {
+                    if let Ok(s) = v.parse::<u64>() {
+                        swap_mb = Some(s);
+                    }
+                }
+                "cores" => {
+                    if let Ok(c) = v.parse::<u32>() {
+                        cores = c.clamp(1, 64);
+                    }
+                }
+                "onboot" => onboot = v == "1",
+                "net0" => {
+                    for kv in v.split(',') {
+                        if let Some(br) = kv.trim().strip_prefix("bridge=") {
+                            if let Ok(clean) = crate::kvm::sanitize_tag(br) {
+                                bridge = clean;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut cfg = format!(
+        "lxc.include = /usr/share/lxc/config/common.conf\n\
+         lxc.arch = {arch}\n\
+         lxc.rootfs.path = dir:/var/lib/lxc/{ct_name}/rootfs\n\
+         lxc.uts.name = {hostname}\n\
+         lxc.net.0.type = veth\n\
+         lxc.net.0.link = {bridge}\n\
+         lxc.net.0.flags = up\n\
+         lxc.cgroup2.memory.max = {memory_mb}M\n\
+         lxc.cgroup2.cpu.max = {}00000 100000\n",
+        cores
+    );
+    if let Some(sw) = swap_mb {
+        cfg.push_str(&format!("lxc.cgroup2.memory.swap.max = {sw}M\n"));
+    }
+    if onboot {
+        cfg.push_str("lxc.start.auto = 1\n");
+    }
+    cfg
 }
 
 pub fn delete_backup(name: &str) -> Result<(), String> {
@@ -244,5 +389,30 @@ pub async fn run_due_schedules() {
     }
     if changed {
         let _ = save_schedules(&list);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_vzdump_lxc_name_and_pct_conf() {
+        assert_eq!(
+            derive_vzdump_ct_name("vzdump-lxc-Hermes-Agent-2026_12_13-20_25_03.tar.zst"),
+            "Hermes-Agent"
+        );
+        assert_eq!(
+            derive_vzdump_ct_name("vzdump-lxc-101-2026_01_02-03_04_05.tar.gz"),
+            "101"
+        );
+        let cfg = build_lxc_config_from_pct(
+            "Hermes-Agent",
+            "arch: amd64\ncores: 4\nhostname: hermes\nmemory: 2048\nnet0: name=eth0,bridge=vmbr0,ip=dhcp\nonboot: 1\n",
+        );
+        assert!(cfg.contains("lxc.uts.name = hermes"));
+        assert!(cfg.contains("lxc.cgroup2.memory.max = 2048M"));
+        assert!(cfg.contains("lxc.cgroup2.cpu.max = 400000 100000"));
+        assert!(cfg.contains("lxc.start.auto = 1"));
     }
 }
