@@ -198,6 +198,170 @@ pub async fn run_ha_watchdog() {
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ClusterPeerOverview {
+    pub name: String,
+    pub endpoint: String,
+    pub role: String,
+    pub online: bool,
+    pub telemetry: Option<serde_json::Value>,
+    pub vms: Vec<serde_json::Value>,
+    pub containers: Vec<serde_json::Value>,
+}
+
+async fn peer_http_get(endpoint: &str, path: &str, cookie: Option<&str>, auth: Option<&str>) -> Option<serde_json::Value> {
+    let url = format!("{}{}", endpoint.trim_end_matches('/'), path);
+    let mut cmd = tokio::process::Command::new("curl");
+    cmd.args(["-skf", "--max-time", "3"]);
+    if let Some(c) = cookie {
+        cmd.args(["-H", &format!("Cookie: {c}")]);
+    }
+    if let Some(a) = auth {
+        cmd.args(["-H", &format!("Authorization: {a}")]);
+    }
+    cmd.arg(&url);
+    let out = cmd.output().await.ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    serde_json::from_slice(&out.stdout).ok()
+}
+
+/// Aggregate live telemetry, VMs, and CTs from all remote cluster peers for Single-Pane-of-Glass tree.
+pub async fn fetch_cluster_peers(cookie: Option<&str>, auth: Option<&str>) -> Vec<ClusterPeerOverview> {
+    let Some(cl) = load_cluster() else { return Vec::new() };
+    let local_host = fs::read_to_string("/etc/hostname")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "cerove".into());
+    let mut out = Vec::new();
+    for node in cl.nodes {
+        if node.name == local_host || node.endpoint.contains("127.0.0.1") {
+            continue;
+        }
+        let tel = peer_http_get(&node.endpoint, "/api/v1/telemetry", cookie, auth).await;
+        let online = tel.is_some();
+        let vms = if online {
+            peer_http_get(&node.endpoint, "/api/v1/vms", cookie, auth)
+                .await
+                .and_then(|v| v.get("data").and_then(|d| d.as_array()).cloned())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let containers = if online {
+            peer_http_get(&node.endpoint, "/api/v1/containers", cookie, auth)
+                .await
+                .and_then(|v| v.get("data").and_then(|d| d.as_array()).cloned())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        out.push(ClusterPeerOverview {
+            name: node.name,
+            endpoint: node.endpoint,
+            role: node.role,
+            online,
+            telemetry: tel.and_then(|v| v.get("data").cloned()),
+            vms,
+            containers,
+        });
+    }
+    out
+}
+
+/// Forward an API call from the local coordinator to a remote cluster peer node.
+pub async fn proxy_peer_api(
+    node_name: &str,
+    method: &str,
+    api_path: &str,
+    body: Option<serde_json::Value>,
+    cookie: Option<&str>,
+    auth: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    let cl = load_cluster().ok_or_else(|| "Cluster not configured".to_string())?;
+    let peer = cl
+        .nodes
+        .iter()
+        .find(|n| n.name == node_name)
+        .ok_or_else(|| format!("Cluster node '{node_name}' not found"))?;
+    if !api_path.starts_with("/api/v1/") || api_path.contains("..") {
+        return Err("Proxy path must start with /api/v1/".into());
+    }
+    let m = match method.to_uppercase().as_str() {
+        "GET" => "GET",
+        "POST" => "POST",
+        "PUT" => "PUT",
+        "DELETE" => "DELETE",
+        _ => return Err("Unsupported HTTP method".into()),
+    };
+    let url = format!("{}{}", peer.endpoint.trim_end_matches('/'), api_path);
+    let mut cmd = tokio::process::Command::new("curl");
+    cmd.args(["-sk", "--max-time", "15", "-X", m, "-H", "Content-Type: application/json"]);
+    if let Some(c) = cookie {
+        cmd.args(["-H", &format!("Cookie: {c}")]);
+    }
+    if let Some(a) = auth {
+        cmd.args(["-H", &format!("Authorization: {a}")]);
+    }
+    if let Some(b) = body {
+        cmd.args(["-d", &b.to_string()]);
+    }
+    cmd.arg(&url);
+    let out = cmd.output().await.map_err(|e| format!("peer proxy failed: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    serde_json::from_slice(&out.stdout)
+        .map_err(|_| format!("Invalid JSON from peer '{node_name}'"))
+}
+
+/// Migrate an LXC container to a cluster peer node via rsync over SSH.
+pub async fn migrate_ct_to_peer(name: &str, target_node: &str, restart_on_target: bool) -> Result<String, String> {
+    let clean = sanitize_tag(name)?;
+    let state = load_cluster().ok_or_else(|| "Cluster not configured".to_string())?;
+    let peer = state
+        .nodes
+        .iter()
+        .find(|n| n.name == target_node)
+        .ok_or_else(|| format!("Peer node '{target_node}' not found"))?;
+    let host = extract_host(&peer.endpoint);
+    if host.is_empty() {
+        return Err("Invalid peer endpoint".into());
+    }
+    let ct_dir = format!("/var/lib/lxc/{clean}/");
+    if !Path::new(&ct_dir).exists() {
+        return Err(format!("Container '{clean}' not found"));
+    }
+    let _ = crate::lxc::container_action(&clean, "stop");
+    let sync = tokio::process::Command::new("rsync")
+        .args([
+            "-aHAX",
+            "--numeric-ids",
+            "-e",
+            "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new",
+            &ct_dir,
+            &format!("root@{host}:/var/lib/lxc/{clean}/"),
+        ])
+        .output()
+        .await
+        .map_err(|e| format!("rsync failed: {e}"))?;
+    if !sync.status.success() {
+        return Err(String::from_utf8_lossy(&sync.stderr).trim().to_string());
+    }
+    if restart_on_target {
+        let _ = tokio::process::Command::new("ssh")
+            .args([
+                "-o", "BatchMode=yes",
+                "-o", "StrictHostKeyChecking=accept-new",
+                &format!("root@{host}"),
+                &format!("lxc-start -n {clean} -d"),
+            ])
+            .status()
+            .await;
+    }
+    Ok(format!("CT '{clean}' migrated to {target_node} ({host})"))
+}
+
 fn extract_host(endpoint: &str) -> String {
     let stripped = endpoint
         .trim_start_matches("https://")
@@ -252,13 +416,34 @@ pub async fn migrate_vm_to_peer(vmid: u32, target_node: &str, online: bool) -> R
     }
 
     if online {
+        // Pre-copy disk to peer, launch incoming QEMU listener, then execute QMP live TCP RAM migration
+        let _ = tokio::process::Command::new("rsync")
+            .args([
+                "-a",
+                "--sparse",
+                "-e",
+                "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new",
+                &disk.to_string_lossy(),
+                &format!("root@{host}:/var/lib/cero-ve/images/vm-{vmid}.qcow2"),
+            ])
+            .status()
+            .await;
+        let _ = tokio::process::Command::new("ssh")
+            .args([
+                "-o", "BatchMode=yes",
+                "-o", "StrictHostKeyChecking=accept-new",
+                &format!("root@{host}"),
+                &format!("cero vm start-incoming {vmid} 49152"),
+            ])
+            .status()
+            .await;
         let qmp = Path::new(RUN_ROOT).join(format!("vm-{vmid}.qmp"));
         if let Ok(mut stream) = UnixStream::connect(&qmp).await {
             let cmd = format!(
                 "{{\"execute\":\"qmp_capabilities\"}}\n{{\"execute\":\"migrate\",\"arguments\":{{\"uri\":\"tcp:{host}:49152\"}}}}\n"
             );
             let _ = stream.write_all(cmd.as_bytes()).await;
-            return Ok(format!("Live migration initiated to {target_node} ({host}:49152)"));
+            return Ok(format!("Live migration (disk + RAM) initiated to {target_node} ({host}:49152)"));
         }
     }
 
@@ -280,24 +465,43 @@ pub async fn migrate_vm_to_peer(vmid: u32, target_node: &str, online: bool) -> R
 
 pub async fn sync_cluster_configs() -> Result<usize, String> {
     let state = load_cluster().ok_or_else(|| "Cluster not configured".to_string())?;
+    let sync_files = [
+        ("/var/lib/cero-ve/cluster.json", "/var/lib/cero-ve/cluster.json"),
+        ("/var/lib/cero-ve/ha.json", "/var/lib/cero-ve/ha.json"),
+        ("/var/lib/cero-ve/firewall.json", "/var/lib/cero-ve/firewall.json"),
+        ("/var/lib/cero-ve/fw-aliases.json", "/var/lib/cero-ve/fw-aliases.json"),
+        ("/var/lib/cero-ve/fw-groups.json", "/var/lib/cero-ve/fw-groups.json"),
+        ("/etc/cero-ve/acl.json", "/etc/cero-ve/acl.json"),
+        ("/etc/cero-ve/resource-pools.json", "/etc/cero-ve/resource-pools.json"),
+        ("/etc/cero-ve/storage.json", "/etc/cero-ve/storage.json"),
+    ];
     let mut synced = 0usize;
     for node in state.nodes.iter().filter(|n| n.role != "primary") {
         let host = extract_host(&node.endpoint);
         if host.is_empty() {
             continue;
         }
-        let ok = tokio::process::Command::new("scp")
-            .args([
-                "-o", "BatchMode=yes",
-                "-o", "StrictHostKeyChecking=accept-new",
-                &cluster_path().to_string_lossy(),
-                &format!("root@{host}:/var/lib/cero-ve/cluster.json"),
-            ])
-            .status()
-            .await
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if ok {
+        let mut node_ok = false;
+        for (src, dst) in sync_files {
+            if !Path::new(src).exists() {
+                continue;
+            }
+            let ok = tokio::process::Command::new("scp")
+                .args([
+                    "-o", "BatchMode=yes",
+                    "-o", "StrictHostKeyChecking=accept-new",
+                    src,
+                    &format!("root@{host}:{dst}"),
+                ])
+                .status()
+                .await
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if ok {
+                node_ok = true;
+            }
+        }
+        if node_ok {
             synced += 1;
         }
     }

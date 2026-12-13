@@ -70,6 +70,12 @@ pub struct VmConfig {
     pub usb_devices: Vec<String>,
     #[serde(default)]
     pub virtiofs_shares: Vec<String>,
+    #[serde(default = "default_true")]
+    pub discard: bool,
+    #[serde(default)]
+    pub io_mbps: u64,
+    #[serde(default)]
+    pub io_iops: u64,
 }
 
 fn default_true() -> bool {
@@ -155,6 +161,9 @@ pub struct UpdateVmRequest {
     pub display: Option<String>,
     pub usb_devices: Option<Vec<String>>,
     pub virtiofs_shares: Option<Vec<String>>,
+    pub discard: Option<bool>,
+    pub io_mbps: Option<u64>,
+    pub io_iops: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -366,6 +375,44 @@ pub async fn qmp_monitor_command(id: u32, command_line: &str) -> Result<String, 
     Ok(raw)
 }
 
+pub fn vm_serial_path(id: u32) -> PathBuf {
+    Path::new(RUN_ROOT).join(format!("vm-{id}.serial"))
+}
+
+pub async fn qmp_hotplug_memory(id: u32, memory_mb: u64) -> Result<String, String> {
+    let mb = memory_mb.clamp(256, 524_288);
+    let bytes = mb * 1024 * 1024;
+    let mut stream = UnixStream::connect(vm_qmp_path(id))
+        .await
+        .map_err(|e| format!("VM {id} is not running / QMP unavailable: {e}"))?;
+    let cmd = format!(
+        "{{\"execute\":\"qmp_capabilities\"}}\n{{\"execute\":\"balloon\",\"arguments\":{{\"value\":{bytes}}}}}\n"
+    );
+    stream.write_all(cmd.as_bytes()).await.map_err(|e| e.to_string())?;
+    let mut cfg = get_vm_config(id)?;
+    cfg.memory_mb = mb;
+    let _ = fs::write(vm_config_path(id), serde_json::to_string_pretty(&cfg).unwrap_or_default());
+    Ok(format!("Hot-adjusted VM {id} RAM balloon to {mb} MiB"))
+}
+
+pub async fn qmp_hotplug_vcpu(id: u32, cores: u32) -> Result<String, String> {
+    let mut cfg = get_vm_config(id)?;
+    let target = cores.clamp(1, 128);
+    if read_running_pid(id).is_some() && target > cfg.cores {
+        for idx in cfg.cores..target {
+            let _ = qmp_monitor_command(
+                id,
+                &format!("device_add host-x86_64-cpu,id=cpu{idx},socket-id=0,core-id={idx},thread-id=0"),
+            )
+            .await;
+        }
+    }
+    cfg.cores = target;
+    fs::write(vm_config_path(id), serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    Ok(format!("Updated VM {id} vCPUs to {target}"))
+}
+
 pub fn move_vm_disk(id: u32, target_storage: &str) -> Result<String, String> {
     if read_running_pid(id).is_some() {
         return Err("Stop VM before moving disk between storage pools".into());
@@ -575,6 +622,9 @@ pub fn create_vm(req: CreateVmRequest) -> Result<VmView, String> {
         display: default_display(),
         usb_devices: Vec::new(),
         virtiofs_shares: Vec::new(),
+        discard: true,
+        io_mbps: 0,
+        io_iops: 0,
     };
 
     let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
@@ -673,6 +723,15 @@ pub fn update_vm(id: u32, req: UpdateVmRequest) -> Result<VmConfig, String> {
             .filter(|s| s.starts_with('/') && !s.contains("..") && !s.contains('\n'))
             .collect();
     }
+    if let Some(d) = req.discard {
+        cfg.discard = d;
+    }
+    if let Some(mbps) = req.io_mbps {
+        cfg.io_mbps = mbps.min(100_000);
+    }
+    if let Some(iops) = req.io_iops {
+        cfg.io_iops = iops.min(1_000_000);
+    }
 
     let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
     fs::write(vm_config_path(id), json).map_err(|e| e.to_string())?;
@@ -680,6 +739,10 @@ pub fn update_vm(id: u32, req: UpdateVmRequest) -> Result<VmConfig, String> {
 }
 
 pub fn start_vm(id: u32) -> Result<(), String> {
+    start_vm_with_incoming(id, None)
+}
+
+pub fn start_vm_with_incoming(id: u32, incoming_port: Option<u16>) -> Result<(), String> {
     ensure_dirs()?;
     if read_running_pid(id).is_some() {
         return Ok(());
@@ -688,24 +751,44 @@ pub fn start_vm(id: u32) -> Result<(), String> {
     if cfg.is_template {
         return Err(format!("VM {id} is a template; clone it before starting"));
     }
-    let total_vcpus = cfg.sockets.saturating_mul(cfg.cores).max(1);
+    let sockets = cfg.sockets.max(1);
+    let total_vcpus = sockets.saturating_mul(cfg.cores).max(1);
+    let max_cores = cfg.cores.max((16 / sockets).max(1)).min((128 / sockets).max(1));
+    let max_vcpus = sockets.saturating_mul(max_cores).max(total_vcpus);
     let drive_if = match cfg.disk_bus.as_str() {
         "scsi" | "sata" => "ide",
         _ => "virtio",
     };
+    let mut drive_arg = format!(
+        "file={},format=qcow2,if={drive_if}",
+        vm_disk_path_for(id, &cfg.storage).display()
+    );
+    if cfg.discard {
+        drive_arg.push_str(",discard=unmap");
+    }
+    if cfg.io_mbps > 0 {
+        drive_arg.push_str(&format!(",throttling.bps-total={}", cfg.io_mbps * 1_048_576));
+    }
+    if cfg.io_iops > 0 {
+        drive_arg.push_str(&format!(",throttling.iops-total={}", cfg.io_iops));
+    }
 
     let mut cmd = Command::new("qemu-system-x86_64");
     cmd.args([
         "-name", &cfg.name,
         "-machine", &cfg.machine,
-        "-smp", &format!("{total_vcpus},sockets={},cores={}", cfg.sockets, cfg.cores),
+        "-smp", &format!("{total_vcpus},maxcpus={max_vcpus},sockets={sockets},cores={max_cores}"),
         "-m", &cfg.memory_mb.to_string(),
-        "-drive", &format!("file={},format=qcow2,if={drive_if}", vm_disk_path_for(id, &cfg.storage).display()),
+        "-drive", &drive_arg,
         "-vnc", &format!("127.0.0.1:{}", cfg.vnc_port.saturating_sub(5900)),
         "-qmp", &format!("unix:{},server,nowait", vm_qmp_path(id).display()),
+        "-serial", &format!("unix:{},server,nowait", vm_serial_path(id).display()),
         "-pidfile", &vm_pid_path(id).to_string_lossy(),
         "-daemonize",
     ]);
+    if let Some(port) = incoming_port {
+        cmd.args(["-incoming", &format!("tcp:0:{port}")]);
+    }
 
     if Path::new("/dev/kvm").exists() {
         cmd.args(["-enable-kvm", "-cpu", &cfg.cpu_type]);
@@ -730,7 +813,7 @@ pub fn start_vm(id: u32) -> Result<(), String> {
     match cfg.display.as_str() {
         "virtio" => { cmd.args(["-vga", "virtio"]); }
         "qxl" => { cmd.args(["-vga", "qxl"]); }
-        "serial0" => { cmd.args(["-vga", "none", "-serial", &format!("unix:{}/vm-{id}.serial,server,nowait", RUN_ROOT)]); }
+        "serial0" => { cmd.args(["-vga", "none"]); }
         _ => { cmd.args(["-vga", "std"]); }
     }
 

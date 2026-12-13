@@ -1,9 +1,13 @@
 use std::env;
 use std::process::{Command, ExitCode};
 
+use cero_core::auth::list_audit_log;
 use cero_core::backup::{create_ct_backup, create_vm_backup, list_backups, restore_backup};
-use cero_core::cluster::load_cluster;
-use cero_core::kvm::{list_vms, move_vm_disk, qmp_shutdown, qmp_simple_action, start_vm, stop_vm};
+use cero_core::cluster::{load_cluster, migrate_ct_to_peer, migrate_vm_to_peer};
+use cero_core::kvm::{
+    list_vms, move_vm_disk, qmp_hotplug_memory, qmp_hotplug_vcpu, qmp_shutdown, qmp_simple_action,
+    start_vm, start_vm_with_incoming, stop_vm,
+};
 use cero_core::lxc::{clone_container, container_action, list_containers, resize_ct_disk};
 use cero_core::raid::list_disks_detailed;
 use cero_core::storage_pools::list_pools;
@@ -46,6 +50,12 @@ async fn main() -> ExitCode {
                     }
                 }
                 None => println!("Standalone node (no cluster configured)"),
+            }
+            Ok(())
+        }
+        "audit" => {
+            for ev in list_audit_log(30) {
+                println!("{} {:<12} {:<18} {:<16} ok={} {}", ev.ts, ev.user, ev.action, ev.target, ev.ok, ev.detail);
             }
             Ok(())
         }
@@ -102,6 +112,33 @@ async fn handle_vm(args: &[String]) -> Result<(), String> {
             println!("{}", move_vm_disk(id, dst)?);
             Ok(())
         }
+        Some("start-incoming") => {
+            let id = parse_id(args.get(1))?;
+            let port: u16 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(49152);
+            start_vm_with_incoming(id, Some(port))?;
+            println!("Started VM {id} incoming listener on TCP port {port}");
+            Ok(())
+        }
+        Some("hotplug") => {
+            let id = parse_id(args.get(1))?;
+            let kind = args.get(2).map(String::as_str).unwrap_or("");
+            let val: u64 = args.get(3).and_then(|s| s.parse().ok()).ok_or("Usage: cero vm hotplug <vmid> <mem|vcpu> <val>")?;
+            if kind == "mem" {
+                println!("{}", qmp_hotplug_memory(id, val).await?);
+            } else if kind == "vcpu" {
+                println!("{}", qmp_hotplug_vcpu(id, val as u32).await?);
+            } else {
+                return Err("Usage: cero vm hotplug <vmid> <mem|vcpu> <val>".into());
+            }
+            Ok(())
+        }
+        Some("migrate") => {
+            let id = parse_id(args.get(1))?;
+            let node = args.get(2).ok_or("Usage: cero vm migrate <vmid> <node> [--online]")?;
+            let online = args.iter().any(|a| a == "--online");
+            println!("{}", migrate_vm_to_peer(id, node, online).await?);
+            Ok(())
+        }
         Some("backup") => {
             let id = parse_id(args.get(1))?;
             let f = create_vm_backup(id).await?;
@@ -151,6 +188,12 @@ async fn handle_ct(args: &[String]) -> Result<(), String> {
             let src = args.get(1).ok_or("Usage: cero ct clone <src> <dst>")?;
             let dst = args.get(2).ok_or("Usage: cero ct clone <src> <dst>")?;
             println!("{}", clone_container(src, dst)?);
+            Ok(())
+        }
+        Some("migrate") => {
+            let name = args.get(1).ok_or("Usage: cero ct migrate <name> <node>")?;
+            let node = args.get(2).ok_or("Usage: cero ct migrate <name> <node>")?;
+            println!("{}", migrate_ct_to_peer(name, node, true).await?);
             Ok(())
         }
         Some("backup") => {

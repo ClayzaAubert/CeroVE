@@ -350,3 +350,80 @@ pub fn create_lvm_thin(name: &str, device: &str) -> Result<String, String> {
     }
     Ok(format!("Created LVM-Thin pool '{clean}/thinpool' on {device}"))
 }
+
+#[derive(Debug, Clone, Serialize)]
+pub struct IscsiSessionView {
+    pub portal: String,
+    pub iqn: String,
+    pub transport: String,
+}
+
+pub fn list_iscsi_sessions() -> Vec<IscsiSessionView> {
+    let Ok(out) = Command::new("iscsiadm").args(["-m", "session"]).output() else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| {
+            let p: Vec<&str> = l.split_whitespace().collect();
+            if p.len() >= 4 {
+                Some(IscsiSessionView {
+                    transport: p[0].trim_end_matches(':').into(),
+                    portal: p[2].into(),
+                    iqn: p[3].into(),
+                })
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+pub fn login_iscsi(portal: &str, iqn: Option<&str>) -> Result<String, String> {
+    let p = portal.trim();
+    if p.is_empty() || !p.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '-')) {
+        return Err("Invalid iSCSI portal (e.g. 192.168.1.50:3260)".into());
+    }
+    let disc = Command::new("iscsiadm")
+        .args(["-m", "discovery", "-t", "st", "-p", p])
+        .output()
+        .map_err(|e| format!("open-iscsi (iscsiadm) not installed or failed: {e}"))?;
+    if !disc.status.success() {
+        return Err(String::from_utf8_lossy(&disc.stderr).trim().to_string());
+    }
+    let discovered = String::from_utf8_lossy(&disc.stdout).to_string();
+    let target = iqn
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            discovered
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .map(String::from)
+        })
+        .ok_or_else(|| "No iSCSI targets discovered on portal".to_string())?;
+    let login = Command::new("iscsiadm")
+        .args(["-m", "node", "-T", &target, "-p", p, "--login"])
+        .output()
+        .map_err(|e| format!("iscsiadm login failed: {e}"))?;
+    if !login.status.success() {
+        return Err(String::from_utf8_lossy(&login.stderr).trim().to_string());
+    }
+    Ok(format!("Logged into iSCSI target {target} at {p}"))
+}
+
+pub fn logout_iscsi(portal: &str, iqn: &str) -> Result<(), String> {
+    let out = Command::new("iscsiadm")
+        .args(["-m", "node", "-T", iqn.trim(), "-p", portal.trim(), "--logout"])
+        .output()
+        .map_err(|e| format!("iscsiadm logout failed: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(())
+}

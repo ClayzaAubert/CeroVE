@@ -233,13 +233,45 @@ pub async fn restore_backup_in(storage: Option<&str>, name: &str) -> Result<Stri
         return Err(format!("Backup {clean} not found"));
     }
 
+    if clean.ends_with(".enc") {
+        let cfg = get_remote_backup_config();
+        let pass = cfg.encryption_key;
+        if pass.trim().is_empty() {
+            return Err("Encrypted backup requires Backup Encryption Key configured under Datacenter -> Backup".into());
+        }
+        let dec = PathBuf::from(format!("/tmp/cero-dec-{}", now_secs()));
+        let dec_name = clean.trim_end_matches(".enc").to_string();
+        let dec_file = dec.with_extension(dec_name.rsplit('.').next().unwrap_or("tar"));
+        let out = tokio::process::Command::new("openssl")
+            .env("CERO_BAK_KEY", pass.trim())
+            .args([
+                "enc", "-d", "-aes-256-cbc", "-pbkdf2",
+                "-in", &archive_path.to_string_lossy(),
+                "-out", &dec_file.to_string_lossy(),
+                "-pass", "env:CERO_BAK_KEY",
+            ])
+            .output()
+            .await
+            .map_err(|e| format!("openssl decrypt failed: {e}"))?;
+        if !out.status.success() {
+            let _ = fs::remove_file(&dec_file);
+            return Err("Backup decryption failed (wrong encryption key?)".into());
+        }
+        let target_copy = backups_dir_for(storage).join(&dec_name);
+        let _ = fs::rename(&dec_file, &target_copy);
+        let res = Box::pin(restore_backup_in(storage, &dec_name)).await;
+        let _ = fs::remove_file(&target_copy);
+        return res;
+    }
+
     if clean.ends_with(".vma") || clean.ends_with(".vma.zst") || clean.ends_with(".vma.gz") {
         return restore_proxmox_vma(&archive_path, &clean).await;
     }
 
+    let zflag = if clean.ends_with(".gz") { "-z" } else { "--zstd" };
     if clean.starts_with("cero-backup-vm-") {
         let out = tokio::process::Command::new("tar")
-            .args(["--zstd", "-xf", &archive_path.to_string_lossy(), "-C", DATA_ROOT])
+            .args([zflag, "-xf", &archive_path.to_string_lossy(), "-C", DATA_ROOT])
             .output()
             .await
             .map_err(|e| format!("tar restore failed: {e}"))?;
@@ -252,7 +284,7 @@ pub async fn restore_backup_in(storage: Option<&str>, name: &str) -> Result<Stri
     if clean.starts_with("cero-backup-ct-") {
         let _ = fs::create_dir_all("/var/lib/lxc");
         let out = tokio::process::Command::new("tar")
-            .args(["--numeric-owner", "--zstd", "-xf", &archive_path.to_string_lossy(), "-C", "/var/lib/lxc"])
+            .args(["--numeric-owner", zflag, "-xf", &archive_path.to_string_lossy(), "-C", "/var/lib/lxc"])
             .output()
             .await
             .map_err(|e| format!("tar ct restore failed: {e}"))?;
@@ -770,7 +802,174 @@ fn parse_vma_qemu_conf(vmid: u32, filename: &str, conf: &str, disk_bytes: u64) -
         display: "std".into(),
         usb_devices: Vec::new(),
         virtiofs_shares: Vec::new(),
+        discard: true,
+        io_mbps: 0,
+        io_iops: 0,
     }
+}
+
+const REMOTE_BACKUP_FILE: &str = "/etc/cero-ve/remote-backup.json";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RemoteBackupConfig {
+    #[serde(default)]
+    pub kind: String, // "none" | "s3" | "ssh" | "rclone"
+    #[serde(default)]
+    pub endpoint: String,
+    #[serde(default)]
+    pub bucket_or_path: String,
+    #[serde(default)]
+    pub access_key: String,
+    #[serde(default)]
+    pub secret_key: String,
+    #[serde(default)]
+    pub encryption_key: String,
+    #[serde(default)]
+    pub auto_encrypt: bool,
+    #[serde(default)]
+    pub auto_sync: bool,
+}
+
+pub fn get_remote_backup_config() -> RemoteBackupConfig {
+    fs::read_to_string(REMOTE_BACKUP_FILE)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_remote_backup_config(cfg: RemoteBackupConfig) -> Result<RemoteBackupConfig, String> {
+    let _ = fs::create_dir_all("/etc/cero-ve");
+    fs::write(REMOTE_BACKUP_FILE, serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    Ok(cfg)
+}
+
+pub async fn encrypt_backup_in(storage: Option<&str>, name: &str) -> Result<String, String> {
+    let clean = sanitize_filename(name)?;
+    let cfg = get_remote_backup_config();
+    if cfg.encryption_key.trim().is_empty() {
+        return Err("Set Backup Encryption Key first under Datacenter -> Backup".into());
+    }
+    let dir = backups_dir_for(storage);
+    let src = dir.join(&clean);
+    if !src.exists() {
+        return Err(format!("Backup '{clean}' not found"));
+    }
+    let enc_name = format!("{clean}.enc");
+    let dst = dir.join(&enc_name);
+    let out = tokio::process::Command::new("openssl")
+        .env("CERO_BAK_KEY", cfg.encryption_key.trim())
+        .args([
+            "enc", "-aes-256-cbc", "-pbkdf2", "-salt",
+            "-in", &src.to_string_lossy(),
+            "-out", &dst.to_string_lossy(),
+            "-pass", "env:CERO_BAK_KEY",
+        ])
+        .output()
+        .await
+        .map_err(|e| format!("openssl encrypt failed: {e}"))?;
+    if !out.status.success() {
+        let _ = fs::remove_file(&dst);
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(enc_name)
+}
+
+pub async fn sync_backup_to_remote(storage: Option<&str>, name: &str) -> Result<String, String> {
+    let clean = sanitize_filename(name)?;
+    let cfg = get_remote_backup_config();
+    let src = backups_dir_for(storage).join(&clean);
+    if !src.exists() {
+        return Err(format!("Backup '{clean}' not found"));
+    }
+    match cfg.kind.as_str() {
+        "s3" => {
+            let mut cmd = tokio::process::Command::new("aws");
+            cmd.env("AWS_ACCESS_KEY_ID", &cfg.access_key)
+                .env("AWS_SECRET_ACCESS_KEY", &cfg.secret_key);
+            if !cfg.endpoint.trim().is_empty() {
+                cmd.args(["--endpoint-url", cfg.endpoint.trim()]);
+            }
+            let dest = format!("s3://{}/{clean}", cfg.bucket_or_path.trim().trim_matches('/'));
+            let out = cmd.args(["s3", "cp", &src.to_string_lossy(), &dest]).output().await.map_err(|e| format!("aws cli failed: {e}"))?;
+            if !out.status.success() {
+                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+            }
+            Ok(format!("Uploaded {clean} to {dest}"))
+        }
+        "rclone" => {
+            let dest = cfg.bucket_or_path.trim();
+            let out = tokio::process::Command::new("rclone")
+                .args(["copy", &src.to_string_lossy(), dest])
+                .output()
+                .await
+                .map_err(|e| format!("rclone failed: {e}"))?;
+            if !out.status.success() {
+                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+            }
+            Ok(format!("Synced {clean} via rclone to {dest}"))
+        }
+        "ssh" => {
+            let dest = format!("{}/{clean}", cfg.bucket_or_path.trim().trim_end_matches('/'));
+            let out = tokio::process::Command::new("scp")
+                .args(["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", &src.to_string_lossy(), &dest])
+                .output()
+                .await
+                .map_err(|e| format!("scp failed: {e}"))?;
+            if !out.status.success() {
+                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+            }
+            Ok(format!("Synced {clean} via SSH to {dest}"))
+        }
+        _ => Err("Configure a remote backup target (S3, rclone, or SSH) first".into()),
+    }
+}
+
+/// File-Level Restore: list files inside a .tar.zst / .tar.gz backup archive (up to 500 entries).
+pub async fn list_backup_files(storage: Option<&str>, name: &str) -> Result<Vec<String>, String> {
+    let clean = sanitize_filename(name)?;
+    let path = backups_dir_for(storage).join(&clean);
+    if !path.exists() {
+        return Err(format!("Backup '{clean}' not found"));
+    }
+    let zflag = if clean.ends_with(".gz") { "-z" } else { "--zstd" };
+    let out = tokio::process::Command::new("tar")
+        .args([zflag, "-tf", &path.to_string_lossy()])
+        .output()
+        .await
+        .map_err(|e| format!("tar list failed: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| !l.ends_with('/'))
+        .take(500)
+        .map(String::from)
+        .collect())
+}
+
+/// File-Level Restore: extract a single file from a backup archive into memory for download.
+pub async fn extract_backup_file(storage: Option<&str>, name: &str, inner_path: &str) -> Result<Vec<u8>, String> {
+    let clean = sanitize_filename(name)?;
+    let inner = inner_path.trim();
+    if inner.is_empty() || inner.contains("..") || inner.starts_with('/') {
+        return Err("Invalid file path inside backup archive".into());
+    }
+    let path = backups_dir_for(storage).join(&clean);
+    if !path.exists() {
+        return Err(format!("Backup '{clean}' not found"));
+    }
+    let zflag = if clean.ends_with(".gz") { "-z" } else { "--zstd" };
+    let out = tokio::process::Command::new("tar")
+        .args([zflag, "-xOf", &path.to_string_lossy(), inner])
+        .output()
+        .await
+        .map_err(|e| format!("tar extract failed: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(out.stdout)
 }
 
 #[cfg(test)]

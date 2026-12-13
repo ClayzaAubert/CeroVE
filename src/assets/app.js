@@ -57,6 +57,14 @@ const state = {
   fwGroups: [],
   fwLog: [],
   monitorLog: "",
+  clusterPeers: [],
+  cephPools: [],
+  iscsi: [],
+  remoteBackup: {},
+  secPolicy: { enforce_2fa: false },
+  auditLog: [],
+  backupFiles: [],
+  backupFileArchive: "",
   historyRange: "hour",
   lxcTemplates: [],
   localTemplates: [],
@@ -235,6 +243,7 @@ async function refreshAll(silent = false) {
     if (tb === "summary") lazy.push(api("/notes").then((r) => { state.notes = r.data || {}; }).catch(() => {}));
     if (sc === "datacenter" && (tb === "summary" || tb === "cluster")) {
       lazy.push(api("/cluster").then((r) => { state.cluster = r.data || null; }).catch(() => {}));
+      lazy.push(api("/cluster/peers").then((r) => { state.clusterPeers = r.data || []; }).catch(() => {}));
       if (tb === "cluster") lazy.push(api("/cluster/quorum").then((r) => { state.quorum = r.data || null; }).catch(() => {}));
     }
     if (sc === "datacenter" && tb === "ha") lazy.push(api("/ha").then((r) => { state.ha = r.data || []; }).catch(() => {}));
@@ -245,7 +254,10 @@ async function refreshAll(silent = false) {
       lazy.push(api("/firewall/log").then((r) => { state.fwLog = r.data || []; }).catch(() => {}));
     }
     if ((sc === "vm" || sc === "ct") && tb === "firewall") lazy.push(api("/firewall").then((r) => { state.firewall = r.data || []; }).catch(() => {}));
-    if (sc === "datacenter" && tb === "backup") lazy.push(api("/schedules").then((r) => { state.schedules = r.data || []; }).catch(() => {}));
+    if (sc === "datacenter" && tb === "backup") {
+      lazy.push(api("/schedules").then((r) => { state.schedules = r.data || []; }).catch(() => {}));
+      lazy.push(api("/backups/remote-config").then((r) => { state.remoteBackup = r.data || {}; }).catch(() => {}));
+    }
     if (sc === "datacenter" && tb === "replication") lazy.push(api("/replication").then((r) => { state.replications = r.data || []; }).catch(() => {}));
     if (sc === "datacenter" && (tb === "summary" || tb === "sdn")) lazy.push(api("/sdn").then((r) => { state.sdn = r.data || []; }).catch(() => {}));
     if (sc === "datacenter" && tb === "permissions") {
@@ -254,11 +266,14 @@ async function refreshAll(silent = false) {
       lazy.push(api("/realms").then((r) => { state.realms = r.data || []; }).catch(() => {}));
       lazy.push(api("/acls").then((r) => { state.acls = r.data || []; }).catch(() => {}));
       lazy.push(api("/resource-pools").then((r) => { state.rpools = r.data || []; }).catch(() => {}));
+      lazy.push(api("/security/policy").then((r) => { state.secPolicy = r.data || { enforce_2fa: false }; }).catch(() => {}));
+      lazy.push(api("/audit").then((r) => { state.auditLog = r.data || []; }).catch(() => {}));
     }
     if (state.treeView === "pool") lazy.push(api("/resource-pools").then((r) => { state.rpools = r.data || []; }).catch(() => {}));
     if (sc === "datacenter" && tb === "storage") {
       lazy.push(api("/storage/zfs").then((r) => { state.zfsPools = r.data || []; state.zfsSnaps = r.snapshots || []; }).catch(() => {}));
       lazy.push(api("/storage/lvmthin").then((r) => { state.lvmThin = r.data || []; }).catch(() => {}));
+      lazy.push(api("/storage/iscsi").then((r) => { state.iscsi = r.data || []; }).catch(() => {}));
     }
     if (sc === "datacenter" && tb === "acme") lazy.push(api("/acme").then((r) => { state.acme = r.data || state.acme; }).catch(() => {}));
     if (sc === "datacenter" && tb === "notifications") lazy.push(api("/notifications").then((r) => { state.notifications = r.data || state.notifications; }).catch(() => {}));
@@ -275,7 +290,10 @@ async function refreshAll(silent = false) {
       lazy.push(api("/raid").then((r) => { state.raidArrays = r.data || []; }).catch(() => {}));
     }
     if (sc === "node" && tb === "smb") lazy.push(api("/smb").then((r) => { if (r.data) state.smb = r.data; }).catch(() => {}));
-    if (sc === "node" && tb === "ceph") lazy.push(api("/ceph/status").then((r) => { state.ceph = r.data || null; }).catch(() => {}));
+    if (sc === "node" && tb === "ceph") {
+      lazy.push(api("/ceph/status").then((r) => { state.ceph = r.data || null; }).catch(() => {}));
+      lazy.push(api("/ceph/pools").then((r) => { state.cephPools = r.data || []; }).catch(() => {}));
+    }
     if (sc === "vm" && tb === "hardware") lazy.push(api("/storage/isos").then((r) => { state.isos = r.data || []; }).catch(() => {}));
     if (sc === "vm" && tb === "snapshots") lazy.push(api(`/vms/${state.scopeId}/snapshots`).then((r) => { state.snapshots = r.data || []; }).catch(() => {}));
     if (sc === "ct" && tb === "snapshots") lazy.push(api(`/containers/${encodeURIComponent(state.scopeId)}/snapshots`).then((r) => { state.ctSnapshots = r.data || []; }).catch(() => {}));
@@ -449,6 +467,15 @@ function renderTree() {
         items.push(`<button type="button" class="tree-item tree-indent-2 ${isActive("storage", p.id) ? "active" : ""}" data-scope="storage" data-id="${esc(p.id)}">
           ${ico("storage", "ico-indigo")}<span>${esc(p.id)} (${esc(host)})</span>
         </button>`);
+      }
+    }
+    for (const peer of state.clusterPeers || []) {
+      items.push(`<div class="tree-item tree-indent-1">${ico("node", peer.online ? "ico-ok" : "ico-muted")}<span>${esc(peer.name)} ${peer.online ? "(peer)" : "(offline)"}</span></div>`);
+      for (const pv of peer.vms || []) {
+        items.push(`<button type="button" class="tree-item tree-indent-2" data-peer-act="start" data-peer-node="${esc(peer.name)}" data-peer-path="/api/v1/vms/${pv.id}/${pv.status === "running" ? "shutdown" : "start"}">${ico("vm", pv.status === "running" ? "ico-ok" : "ico-muted")}<span>${pv.id} (${esc(pv.name)})</span></button>`);
+      }
+      for (const pc of peer.containers || []) {
+        items.push(`<button type="button" class="tree-item tree-indent-2" data-peer-act="toggle" data-peer-node="${esc(peer.name)}" data-peer-path="/api/v1/containers/${encodeURIComponent(pc.name)}/${pc.state === "running" ? "stop" : "start"}">${ico("ct", pc.state === "running" ? "ico-ok" : "ico-muted")}<span>ct (${esc(pc.name)})</span></button>`);
       }
     }
   }
@@ -712,6 +739,18 @@ function renderMain() {
           </form>
           <div class="table-wrap"><table><thead><tr><th>ID</th><th>Target</th><th>Pool / Comp</th><th>Interval</th><th>Retention</th><th>Last Run</th><th>Remove</th></tr></thead>
           <tbody>${state.schedules.map((s) => `<tr><td>${s.id}</td><td>${esc(s.target_type || "vm")}: ${s.vmid ? `VM ${s.vmid}` : (s.ct_name || "All")}</td><td><code>${esc(s.target_storage || "local")}</code> (${esc(s.compression || "zstd")})</td><td>Every ${s.interval_hours}h</td><td>Keep ${s.keep_last || 5}</td><td>${s.last_run ? formatTime(s.last_run) : "Pending"}</td><td><button type="button" class="btn-danger btn-xs" data-sched-del="${s.id}">Delete</button></td></tr>`).join("") || `<tr><td colspan="7">No backup schedules configured.</td></tr>`}</tbody></table></div>
+        </section>
+        <section class="panel">
+          <div class="panel-head"><h2>Remote Backup Target (S3 / rclone / SSH) &amp; AES-256 Encryption</h2></div>
+          <form id="remote-bak-form" class="field-row" style="align-items:end;">
+            <div class="field-group" style="margin:0;"><label>Remote Kind</label><select name="kind"><option value="none" ${(state.remoteBackup?.kind || "none") === "none" ? "selected" : ""}>Disabled</option><option value="s3" ${state.remoteBackup?.kind === "s3" ? "selected" : ""}>S3 / MinIO / R2</option><option value="rclone" ${state.remoteBackup?.kind === "rclone" ? "selected" : ""}>rclone Remote</option><option value="ssh" ${state.remoteBackup?.kind === "ssh" ? "selected" : ""}>SSH / SFTP</option></select></div>
+            <div class="field-group" style="margin:0;"><label>Endpoint URL (S3 opt.)</label><input name="endpoint" value="${esc(state.remoteBackup?.endpoint || "")}" placeholder="https://s3.example.com" /></div>
+            <div class="field-group" style="margin:0;"><label>Bucket / Remote Path</label><input name="bucket_or_path" value="${esc(state.remoteBackup?.bucket_or_path || "")}" placeholder="my-bucket/cero or root@bak:/backups" /></div>
+            <div class="field-group" style="margin:0;"><label>Access Key</label><input name="access_key" value="${esc(state.remoteBackup?.access_key || "")}" placeholder="Optional" /></div>
+            <div class="field-group" style="margin:0;"><label>Secret Key</label><input name="secret_key" type="password" value="${esc(state.remoteBackup?.secret_key || "")}" placeholder="Optional" /></div>
+            <div class="field-group" style="margin:0;"><label>AES-256 Encryption Passphrase</label><input name="encryption_key" type="password" value="${esc(state.remoteBackup?.encryption_key || "")}" placeholder="Required to encrypt/decrypt .enc" /></div>
+            <button type="submit" class="btn-primary">Save Remote &amp; Encryption</button>
+          </form>
         </section>`;
     } else if (state.tab === "replication") {
       html = `
@@ -774,6 +813,7 @@ function renderMain() {
             <div class="field-group" style="margin:0;"><label>Type</label><select name="kind"><option value="ldap">LDAP</option><option value="ad">Active Directory</option><option value="oidc">OpenID Connect (OIDC)</option></select></div>
             <div class="field-group" style="margin:0;"><label>Server / Issuer URL</label><input name="endpoint" required placeholder="ldaps://ad.corp.local or https://sso..." /></div>
             <div class="field-group" style="margin:0;"><label>Base DN / Client ID</label><input name="base_dn_or_client" required placeholder="dc=corp,dc=local" /></div>
+            <div class="field-group" style="margin:0;"><label>OIDC Secret (opt.)</label><input name="client_secret" type="password" placeholder="Optional" /></div>
             <button type="submit" class="btn-primary">Add Realm</button>
           </form>
           <div class="table-wrap"><table><thead><tr><th>Realm</th><th>Type</th><th>Endpoint</th><th>Base DN / Client</th><th>Action</th></tr></thead>
@@ -801,6 +841,15 @@ function renderMain() {
           </form>
           <div class="table-wrap"><table><thead><tr><th>Pool</th><th>VMs</th><th>CTs</th><th>Comment</th><th>Action</th></tr></thead>
           <tbody>${state.rpools.map((rp) => `<tr><td><strong>${esc(rp.id)}</strong></td><td><code>${esc((rp.vms || []).join(",") || "-")}</code></td><td><code>${esc((rp.cts || []).join(",") || "-")}</code></td><td>${esc(rp.comment || "-")}</td><td><button type="button" class="btn-danger btn-xs" data-rpool-del="${esc(rp.id)}">Remove</button></td></tr>`).join("") || `<tr><td colspan="5">No resource pools defined.</td></tr>`}</tbody></table></div>
+        </section>
+        <section class="panel">
+          <div class="panel-head"><h2>Global 2FA Policy &amp; Security Audit Trail</h2></div>
+          <form id="sec-policy-form" class="field-row" style="margin-bottom:12px;align-items:center;">
+            <label class="check-row"><input type="checkbox" name="enforce_2fa" value="1" ${state.secPolicy?.enforce_2fa ? "checked" : ""} /> Enforce 2FA (TOTP) for all non-root users</label>
+            <button type="submit" class="btn-secondary btn-sm">Save Policy</button>
+          </form>
+          <div class="table-wrap"><table><thead><tr><th>Time</th><th>User</th><th>Action</th><th>Target</th><th>Result</th><th>Detail</th></tr></thead>
+          <tbody>${(state.auditLog || []).slice(0, 40).map((ev) => `<tr><td>${formatTime(ev.ts)}</td><td><strong>${esc(ev.user)}</strong></td><td><code>${esc(ev.action)}</code></td><td><code>${esc(ev.target)}</code></td><td><span class="status-tag status-${ev.ok ? "running" : "stopped"}">${ev.ok ? "ok" : "denied"}</span></td><td>${esc(ev.detail || "-")}</td></tr>`).join("") || `<tr><td colspan="6">No audit events recorded yet.</td></tr>`}</tbody></table></div>
         </section>`;
     } else if (state.tab === "acme") {
       const a = state.acme || {};
@@ -859,7 +908,15 @@ function renderMain() {
             <button type="submit" class="btn-secondary">Create LVM-Thin</button>
           </form>
           <div class="table-wrap"><table><thead><tr><th>VG</th><th>Thinpool LV</th><th>Size</th><th>Data %</th></tr></thead>
-          <tbody>${state.lvmThin.map((l) => `<tr><td><strong>${esc(l.vg)}</strong></td><td><code>${esc(l.lv)}</code></td><td>${esc(l.size)}</td><td>${esc(l.data_pct)}%</td></tr>`).join("") || `<tr><td colspan="4">No LVM-Thin pools detected.</td></tr>`}</tbody></table></div></section>`;
+          <tbody>${state.lvmThin.map((l) => `<tr><td><strong>${esc(l.vg)}</strong></td><td><code>${esc(l.lv)}</code></td><td>${esc(l.size)}</td><td>${esc(l.data_pct)}%</td></tr>`).join("") || `<tr><td colspan="4">No LVM-Thin pools detected.</td></tr>`}</tbody></table></div></section>
+        <section class="panel"><div class="panel-head"><h2>iSCSI SAN Initiator (open-iscsi)</h2></div>
+          <form id="iscsi-form" class="field-row" style="margin-bottom:10px;align-items:end;">
+            <div class="field-group" style="margin:0;"><label>Portal (IP:Port)</label><input name="portal" placeholder="192.168.1.50:3260" required /></div>
+            <div class="field-group" style="margin:0;"><label>Target IQN (optional, auto-discovers)</label><input name="iqn" placeholder="iqn.2026-01.lan:target0" /></div>
+            <button type="submit" class="btn-secondary">Discover &amp; Login</button>
+          </form>
+          <div class="table-wrap"><table><thead><tr><th>Transport</th><th>Portal</th><th>Target IQN</th><th>Action</th></tr></thead>
+          <tbody>${(state.iscsi || []).map((s) => `<tr><td><code>${esc(s.transport)}</code></td><td><code>${esc(s.portal)}</code></td><td><code>${esc(s.iqn)}</code></td><td><button type="button" class="btn-danger btn-xs" data-iscsi-logout="${esc(s.portal)}|${esc(s.iqn)}">Logout</button></td></tr>`).join("") || `<tr><td colspan="4">No active iSCSI sessions.</td></tr>`}</tbody></table></div></section>`;
     }
   } else if (state.scopeType === "node") {
     heading = `Node '${host}' - ${state.tab[0].toUpperCase() + state.tab.slice(1)}`;
@@ -970,10 +1027,13 @@ function renderMain() {
         </tbody></table></div></section>`;
     } else if (state.tab === "ceph") {
       const c = state.ceph || { installed: false, health: "UNKNOWN", summary: "Loading Ceph status..." };
-      html = `<section class="panel"><div class="panel-head"><h2>Ceph Distributed Storage</h2>
-        <div class="action-row"><span class="status-tag status-${c.health === "HEALTH_OK" ? "running" : "stopped"}">${esc(c.health)}</span>${c.installed ? "" : `<button type="button" class="btn-primary btn-sm" id="ceph-install-btn">Install Ceph</button>`}</div></div>
+      html = `<section class="panel"><div class="panel-head"><h2>Ceph Distributed Storage (MON / MGR / OSD / RBD / CephFS)</h2>
+        <div class="action-row"><span class="status-tag status-${c.health === "HEALTH_OK" ? "running" : "stopped"}">${esc(c.health)}</span>${c.installed ? `<button type="button" class="btn-secondary btn-sm" id="ceph-boot-btn">Bootstrap MON + MGR</button>` : `<button type="button" class="btn-primary btn-sm" id="ceph-install-btn">Install Ceph</button>`}</div></div>
         <div class="shell-box" style="height:180px;">${esc(c.summary)}</div>
-        ${c.installed ? `<form id="ceph-osd-form" class="field-row" style="margin-top:10px;align-items:end;"><div class="field-group" style="margin:0;"><label>Create OSD on Block Device</label><input name="device" required placeholder="/dev/sdb" /></div><button type="submit" class="btn-primary">Create OSD</button></form>` : ""}
+        ${c.installed ? `<form id="ceph-osd-form" class="field-row" style="margin-top:10px;align-items:end;"><div class="field-group" style="margin:0;"><label>Create OSD on Block Device</label><input name="device" required placeholder="/dev/sdb" /></div><button type="submit" class="btn-primary">Create OSD</button></form>
+        <form id="ceph-pool-form" class="field-row" style="margin-top:10px;align-items:end;"><div class="field-group" style="margin:0;"><label>Create RBD Pool</label><input name="name" required placeholder="ceph-vm" /></div><div class="field-group" style="margin:0;"><label>PG Num</label><input name="pg_num" type="number" min="8" max="512" value="32" /></div><button type="submit" class="btn-secondary">Create Pool</button></form>
+        <form id="ceph-fs-form" class="field-row" style="margin-top:10px;align-items:end;"><div class="field-group" style="margin:0;"><label>Create CephFS (MDS + Shared Storage)</label><input name="name" required placeholder="cephfs" /></div><button type="submit" class="btn-secondary">Create CephFS</button></form>
+        <div class="table-wrap" style="margin-top:10px;"><table><thead><tr><th>Pool ID</th><th>Pool Name</th></tr></thead><tbody>${(state.cephPools || []).map((p) => `<tr><td>${esc(p.id)}</td><td><strong>${esc(p.name)}</strong></td></tr>`).join("") || `<tr><td colspan="2">No Ceph pools yet.</td></tr>`}</tbody></table></div>` : ""}
         </section>`;
     } else if (state.tab === "pci") {
       html = `<section class="panel"><div class="panel-head"><h2>Host PCIe / GPU Devices (VFIO Passthrough)</h2></div>
@@ -1115,14 +1175,15 @@ function renderMain() {
           </div>
         </section>`;
       } else if (state.tab === "console") {
-        html = `<section class="panel"><div class="panel-head"><h2>VM ${vm.id} Console (noVNC)</h2>
+        html = `<section class="panel"><div class="panel-head"><h2>VM ${vm.id} Console (noVNC / Serial0 xterm.js)</h2>
           <div class="action-row">
-            <button type="button" class="btn-primary btn-sm" data-inline-vnc="${vm.id}">Connect Inline</button>
+            <button type="button" class="btn-primary btn-sm" data-inline-vnc="${vm.id}">Connect noVNC</button>
+            <button type="button" class="btn-secondary btn-sm" data-vm-serial="${vm.id}">Serial0 (xterm.js)</button>
             <button type="button" class="btn-secondary btn-sm" id="inline-vnc-cad">Ctrl+Alt+Del</button>
             <button type="button" class="btn-secondary btn-sm" data-vm-vnc="${vm.id}" data-vm-name="${esc(vm.name)}">Pop-out Modal</button>
           </div></div>
-          <div id="inline-vnc-screen" class="vnc-screen" style="height:460px;"></div>
-          <p class="helper-text" id="inline-vnc-status" style="margin-top:8px;">${vm.status === "running" ? `Ready on VNC port ${vm.vnc_port}. Click 'Connect Inline' to view screen.` : `Start VM ${vm.id} first to open console.`}</p></section>`;
+          ${state.shellTarget === `serial:${vm.id}` ? renderShellPane(`serial:${vm.id}`) : `<div id="inline-vnc-screen" class="vnc-screen" style="height:460px;"></div>`}
+          <p class="helper-text" id="inline-vnc-status" style="margin-top:8px;">${vm.status === "running" ? `Ready on VNC port ${vm.vnc_port} &amp; Serial0 socket. Click 'Connect noVNC' or 'Serial0 (xterm.js)'.` : `Start VM ${vm.id} first to open console.`}</p></section>`;
       } else if (state.tab === "monitor") {
         html = `<section class="panel"><div class="panel-head"><h2>VM ${vm.id} QEMU Monitor (HMP / QMP)</h2></div>
           <div class="shell-box" style="height:260px;margin-bottom:10px;">${esc(state.monitorLog || "Type a QEMU monitor command below (e.g. info status, info block, info network, info balloon, sendkey ctrl-alt-delete)")}</div>
@@ -1156,6 +1217,7 @@ function renderMain() {
         html = `<section class="panel"><div class="panel-head"><h2>Hardware</h2>
           <div class="action-row">
             <button type="button" class="btn-primary btn-sm" data-toggle-drawer="vm-hw">Edit</button>
+            ${vm.status === "running" ? `<button type="button" class="btn-secondary btn-sm" data-toggle-drawer="vm-hotplug">Live Hotplug</button>` : ""}
             <button type="button" class="btn-secondary btn-sm" data-toggle-drawer="vm-disk">Add Disk</button>
             <button type="button" class="btn-secondary btn-sm" data-toggle-drawer="vm-resize">Resize Disk</button>
             <button type="button" class="btn-secondary btn-sm" data-toggle-drawer="vm-move">Move Disk</button>
@@ -1171,7 +1233,15 @@ function renderMain() {
             <div class="field-group" style="margin:0;"><label>PCIe BDF (comma)</label><input name="pci_devices" value="${esc((vm.pci_devices || []).join(","))}" placeholder="0000:01:00.0" /></div>
             <div class="field-group" style="margin:0;"><label>USB Passthrough (vid:pid)</label><input name="usb_devices" value="${esc((vm.usb_devices || []).join(","))}" placeholder="046d:c52b" /></div>
             <div class="field-group" style="margin:0;"><label>VirtIO-FS Host Paths</label><input name="virtiofs_shares" value="${esc((vm.virtiofs_shares || []).join(","))}" placeholder="/mnt/cero-disks/naspool" /></div>
+            <div class="field-group" style="margin:0;"><label>Disk TRIM/Discard</label><select name="discard"><option value="1" ${vm.discard !== false ? "selected" : ""}>Enabled (unmap)</option><option value="0" ${vm.discard === false ? "selected" : ""}>Disabled</option></select></div>
+            <div class="field-group" style="margin:0;"><label>IO Limit (MB/s, 0=unlim)</label><input name="io_mbps" type="number" min="0" value="${vm.io_mbps || 0}" /></div>
+            <div class="field-group" style="margin:0;"><label>IOPS Limit (0=unlim)</label><input name="io_iops" type="number" min="0" value="${vm.io_iops || 0}" /></div>
             <button type="submit" class="btn-primary">Apply</button>
+          </form>` : ""}
+          ${state.openDrawer === "vm-hotplug" ? `<form id="vm-hotplug-form" class="drawer-form field-row" style="align-items:end;">
+            <div class="field-group" style="margin:0;"><label>Live RAM Target (MiB via Balloon)</label><input name="memory_mb" type="number" min="256" step="256" value="${vm.memory_mb}" /></div>
+            <div class="field-group" style="margin:0;"><label>Live vCPU Cores (Up-scale)</label><input name="cores" type="number" min="${vm.cores}" max="128" value="${vm.cores}" /></div>
+            <button type="submit" class="btn-primary">Apply Live (No Reboot)</button>
           </form>` : ""}
           ${state.openDrawer === "vm-move" ? `<form id="move-disk-form" class="drawer-form field-row" style="align-items:end;">
             <div class="field-group" style="margin:0;"><label>Target Storage Pool</label><select name="storage">${state.pools.map((p) => `<option value="${esc(p.id)}" ${(vm.storage || "local") === p.id ? "selected" : ""}>${esc(p.id)} (${esc(p.kind)})</option>`).join("")}</select></div>
@@ -1261,6 +1331,7 @@ function renderMain() {
            <button type="button" class="btn-danger btn-sm" data-ct-act="kill" data-ct-name="${esc(ct.name)}">Stop</button>`
         : `${ct.is_template ? "" : `<button type="button" class="btn-primary btn-sm" data-ct-act="start" data-ct-name="${esc(ct.name)}">Start</button>`}
            <button type="button" class="btn-secondary btn-sm" data-ct-clone="${esc(ct.name)}">Clone</button>
+           <button type="button" class="btn-secondary btn-sm" data-ct-migrate="${esc(ct.name)}">Migrate</button>
            ${ct.is_template ? `<span class="status-tag status-running">Template</span>` : `<button type="button" class="btn-secondary btn-sm" data-ct-tpl="${esc(ct.name)}">Convert to Template</button>`}
            <button type="button" class="btn-secondary btn-sm" id="open-ct-console-btn">Console</button>
            <button type="button" class="btn-danger btn-sm" data-ct-act="destroy" data-ct-name="${esc(ct.name)}">Remove</button>`;
@@ -1281,6 +1352,7 @@ function renderMain() {
           <div class="field-group" style="margin:0;"><label>Memory (MiB)</label><input name="memory_mb" type="number" min="128" step="128" value="${memMax}" /></div>
           <div class="field-group" style="margin:0;"><label>Swap (MiB)</label><input name="swap_mb" type="number" min="0" step="128" value="${swapMax}" /></div>
           <div class="field-group" style="margin:0;"><label>Cores</label><input name="cores" type="number" min="1" max="64" value="${cores}" /></div>
+          <div class="field-group" style="margin:0;"><label>IO Limit (MB/s, 0=unlim)</label><input name="io_mbps" type="number" min="0" value="0" /></div>
           <button type="submit" class="btn-primary">Save</button>
         </form>` : ""}
         ${state.openDrawer === "ct-mp" ? `<form id="ct-edit-form" class="drawer-form field-row" style="align-items:end;">
@@ -1437,9 +1509,11 @@ function renderMain() {
         <div class="table-wrap"><table><thead><tr><th>Name</th><th>Format</th><th>Size</th><th>Action</th></tr></thead>
         <tbody>${state.localTemplates.map((lt) => `<tr><td><code>${esc(lt.name)}</code></td><td><code>${esc(lt.format)}</code></td><td>${formatBytes(lt.size_bytes)}</td><td><button type="button" class="btn-danger btn-xs" data-local-tpl-del="${esc(lt.name)}">Remove</button></td></tr>`).join("") || `<tr><td colspan="4">No CT templates downloaded yet. Click <strong>Templates</strong> to browse &amp; download.</td></tr>`}</tbody></table></div></section>`;
     } else if (state.tab === "backups") {
-      html = `<section class="panel"><div class="panel-head"><h2>All Backups</h2><div class="action-row"><button type="button" class="btn-primary btn-xs" data-toggle-drawer="bak-upload">Upload Backup</button></div></div>
-        ${state.openDrawer === "bak-upload" ? `<form id="upload-bak-form" class="drawer-form field-row" style="align-items:end;"><div class="field-group" style="margin:0;"><label>Upload Backup (.tar.zst / .vma.zst / .vma — Proxmox VM &amp; LXC + Cero VE)</label><input id="bak-file" name="file" type="file" accept=".zst,.gz,.xz,.tar,.tgz,.lzo,.vma" required /></div><button type="submit" id="upload-bak-btn" class="btn-primary">Upload</button></form><div id="bak-upload-bar-wrap" hidden style="margin:8px 0;"><div class="progress-bar"><div id="bak-upload-bar-fill" class="progress-fill" style="width:0%"></div></div><span id="bak-upload-bar-pct" class="muted">0%</span></div>` : ""}
-        <div class="table-wrap"><table><thead><tr><th>Archive</th><th>Size</th><th>Actions</th></tr></thead><tbody>${state.backups.map((b) => `<tr><td><code>${esc(b.name)}</code></td><td>${formatBytes(b.size_bytes)}</td><td><div class="action-row"><button type="button" class="btn-primary btn-xs" data-bak-restore="${esc(b.name)}">Restore</button><button type="button" class="btn-danger btn-xs" data-bak-del="${esc(b.name)}">Remove</button></div></td></tr>`).join("") || `<tr><td colspan="3">No backups. Upload a <code>.tar.zst</code> / <code>vzdump-lxc-*.tar.zst</code> archive or run a backup from a VM/CT.</td></tr>`}</tbody></table></div></section>`;
+      html = `<section class="panel"><div class="panel-head"><h2>All Backups (Restore / File-Level Restore / Encrypt / Remote Sync)</h2><div class="action-row"><button type="button" class="btn-primary btn-xs" data-toggle-drawer="bak-upload">Upload Backup</button></div></div>
+        ${state.openDrawer === "bak-upload" ? `<form id="upload-bak-form" class="drawer-form field-row" style="align-items:end;"><div class="field-group" style="margin:0;"><label>Upload Backup (.tar.zst / .vma.zst / .vma / .enc — Proxmox VM &amp; LXC + Cero VE)</label><input id="bak-file" name="file" type="file" accept=".zst,.gz,.xz,.tar,.tgz,.lzo,.vma,.enc" required /></div><button type="submit" id="upload-bak-btn" class="btn-primary">Upload</button></form><div id="bak-upload-bar-wrap" hidden style="margin:8px 0;"><div class="progress-bar"><div id="bak-upload-bar-fill" class="progress-fill" style="width:0%"></div></div><span id="bak-upload-bar-pct" class="muted">0%</span></div>` : ""}
+        <div class="table-wrap"><table><thead><tr><th>Archive</th><th>Size</th><th>Actions</th></tr></thead><tbody>${state.backups.map((b) => `<tr><td><code>${esc(b.name)}</code></td><td>${formatBytes(b.size_bytes)}</td><td><div class="action-row"><button type="button" class="btn-primary btn-xs" data-bak-restore="${esc(b.name)}">Restore</button>${b.name.endsWith(".tar.zst") || b.name.endsWith(".tar.gz") ? `<button type="button" class="btn-secondary btn-xs" data-bak-files="${esc(b.name)}">File Restore</button>` : ""}${b.name.endsWith(".enc") ? "" : `<button type="button" class="btn-secondary btn-xs" data-bak-enc="${esc(b.name)}">Encrypt</button>`}<button type="button" class="btn-secondary btn-xs" data-bak-sync="${esc(b.name)}">Sync Remote</button><button type="button" class="btn-danger btn-xs" data-bak-del="${esc(b.name)}">Remove</button></div></td></tr>`).join("") || `<tr><td colspan="3">No backups. Upload a <code>.tar.zst</code> / <code>vzdump-*.vma.zst</code> / <code>vzdump-lxc-*.tar.zst</code> archive or run a backup from a VM/CT.</td></tr>`}</tbody></table></div></section>
+        ${state.backupFileArchive ? `<section class="panel"><div class="panel-head"><h2>File-Level Restore: <code>${esc(state.backupFileArchive)}</code></h2><button type="button" class="btn-secondary btn-xs" id="close-bak-files">Close</button></div>
+          <div class="table-wrap" style="max-height:300px;overflow:auto;"><table><thead><tr><th>File Path inside Archive</th><th>Action</th></tr></thead><tbody>${(state.backupFiles || []).map((fp) => `<tr><td><code>${esc(fp)}</code></td><td><a class="btn-secondary btn-xs" href="/api/v1/backups/${encodeURIComponent(state.backupFileArchive)}/download-file?path=${encodeURIComponent(fp)}${storageQS() ? `&storage=${encodeURIComponent(state.scopeId)}` : ""}" download>Download</a></td></tr>`).join("") || `<tr><td colspan="2">No files listed.</td></tr>`}</tbody></table></div></section>` : ""}`;
     } else {
       const poolUsed = pool.total_bytes ? pool.used_bytes : (t?.disk_used_bytes || 0);
       const poolTotal = pool.total_bytes ? pool.total_bytes : (t?.disk_total_bytes || 0);
@@ -2436,6 +2510,90 @@ function bindEvents() {
       catch (err) { state.error = err.message; renderMain(); }
       return;
     }
+
+    const peerBtn = e.target.closest("[data-peer-node]");
+    if (peerBtn && confirm(`Send action to peer node '${peerBtn.dataset.peerNode}' (${peerBtn.dataset.peerPath})?`)) {
+      try {
+        await api("/cluster/proxy", "POST", { node: peerBtn.dataset.peerNode, method: "POST", path: peerBtn.dataset.peerPath });
+        flash(`Proxied action to peer '${peerBtn.dataset.peerNode}'.`);
+        await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+
+    const ctMig = e.target.closest("[data-ct-migrate]");
+    if (ctMig) {
+      const target = prompt("Target cluster peer node name for CT migration:");
+      if (!target) return;
+      flash(`Migrating CT ${ctMig.dataset.ctMigrate} to ${target}...`);
+      try {
+        const res = await api(`/containers/${encodeURIComponent(ctMig.dataset.ctMigrate)}/migrate`, "POST", { target_node: target, online: true });
+        flash(res.message || "CT migrated.");
+        await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+
+    if (e.target.id === "ceph-boot-btn" && confirm("Bootstrap Ceph MON + MGR on this node?")) {
+      const net = prompt("Ceph public network CIDR (leave blank to auto-detect):", "") || "";
+      flash("Bootstrapping Ceph MON + MGR...");
+      try { const r = await api("/ceph/bootstrap", "POST", { public_network: net }); flash(r.message || "Ceph bootstrapped."); await refreshAll(); }
+      catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+
+    const iscsiOut = e.target.closest("[data-iscsi-logout]");
+    if (iscsiOut && confirm("Logout of this iSCSI session?")) {
+      const [portal, iqn] = iscsiOut.dataset.iscsiLogout.split("|");
+      try { await api("/storage/iscsi/logout", "POST", { portal, iqn }); flash("iSCSI session logged out."); await refreshAll(); }
+      catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+
+    const bakFiles = e.target.closest("[data-bak-files]");
+    if (bakFiles) {
+      const name = bakFiles.dataset.bakFiles;
+      flash(`Listing files inside ${name}...`);
+      try {
+        const r = await api(`/backups/${encodeURIComponent(name)}/files${storageQS()}`);
+        state.backupFileArchive = name;
+        state.backupFiles = r.data || [];
+        renderMain();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+
+    if (e.target.id === "close-bak-files") {
+      state.backupFileArchive = "";
+      state.backupFiles = [];
+      renderMain();
+      return;
+    }
+
+    const bakEnc = e.target.closest("[data-bak-enc]");
+    if (bakEnc) {
+      flash(`Encrypting ${bakEnc.dataset.bakEnc} (AES-256)...`);
+      try { const r = await api(`/backups/${encodeURIComponent(bakEnc.dataset.bakEnc)}/encrypt${storageQS()}`, "POST"); flash(`Created encrypted archive ${r.file}`); await refreshAll(); }
+      catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+
+    const bakSync = e.target.closest("[data-bak-sync]");
+    if (bakSync) {
+      flash(`Syncing ${bakSync.dataset.bakSync} to remote backup target...`);
+      try { const r = await api(`/backups/${encodeURIComponent(bakSync.dataset.bakSync)}/sync${storageQS()}`, "POST"); flash(r.message || "Synced to remote."); await refreshAll(); }
+      catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+
+    const vmSer = e.target.closest("[data-vm-serial]");
+    if (vmSer) {
+      const target = `serial:${vmSer.dataset.vmSerial}`;
+      state.shellTarget = target;
+      renderMain();
+      connectShell(target);
+      return;
+    }
   });
 
   document.addEventListener("submit", async (e) => {
@@ -2644,8 +2802,63 @@ function bindEvents() {
           kind: String(fd.get("kind")),
           endpoint: String(fd.get("endpoint")),
           base_dn_or_client: String(fd.get("base_dn_or_client")),
+          client_secret: String(fd.get("client_secret") || "") || null,
         });
         e.target.reset(); flash("External auth realm added."); await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+    if (e.target.id === "sec-policy-form") {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      try {
+        await api("/security/policy", "PUT", { enforce_2fa: fd.get("enforce_2fa") === "1" });
+        flash("Global 2FA security policy updated."); await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+    if (e.target.id === "remote-bak-form") {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      try {
+        await api("/backups/remote-config", "PUT", {
+          kind: String(fd.get("kind") || "none"),
+          endpoint: String(fd.get("endpoint") || ""),
+          bucket_or_path: String(fd.get("bucket_or_path") || ""),
+          access_key: String(fd.get("access_key") || ""),
+          secret_key: String(fd.get("secret_key") || ""),
+          encryption_key: String(fd.get("encryption_key") || ""),
+          auto_encrypt: false,
+          auto_sync: false,
+        });
+        flash("Remote backup & encryption settings saved."); await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+    if (e.target.id === "iscsi-form") {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      try {
+        const r = await api("/storage/iscsi", "POST", { portal: String(fd.get("portal")), iqn: String(fd.get("iqn") || "") || null });
+        e.target.reset(); flash(r.message || "iSCSI target connected."); await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+    if (e.target.id === "ceph-pool-form") {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      try {
+        const r = await api("/ceph/pools", "POST", { name: String(fd.get("name")), pg_num: Number(fd.get("pg_num") || 32), register_storage: true });
+        e.target.reset(); flash(r.message || "Ceph pool created."); await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+    if (e.target.id === "ceph-fs-form") {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      try {
+        const r = await api("/ceph/fs", "POST", { name: String(fd.get("name")) });
+        e.target.reset(); flash(r.message || "CephFS created."); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
@@ -2817,9 +3030,26 @@ function bindEvents() {
           pci_devices: splitCsv(fd.get("pci_devices")),
           usb_devices: splitCsv(fd.get("usb_devices")),
           virtiofs_shares: splitCsv(fd.get("virtiofs_shares")),
+          discard: String(fd.get("discard") || "1") === "1",
+          io_mbps: Number(fd.get("io_mbps") || 0),
+          io_iops: Number(fd.get("io_iops") || 0),
         });
         state.openDrawer = "";
         flash("Hardware updated."); await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+    if (e.target.id === "vm-hotplug-form") {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      try {
+        const r = await api(`/vms/${state.scopeId}/hotplug`, "POST", {
+          memory_mb: Number(fd.get("memory_mb")),
+          cores: Number(fd.get("cores")),
+        });
+        state.openDrawer = "";
+        flash(r.message || "Live hotplug applied.");
+        await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
@@ -2905,6 +3135,7 @@ function bindEvents() {
       if (fd.has("nesting")) body.nesting = fd.get("nesting") === "1";
       if (fd.has("add_mount") && String(fd.get("add_mount")).trim()) body.add_mount = String(fd.get("add_mount")).trim();
       if (fd.has("add_device") && String(fd.get("add_device")).trim()) body.add_device = String(fd.get("add_device")).trim();
+      if (fd.has("io_mbps")) body.io_mbps = Number(fd.get("io_mbps") || 0);
       try {
         await api(`/containers/${encodeURIComponent(state.scopeId)}`, "PUT", body);
         state.openDrawer = "";
@@ -3034,6 +3265,12 @@ async function boot() {
   $("#toggle-theme-btn").textContent = saved === "dark" ? "Light" : "Dark";
   bindEvents();
   initSplitters();
+  fetch("/api/v1/auth/realms-public").then((r) => r.json()).then((j) => {
+    const wrap = $("#oidc-login-wrap");
+    if (wrap && Array.isArray(j.data) && j.data.length) {
+      wrap.innerHTML = j.data.map((r) => `<a class="btn-secondary" style="width:100%;text-align:center;" href="/api/v1/auth/oidc/start?realm=${encodeURIComponent(r.name)}">Sign in with SSO (${esc(r.name)})</a>`).join("");
+    }
+  }).catch(() => {});
   await refreshAll();
   setInterval(() => {
     if (!state.authed || document.hidden || state.uploading || state.openDrawer || document.querySelector("dialog[open]")) return;

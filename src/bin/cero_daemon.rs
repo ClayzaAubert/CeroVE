@@ -21,23 +21,27 @@ use tokio::net::TcpStream;
 
 use cero_core::auth::{
     add_acl, can_access_object, create_token, create_user, delete_acl, delete_resource_pool,
-    delete_token, delete_user, extract_cookie_token, list_acls, list_resource_pools, list_tokens,
-    list_users, upsert_resource_pool, AddAclRequest, AuthStore, CreateTokenRequest,
-    CreateUserRequest, SessionInfo, UpsertResourcePoolRequest,
+    delete_token, delete_user, extract_cookie_token, get_security_policy, list_acls,
+    list_audit_log, list_resource_pools, list_tokens, list_users, record_audit,
+    save_security_policy, upsert_resource_pool, AddAclRequest, AuthStore, CreateTokenRequest,
+    CreateUserRequest, SecurityPolicy, SessionInfo, UpsertResourcePoolRequest,
 };
 use cero_core::backup::{
     add_schedule, backups_dir_for, create_ct_backup_in, create_vm_backup_in, delete_backup_in,
-    delete_schedule, list_backups_in, list_schedules, restore_backup_in, AddScheduleRequest,
+    delete_schedule, encrypt_backup_in, extract_backup_file, get_remote_backup_config,
+    list_backup_files, list_backups_in, list_schedules, restore_backup_in,
+    save_remote_backup_config, sync_backup_to_remote, AddScheduleRequest, RemoteBackupConfig,
 };
 use cero_core::cluster::{
-    add_cluster_node, create_cluster, delete_ha_resource, list_ha_resources, load_cluster,
-    migrate_vm_to_peer, remove_cluster_node, sync_cluster_configs, upsert_ha_resource,
-    CreateClusterRequest, JoinNodeRequest, UpsertHaRequest,
+    add_cluster_node, create_cluster, delete_ha_resource, fetch_cluster_peers, list_ha_resources,
+    load_cluster, migrate_ct_to_peer, migrate_vm_to_peer, proxy_peer_api, remove_cluster_node,
+    sync_cluster_configs, upsert_ha_resource, CreateClusterRequest, JoinNodeRequest,
+    UpsertHaRequest,
 };
 use cero_core::enterprise::{
-    add_realm, ceph_status, create_ceph_osd, delete_realm, get_acme_config, init_corosync,
-    install_ceph, list_realms, quorum_status, renew_acme_cert, save_acme_config, AcmeConfig,
-    AddRealmRequest,
+    add_realm, bootstrap_ceph_mon, ceph_status, create_ceph_osd, create_ceph_pool, create_cephfs,
+    delete_realm, get_acme_config, init_corosync, install_ceph, list_ceph_pools, list_realms,
+    quorum_status, renew_acme_cert, save_acme_config, AcmeConfig, AddRealmRequest,
 };
 use cero_core::firewall::{
     add_alias, add_rule, add_security_group, apply_nftables, delete_alias, delete_rule,
@@ -47,9 +51,10 @@ use cero_core::firewall::{
 use cero_core::kvm::{
     add_vm_disk, clone_vm, convert_to_template, create_snapshot, create_vm, delete_snapshot,
     delete_vm, ensure_dirs, generate_cloudinit_iso, get_vm_config, import_vm_disk,
-    list_pci_devices, list_snapshots, list_vms, move_vm_disk, qmp_monitor_command, qmp_shutdown,
-    qmp_simple_action, resize_vm_disk, rollback_snapshot, sanitize_tag, start_vm, stop_vm,
-    update_vm, CloudInitConfig, CreateVmRequest, UpdateVmRequest,
+    list_pci_devices, list_snapshots, list_vms, move_vm_disk, qmp_hotplug_memory, qmp_hotplug_vcpu,
+    qmp_monitor_command, qmp_shutdown, qmp_simple_action, resize_vm_disk, rollback_snapshot,
+    sanitize_tag, start_vm, stop_vm, update_vm, vm_serial_path, CloudInitConfig, CreateVmRequest,
+    UpdateVmRequest,
 };
 use cero_core::lxc::{
     clone_container, container_action, convert_ct_to_template, create_container,
@@ -81,8 +86,9 @@ use cero_core::storage::{
     sanitize_filename, DownloadIsoRequest,
 };
 use cero_core::storage_pools::{
-    add_pool, create_lvm_thin, create_zfs_pool, create_zfs_snapshot, delete_pool, list_lvm_thin,
-    list_pools, list_zfs_pools, list_zfs_snapshots, zfs_scrub, AddPoolRequest,
+    add_pool, create_lvm_thin, create_zfs_pool, create_zfs_snapshot, delete_pool, list_iscsi_sessions,
+    list_lvm_thin, list_pools, list_zfs_pools, list_zfs_snapshots, login_iscsi, logout_iscsi,
+    zfs_scrub, AddPoolRequest,
 };
 use cero_core::system::{
     apt_upgrade_status, get_host_system_info, get_notification_config, list_apt_updates,
@@ -231,6 +237,60 @@ struct FwGroupRequest {
 }
 
 #[derive(Deserialize)]
+struct PeerProxyRequest {
+    node: String,
+    method: String,
+    path: String,
+    body: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct CephBootstrapRequest {
+    public_network: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CephPoolRequest {
+    name: String,
+    pg_num: Option<u32>,
+    register_storage: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct CephFsRequest {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct IscsiRequest {
+    portal: String,
+    iqn: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct BackupFileQuery {
+    storage: Option<String>,
+    path: String,
+}
+
+#[derive(Deserialize)]
+struct OidcStartQuery {
+    realm: String,
+}
+
+#[derive(Deserialize)]
+struct OidcCallbackQuery {
+    code: String,
+    state: String,
+}
+
+#[derive(Deserialize)]
+struct HotplugRequest {
+    memory_mb: Option<u64>,
+    cores: Option<u32>,
+}
+
+#[derive(Deserialize)]
 struct ShellQuery {
     target: Option<String>,
     cols: Option<u16>,
@@ -259,6 +319,11 @@ async fn main() {
         .route("/api/v1/health", get(api_health))
         .route("/api/v1/auth/login", post(api_login))
         .route("/api/v1/auth/logout", post(api_logout))
+        .route("/api/v1/auth/realms-public", get(api_realms_public))
+        .route("/api/v1/auth/oidc/start", get(api_oidc_start))
+        .route("/api/v1/auth/oidc/callback", get(api_oidc_callback))
+        .route("/api/v1/security/policy", get(api_get_sec_policy).put(api_save_sec_policy))
+        .route("/api/v1/audit", get(api_list_audit))
         .route("/api/v1/node/telemetry", get(api_telemetry))
         .route("/api/v1/node/history", get(api_history))
         .route("/api/v1/node/pci", get(api_list_pci))
@@ -274,7 +339,10 @@ async fn main() {
         .route("/api/v1/notifications", get(api_get_notifications).put(api_save_notifications))
         .route("/api/v1/ceph/status", get(api_ceph_status))
         .route("/api/v1/ceph/install", post(api_ceph_install))
+        .route("/api/v1/ceph/bootstrap", post(api_ceph_bootstrap))
         .route("/api/v1/ceph/osd", post(api_ceph_osd))
+        .route("/api/v1/ceph/pools", get(api_list_ceph_pools).post(api_create_ceph_pool))
+        .route("/api/v1/ceph/fs", post(api_create_cephfs))
         .route("/api/v1/cluster/quorum", get(api_quorum_status))
         .route("/api/v1/cluster/corosync-init", post(api_corosync_init))
         .route("/api/v1/realms", get(api_list_realms).post(api_add_realm))
@@ -289,6 +357,8 @@ async fn main() {
         .route("/api/v1/network/{name}", delete(api_delete_interface))
         .route("/api/v1/tasks", get(api_list_tasks))
         .route("/api/v1/cluster", get(api_get_cluster))
+        .route("/api/v1/cluster/peers", get(api_cluster_peers))
+        .route("/api/v1/cluster/proxy", post(api_cluster_proxy))
         .route("/api/v1/cluster/create", post(api_create_cluster))
         .route("/api/v1/cluster/join", post(api_join_cluster))
         .route("/api/v1/cluster/sync", post(api_sync_cluster))
@@ -327,6 +397,7 @@ async fn main() {
         .route("/api/v1/vms/{id}/resize", post(api_resize_vm_disk))
         .route("/api/v1/vms/{id}/move-disk", post(api_move_vm_disk))
         .route("/api/v1/vms/{id}/monitor", post(api_vm_monitor))
+        .route("/api/v1/vms/{id}/hotplug", post(api_vm_hotplug))
         .route("/api/v1/vms/{id}/import-disk", post(api_import_vm_disk))
         .route("/api/v1/vms/{id}/migrate", post(api_migrate_vm))
         .route("/api/v1/disks/detailed", get(api_disks_detailed))
@@ -356,20 +427,28 @@ async fn main() {
         .route("/api/v1/containers/{name}/resize", post(api_resize_ct))
         .route("/api/v1/containers/{name}/clone", post(api_clone_ct))
         .route("/api/v1/containers/{name}/template", post(api_template_ct))
+        .route("/api/v1/containers/{name}/migrate", post(api_migrate_ct))
         .route("/api/v1/containers/{name}/backup", post(api_backup_ct))
         .route("/api/v1/containers/{name}/snapshots", get(api_list_ct_snaps).post(api_create_ct_snap))
         .route("/api/v1/containers/{name}/snapshots/{snap}", delete(api_delete_ct_snap))
         .route("/api/v1/containers/{name}/{action}", post(api_ct_action))
         .route("/api/v1/backups", get(api_list_backups))
+        .route("/api/v1/backups/remote-config", get(api_get_remote_backup).put(api_save_remote_backup))
         .route("/api/v1/backups/upload", post(api_upload_backup).layer(DefaultBodyLimit::disable()))
         .route("/api/v1/backups/{name}", delete(api_delete_backup))
         .route("/api/v1/backups/{name}/restore", post(api_restore_backup))
+        .route("/api/v1/backups/{name}/encrypt", post(api_encrypt_backup))
+        .route("/api/v1/backups/{name}/sync", post(api_sync_backup))
+        .route("/api/v1/backups/{name}/files", get(api_list_backup_files))
+        .route("/api/v1/backups/{name}/download-file", get(api_download_backup_file))
         .route("/api/v1/storage/pools", get(api_list_pools).post(api_add_pool))
         .route("/api/v1/storage/pools/{id}", delete(api_delete_pool))
         .route("/api/v1/storage/zfs", get(api_list_zfs).post(api_create_zfs_pool))
         .route("/api/v1/storage/zfs/scrub", post(api_zfs_scrub))
         .route("/api/v1/storage/zfs/snapshots", get(api_list_zfs_snaps).post(api_create_zfs_snap))
         .route("/api/v1/storage/lvmthin", get(api_list_lvmthin).post(api_create_lvmthin))
+        .route("/api/v1/storage/iscsi", get(api_list_iscsi).post(api_login_iscsi))
+        .route("/api/v1/storage/iscsi/logout", post(api_logout_iscsi))
         .route("/api/v1/storage/lxc-templates", get(api_list_lxc_templates))
         .route("/api/v1/storage/lxc-templates/download", post(api_download_lxc_template))
         .route("/api/v1/storage/lxc-templates/download-url", post(api_download_lxc_template_url))
@@ -449,9 +528,11 @@ async fn api_login(State(state): State<AppState>, Json(req): Json<LoginRequest>)
                 Json(json!({ "error": "Enter your 6-digit 2FA TOTP code", "totp_required": true })),
             );
         }
-        return (StatusCode::UNAUTHORIZED, HeaderMap::new(), Json(json!({ "error": "Invalid username or password" })));
+        record_audit(&req.username, "login-failed", "auth", false, "invalid credentials or 2FA");
+        return (StatusCode::UNAUTHORIZED, HeaderMap::new(), Json(json!({ "error": "Invalid username or password (or 2FA required by policy)" })));
     };
     let token = state.auth.create_session(&req.username, &role).await;
+    record_audit(&req.username, "login", "auth", true, &format!("role={role}"));
     let mut headers = HeaderMap::new();
     let cookie = format!("CeroSession={token}; Path=/; HttpOnly; SameSite=Lax");
     if let Ok(hv) = HeaderValue::from_str(&cookie) {
@@ -536,6 +617,37 @@ async fn ws_shell(
 }
 
 async fn handle_shell_socket(ws: WebSocket, target: String, cols: u16, rows: u16) {
+    if let Some(vid_str) = target.strip_prefix("serial:") {
+        let Ok(vid) = vid_str.parse::<u32>() else { return };
+        let sock_path = vm_serial_path(vid);
+        let (mut ws_tx, mut ws_rx) = ws.split();
+        let Ok(stream) = tokio::net::UnixStream::connect(&sock_path).await else {
+            let _ = ws_tx.send(Message::Text(format!("Serial0 socket {} unavailable (start VM {vid} first).\r\n", sock_path.display()).into())).await;
+            return;
+        };
+        let (mut sr, mut sw) = stream.into_split();
+        let to_ws = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = sr.read(&mut buf).await {
+                if n == 0 || ws_tx.send(Message::Text(String::from_utf8_lossy(&buf[..n]).to_string().into())).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let from_ws = tokio::spawn(async move {
+            while let Some(Ok(msg)) = ws_rx.next().await {
+                match msg {
+                    Message::Text(txt) => { if sw.write_all(txt.as_bytes()).await.is_err() { break; } }
+                    Message::Binary(b) => { if sw.write_all(&b).await.is_err() { break; } }
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            }
+        });
+        let _ = tokio::select! { _ = to_ws => {}, _ = from_ws => {} };
+        return;
+    }
+
     let shell_cmd = if let Some(ct) = target.strip_prefix("lxc:") {
         let Ok(clean) = sanitize_tag(ct) else { return };
         // Proxmox-style CT console: prompt for container root/user login via /bin/login
@@ -2173,4 +2285,258 @@ async fn api_smb_del_user(
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
+}
+
+// --- Phase C Enterprise Handlers ---
+
+async fn api_cluster_peers(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
+    let auth = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
+    Json(json!({ "data": fetch_cluster_peers(cookie, auth).await })).into_response()
+}
+
+async fn api_cluster_proxy(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<PeerProxyRequest>) -> impl IntoResponse {
+    let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
+    let auth = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
+    let res = proxy_peer_api(&req.node, &req.method, &req.path, req.body, cookie, auth).await;
+    record_audit(&info.username, "peer-proxy", &format!("{}:{}", req.node, req.path), res.is_ok(), &req.method);
+    match res {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_migrate_ct(State(state): State<AppState>, headers: HeaderMap, Path(name): Path<String>, Json(req): Json<MigrateVmRequest>) -> impl IntoResponse {
+    let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    if !can_access_object(&info, &format!("/cts/{name}"), true) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /cts/{name}") }))).into_response();
+    }
+    let res = migrate_ct_to_peer(&name, &req.target_node, req.online.unwrap_or(true)).await;
+    state.tasks.record_instant("ct-migrate", &format!("{name}->{}", req.target_node), &res.as_ref().map(|_| ()).map_err(|e| e.clone())).await;
+    record_audit(&info.username, "ct-migrate", &name, res.is_ok(), &req.target_node);
+    match res {
+        Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_ceph_bootstrap(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<CephBootstrapRequest>) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = bootstrap_ceph_mon(req.public_network.as_deref().unwrap_or(""));
+    state.tasks.record_instant("ceph-bootstrap", "mon+mgr", &res.as_ref().map(|_| ()).map_err(|e| e.clone())).await;
+    record_audit(&info.username, "ceph-bootstrap", "ceph", res.is_ok(), "");
+    match res {
+        Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_list_ceph_pools(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": list_ceph_pools() })).into_response()
+}
+
+async fn api_create_ceph_pool(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<CephPoolRequest>) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = create_ceph_pool(&req.name, req.pg_num.unwrap_or(32), req.register_storage.unwrap_or(true));
+    state.tasks.record_instant("ceph-pool", &req.name, &res.as_ref().map(|_| ()).map_err(|e| e.clone())).await;
+    record_audit(&info.username, "ceph-pool", &req.name, res.is_ok(), "");
+    match res {
+        Ok(msg) => (StatusCode::CREATED, Json(json!({ "ok": true, "message": msg }))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_create_cephfs(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<CephFsRequest>) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = create_cephfs(&req.name);
+    state.tasks.record_instant("ceph-fs", &req.name, &res.as_ref().map(|_| ()).map_err(|e| e.clone())).await;
+    record_audit(&info.username, "ceph-fs", &req.name, res.is_ok(), "");
+    match res {
+        Ok(msg) => (StatusCode::CREATED, Json(json!({ "ok": true, "message": msg }))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_list_iscsi(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": list_iscsi_sessions() })).into_response()
+}
+
+async fn api_login_iscsi(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<IscsiRequest>) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = login_iscsi(&req.portal, req.iqn.as_deref());
+    state.tasks.record_instant("iscsi-login", &req.portal, &res.as_ref().map(|_| ()).map_err(|e| e.clone())).await;
+    record_audit(&info.username, "iscsi-login", &req.portal, res.is_ok(), "");
+    match res {
+        Ok(msg) => (StatusCode::CREATED, Json(json!({ "ok": true, "message": msg }))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_logout_iscsi(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<IscsiRequest>) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    let iqn = req.iqn.as_deref().unwrap_or("");
+    match logout_iscsi(&req.portal, iqn) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_get_remote_backup(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    let mut cfg = get_remote_backup_config();
+    if !cfg.secret_key.is_empty() { cfg.secret_key = "********".into(); }
+    if !cfg.encryption_key.is_empty() { cfg.encryption_key = "********".into(); }
+    Json(json!({ "data": cfg })).into_response()
+}
+
+async fn api_save_remote_backup(State(state): State<AppState>, headers: HeaderMap, Json(mut req): Json<RemoteBackupConfig>) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let prev = get_remote_backup_config();
+    if req.secret_key == "********" { req.secret_key = prev.secret_key; }
+    if req.encryption_key == "********" { req.encryption_key = prev.encryption_key; }
+    let res = save_remote_backup_config(req);
+    record_audit(&info.username, "backup-remote-config", "backup", res.is_ok(), "");
+    match res {
+        Ok(_) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_encrypt_backup(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<StorageQuery>, Path(name): Path<String>) -> impl IntoResponse {
+    let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = encrypt_backup_in(q.storage.as_deref(), &name).await;
+    state.tasks.record_instant("backup-encrypt", &name, &res.as_ref().map(|_| ()).map_err(|e| e.clone())).await;
+    record_audit(&info.username, "backup-encrypt", &name, res.is_ok(), "");
+    match res {
+        Ok(enc) => Json(json!({ "ok": true, "file": enc })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_sync_backup(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<StorageQuery>, Path(name): Path<String>) -> impl IntoResponse {
+    let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = sync_backup_to_remote(q.storage.as_deref(), &name).await;
+    state.tasks.record_instant("backup-sync", &name, &res.as_ref().map(|_| ()).map_err(|e| e.clone())).await;
+    record_audit(&info.username, "backup-sync", &name, res.is_ok(), "");
+    match res {
+        Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_list_backup_files(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<StorageQuery>, Path(name): Path<String>) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    match list_backup_files(q.storage.as_deref(), &name).await {
+        Ok(files) => Json(json!({ "data": files })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_download_backup_file(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<BackupFileQuery>, Path(name): Path<String>) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    match extract_backup_file(q.storage.as_deref(), &name, &q.path).await {
+        Ok(bytes) => {
+            let fname = q.path.rsplit('/').next().unwrap_or("restored-file");
+            let disp = format!("attachment; filename=\"{}\"", fname.replace('"', ""));
+            let mut out_headers = HeaderMap::new();
+            out_headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+            if let Ok(hv) = HeaderValue::from_str(&disp) {
+                out_headers.insert(header::CONTENT_DISPOSITION, hv);
+            }
+            (StatusCode::OK, out_headers, bytes).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_realms_public() -> impl IntoResponse {
+    let oidc: Vec<serde_json::Value> = list_realms()
+        .into_iter()
+        .filter(|r| r.kind == "oidc")
+        .map(|r| json!({ "name": r.name }))
+        .collect();
+    Json(json!({ "data": oidc }))
+}
+
+fn infer_redirect_uri(headers: &HeaderMap) -> String {
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("127.0.0.1:8006");
+    let proto = headers.get("x-forwarded-proto").and_then(|v| v.to_str().ok()).unwrap_or("https");
+    format!("{proto}://{host}/api/v1/auth/oidc/callback")
+}
+
+async fn api_oidc_start(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<OidcStartQuery>) -> impl IntoResponse {
+    let redir = infer_redirect_uri(&headers);
+    match state.auth.oidc_start_url(&q.realm, &redir).await {
+        Ok(url) => {
+            let mut out = HeaderMap::new();
+            if let Ok(hv) = HeaderValue::from_str(&url) {
+                out.insert(header::LOCATION, hv);
+            }
+            (StatusCode::FOUND, out, "").into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_oidc_callback(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<OidcCallbackQuery>) -> impl IntoResponse {
+    let redir = infer_redirect_uri(&headers);
+    match state.auth.oidc_complete_callback(&q.code, &q.state, &redir).await {
+        Ok((tok, _, _)) => {
+            let mut out = HeaderMap::new();
+            if let Ok(hv) = HeaderValue::from_str(&format!("CeroSession={tok}; Path=/; HttpOnly; SameSite=Lax")) {
+                out.insert(header::SET_COOKIE, hv);
+            }
+            out.insert(header::LOCATION, HeaderValue::from_static("/"));
+            (StatusCode::FOUND, out, "").into_response()
+        }
+        Err(e) => (StatusCode::UNAUTHORIZED, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_get_sec_policy(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": get_security_policy() })).into_response()
+}
+
+async fn api_save_sec_policy(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<SecurityPolicy>) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = save_security_policy(req);
+    record_audit(&info.username, "security-policy", "2fa", res.is_ok(), "");
+    match res {
+        Ok(p) => Json(json!({ "ok": true, "data": p })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_list_audit(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": list_audit_log(200) })).into_response()
+}
+
+async fn api_vm_hotplug(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<u32>, Json(req): Json<HotplugRequest>) -> impl IntoResponse {
+    let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    if !can_access_object(&info, &format!("/vms/{id}"), true) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /vms/{id}") }))).into_response();
+    }
+    let mut msgs = Vec::new();
+    if let Some(mb) = req.memory_mb {
+        match qmp_hotplug_memory(id, mb).await {
+            Ok(m) => msgs.push(m),
+            Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+        }
+    }
+    if let Some(c) = req.cores {
+        match qmp_hotplug_vcpu(id, c).await {
+            Ok(m) => msgs.push(m),
+            Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+        }
+    }
+    let msg = if msgs.is_empty() { "No hotplug parameters provided".into() } else { msgs.join("; ") };
+    state.tasks.record_instant("vm-hotplug", &format!("vm-{id}"), &Ok(())).await;
+    record_audit(&info.username, "vm-hotplug", &format!("vm-{id}"), true, &msg);
+    Json(json!({ "ok": true, "message": msg })).into_response()
 }

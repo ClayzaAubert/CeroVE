@@ -18,6 +18,79 @@ const USERS_FILE: &str = "/etc/cero-ve/users.json";
 const TOKENS_FILE: &str = "/etc/cero-ve/tokens.json";
 const ACL_FILE: &str = "/etc/cero-ve/acl.json";
 const RPOOLS_FILE: &str = "/etc/cero-ve/resource-pools.json";
+const SECURITY_FILE: &str = "/etc/cero-ve/security.json";
+const AUDIT_LOG_FILE: &str = "/var/log/cero-ve/audit.jsonl";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SecurityPolicy {
+    #[serde(default)]
+    pub enforce_2fa: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditEvent {
+    pub ts: u64,
+    pub user: String,
+    pub action: String,
+    pub target: String,
+    pub ok: bool,
+    pub detail: String,
+}
+
+pub fn get_security_policy() -> SecurityPolicy {
+    fs::read_to_string(SECURITY_FILE)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_security_policy(p: SecurityPolicy) -> Result<SecurityPolicy, String> {
+    let _ = fs::create_dir_all("/etc/cero-ve");
+    fs::write(SECURITY_FILE, serde_json::to_string_pretty(&p).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    Ok(p)
+}
+
+pub fn record_audit(user: &str, action: &str, target: &str, ok: bool, detail: &str) {
+    let _ = fs::create_dir_all("/var/log/cero-ve");
+    let ev = AuditEvent {
+        ts: SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+        user: user.into(),
+        action: action.into(),
+        target: target.into(),
+        ok,
+        detail: detail.chars().take(200).collect(),
+    };
+    if let Ok(line) = serde_json::to_string(&ev) {
+        if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(AUDIT_LOG_FILE) {
+            use std::io::Write;
+            let _ = writeln!(f, "{line}");
+        }
+    }
+}
+
+pub fn list_audit_log(limit: usize) -> Vec<AuditEvent> {
+    let Ok(raw) = fs::read_to_string(AUDIT_LOG_FILE) else {
+        return Vec::new();
+    };
+    raw.lines()
+        .rev()
+        .take(limit.clamp(1, 500))
+        .filter_map(|l| serde_json::from_str::<AuditEvent>(l).ok())
+        .collect()
+}
+
+fn url_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResourcePool {
@@ -249,13 +322,25 @@ pub struct CreateTokenRequest {
 #[derive(Clone)]
 pub struct AuthStore {
     sessions: Arc<RwLock<HashMap<String, SessionInfo>>>,
+    oidc_states: Arc<RwLock<HashMap<String, String>>>,
 }
 
 impl AuthStore {
     pub fn new() -> Self {
         Self {
             sessions: Arc::new(RwLock::new(HashMap::new())),
+            oidc_states: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    pub async fn create_oidc_state(&self, realm_name: &str) -> String {
+        let st = random_hex(16);
+        self.oidc_states.write().await.insert(st.clone(), realm_name.to_string());
+        st
+    }
+
+    pub async fn consume_oidc_state(&self, st: &str) -> Option<String> {
+        self.oidc_states.write().await.remove(st)
     }
 
     pub fn user_requires_totp(&self, user: &str) -> bool {
@@ -283,11 +368,92 @@ impl AuthStore {
                     if !verify_totp(secret, code) {
                         return None;
                     }
+                } else if get_security_policy().enforce_2fa {
+                    return None;
                 }
                 return Some(u.role);
             }
         }
         verify_external_realm(user, pass)
+    }
+
+    /// Perform OIDC authorization URL discovery using <issuer>/.well-known/openid-configuration.
+    pub async fn oidc_start_url(&self, realm_name: &str, redirect_uri: &str) -> Result<String, String> {
+        let realm = crate::enterprise::list_realms()
+            .into_iter()
+            .find(|r| r.name == realm_name && r.kind == "oidc")
+            .ok_or_else(|| format!("OIDC realm '{realm_name}' not found"))?;
+        let disc_url = format!("{}/.well-known/openid-configuration", realm.endpoint.trim_end_matches('/'));
+        let out = tokio::process::Command::new("curl")
+            .args(["-sfL", "--max-time", "5", &disc_url])
+            .output()
+            .await
+            .map_err(|e| format!("OIDC discovery failed: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("Cannot fetch OIDC discovery at {disc_url}"));
+        }
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|_| "Invalid OIDC discovery JSON".to_string())?;
+        let auth_ep = doc
+            .get("authorization_endpoint")
+            .and_then(|v| v.as_str())
+            .ok_or("Missing authorization_endpoint")?;
+        let st = self.create_oidc_state(realm_name).await;
+        Ok(format!(
+            "{auth_ep}?response_type=code&scope=openid%20email%20profile&client_id={}&redirect_uri={}&state={st}",
+            url_encode(&realm.base_dn_or_client),
+            url_encode(redirect_uri)
+        ))
+    }
+
+    /// Exchange OIDC authorization code for userinfo and create a CeroSession.
+    pub async fn oidc_complete_callback(&self, code: &str, state_tok: &str, redirect_uri: &str) -> Result<(String, String, String), String> {
+        let realm_name = self.consume_oidc_state(state_tok).await.ok_or("Invalid or expired OIDC state")?;
+        let realm = crate::enterprise::list_realms()
+            .into_iter()
+            .find(|r| r.name == realm_name && r.kind == "oidc")
+            .ok_or("OIDC realm missing")?;
+        let disc_url = format!("{}/.well-known/openid-configuration", realm.endpoint.trim_end_matches('/'));
+        let disc_out = tokio::process::Command::new("curl")
+            .args(["-sfL", "--max-time", "5", &disc_url])
+            .output()
+            .await
+            .map_err(|e| format!("OIDC discovery failed: {e}"))?;
+        let doc: serde_json::Value = serde_json::from_slice(&disc_out.stdout).map_err(|_| "Invalid OIDC discovery".to_string())?;
+        let token_ep = doc.get("token_endpoint").and_then(|v| v.as_str()).ok_or("Missing token_endpoint")?;
+        let userinfo_ep = doc.get("userinfo_endpoint").and_then(|v| v.as_str()).ok_or("Missing userinfo_endpoint")?;
+        let mut form = format!(
+            "grant_type=authorization_code&code={}&redirect_uri={}&client_id={}",
+            url_encode(code),
+            url_encode(redirect_uri),
+            url_encode(&realm.base_dn_or_client)
+        );
+        if !realm.client_secret.is_empty() {
+            form.push_str(&format!("&client_secret={}", url_encode(&realm.client_secret)));
+        }
+        let tok_out = tokio::process::Command::new("curl")
+            .args(["-sfL", "--max-time", "8", "-X", "POST", "-H", "Content-Type: application/x-www-form-urlencoded", "-d", &form, token_ep])
+            .output()
+            .await
+            .map_err(|e| format!("OIDC token exchange failed: {e}"))?;
+        let tok_json: serde_json::Value = serde_json::from_slice(&tok_out.stdout).map_err(|_| "Invalid OIDC token response".to_string())?;
+        let access = tok_json.get("access_token").and_then(|v| v.as_str()).ok_or("Missing access_token")?;
+        let ui_out = tokio::process::Command::new("curl")
+            .args(["-sfL", "--max-time", "5", "-H", &format!("Authorization: Bearer {access}"), userinfo_ep])
+            .output()
+            .await
+            .map_err(|e| format!("OIDC userinfo failed: {e}"))?;
+        let ui: serde_json::Value = serde_json::from_slice(&ui_out.stdout).map_err(|_| "Invalid userinfo JSON".to_string())?;
+        let username = ui
+            .get("preferred_username")
+            .or_else(|| ui.get("email"))
+            .or_else(|| ui.get("sub"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("oidc-user")
+            .to_string();
+        let role = if realm.default_role.is_empty() { "PVEAuditor".into() } else { realm.default_role };
+        let session = self.create_session(&username, &role).await;
+        record_audit(&username, "oidc-login", &realm_name, true, &format!("role={role}"));
+        Ok((session, username, role))
     }
 
     pub async fn create_session(&self, username: &str, role: &str) -> String {
@@ -756,5 +922,10 @@ mod tests {
         };
         assert!(admin.can_write());
         assert!(admin.is_admin());
+    }
+
+    #[test]
+    fn encodes_oidc_url_params() {
+        assert_eq!(url_encode("https://a.b/c?x=1"), "https%3A%2F%2Fa.b%2Fc%3Fx%3D1");
     }
 }

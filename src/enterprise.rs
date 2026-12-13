@@ -14,6 +14,8 @@ pub struct AuthRealm {
     pub kind: String, // "ldap" | "ad" | "oidc"
     pub endpoint: String,
     pub base_dn_or_client: String,
+    #[serde(default)]
+    pub client_secret: String,
     pub default_role: String,
 }
 
@@ -23,6 +25,7 @@ pub struct AddRealmRequest {
     pub kind: String,
     pub endpoint: String,
     pub base_dn_or_client: String,
+    pub client_secret: Option<String>,
     pub default_role: Option<String>,
 }
 
@@ -114,6 +117,135 @@ pub fn create_ceph_osd(device: &str) -> Result<String, String> {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CephPoolView {
+    pub id: String,
+    pub name: String,
+}
+
+pub fn list_ceph_pools() -> Vec<CephPoolView> {
+    let Ok(out) = Command::new("ceph").args(["osd", "lspools"]).output() else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| {
+            let mut p = l.split_whitespace();
+            let id = p.next()?.to_string();
+            let name = p.next()?.to_string();
+            Some(CephPoolView { id, name })
+        })
+        .collect()
+}
+
+pub fn bootstrap_ceph_mon(public_network: &str) -> Result<String, String> {
+    let host = fs::read_to_string("/etc/hostname")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "cerove".into());
+    let fsid = fs::read_to_string("/proc/sys/kernel/random/uuid")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "00000000-0000-4000-8000-000000000001".into());
+    let ip = Command::new("hostname")
+        .arg("-I")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8_lossy(&o.stdout).split_whitespace().next().map(String::from))
+        .unwrap_or_else(|| "127.0.0.1".into());
+    let net = if public_network.trim().is_empty() {
+        format!("{ip}/24")
+    } else {
+        public_network.trim().to_string()
+    };
+    let _ = fs::create_dir_all("/etc/ceph");
+    let conf = format!(
+        "[global]\nfsid = {fsid}\nmon initial members = {host}\nmon host = {ip}\npublic network = {net}\nauth cluster required = cephx\nauth service required = cephx\nauth client required = cephx\nosd pool default size = 2\nosd pool default min size = 1\n"
+    );
+    fs::write("/etc/ceph/ceph.conf", conf).map_err(|e| e.to_string())?;
+    let script = format!(
+        "set -e; \
+         ceph-authtool --create-keyring /tmp/ceph.mon.keyring --gen-key -n mon. --cap mon 'allow *'; \
+         ceph-authtool --create-keyring /etc/ceph/ceph.client.admin.keyring --gen-key -n client.admin --cap mon 'allow *' --cap osd 'allow *' --cap mds 'allow *' --cap mgr 'allow *'; \
+         ceph-authtool /tmp/ceph.mon.keyring --import-keyring /etc/ceph/ceph.client.admin.keyring; \
+         monmaptool --create --add {host} {ip} --fsid {fsid} /tmp/monmap --clobber; \
+         mkdir -p /var/lib/ceph/mon/ceph-{host} /var/lib/ceph/mgr/ceph-{host}; \
+         ceph-mon --mkfs -i {host} --monmap /tmp/monmap --keyring /tmp/ceph.mon.keyring; \
+         chown -R ceph:ceph /var/lib/ceph /etc/ceph || true; \
+         systemctl enable --now ceph-mon@{host}; \
+         ceph auth get-or-create mgr.{host} mon 'allow profile mgr' osd 'allow *' mds 'allow *' -o /var/lib/ceph/mgr/ceph-{host}/keyring; \
+         chown -R ceph:ceph /var/lib/ceph/mgr/ceph-{host} || true; \
+         systemctl enable --now ceph-mgr@{host}"
+    );
+    let out = Command::new("bash")
+        .args(["-c", &script])
+        .output()
+        .map_err(|e| format!("ceph MON/MGR bootstrap failed: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(format!("Ceph MON + MGR bootstrapped on {host} ({ip})"))
+}
+
+pub fn create_ceph_pool(name: &str, pg_num: u32, register_storage: bool) -> Result<String, String> {
+    let clean = sanitize_tag(name)?;
+    let pgs = pg_num.clamp(8, 512).to_string();
+    let out = Command::new("ceph")
+        .args(["osd", "pool", "create", &clean, &pgs])
+        .output()
+        .map_err(|e| format!("ceph pool create failed: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    let _ = Command::new("rbd").args(["pool", "init", &clean]).status();
+    if register_storage {
+        let _ = crate::storage_pools::add_pool(crate::storage_pools::AddPoolRequest {
+            id: clean.clone(),
+            kind: "dir".into(),
+            target: format!("/mnt/cero-ceph/{clean}"),
+            content: Some("images, backups".into()),
+            username: None,
+            password: None,
+        });
+    }
+    Ok(format!("Created Ceph RBD pool '{clean}' ({pgs} PGs)"))
+}
+
+pub fn create_cephfs(name: &str) -> Result<String, String> {
+    let clean = sanitize_tag(name)?;
+    let host = fs::read_to_string("/etc/hostname")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "cerove".into());
+    let script = format!(
+        "set -e; \
+         ceph osd pool create {clean}_data 32; \
+         ceph osd pool create {clean}_meta 32; \
+         ceph fs new {clean} {clean}_meta {clean}_data; \
+         mkdir -p /var/lib/ceph/mds/ceph-{host}; \
+         ceph auth get-or-create mds.{host} mon 'profile mds' mgr 'profile mds' mds 'allow *' osd 'allow *' -o /var/lib/ceph/mds/ceph-{host}/keyring; \
+         chown -R ceph:ceph /var/lib/ceph/mds/ceph-{host} || true; \
+         systemctl enable --now ceph-mds@{host}; \
+         mkdir -p /mnt/cero-cephfs/{clean}"
+    );
+    let out = Command::new("bash")
+        .args(["-c", &script])
+        .output()
+        .map_err(|e| format!("cephfs create failed: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    let _ = crate::storage_pools::add_pool(crate::storage_pools::AddPoolRequest {
+        id: format!("cephfs-{clean}"),
+        kind: "dir".into(),
+        target: format!("/mnt/cero-cephfs/{clean}"),
+        content: Some("iso, vztmpl, backups".into()),
+        username: None,
+        password: None,
+    });
+    Ok(format!("Created CephFS '{clean}' + MDS on {host}"))
 }
 
 // --- Corosync Quorum ---
@@ -209,6 +341,7 @@ pub fn add_realm(req: AddRealmRequest) -> Result<AuthRealm, String> {
         kind,
         endpoint,
         base_dn_or_client: req.base_dn_or_client.trim().to_string(),
+        client_secret: req.client_secret.unwrap_or_default().trim().to_string(),
         default_role: req.default_role.unwrap_or_else(|| "PVEAuditor".into()),
     };
     list.push(item.clone());

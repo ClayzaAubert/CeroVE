@@ -89,6 +89,7 @@ pub struct UpdateContainerRequest {
     pub extra_nic: Option<String>,
     pub features_keyctl: Option<bool>,
     pub features_fuse: Option<bool>,
+    pub io_mbps: Option<u64>,
 }
 
 pub fn list_containers() -> Result<Vec<ContainerView>, String> {
@@ -654,6 +655,22 @@ pub fn update_container(name: &str, req: UpdateContainerRequest) -> Result<(), S
     if req.features_fuse.unwrap_or(false) && !lines.iter().any(|l| l.contains("/dev/fuse")) {
         lines.push("lxc.cgroup2.devices.allow = c 10:229 rwm".into());
         lines.push("lxc.mount.entry = /dev/fuse dev/fuse none bind,optional,create=file".into());
+    }
+    if let Some(mbps) = req.io_mbps {
+        lines.retain(|l| !l.trim().starts_with("lxc.cgroup2.io.max"));
+        if mbps > 0 {
+            let bps = mbps.min(100_000) * 1_048_576;
+            // Detect root block device major:minor (fallback 8:0)
+            let dev_mm = fs::read_to_string("/proc/self/mountinfo")
+                .ok()
+                .and_then(|s| {
+                    s.lines()
+                        .find(|l| l.split_whitespace().nth(4) == Some("/"))
+                        .and_then(|l| l.split_whitespace().nth(2).map(String::from))
+                })
+                .unwrap_or_else(|| "8:0".into());
+            lines.push(format!("lxc.cgroup2.io.max = {dev_mm} rbps={bps} wbps={bps}"));
+        }
     }
     fs::write(&cfg_path, format!("{}\n", lines.join("\n"))).map_err(|e| e.to_string())?;
 
