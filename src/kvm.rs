@@ -355,6 +355,10 @@ pub fn create_vm(req: CreateVmRequest) -> Result<VmView, String> {
         config: cfg,
         status: "stopped".into(),
         pid: None,
+        mem_used_bytes: 0,
+        cpu_usage_usec: 0,
+        disk_io_bytes: 0,
+        uptime_secs: 0,
     })
 }
 
@@ -763,6 +767,10 @@ pub fn clone_vm(source_id: u32, new_name: &str, target_id: Option<u32>) -> Resul
         config: cloned,
         status: "stopped".into(),
         pid: None,
+        mem_used_bytes: 0,
+        cpu_usage_usec: 0,
+        disk_io_bytes: 0,
+        uptime_secs: 0,
     })
 }
 
