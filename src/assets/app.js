@@ -896,20 +896,35 @@ function renderMain() {
 
       if (state.tab === "summary") {
         const vmStore = vm.storage || "local";
+        const running = vm.status === "running";
+        const hostCpu = (state.history || []).map((p) => Number((p.cpu_percent || 0).toFixed(1)));
+        const hostMem = (state.history || []).map((p) => Number((p.mem_percent || 0).toFixed(1)));
+        const hostNet = (state.history || []).map((p) => Number((p.net_rx_kbps || 0).toFixed(1)));
+        const vcpuCount = (vm.sockets || 1) * vm.cores;
+        const cpuPct = running ? Math.min(100, Number((t?.cpu_percent || 0).toFixed(1))) : 0;
+        const memPct = running ? Math.min(100, pct(t?.mem_used_bytes || 0, t?.mem_total_bytes || 1)) : 0;
         html = `<div class="spec-grid" style="margin-bottom:12px;">
-          <section class="panel"><div class="panel-head"><h2>Status</h2><span class="status-tag status-${esc(vm.status)}">${vm.status === "running" ? "Running" : "Stopped"}</span></div>
+          <section class="panel"><div class="panel-head"><h2>Status</h2><span class="status-tag status-${esc(vm.status)}">${running ? "Running" : "Stopped"}</span></div>
             <table class="kv-table"><tbody>
-              <tr><td>Status</td><td><strong>${vm.status === "running" ? "running" : "stopped"}</strong></td></tr>
+              <tr><td>Status</td><td><strong>${running ? "running" : "stopped"}</strong></td></tr>
+              <tr><td>HA State</td><td>none</td></tr>
               <tr><td>Node</td><td><code>${esc(t?.hostname || "cerove")}</code></td></tr>
-              <tr><td>CPUs</td><td>${vm.sockets || 1}x${vm.cores} vCPU (<code>${esc(vm.cpu_type)}</code>)</td></tr>
-              <tr><td>Memory</td><td><strong>${vm.memory_mb} MiB</strong></td></tr>
+              <tr><td>CPU usage</td><td>${cpuPct.toFixed(1)}% of ${vcpuCount} CPU(s) (<code>${esc(vm.cpu_type)}</code>)<div class="bar" style="margin-top:4px;"><div class="bar-fill" style="width:${Math.round(cpuPct)}%"></div></div></td></tr>
+              <tr><td>Memory usage</td><td>${running ? `${memPct}%` : "0%"} of <strong>${vm.memory_mb} MiB</strong><div class="bar" style="margin-top:4px;"><div class="bar-fill" style="width:${memPct}%"></div></div></td></tr>
               <tr><td>Bootdisk</td><td><code>${esc(vmStore)}:vm-${vm.id}.qcow2</code> (${vm.disk_gb} GiB, ${esc(vm.disk_bus)})</td></tr>
               <tr><td>Network</td><td><code>${esc(vm.bridge)}</code>${vm.vlan ? ` (VLAN ${vm.vlan})` : ""}</td></tr>
-              <tr><td>BIOS / Machine</td><td><code>${esc(vm.bios)} / ${esc(vm.machine)}</code></td></tr>
-              <tr><td>VNC Port</td><td><code>${vm.vnc_port}</code></td></tr>
+              <tr><td>BIOS / Machine</td><td><code>${esc(vm.bios)} / ${esc(vm.machine)}</code> · VNC <code>${vm.vnc_port}</code></td></tr>
             </tbody></table></section>
           ${renderNotesPanel()}
-        </div>`;
+        </div>
+        <section class="panel"><div class="panel-head"><h2>Performance Graphs</h2><span class="helper-text" style="margin:0;">Real-time VM &amp; host telemetry</span></div>
+          <div class="spec-grid">
+            ${renderSvgChart("CPU usage (%)", running && hostCpu.length ? hostCpu : [0, 0], 100, "#007368", "%")}
+            ${renderSvgChart("Memory usage (%)", running && hostMem.length ? hostMem : [0, 0], 100, "#2563eb", "%")}
+            ${renderSvgChart("Network traffic (KB/s)", running && hostNet.length ? hostNet : [0, 0], 0, "#d97706", " KB/s")}
+            ${renderSvgChart("Disk allocation (GiB)", [vm.disk_gb, vm.disk_gb], Math.max(vm.disk_gb, 10), "#7c3aed", " GiB")}
+          </div>
+        </section>`;
       } else if (state.tab === "console") {
         html = `<section class="panel"><div class="panel-head"><h2>VM ${vm.id} Console (noVNC)</h2>
           <div class="action-row">
