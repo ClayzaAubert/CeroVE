@@ -52,13 +52,25 @@ Cero VE is a bare-metal Type-1 hypervisor and storage appliance engineered from 
 
 ## Screenshots
 
-| Node Summary & Live Telemetry | Disks, S.M.A.R.T & RAID Storage |
-| :---: | :---: |
-| ![Cero VE Dashboard](assets/screenshots/dashboard.png) | ![Cero VE Disks and RAID](assets/screenshots/disks-raid.png) |
+### Node Summary & Live Telemetry
+<p align="center">
+  <img src="assets/screenshots/dashboard.png" alt="Cero VE Dashboard" width="100%">
+</p>
 
-| Built-in NAS / SMB Shares (Samba) | Real Linux PTY Web Shell (`xterm.js`) |
-| :---: | :---: |
-| ![Cero VE NAS SMB Shares](assets/screenshots/nas-smb.png) | ![Cero VE Web Shell](assets/screenshots/shell.png) |
+### Disks, S.M.A.R.T & RAID Storage
+<p align="center">
+  <img src="assets/screenshots/disks-raid.png" alt="Cero VE Disks and RAID" width="100%">
+</p>
+
+### Built-in NAS / SMB Shares (Samba)
+<p align="center">
+  <img src="assets/screenshots/nas-smb.png" alt="Cero VE NAS SMB Shares" width="100%">
+</p>
+
+### Real Linux PTY Web Shell (`xterm.js`)
+<p align="center">
+  <img src="assets/screenshots/shell.png" alt="Cero VE Web Shell" width="100%">
+</p>
 
 ---
 
