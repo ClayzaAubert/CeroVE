@@ -75,9 +75,10 @@ use cero_core::storage_pools::{
     zfs_scrub, AddPoolRequest,
 };
 use cero_core::system::{
-    get_host_system_info, get_notification_config, list_apt_updates, list_notes, list_services,
-    node_power_action, read_syslog, refresh_apt_updates, render_prometheus_metrics, save_note,
-    save_notification_config, service_action, upgrade_apt_packages, NotificationConfig,
+    apt_upgrade_status, get_host_system_info, get_notification_config, list_apt_updates,
+    list_notes, list_services, node_power_action, read_syslog, refresh_apt_updates,
+    render_prometheus_metrics, save_note, save_notification_config, service_action,
+    upgrade_apt_packages, NotificationConfig,
 };
 use cero_core::tasks::TaskStore;
 use cero_core::telemetry::{
@@ -1380,7 +1381,8 @@ async fn api_syslog(State(state): State<AppState>, headers: HeaderMap) -> impl I
 
 async fn api_list_updates(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
-    Json(json!({ "data": list_apt_updates() })).into_response()
+    let (upgrading, log) = apt_upgrade_status();
+    Json(json!({ "data": list_apt_updates(), "upgrading": upgrading, "log": log })).into_response()
 }
 
 async fn api_refresh_updates(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {

@@ -96,6 +96,7 @@ pub struct VmView {
     pub mem_used_bytes: u64,
     pub cpu_usage_usec: u64,
     pub disk_io_bytes: u64,
+    pub disk_used_bytes: u64,
     pub uptime_secs: u64,
     pub guest_ips: Vec<String>,
 }
@@ -347,12 +348,7 @@ fn read_proc_guest_stats(pid: u32) -> (u64, u64, u64, u64) {
         })
         .unwrap_or(0);
 
-    let uptime = fs::metadata(format!("/proc/{pid}"))
-        .ok()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| std::time::SystemTime::now().duration_since(t).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let uptime = crate::lxc::proc_uptime_secs(pid);
 
     (mem_bytes, cpu_usec, io_bytes, uptime)
 }
@@ -371,6 +367,9 @@ pub fn list_vms() -> Result<Vec<VmView>, String> {
                 let status = if pid.is_some() { "running" } else { "stopped" }.to_string();
                 let (mem_used_bytes, cpu_usage_usec, disk_io_bytes, uptime_secs) =
                     pid.map(read_proc_guest_stats).unwrap_or((0, 0, 0, 0));
+                let disk_used_bytes = fs::metadata(vm_disk_path_for(cfg.id, &cfg.storage))
+                    .map(|m| m.len())
+                    .unwrap_or(0);
                 let guest_ips = if pid.is_some() && cfg.agent {
                     query_qga_ips(cfg.id)
                 } else {
@@ -383,6 +382,7 @@ pub fn list_vms() -> Result<Vec<VmView>, String> {
                     mem_used_bytes,
                     cpu_usage_usec,
                     disk_io_bytes,
+                    disk_used_bytes,
                     uptime_secs,
                     guest_ips,
                 });
@@ -468,6 +468,7 @@ pub fn create_vm(req: CreateVmRequest) -> Result<VmView, String> {
         mem_used_bytes: 0,
         cpu_usage_usec: 0,
         disk_io_bytes: 0,
+        disk_used_bytes: 0,
         uptime_secs: 0,
         guest_ips: Vec::new(),
     })
@@ -921,6 +922,7 @@ pub fn clone_vm(source_id: u32, new_name: &str, target_id: Option<u32>) -> Resul
         mem_used_bytes: 0,
         cpu_usage_usec: 0,
         disk_io_bytes: 0,
+        disk_used_bytes: 0,
         uptime_secs: 0,
         guest_ips: Vec::new(),
     })

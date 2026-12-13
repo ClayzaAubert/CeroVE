@@ -21,6 +21,8 @@ const state = {
   sysInfo: { dns: "", hosts: "", time: "" },
   syslog: [],
   updates: [],
+  upgrading: false,
+  upgradeLog: [],
   notes: {},
   ceph: null,
   quorum: null,
@@ -188,29 +190,33 @@ async function refreshAll(silent = false) {
     }
     state.containers = cts.data || [];
     for (const c of state.containers) {
-      const h = (state.ctHistory[c.name] ||= { cpu: [], mem: [], swap: [], io: [], lastCpu: null, lastIo: null, lastMs: 0, cpuPct: 0 });
+      const h = (state.ctHistory[c.name] ||= { cpu: [], mem: [], net: [], io: [], lastCpu: null, lastIo: null, lastNet: null, lastMs: 0, cpuPct: 0 });
       const running = c.state === "running";
       const dtMs = h.lastMs ? Math.max(200, nowMs - h.lastMs) : 0;
       const cores = Math.max(1, c.cores || 1);
       let cpuPct = 0;
       let ioKbps = 0;
+      let netKbps = 0;
       if (running && dtMs && h.lastCpu !== null && (c.cpu_usage_usec || 0) >= h.lastCpu) {
         cpuPct = Math.min(100, Number((((c.cpu_usage_usec - h.lastCpu) / (dtMs * 10 * cores))).toFixed(1)));
       }
       if (running && dtMs && h.lastIo !== null && (c.disk_io_bytes || 0) >= h.lastIo) {
         ioKbps = Number((((c.disk_io_bytes - h.lastIo) / (dtMs / 1000)) / 1024).toFixed(1));
       }
+      if (running && dtMs && h.lastNet !== null && (c.net_bytes || 0) >= h.lastNet) {
+        netKbps = Number((((c.net_bytes - h.lastNet) / (dtMs / 1000)) / 1024).toFixed(1));
+      }
       h.lastCpu = running ? (c.cpu_usage_usec || 0) : null;
       h.lastIo = running ? (c.disk_io_bytes || 0) : null;
+      h.lastNet = running ? (c.net_bytes || 0) : null;
       h.lastMs = nowMs;
       h.cpuPct = cpuPct;
       const mMax = (c.memory_max_mb || 512) * 1024 * 1024;
-      const sMax = (c.swap_max_mb || 0) * 1024 * 1024;
       h.cpu.push(cpuPct);
       h.mem.push(running ? Math.min(100, pct(c.memory_used_bytes || 0, mMax)) : 0);
-      h.swap.push(running && sMax > 0 ? Math.min(100, pct(c.swap_used_bytes || 0, sMax)) : 0);
+      h.net.push(netKbps);
       h.io.push(ioKbps);
-      if (h.cpu.length > 40) { h.cpu.shift(); h.mem.shift(); h.swap.shift(); h.io.shift(); }
+      if (h.cpu.length > 40) { h.cpu.shift(); h.mem.shift(); h.net.shift(); h.io.shift(); }
     }
     state.tasks = tasks.data || [];
     state.pools = pools.data || [];
@@ -246,7 +252,7 @@ async function refreshAll(silent = false) {
     }
     if (sc === "node" && tb === "network") lazy.push(api("/network").then((r) => { state.interfaces = r.data || []; }).catch(() => {}));
     if (sc === "node" && tb === "syslog") lazy.push(api("/node/syslog").then((r) => { state.syslog = r.data || []; }).catch(() => {}));
-    if (sc === "node" && tb === "updates") lazy.push(api("/node/updates").then((r) => { state.updates = r.data || []; }).catch(() => {}));
+    if (sc === "node" && tb === "updates") lazy.push(api("/node/updates").then((r) => { state.updates = r.data || []; state.upgrading = Boolean(r.upgrading); state.upgradeLog = r.log || []; }).catch(() => {}));
     if (sc === "node" && tb === "pci") lazy.push(api("/node/pci").then((r) => { state.pciDevices = r.data || []; }).catch(() => {}));
     if (sc === "node" && tb === "disks") {
       lazy.push(api("/disks/detailed").then((r) => { state.detailedDisks = r.data || []; }).catch(() => {}));
@@ -849,10 +855,11 @@ function renderMain() {
         <div class="shell-box" style="height:420px;">${esc((state.syslog || []).join("\n") || "Click Refresh to load journalctl entries.")}</div></section>`;
     } else if (state.tab === "updates") {
       html = `<section class="panel"><div class="panel-head"><h2>APT Package Updates</h2>
-        <div class="action-row"><button type="button" class="btn-secondary btn-sm" id="refresh-apt-btn">Refresh (apt-get update)</button><button type="button" class="btn-primary btn-sm" id="upgrade-apt-btn">Upgrade All</button></div></div>
-        <p class="helper-text">Cero VE Repository: <code>deb [trusted=yes] https://cerosphere.github.io/Cero-VE/apt ./</code> (No-Subscription, Free Forever)</p>
+        <div class="action-row">${state.upgrading ? `<span class="status-tag status-running">Upgrading in background...</span>` : ""}<button type="button" class="btn-secondary btn-sm" id="refresh-apt-btn">Refresh (apt-get update)</button><button type="button" class="btn-primary btn-sm" id="upgrade-apt-btn" ${state.upgrading ? "disabled" : ""}>${state.upgrading ? "Upgrading..." : "Upgrade All"}</button></div></div>
+        <p class="helper-text">Cero VE Repository: <code>deb [trusted=yes] https://cerosphere.github.io/Cero-VE/apt ./</code> + Debian 13 <code>trixie-security</code> (No-Subscription, Free Forever)</p>
         <div class="table-wrap"><table><thead><tr><th>Upgradable Packages (${state.updates.length})</th></tr></thead>
-        <tbody>${state.updates.map((u) => `<tr><td><code>${esc(u)}</code></td></tr>`).join("") || `<tr><td>System is up to date.</td></tr>`}</tbody></table></div></section>`;
+        <tbody>${state.updates.map((u) => `<tr><td><code>${esc(u)}</code></td></tr>`).join("") || `<tr><td>System is up to date.</td></tr>`}</tbody></table></div>
+        ${state.upgrading || state.upgradeLog.length ? `<div style="margin-top:12px;"><div class="metric-label"><span>Live Upgrade Log (systemd-run)</span><span>${state.upgrading ? "Running" : "Last Run"}</span></div><div class="shell-box" style="height:200px;">${esc(state.upgradeLog.join("\n") || "Starting apt-get upgrade...")}</div></div>` : ""}</section>`;
     } else if (state.tab === "tasks") {
       html = `<section class="panel"><div class="panel-head"><h2>Node Task History</h2></div>
         <div class="table-wrap"><table><thead><tr><th>Time</th><th>Action</th><th>Target</th><th>Status</th><th>Message</th></tr></thead><tbody>
@@ -971,16 +978,21 @@ function renderMain() {
         const cpuPct = running ? (vh.cpuPct || 0) : 0;
         const memUsedB = running ? (vm.mem_used_bytes || 0) : 0;
         const memPct = running ? Math.min(100, pct(memUsedB, vm.memory_mb * 1024 * 1024)) : 0;
+        const diskTotalB = (vm.disk_gb || 1) * 1073741824;
+        const diskUsedB = vm.disk_used_bytes || 0;
+        const diskPct = Math.min(100, pct(diskUsedB, diskTotalB));
+        const haEntry = (state.ha || []).find((h) => Number(h.vmid) === Number(vm.id));
+        const haLabel = haEntry ? `${haEntry.desired_state} (enabled)` : "none";
         html = `<div class="spec-grid" style="margin-bottom:12px;">
           <section class="panel"><div class="panel-head"><h2>Status</h2><span class="status-tag status-${esc(vm.status)}">${running ? "Running" : "Stopped"}</span></div>
             <table class="kv-table"><tbody>
               <tr><td>Status</td><td><strong>${running ? "running" : "stopped"}</strong></td></tr>
-              <tr><td>HA State</td><td>none</td></tr>
+              <tr><td>HA State</td><td>${esc(haLabel)}</td></tr>
               <tr><td>Node</td><td><code>${esc(t?.hostname || "cerove")}</code></td></tr>
               <tr><td>Uptime</td><td>${running ? formatUptime(vm.uptime_secs || 0) : "-"}</td></tr>
               <tr><td>CPU usage</td><td>${cpuPct.toFixed(1)}% of ${vcpuCount} CPU(s) (<code>${esc(vm.cpu_type)}</code>)<div class="bar" style="margin-top:4px;"><div class="bar-fill" style="width:${Math.round(cpuPct)}%"></div></div></td></tr>
               <tr><td>Memory usage</td><td>${memPct}% (${formatBytes(memUsedB)} of <strong>${vm.memory_mb} MiB</strong>)<div class="bar" style="margin-top:4px;"><div class="bar-fill" style="width:${memPct}%"></div></div></td></tr>
-              <tr><td>Bootdisk</td><td><code>${esc(vmStore)}:vm-${vm.id}.qcow2</code> (${vm.disk_gb} GiB, ${esc(vm.disk_bus)})</td></tr>
+              <tr><td>Bootdisk size</td><td>${diskPct}% (${formatBytes(diskUsedB)} of <strong>${vm.disk_gb} GiB</strong>) · <code>${esc(vmStore)}:${esc(vm.disk_bus)}0</code><div class="bar" style="margin-top:4px;"><div class="bar-fill" style="width:${diskPct}%"></div></div></td></tr>
               <tr><td>Network</td><td><code>${esc(vm.bridge)}</code>${vm.vlan ? ` (VLAN ${vm.vlan})` : ""} · VNC <code>${vm.vnc_port}</code></td></tr>
               <tr><td>IPs (Guest Agent)</td><td><code>${esc((vm.guest_ips || []).join(", ") || (vm.agent ? "Waiting for qemu-guest-agent..." : "Agent disabled"))}</code></td></tr>
               <tr><td>Security / Features</td><td>${vm.tpm2 ? "TPM 2.0 Enabled" : "No TPM"} · ${vm.agent ? "QGA Active" : "QGA Off"}</td></tr>
@@ -1218,8 +1230,12 @@ function renderMain() {
       const swapUsedB = ct?.swap_used_bytes || 0;
       const swapPct = swapMaxB > 0 ? pct(swapUsedB, swapMaxB) : 0;
       const running = ct?.state === "running";
-      const ch = state.ctHistory[state.scopeId] || { cpu: [0], mem: [memPct], swap: [swapPct], io: [0], cpuPct: 0 };
+      const ch = state.ctHistory[state.scopeId] || { cpu: [0], mem: [memPct], net: [0], io: [0], cpuPct: 0 };
       const cpuPct = running ? (ch.cpuPct || 0) : 0;
+      const diskTotalB = ct?.disk_total_bytes || ((ct?.disk_gb || 0) * 1073741824);
+      const diskUsedB = ct?.disk_used_bytes || 0;
+      const diskPct = diskTotalB > 0 ? Math.min(100, pct(diskUsedB, diskTotalB)) : 0;
+      const ipDisplay = (ct?.ipv4 && ct.ipv4 !== "-") ? ct.ipv4 : ((ct?.ipv6 && ct.ipv6 !== "-") ? ct.ipv6 : "-");
       html = `<div class="spec-grid" style="margin-bottom:12px;">
         <section class="panel"><div class="panel-head"><h2>Status</h2><span class="status-tag status-${running ? "running" : "stopped"}">${esc(ct?.state || "stopped")}</span></div>
           <table class="kv-table"><tbody>
@@ -1230,16 +1246,16 @@ function renderMain() {
             <tr><td>CPU usage</td><td>${cpuPct.toFixed(1)}% of ${ct?.cores || 1} CPU(s)<div class="bar" style="margin-top:4px;"><div class="bar-fill" style="width:${Math.round(cpuPct)}%"></div></div></td></tr>
             <tr><td>Memory usage</td><td>${memPct}% (${formatBytes(memUsedB)} of ${ct?.memory_max_mb || 512} MiB)<div class="bar" style="margin-top:4px;"><div class="bar-fill" style="width:${memPct}%"></div></div></td></tr>
             <tr><td>Swap usage</td><td>${swapPct}% (${formatBytes(swapUsedB)} of ${ct?.swap_max_mb || 0} MiB)<div class="bar" style="margin-top:4px;"><div class="bar-fill" style="width:${swapPct}%"></div></div></td></tr>
-            <tr><td>Bootdisk</td><td>${ct?.disk_gb ? `${pct(ct.disk_used_bytes || 0, ct.disk_gb * 1073741824)}% (${formatBytes(ct.disk_used_bytes || 0)} of <strong>${ct.disk_gb} GiB</strong>)<div class="bar" style="margin-top:4px;"><div class="bar-fill" style="width:${pct(ct.disk_used_bytes || 0, ct.disk_gb * 1073741824)}%"></div></div>` : `<code>${esc(ct?.rootfs_path || `/var/lib/lxc/${state.scopeId}/rootfs`)}</code>`}</td></tr>
-            <tr><td>IPs</td><td><code>${esc(ct?.ipv4 || "-")}</code> (<code>${esc(ct?.bridge || "vmbr0")}</code>)</td></tr>
+            <tr><td>Bootdisk size</td><td>${diskTotalB > 0 ? `${diskPct}% (${formatBytes(diskUsedB)} of <strong>${formatBytes(diskTotalB)}</strong>)<div class="bar" style="margin-top:4px;"><div class="bar-fill" style="width:${diskPct}%"></div></div>` : `<code>${esc(ct?.rootfs_path || `/var/lib/lxc/${state.scopeId}/rootfs`)}</code>`}</td></tr>
+            <tr><td>IPs</td><td><code>${esc(ipDisplay)}</code> (<code>${esc(ct?.bridge || "vmbr0")}</code>)</td></tr>
           </tbody></table></section>
         ${renderNotesPanel()}
       </div>
-      <section class="panel"><div class="panel-head"><h2>Performance Graphs</h2><span class="helper-text" style="margin:0;">Real-time per-CT cgroup2 telemetry</span></div>
+      <section class="panel"><div class="panel-head"><h2>Performance Graphs</h2><span class="helper-text" style="margin:0;">Real-time per-CT cgroup2 &amp; netns telemetry</span></div>
         <div class="spec-grid">
           ${renderSvgChart("CPU usage (%)", ch.cpu.length > 1 ? ch.cpu : [cpuPct, cpuPct], 100, "#007368", "%")}
           ${renderSvgChart("Memory usage (%)", ch.mem.length > 1 ? ch.mem : [memPct, memPct], 100, "#2563eb", "%")}
-          ${renderSvgChart("Swap usage (%)", ch.swap.length > 1 ? ch.swap : [swapPct, swapPct], 100, "#7c3aed", "%")}
+          ${renderSvgChart("Network traffic (KB/s)", ch.net.length > 1 ? ch.net : [0, 0], 0, "#7c3aed", " KB/s")}
           ${renderSvgChart("Disk IO (KB/s)", ch.io.length > 1 ? ch.io : [0, 0], 0, "#d97706", " KB/s")}
         </div>
       </section>`;
@@ -1305,21 +1321,27 @@ function renderSvgChart(title, values, fixedMax, strokeColor, unit) {
   const w = 280;
   const h = 76;
   const latest = values.length ? values[values.length - 1] : 0;
-  const maxVal = fixedMax || Math.max(10, ...values);
+  const peak = values.length ? Math.max(0, ...values) : 0;
+  // Proxmox-style dynamic Y-axis auto-scale so low 1-5% waves remain clearly visible
+  const scaledPeak = Math.max(5, Math.ceil(peak * 1.35));
+  const maxVal = fixedMax ? Math.min(fixedMax, scaledPeak) : Math.max(10, scaledPeak);
   const pts = values.length > 1
     ? values
         .map((v, idx) => {
           const x = (idx / (values.length - 1)) * w;
-          const y = h - Math.min(1, Math.max(0, v / maxVal)) * (h - 8) - 4;
+          const y = h - Math.min(1, Math.max(0, v / maxVal)) * (h - 10) - 5;
           return `${x.toFixed(1)},${y.toFixed(1)}`;
         })
         .join(" ")
-    : `0,${h - 4} ${w},${h - 4}`;
+    : `0,${h - 5} ${w},${h - 5}`;
 
   return `
     <div class="metric-block">
-      <div class="metric-label"><span>${esc(title)}</span><strong>${latest}${unit}</strong></div>
+      <div class="metric-label"><span>${esc(title)} <span class="muted" style="font-size:0.72rem;">(max ${maxVal}${unit})</span></span><strong>${latest}${unit}</strong></div>
       <svg viewBox="0 0 ${w} ${h}" width="100%" height="${h}" style="display:block;">
+        <line x1="0" y1="${(h * 0.25).toFixed(0)}" x2="${w}" y2="${(h * 0.25).toFixed(0)}" stroke="var(--border)" stroke-dasharray="2,3" stroke-width="1" />
+        <line x1="0" y1="${(h * 0.5).toFixed(0)}" x2="${w}" y2="${(h * 0.5).toFixed(0)}" stroke="var(--border)" stroke-dasharray="2,3" stroke-width="1" />
+        <line x1="0" y1="${(h * 0.75).toFixed(0)}" x2="${w}" y2="${(h * 0.75).toFixed(0)}" stroke="var(--border)" stroke-dasharray="2,3" stroke-width="1" />
         <polyline fill="none" stroke="${strokeColor}" stroke-width="2" points="${pts}" />
       </svg>
     </div>`;

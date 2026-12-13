@@ -128,7 +128,30 @@ pub async fn refresh_apt_updates() -> Result<usize, String> {
     Ok(list_apt_updates().len())
 }
 
+pub fn apt_upgrade_status() -> (bool, Vec<String>) {
+    let running = Command::new("systemctl")
+        .args(["list-units", "cero-apt-upgrade-*", "--state=running", "--no-legend"])
+        .output()
+        .map(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty())
+        .unwrap_or(false);
+    let log = Command::new("journalctl")
+        .args(["-u", "cero-apt-upgrade-*", "-n", "25", "--no-pager", "--output=cat"])
+        .output()
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(|l| l.to_string())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    (running, log)
+}
+
 pub async fn upgrade_apt_packages() -> Result<String, String> {
+    let (already_running, _) = apt_upgrade_status();
+    if already_running {
+        return Ok("Upgrade already in progress in background — watch live log below".into());
+    }
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())

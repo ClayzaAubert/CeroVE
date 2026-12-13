@@ -27,6 +27,7 @@ pub struct ContainerView {
     pub name: String,
     pub state: String,
     pub ipv4: String,
+    pub ipv6: String,
     pub autostart: bool,
     pub cores: u32,
     pub memory_max_mb: u64,
@@ -35,6 +36,7 @@ pub struct ContainerView {
     pub swap_used_bytes: u64,
     pub cpu_usage_usec: u64,
     pub disk_io_bytes: u64,
+    pub net_bytes: u64,
     pub uptime_secs: u64,
     pub bridge: String,
     pub arch: String,
@@ -44,6 +46,7 @@ pub struct ContainerView {
     pub rootfs_path: String,
     pub disk_gb: u64,
     pub disk_used_bytes: u64,
+    pub disk_total_bytes: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -82,7 +85,7 @@ pub struct UpdateContainerRequest {
 
 pub fn list_containers() -> Result<Vec<ContainerView>, String> {
     let Ok(out) = Command::new("lxc-ls")
-        .args(["-f", "-F", "NAME,STATE,IPV4,AUTOSTART"])
+        .args(["-f", "-F", "NAME,STATE,IPV4,IPV6,AUTOSTART,PID"])
         .output()
     else {
         return Ok(Vec::new());
@@ -100,20 +103,34 @@ pub fn parse_lxc_ls(output: &str) -> Vec<ContainerView> {
         let cols: Vec<&str> = line.split_whitespace().collect();
         if cols.len() >= 4 {
             let name = cols[0].to_string();
+            let state = cols[1].to_lowercase();
+            let ipv4 = cols[2].to_string();
+            let (ipv6, autostart_col, pid_opt) = if cols.len() >= 6 {
+                (
+                    cols[3].to_string(),
+                    cols[4],
+                    cols[5].parse::<u32>().ok(),
+                )
+            } else {
+                ("-".to_string(), cols[3], None)
+            };
             let (cores, memory_max_mb, swap_max_mb, bridge, arch, unprivileged, nesting, rootfs_path) =
                 read_ct_config_meta(&name);
-            let (disk_gb, disk_used_bytes) = read_ct_disk_usage(&rootfs_path);
+            let (disk_gb, disk_used_bytes, disk_total_bytes) = read_ct_disk_usage(&rootfs_path);
             let memory_used_bytes = read_ct_cgroup_u64(&name, "memory.current");
             let swap_used_bytes = read_ct_cgroup_u64(&name, "memory.swap.current");
             let cpu_usage_usec = read_ct_cpu_usec(&name);
             let disk_io_bytes = read_ct_io_bytes(&name);
-            let uptime_secs = read_ct_uptime(&name);
+            let pid = pid_opt.or_else(|| find_ct_pid(&name));
+            let uptime_secs = pid.map(proc_uptime_secs).unwrap_or(0);
+            let net_bytes = pid.map(read_proc_net_bytes).unwrap_or(0);
             let dns = read_ct_dns(&name, &rootfs_path);
             list.push(ContainerView {
                 name,
-                state: cols[1].to_lowercase(),
-                ipv4: cols[2].to_string(),
-                autostart: cols[3] == "1" || cols[3].eq_ignore_ascii_case("yes"),
+                state,
+                ipv4,
+                ipv6,
+                autostart: autostart_col == "1" || autostart_col.eq_ignore_ascii_case("yes"),
                 cores,
                 memory_max_mb,
                 swap_max_mb,
@@ -121,6 +138,7 @@ pub fn parse_lxc_ls(output: &str) -> Vec<ContainerView> {
                 swap_used_bytes,
                 cpu_usage_usec,
                 disk_io_bytes,
+                net_bytes,
                 uptime_secs,
                 bridge,
                 arch,
@@ -130,6 +148,7 @@ pub fn parse_lxc_ls(output: &str) -> Vec<ContainerView> {
                 rootfs_path,
                 disk_gb,
                 disk_used_bytes,
+                disk_total_bytes,
             });
         }
     }
@@ -189,21 +208,39 @@ fn read_ct_config_meta(name: &str) -> (u32, u64, u64, String, String, bool, bool
     (cores, mem, swap, bridge, arch, unpriv, nesting, rootfs)
 }
 
-fn read_ct_disk_usage(rootfs_path: &str) -> (u64, u64) {
+fn read_ct_disk_usage(rootfs_path: &str) -> (u64, u64, u64) {
     if rootfs_path.ends_with(".raw") {
         if let Ok(meta) = fs::metadata(rootfs_path) {
-            let total_gb = (meta.len() / (1024 * 1024 * 1024)).max(1);
+            let total_bytes = meta.len();
+            let total_gb = (total_bytes / (1024 * 1024 * 1024)).max(1);
             #[cfg(unix)]
             let used = {
                 use std::os::unix::fs::MetadataExt;
                 meta.blocks().saturating_mul(512)
             };
             #[cfg(not(unix))]
-            let used = meta.len();
-            return (total_gb, used);
+            let used = total_bytes;
+            return (total_gb, used, total_bytes);
+        }
+    } else if Path::new(rootfs_path).exists() {
+        if let Ok(out) = Command::new("df")
+            .args(["-B1", "--output=used,size", rootfs_path])
+            .output()
+        {
+            if out.status.success() {
+                if let Some(line) = String::from_utf8_lossy(&out.stdout).lines().nth(1) {
+                    let cols: Vec<&str> = line.split_whitespace().collect();
+                    if cols.len() >= 2 {
+                        let used = cols[0].parse::<u64>().unwrap_or(0);
+                        let total = cols[1].parse::<u64>().unwrap_or(0);
+                        let total_gb = total / (1024 * 1024 * 1024);
+                        return (total_gb, used, total);
+                    }
+                }
+            }
         }
     }
-    (0, 0)
+    (0, 0, 0)
 }
 
 fn read_ct_cgroup_u64(name: &str, file: &str) -> u64 {
@@ -256,24 +293,62 @@ fn read_ct_io_bytes(name: &str) -> u64 {
     0
 }
 
-fn read_ct_uptime(name: &str) -> u64 {
+fn find_ct_pid(name: &str) -> Option<u32> {
     for p in [
+        format!("/sys/fs/cgroup/lxc.payload.{name}/init.scope/cgroup.procs"),
         format!("/sys/fs/cgroup/lxc.payload.{name}/cgroup.procs"),
+        format!("/sys/fs/cgroup/lxc/{name}/init.scope/cgroup.procs"),
         format!("/sys/fs/cgroup/lxc/{name}/cgroup.procs"),
     ] {
         if let Ok(raw) = fs::read_to_string(p) {
-            if let Some(pid) = raw.lines().next().map(str::trim).filter(|s| !s.is_empty()) {
-                if let Ok(meta) = fs::metadata(format!("/proc/{pid}")) {
-                    if let Ok(created) = meta.modified() {
-                        if let Ok(dur) = std::time::SystemTime::now().duration_since(created) {
-                            return dur.as_secs();
-                        }
-                    }
-                }
+            if let Some(pid) = raw.lines().next().and_then(|l| l.trim().parse::<u32>().ok()) {
+                return Some(pid);
             }
         }
     }
+    None
+}
+
+pub fn proc_uptime_secs(pid: u32) -> u64 {
+    let sys_up = fs::read_to_string("/proc/uptime")
+        .ok()
+        .and_then(|s| s.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()))
+        .unwrap_or(0.0);
+    // Field 19 after ')' in /proc/<pid>/stat is starttime in 100Hz clock ticks since boot
+    let start_ticks = fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|s| s.rsplit_once(')').map(|(_, r)| r.to_string()))
+        .and_then(|r| {
+            r.split_whitespace()
+                .nth(19)
+                .and_then(|v| v.parse::<u64>().ok())
+        });
+    if let Some(ticks) = start_ticks {
+        let proc_start_secs = (ticks as f64) / 100.0;
+        return (sys_up - proc_start_secs).max(0.0) as u64;
+    }
     0
+}
+
+fn read_proc_net_bytes(pid: u32) -> u64 {
+    let Ok(raw) = fs::read_to_string(format!("/proc/{pid}/net/dev")) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for line in raw.lines().skip(2) {
+        if let Some((iface, rest)) = line.split_once(':') {
+            if iface.trim() == "lo" {
+                continue;
+            }
+            let cols: Vec<&str> = rest.split_whitespace().collect();
+            if cols.len() >= 9 {
+                let rx = cols[0].parse::<u64>().unwrap_or(0);
+                let tx = cols[8].parse::<u64>().unwrap_or(0);
+                total = total.saturating_add(rx).saturating_add(tx);
+            }
+        }
+    }
+    total
 }
 
 fn read_ct_dns(_name: &str, rootfs_path: &str) -> String {

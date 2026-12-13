@@ -247,8 +247,8 @@ button:disabled { cursor: not-allowed; opacity: 0.55; }
 .bar-fill { height: 100%; background: var(--indigo); }
 
 .table-wrap { overflow-x: auto; }
-table { width: 100%; border-collapse: collapse; font-size: 0.86rem; }
-th, td { padding: 8px 10px; border-bottom: 1px solid var(--border); text-align: left; white-space: nowrap; }
+table { width: 100%; border-collapse: collapse; font-size: 0.82rem; }
+th, td { padding: 6px 8px; border-bottom: 1px solid var(--border); text-align: left; white-space: nowrap; }
 th { font-family: var(--font-mono); font-size: 0.72rem; text-transform: uppercase; color: var(--text-muted); }
 
 .status-tag { display: inline-flex; padding: 2px 7px; border-radius: 4px; font-size: 0.75rem; font-weight: 600; }
