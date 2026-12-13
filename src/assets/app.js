@@ -267,6 +267,7 @@ const ICONS = {
   resources: '<rect x="6" y="6" width="12" height="12" rx="1"/><path d="M9 3v3M15 3v3M9 18v3M15 18v3M3 9h3M3 15h3M18 9h3M18 15h3"/>',
   dns: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18"/>',
   tasks: '<path d="M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01"/>',
+  vmdisks: '<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="2.5"/>',
 };
 
 function ico(name, cls = "") {
@@ -380,6 +381,7 @@ function getContextTabs() {
       ["network", "Network"],
       ["syslog", "System Log"],
       ["updates", "Updates"],
+      ["tasks", "Task History"],
       ["ceph", "Ceph"],
       ["pci", "PCIe / GPU"],
       ["disks", "Disks"],
@@ -393,8 +395,10 @@ function getContextTabs() {
       ["hardware", "Hardware"],
       ["cloudinit", "Cloud-Init"],
       ["options", "Options"],
-      ["snapshots", "Snapshots"],
+      ["tasks", "Task History"],
       ["backup", "Backup"],
+      ["snapshots", "Snapshots"],
+      ["firewall", "Firewall"],
     ];
   }
   if (state.scopeType === "ct") {
@@ -413,6 +417,7 @@ function getContextTabs() {
   }
   return [
     ["summary", "Summary"],
+    ["vmdisks", "VM Disks"],
     ["isos", "ISO Images"],
     ["cttemplates", "CT Templates"],
     ["backups", "Backups"],
@@ -764,6 +769,11 @@ function renderMain() {
         <p class="helper-text">Cero VE Repository: <code>deb [trusted=yes] https://cerosphere.github.io/Cero-VE/apt ./</code> (No-Subscription, Free Forever)</p>
         <div class="table-wrap"><table><thead><tr><th>Upgradable Packages (${state.updates.length})</th></tr></thead>
         <tbody>${state.updates.map((u) => `<tr><td><code>${esc(u)}</code></td></tr>`).join("") || `<tr><td>System is up to date.</td></tr>`}</tbody></table></div></section>`;
+    } else if (state.tab === "tasks") {
+      html = `<section class="panel"><div class="panel-head"><h2>Node Task History</h2></div>
+        <div class="table-wrap"><table><thead><tr><th>Time</th><th>Action</th><th>Target</th><th>Status</th><th>Message</th></tr></thead><tbody>
+          ${state.tasks.map((tk) => `<tr><td>${new Date((tk.started_at || 0) * 1000).toLocaleTimeString()}</td><td><code>${esc(tk.kind)}</code></td><td><code>${esc(tk.target || "")}</code></td><td><span class="status-tag status-${tk.status === "ok" ? "running" : "stopped"}">${esc(tk.status)}</span></td><td>${esc(tk.message || "")}</td></tr>`).join("") || `<tr><td colspan="5">No tasks recorded yet.</td></tr>`}
+        </tbody></table></div></section>`;
     } else if (state.tab === "ceph") {
       const c = state.ceph || { installed: false, health: "UNKNOWN", summary: "Loading Ceph status..." };
       html = `<section class="panel"><div class="panel-head"><h2>Ceph Distributed Storage</h2>
@@ -869,14 +879,21 @@ function renderMain() {
            <button type="button" class="btn-danger btn-sm" data-vm-del="${vm.id}">Remove</button>`;
 
       if (state.tab === "summary") {
-        html = `<section class="panel"><div class="panel-head"><h2>Status</h2><span class="status-tag status-${esc(vm.status)}">${vm.status === "running" ? "Running" : "Stopped"}</span></div>
-          <div class="metric-grid">
-            <div class="metric-block"><div class="metric-label"><span>CPUs</span><span>${esc(vm.cpu_type)}</span></div><div class="metric-value">${vm.sockets || 1}x${vm.cores} vCPU</div></div>
-            <div class="metric-block"><div class="metric-label"><span>Memory</span><span>Allocated</span></div><div class="metric-value">${vm.memory_mb} MiB</div></div>
-            <div class="metric-block"><div class="metric-label"><span>Bootdisk</span><span>${esc(vm.disk_bus)}</span></div><div class="metric-value">${vm.disk_gb} GiB</div></div>
-            <div class="metric-block"><div class="metric-label"><span>Network / BIOS</span><span>${esc(vm.bios)}</span></div><div class="metric-value">${esc(vm.bridge)}</div></div>
-          </div></section>
-          ${renderNotesPanel()}`;
+        const vmStore = vm.storage || "local";
+        html = `<div class="spec-grid" style="margin-bottom:12px;">
+          <section class="panel"><div class="panel-head"><h2>Status</h2><span class="status-tag status-${esc(vm.status)}">${vm.status === "running" ? "Running" : "Stopped"}</span></div>
+            <table class="kv-table"><tbody>
+              <tr><td>Status</td><td><strong>${vm.status === "running" ? "running" : "stopped"}</strong></td></tr>
+              <tr><td>Node</td><td><code>${esc(t?.hostname || "cerove")}</code></td></tr>
+              <tr><td>CPUs</td><td>${vm.sockets || 1}x${vm.cores} vCPU (<code>${esc(vm.cpu_type)}</code>)</td></tr>
+              <tr><td>Memory</td><td><strong>${vm.memory_mb} MiB</strong></td></tr>
+              <tr><td>Bootdisk</td><td><code>${esc(vmStore)}:vm-${vm.id}.qcow2</code> (${vm.disk_gb} GiB, ${esc(vm.disk_bus)})</td></tr>
+              <tr><td>Network</td><td><code>${esc(vm.bridge)}</code>${vm.vlan ? ` (VLAN ${vm.vlan})` : ""}</td></tr>
+              <tr><td>BIOS / Machine</td><td><code>${esc(vm.bios)} / ${esc(vm.machine)}</code></td></tr>
+              <tr><td>VNC Port</td><td><code>${vm.vnc_port}</code></td></tr>
+            </tbody></table></section>
+          ${renderNotesPanel()}
+        </div>`;
       } else if (state.tab === "console") {
         html = `<section class="panel"><div class="panel-head"><h2>VM ${vm.id} Console (noVNC)</h2>
           <div class="action-row">
@@ -939,8 +956,8 @@ function renderMain() {
             <tr><td>BIOS</td><td>${vm.bios === "ovmf" ? "OVMF (UEFI)" : "Default (SeaBIOS)"}</td></tr>
             <tr><td>Machine</td><td><code>${esc(vm.machine)}</code></td></tr>
             <tr><td>CD/DVD Drive (ide2)</td><td><code>${esc(vm.iso || "none")}</code></td></tr>
-            <tr><td>Hard Disk (${esc(vm.disk_bus)}0)</td><td><code>local:vm-${vm.id}.qcow2,size=${vm.disk_gb}G</code></td></tr>
-            ${(vm.extra_disks || []).map((sz, i) => `<tr><td>Hard Disk (${esc(vm.disk_bus)}${i + 1})</td><td><code>local:vm-${vm.id}-disk-${i + 1}.qcow2,size=${sz}G</code></td></tr>`).join("")}
+            <tr><td>Hard Disk (${esc(vm.disk_bus)}0)</td><td><code>${esc(vm.storage || "local")}:vm-${vm.id}.qcow2,size=${vm.disk_gb}G</code></td></tr>
+            ${(vm.extra_disks || []).map((sz, i) => `<tr><td>Hard Disk (${esc(vm.disk_bus)}${i + 1})</td><td><code>${esc(vm.storage || "local")}:vm-${vm.id}-disk-${i + 1}.qcow2,size=${sz}G</code></td></tr>`).join("")}
             <tr><td>Network Device (net0)</td><td><code>virtio,bridge=${esc(vm.bridge)}${vm.vlan ? `,tag=${vm.vlan}` : ""}</code></td></tr>
             ${(vm.extra_nics || []).map((br, i) => `<tr><td>Network Device (net${i + 1})</td><td><code>virtio,bridge=${esc(br)}</code></td></tr>`).join("")}
             ${(vm.pci_devices || []).map((bdf, i) => `<tr><td>PCI Device (hostpci${i})</td><td><code>vfio-pci,host=${esc(bdf)}</code></td></tr>`).join("")}
@@ -961,6 +978,15 @@ function renderMain() {
             <div class="field-group"><label>SSH Public Key</label><input name="ssh_key" value="${esc(ci.ssh_key || "")}" placeholder="ssh-ed25519 AAAA..." /></div>
             <button type="submit" class="btn-primary">Regenerate Cloud-Init Image</button>
           </form></section>`;
+      } else if (state.tab === "tasks") {
+        const vmTasks = state.tasks.filter((tk) => tk.target === `vm-${vm.id}` || tk.target === String(vm.id) || (tk.message || "").includes(`VM ${vm.id}`));
+        html = `<section class="panel"><div class="panel-head"><h2>VM ${vm.id} Task History</h2></div>
+          <div class="table-wrap"><table><thead><tr><th>Time</th><th>Action</th><th>Status</th><th>Message</th></tr></thead><tbody>
+            ${vmTasks.map((tk) => `<tr><td>${new Date((tk.started_at || 0) * 1000).toLocaleTimeString()}</td><td><code>${esc(tk.kind)}</code></td><td><span class="status-tag status-${tk.status === "ok" ? "running" : "stopped"}">${esc(tk.status)}</span></td><td>${esc(tk.message || "")}</td></tr>`).join("") || `<tr><td colspan="4">No task history for VM ${vm.id}.</td></tr>`}
+          </tbody></table></div></section>`;
+      } else if (state.tab === "firewall") {
+        html = `<section class="panel"><div class="panel-head"><h2>VM ${vm.id} Firewall (nftables)</h2><span class="status-tag status-running">Host Policy</span></div>
+          <p class="muted">VM traffic on <code>${esc(vm.bridge)}</code> is filtered by host <code>nftables</code> rules. Manage global rules under <strong>Datacenter → Firewall</strong>.</p></section>`;
       } else if (state.tab === "snapshots") {
         html = `<section class="panel"><div class="panel-head"><h2>Snapshots</h2>
           <form id="snap-form" class="action-row"><input name="name" required placeholder="Snapshot name" style="min-height:30px;padding:0 8px;border:1px solid var(--border);border-radius:4px;background:var(--bg);" /><button type="submit" class="btn-primary btn-sm">Take Snapshot</button></form></div>
@@ -1058,7 +1084,13 @@ function renderMain() {
   } else {
     const pool = state.pools.find((p) => p.id === state.scopeId) || { id: state.scopeId || "local", kind: "dir", target: "/var/lib/cero-ve", mountpoint: "/var/lib/cero-ve", content: "images, isos, backups, templates" };
     heading = `Storage '${pool.id}' - ${state.tab[0].toUpperCase() + state.tab.slice(1)}`;
-    if (state.tab === "isos") {
+    if (state.tab === "vmdisks") {
+      const poolVms = state.vms.filter((v) => (v.storage || "local") === pool.id);
+      html = `<section class="panel"><div class="panel-head"><h2>VM Disks on '${esc(pool.id)}'</h2></div>
+        <div class="table-wrap"><table><thead><tr><th>Volume</th><th>VM</th><th>Format</th><th>Size</th><th>Bus</th></tr></thead><tbody>
+          ${poolVms.map((v) => `<tr><td><code>${esc(pool.id)}:vm-${v.id}.qcow2</code></td><td><strong>${v.id} (${esc(v.name)})</strong></td><td><code>qcow2</code></td><td>${v.disk_gb} GiB</td><td><code>${esc(v.disk_bus)}</code></td></tr>`).join("") || `<tr><td colspan="5">No VM disks stored on '${esc(pool.id)}'.</td></tr>`}
+        </tbody></table></div></section>`;
+    } else if (state.tab === "isos") {
       html = `<section class="panel"><div class="panel-head"><h2>ISO Images</h2></div>
         <form id="upload-iso-form" class="field-row" style="margin-bottom:10px;align-items:end;"><div class="field-group" style="margin:0;"><label>Upload ISO</label><input id="iso-file" name="file" type="file" accept=".iso,.img" required /></div><button type="submit" class="btn-primary" id="upload-iso-btn">Upload</button></form>
         <div id="upload-bar-wrap" hidden style="margin-bottom:10px;"><div class="metric-label"><span>Uploading...</span><span id="upload-bar-pct">0%</span></div><div class="bar"><div class="bar-fill" id="upload-bar-fill" style="width:0%"></div></div></div>
