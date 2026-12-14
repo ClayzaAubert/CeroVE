@@ -71,6 +71,9 @@ pub struct ContainerView {
     pub cpu_limit: f64,
     pub cpu_units: u32,
     pub mp_volumes: Vec<String>,
+    pub tty: u32,
+    pub entrypoint: String,
+    pub env_vars: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -177,6 +180,14 @@ pub struct UpdateContainerRequest {
     pub tags: Option<Vec<String>>,
     pub startup_order: Option<u32>,
     pub remove_mount_idx: Option<usize>,
+    #[serde(default)]
+    pub remove_device_idx: Option<usize>,
+    #[serde(default)]
+    pub tty: Option<u32>,
+    #[serde(default)]
+    pub entrypoint: Option<String>,
+    #[serde(default)]
+    pub env_vars: Option<Vec<String>>,
 }
 
 pub fn validate_ip_cidr(raw: &str, v6: bool) -> Result<String, String> {
@@ -278,6 +289,7 @@ fn build_container_view(
         read_ct_extended_meta(&name);
     let (gw4, gw6, searchdomain, cpu_limit, cpu_units, mp_volumes) =
         read_ct_pve_meta(&name, &mounts);
+    let (tty, entrypoint, env_vars) = read_ct_pve9_opts(&name);
     ContainerView {
         ctid,
         name,
@@ -322,6 +334,9 @@ fn build_container_view(
         cpu_limit,
         cpu_units,
         mp_volumes,
+        tty,
+        entrypoint,
+        env_vars,
     }
 }
 
@@ -431,7 +446,7 @@ pub fn parse_ct_extended_meta_from_str(cfg: &str) -> (bool, bool, bool, String, 
     let mut keyctl = false;
     let mut fuse = false;
     let mut console_mode = "tty".to_string();
-    let mut net_map: std::collections::BTreeMap<usize, (String, String, String, String, String, String)> =
+    let mut net_map: std::collections::BTreeMap<usize, (String, String, String, String, String, String, String, String, String)> =
         std::collections::BTreeMap::new();
     for line in cfg.lines() {
         let t = line.trim();
@@ -447,12 +462,18 @@ pub fn parse_ct_extended_meta_from_str(cfg: &str) -> (bool, bool, bool, String, 
             continue;
         }
         for idx in 1..=7usize {
-            let prefix = format!("# cero-net{idx}-vlan:");
-            if let Some(rest) = t.strip_prefix(&prefix) {
+            let vpfx = format!("# cero-net{idx}-vlan:");
+            let rpfx = format!("# cero-net{idx}-rate:");
+            if let Some(rest) = t.strip_prefix(&vpfx) {
                 let ent = net_map.entry(idx).or_insert_with(|| {
-                    (format!("eth{idx}"), "vmbr0".into(), String::new(), String::new(), String::new(), String::new())
+                    (format!("eth{idx}"), "vmbr0".into(), String::new(), String::new(), String::new(), String::new(), String::new(), String::new(), String::new())
                 });
                 ent.4 = rest.trim().to_string();
+            } else if let Some(rest) = t.strip_prefix(&rpfx) {
+                let ent = net_map.entry(idx).or_insert_with(|| {
+                    (format!("eth{idx}"), "vmbr0".into(), String::new(), String::new(), String::new(), String::new(), String::new(), String::new(), String::new())
+                });
+                ent.8 = rest.trim().to_string();
             }
         }
         if let Some((k, v)) = t.split_once('=') {
@@ -467,7 +488,7 @@ pub fn parse_ct_extended_meta_from_str(cfg: &str) -> (bool, bool, bool, String, 
                     if let Ok(idx) = idx_s.parse::<usize>() {
                         if (1..=7).contains(&idx) {
                             let ent = net_map.entry(idx).or_insert_with(|| {
-                                (format!("eth{idx}"), "vmbr0".into(), String::new(), String::new(), String::new(), String::new())
+                                (format!("eth{idx}"), "vmbr0".into(), String::new(), String::new(), String::new(), String::new(), String::new(), String::new(), String::new())
                             });
                             match field {
                                 "name" if !v.is_empty() => ent.0 = v.to_string(),
@@ -475,6 +496,8 @@ pub fn parse_ct_extended_meta_from_str(cfg: &str) -> (bool, bool, bool, String, 
                                 "ipv4.address" => ent.2 = v.to_string(),
                                 "ipv4.gateway" => ent.3 = v.to_string(),
                                 "hwaddr" => ent.5 = v.to_string(),
+                                "ipv6.address" => ent.6 = v.to_string(),
+                                "ipv6.gateway" => ent.7 = v.to_string(),
                                 _ => {}
                             }
                         }
@@ -485,11 +508,30 @@ pub fn parse_ct_extended_meta_from_str(cfg: &str) -> (bool, bool, bool, String, 
     }
     let extra_nics = net_map
         .into_iter()
-        .map(|(idx, (iface, br, ip4, gw4, vlan, mac))| {
-            format!("net{idx}|{iface}|{br}|{ip4}|{gw4}|{vlan}|{mac}")
+        .map(|(idx, (iface, br, ip4, gw4, vlan, mac, ip6, gw6, rate))| {
+            format!("net{idx}|{iface}|{br}|{ip4}|{gw4}|{vlan}|{mac}|{ip6}|{gw6}|{rate}")
         })
         .collect();
     (protection, keyctl, fuse, console_mode, extra_nics)
+}
+
+fn read_ct_pve9_opts(name: &str) -> (u32, String, Vec<String>) {
+    let mut tty = 2u32;
+    let mut entrypoint = "/sbin/init".to_string();
+    let mut env_vars = Vec::new();
+    if let Ok(cfg) = fs::read_to_string(format!("/var/lib/lxc/{name}/config")) {
+        for line in cfg.lines() {
+            if let Some((k, v)) = line.trim().split_once('=') {
+                match k.trim() {
+                    "lxc.tty.max" => tty = v.trim().parse::<u32>().unwrap_or(2),
+                    "lxc.init.cmd" if !v.trim().is_empty() => entrypoint = v.trim().to_string(),
+                    "lxc.environment.runtime" if v.contains('=') => env_vars.push(v.trim().to_string()),
+                    _ => {}
+                }
+            }
+        }
+    }
+    (tty, entrypoint, env_vars)
 }
 
 pub fn read_ct_extended_meta(name: &str) -> (bool, bool, bool, String, Vec<String>) {
@@ -1662,32 +1704,74 @@ pub fn update_container(name: &str, req: UpdateContainerRequest) -> Result<(), S
             lines.push(format!("# cero-tags: {}", clean_tags.join(",")));
         }
     }
+    if let Some(tty) = req.tty {
+        lines.retain(|l| !l.trim().starts_with("lxc.tty.max"));
+        lines.push(format!("lxc.tty.max = {}", tty.clamp(0, 6)));
+    }
+    if let Some(ref ep) = req.entrypoint {
+        let ep_clean = ep.trim();
+        if ep_clean.contains('\n') {
+            return Err("Invalid entrypoint".into());
+        }
+        lines.retain(|l| !l.trim().starts_with("lxc.init.cmd"));
+        if !ep_clean.is_empty() && ep_clean != "/sbin/init" {
+            lines.push(format!("lxc.init.cmd = {ep_clean}"));
+        }
+    }
+    if let Some(ref envs) = req.env_vars {
+        lines.retain(|l| !l.trim().starts_with("lxc.environment.runtime"));
+        for kv in envs {
+            let t = kv.trim();
+            if t.contains('=') && !t.contains('\n') && !t.contains('\0') {
+                lines.push(format!("lxc.environment.runtime = {t}"));
+            }
+        }
+    }
     if let Some(rm_idx) = req.remove_mount_idx {
         let mut cur_mp = 0usize;
         let mut removed_vol: Option<String> = None;
         lines.retain(|l| {
             if l.trim().starts_with("lxc.mount.entry") {
-                let keep = cur_mp != rm_idx;
-                if !keep {
-                    if let Some((_, val)) = l.split_once('=') {
-                        if let Some(src) = val.split_whitespace().next() {
+                if let Some((_, val)) = l.split_once('=') {
+                    let v = val.trim();
+                    if v.starts_with("/dev/") {
+                        return true;
+                    }
+                    let keep = cur_mp != rm_idx;
+                    if !keep {
+                        if let Some(src) = v.split_whitespace().next() {
                             if src.starts_with('/') && src.ends_with(".raw") && src.contains("-mp") {
                                 removed_vol = Some(src.to_string());
                             }
                         }
                     }
+                    cur_mp += 1;
+                    return keep;
                 }
-                cur_mp += 1;
-                keep
-            } else {
-                true
             }
+            true
         });
         if let Some(vol) = removed_vol {
             if find_ct_pid(&clean).is_none() {
                 let _ = fs::remove_file(vol);
             }
         }
+    }
+    if let Some(rm_dev) = req.remove_device_idx {
+        let mut cur_dev = 0usize;
+        lines.retain(|l| {
+            if l.trim().starts_with("lxc.mount.entry") {
+                if let Some((_, val)) = l.split_once('=') {
+                    let v = val.trim();
+                    if v.starts_with("/dev/") {
+                        let keep = cur_dev != rm_dev;
+                        cur_dev += 1;
+                        return keep;
+                    }
+                }
+            }
+            true
+        });
     }
     fs::write(&cfg_path, format!("{}\n", lines.join("\n"))).map_err(|e| e.to_string())?;
 
@@ -2234,11 +2318,17 @@ pub fn clone_container_opts(
             fs::copy(&src_rootfs, &dst_raw).map_err(|e| format!("copy .raw disk failed: {e}"))?;
         }
         fs::create_dir_all(&dst_dir).map_err(|e| format!("mkdir dst ct failed: {e}"))?;
+        let (_, _, _, _, _, _, _, _, _, src_mounts, _, _, _, _) = read_ct_config_meta(&s);
+        let (_, _, _, _, _, src_mps) = read_ct_pve_meta(&s, &src_mounts);
         let raw_cfg = fs::read_to_string(format!("/var/lib/lxc/{s}/config")).unwrap_or_default();
         let mut lines: Vec<String> = raw_cfg
             .lines()
             .filter(|l| {
                 let t = l.trim();
+                let is_net_reset = (1..=7).any(|i| {
+                    t.starts_with(&format!("lxc.net.{i}.hwaddr"))
+                        || t.starts_with(&format!("lxc.net.{i}.veth.pair"))
+                });
                 t != "# cero-template"
                     && t != "# cero-protection: 1"
                     && !t.starts_with("# cero-ctid:")
@@ -2246,9 +2336,37 @@ pub fn clone_container_opts(
                     && !t.starts_with("lxc.net.0.hwaddr")
                     && !t.starts_with("lxc.uts.name")
                     && !t.starts_with("lxc.rootfs.path")
+                    && !is_net_reset
             })
             .map(String::from)
             .collect();
+        for row in src_mps {
+            let cols: Vec<&str> = row.split('|').collect();
+            if cols.len() >= 2 {
+                let mp_tag = cols[0];
+                let src_mp_raw = cols[1];
+                if Path::new(src_mp_raw).is_file() {
+                    let dst_mp_raw = images_dir.join(format!("ct-{d}-{mp_tag}.raw"));
+                    let dst_mp_str = dst_mp_raw.to_string_lossy().to_string();
+                    let cp_mp = Command::new("cp")
+                        .args(["--reflink=auto", "--sparse=always", src_mp_raw, &dst_mp_str])
+                        .output();
+                    if !matches!(cp_mp, Ok(ref o) if o.status.success()) {
+                        let _ = fs::copy(src_mp_raw, &dst_mp_raw);
+                    }
+                    for l in &mut lines {
+                        if l.contains(src_mp_raw) {
+                            *l = l.replace(src_mp_raw, &dst_mp_str);
+                        }
+                    }
+                }
+            }
+        }
+        for idx in 1..=7usize {
+            if lines.iter().any(|l| l.trim().starts_with(&format!("lxc.net.{idx}.type"))) {
+                lines.push(format!("lxc.net.{idx}.veth.pair = veth{new_id}i{idx}"));
+            }
+        }
         lines.push(format!("lxc.uts.name = {d}"));
         lines.push(format!("lxc.rootfs.path = loop:{dst_raw_str}"));
         lines.push(format!("# cero-ctid: {new_id}"));
@@ -2878,6 +2996,21 @@ pub fn create_ct_snapshot_named(name: &str, snap_name: Option<&str>) -> Result<(
         if Path::new(&cfg_src).exists() {
             let _ = fs::copy(&cfg_src, sdir.join("config"));
         }
+        let (_, _, _, _, _, _, _, _, _, mounts, _, _, _, _) = read_ct_config_meta(&clean);
+        let (_, _, _, _, _, mp_vols) = read_ct_pve_meta(&clean, &mounts);
+        for row in mp_vols {
+            let cols: Vec<&str> = row.split('|').collect();
+            if cols.len() >= 2 && Path::new(cols[1]).is_file() {
+                let dst_mp = sdir.join(format!("{}.raw", cols[0]));
+                let dst_mp_str = dst_mp.to_string_lossy().to_string();
+                let cp_mp = Command::new("cp")
+                    .args(["--reflink=auto", "--sparse=always", cols[1], &dst_mp_str])
+                    .output();
+                if !matches!(cp_mp, Ok(ref o) if o.status.success()) {
+                    let _ = fs::copy(cols[1], &dst_mp);
+                }
+            }
+        }
         return Ok(());
     }
     let out = Command::new("lxc-snapshot")
@@ -2931,6 +3064,23 @@ pub fn rollback_ct_snapshot(name: &str, snap_id: &str) -> Result<String, String>
         let snap_cfg = sdir.join("config");
         if snap_cfg.is_file() {
             let _ = fs::copy(&snap_cfg, format!("/var/lib/lxc/{clean}/config"));
+        }
+        let (_, _, _, _, _, _, _, _, _, mounts, _, _, _, _) = read_ct_config_meta(&clean);
+        let (_, _, _, _, _, mp_vols) = read_ct_pve_meta(&clean, &mounts);
+        for row in mp_vols {
+            let cols: Vec<&str> = row.split('|').collect();
+            if cols.len() >= 2 {
+                let src_mp = sdir.join(format!("{}.raw", cols[0]));
+                if src_mp.is_file() {
+                    let src_mp_str = src_mp.to_string_lossy().to_string();
+                    let cp_mp = Command::new("cp")
+                        .args(["--reflink=auto", "--sparse=always", &src_mp_str, cols[1]])
+                        .output();
+                    if !matches!(cp_mp, Ok(ref o) if o.status.success()) {
+                        let _ = fs::copy(&src_mp, cols[1]);
+                    }
+                }
+            }
         }
         return Ok(format!("Rolled back CT '{clean}' to snapshot '{sid}'"));
     }
@@ -3033,6 +3183,6 @@ lxc.net.1.ipv4.address = 10.10.0.5/24
         assert!(keyctl);
         assert!(fuse);
         assert_eq!(console_mode, "shell");
-        assert_eq!(nics, vec!["net1|eth1|vmbr1|10.10.0.5/24||30|"]);
+        assert_eq!(nics, vec!["net1|eth1|vmbr1|10.10.0.5/24||30||||"]);
     }
 }

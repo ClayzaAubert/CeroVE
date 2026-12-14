@@ -93,6 +93,127 @@ pub async fn download_iso_in(storage: Option<&str>, req: DownloadIsoRequest) -> 
     Ok(filename)
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct PoolVolumeEntry {
+    pub filename: String,
+    pub size_bytes: u64,
+    pub format: String,
+    pub owner: Option<String>,
+}
+
+pub fn images_dir_for(storage: Option<&str>) -> std::path::PathBuf {
+    crate::storage_pools::pool_root(storage).join("images")
+}
+
+pub fn list_pool_volumes_in(storage: Option<&str>) -> Vec<PoolVolumeEntry> {
+    let dir = images_dir_for(storage);
+    let _ = fs::create_dir_all(&dir);
+    let mut owners: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let pool_id = storage.unwrap_or("local");
+    for v in crate::kvm::list_vms().unwrap_or_default() {
+        let vm_lbl = format!("VM {} ({})", v.config.id, v.config.name);
+        if v.config.storage == pool_id {
+            owners.insert(format!("vm-{}.qcow2", v.config.id), vm_lbl.clone());
+        }
+        for (idx, _) in v.config.extra_disks.iter().enumerate() {
+            let (st, _) = crate::kvm::extra_disk_storage_and_bus(&v.config, idx);
+            if st == pool_id {
+                owners.insert(format!("vm-{}-disk-{}.qcow2", v.config.id, idx + 1), vm_lbl.clone());
+            }
+        }
+    }
+    for c in crate::lxc::list_containers().unwrap_or_default() {
+        let ct_lbl = format!("CT {} ({})", c.ctid, c.name);
+        if let Some(fnm) = std::path::Path::new(&c.rootfs_path).file_name().and_then(|s| s.to_str()) {
+            owners.insert(fnm.to_string(), ct_lbl.clone());
+        }
+        for row in c.mp_volumes {
+            if let Some(p) = row.split('|').nth(1) {
+                if let Some(fnm) = std::path::Path::new(p).file_name().and_then(|s| s.to_str()) {
+                    owners.insert(fnm.to_string(), ct_lbl.clone());
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for e in entries.flatten() {
+            if let Ok(m) = e.metadata() {
+                if m.is_file() {
+                    if let Some(name) = e.file_name().to_str() {
+                        let fmt = if name.ends_with(".qcow2") { "qcow2" } else if name.ends_with(".raw") { "raw" } else { "file" };
+                        out.push(PoolVolumeEntry {
+                            filename: name.to_string(),
+                            size_bytes: m.len(),
+                            format: fmt.into(),
+                            owner: owners.get(name).cloned(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| a.filename.cmp(&b.filename));
+    out
+}
+
+pub fn delete_orphan_volume_in(storage: Option<&str>, filename: &str) -> Result<(), String> {
+    let clean = sanitize_filename(filename)?;
+    let vols = list_pool_volumes_in(storage);
+    if let Some(v) = vols.iter().find(|v| v.filename == clean) {
+        if let Some(ref own) = v.owner {
+            return Err(format!("Volume '{clean}' is still attached to {own}"));
+        }
+    }
+    fs::remove_file(images_dir_for(storage).join(&clean)).map_err(|e| e.to_string())
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SnippetEntry {
+    pub name: String,
+    pub size_bytes: u64,
+}
+
+pub fn snippets_dir_for(storage: Option<&str>) -> std::path::PathBuf {
+    crate::storage_pools::pool_root(storage).join("snippets")
+}
+
+pub fn list_snippets_in(storage: Option<&str>) -> Vec<SnippetEntry> {
+    let dir = snippets_dir_for(storage);
+    let _ = fs::create_dir_all(&dir);
+    let mut out = Vec::new();
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for e in entries.flatten() {
+            if let Ok(m) = e.metadata() {
+                if m.is_file() {
+                    if let Some(name) = e.file_name().to_str() {
+                        out.push(SnippetEntry { name: name.to_string(), size_bytes: m.len() });
+                    }
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+pub fn read_snippet_in(storage: Option<&str>, name: &str) -> Result<String, String> {
+    let clean = sanitize_filename(name)?;
+    fs::read_to_string(snippets_dir_for(storage).join(clean)).map_err(|e| e.to_string())
+}
+
+pub fn save_snippet_in(storage: Option<&str>, name: &str, content: &str) -> Result<(), String> {
+    let clean = sanitize_filename(name)?;
+    let dir = snippets_dir_for(storage);
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    fs::write(dir.join(clean), content).map_err(|e| e.to_string())
+}
+
+pub fn delete_snippet_in(storage: Option<&str>, name: &str) -> Result<(), String> {
+    let clean = sanitize_filename(name)?;
+    fs::remove_file(snippets_dir_for(storage).join(clean)).map_err(|e| e.to_string())
+}
+
 pub fn list_block_disks() -> Vec<String> {
     let Ok(out) = Command::new("lsblk").args(["-dnpo", "NAME,SIZE,MODEL"]).output() else {
         return Vec::new();

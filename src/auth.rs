@@ -388,6 +388,10 @@ struct ApiTokenRecord {
     pub role: String,
     pub secret: String,
     pub created_at: u64,
+    #[serde(default)]
+    pub expires_at: Option<u64>,
+    #[serde(default)]
+    pub comment: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -397,6 +401,8 @@ pub struct ApiTokenView {
     pub token_name: String,
     pub role: String,
     pub created_at: u64,
+    pub expires_at: Option<u64>,
+    pub comment: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -410,6 +416,10 @@ pub struct CreateTokenRequest {
     pub user: Option<String>,
     pub token_name: String,
     pub role: String,
+    #[serde(default)]
+    pub expires_at: Option<u64>,
+    #[serde(default)]
+    pub comment: Option<String>,
 }
 
 const SESSIONS_FILE: &str = "/run/cero-ve/sessions.json";
@@ -620,8 +630,14 @@ impl AuthStore {
             }
         }
         if let Some((id, secret)) = extract_api_token(auth_header) {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
             for t in load_tokens() {
                 if t.id == id && t.secret == secret {
+                    if let Some(exp) = t.expires_at {
+                        if exp > 0 && now > exp {
+                            continue;
+                        }
+                    }
                     return Some(SessionInfo {
                         username: t.user,
                         role: t.role,
@@ -893,6 +909,8 @@ pub fn list_tokens() -> Vec<ApiTokenView> {
             token_name: t.token_name,
             role: t.role,
             created_at: t.created_at,
+            expires_at: t.expires_at,
+            comment: t.comment,
         })
         .collect()
 }
@@ -918,6 +936,8 @@ pub fn create_token(req: CreateTokenRequest) -> Result<CreatedApiToken, String> 
         role,
         secret: secret.clone(),
         created_at,
+        expires_at: req.expires_at.filter(|e| *e > 0),
+        comment: req.comment.unwrap_or_default().trim().to_string(),
     });
     save_tokens(&list)?;
     Ok(CreatedApiToken {

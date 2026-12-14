@@ -503,11 +503,25 @@ pub async fn run_ha_watchdog() {
                 if let Some(ct) = target_ct {
                     if ct.state != "running" {
                         let _ = crate::lxc::container_action(&ct.name, "start");
+                        if crate::system::get_notification_config().notify_on_ha {
+                            let _ = crate::system::dispatch_notification(
+                                "HA Auto-Recovery",
+                                &format!("Started CT {} ({}) on {}", ct.name, ct.ctid, local_host),
+                            )
+                            .await;
+                        }
                     }
                 }
             } else if let Some(vm) = vms.iter().find(|v| v.config.id == ha.vmid) {
                 if vm.status == "stopped" {
                     let _ = start_vm(ha.vmid);
+                    if crate::system::get_notification_config().notify_on_ha {
+                        let _ = crate::system::dispatch_notification(
+                            "HA Auto-Recovery",
+                            &format!("Started VM {} ({}) on {}", vm.config.name, vm.config.id, local_host),
+                        )
+                        .await;
+                    }
                 }
             }
         }
@@ -648,6 +662,24 @@ pub async fn migrate_ct_to_peer(name: &str, target_node: &str, restart_on_target
     if !Path::new(&ct_dir).exists() {
         return Err(format!("Container '{clean}' not found"));
     }
+    let ct_info = crate::lxc::list_containers()
+        .unwrap_or_default()
+        .into_iter()
+        .find(|c| c.name == clean);
+    let was_running = ct_info.as_ref().map(|c| c.state == "running").unwrap_or(false);
+    let mut raw_vols: Vec<String> = Vec::new();
+    if let Some(ref c) = ct_info {
+        if c.rootfs_path.ends_with(".raw") && Path::new(&c.rootfs_path).exists() {
+            raw_vols.push(c.rootfs_path.clone());
+        }
+        for row in &c.mp_volumes {
+            if let Some(mp_p) = row.split('|').nth(1) {
+                if mp_p.ends_with(".raw") && Path::new(mp_p).exists() {
+                    raw_vols.push(mp_p.to_string());
+                }
+            }
+        }
+    }
     let _ = crate::lxc::container_action(&clean, "stop");
     let sync = tokio::process::Command::new("rsync")
         .args([
@@ -664,7 +696,34 @@ pub async fn migrate_ct_to_peer(name: &str, target_node: &str, restart_on_target
     if !sync.status.success() {
         return Err(String::from_utf8_lossy(&sync.stderr).trim().to_string());
     }
-    if restart_on_target {
+    for rv in &raw_vols {
+        let parent = Path::new(rv).parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| "/var/lib/cero-ve/images".into());
+        let _ = tokio::process::Command::new("ssh")
+            .args([
+                "-o", "BatchMode=yes",
+                "-o", "StrictHostKeyChecking=accept-new",
+                &format!("root@{host}"),
+                &format!("mkdir -p '{}'", parent.replace('\'', "'\\''")),
+            ])
+            .status()
+            .await;
+        let rs_raw = tokio::process::Command::new("rsync")
+            .args([
+                "-a",
+                "--sparse",
+                "-e",
+                "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new",
+                rv,
+                &format!("root@{host}:{rv}"),
+            ])
+            .output()
+            .await
+            .map_err(|e| format!("rsync volume {rv} failed: {e}"))?;
+        if !rs_raw.status.success() {
+            return Err(String::from_utf8_lossy(&rs_raw.stderr).trim().to_string());
+        }
+    }
+    if restart_on_target && was_running {
         let _ = tokio::process::Command::new("ssh")
             .args([
                 "-o", "BatchMode=yes",
@@ -675,7 +734,8 @@ pub async fn migrate_ct_to_peer(name: &str, target_node: &str, restart_on_target
             .status()
             .await;
     }
-    Ok(format!("CT '{clean}' migrated to {target_node} ({host})"))
+    let _ = crate::lxc::container_action(&clean, "destroy");
+    Ok(format!("CT '{clean}' ({} volume(s)) migrated to {target_node} ({host})", raw_vols.len() + 1))
 }
 
 fn extract_host(endpoint: &str) -> String {
@@ -811,6 +871,13 @@ pub async fn migrate_vm_to_peer(vmid: u32, target_node: &str, online: bool) -> R
             return Err(String::from_utf8_lossy(&scp_disk.stderr).trim().to_string());
         }
     }
+    let _ = fs::remove_file(&cfg);
+    if efivars.exists() {
+        let _ = fs::remove_file(&efivars);
+    }
+    for (src_p, _) in &disk_transfers {
+        let _ = fs::remove_file(src_p);
+    }
     Ok(format!("VM {vmid} migrated ({} disk(s)) to {target_node} ({host})", disk_transfers.len()))
 }
 
@@ -843,8 +910,13 @@ pub async fn sync_cluster_configs() -> Result<usize, String> {
         ("/var/lib/cero-ve/fw-groups.json", "/var/lib/cero-ve/fw-groups.json"),
         ("/var/lib/cero-ve/fw-ipsets.json", "/var/lib/cero-ve/fw-ipsets.json"),
         ("/var/lib/cero-ve/fw-options.json", "/var/lib/cero-ve/fw-options.json"),
+        ("/var/lib/cero-ve/fw-guest-options.json", "/var/lib/cero-ve/fw-guest-options.json"),
         ("/etc/cero-ve/acl.json", "/etc/cero-ve/acl.json"),
         ("/etc/cero-ve/groups.json", "/etc/cero-ve/groups.json"),
+        ("/etc/cero-ve/users.json", "/etc/cero-ve/users.json"),
+        ("/etc/cero-ve/realms.json", "/etc/cero-ve/realms.json"),
+        ("/etc/cero-ve/sdn.json", "/etc/cero-ve/sdn.json"),
+        ("/etc/cero-ve/backup-schedules.json", "/etc/cero-ve/backup-schedules.json"),
         ("/etc/cero-ve/mappings.json", "/etc/cero-ve/mappings.json"),
         ("/etc/cero-ve/resource-pools.json", "/etc/cero-ve/resource-pools.json"),
         ("/etc/cero-ve/storage.json", "/etc/cero-ve/storage.json"),

@@ -124,6 +124,12 @@ pub struct UpdateFirewallRuleRequest {
     pub port: Option<String>,
     pub comment: Option<String>,
     pub enabled: Option<bool>,
+    #[serde(default)]
+    pub move_dir: Option<String>,
+}
+
+pub fn get_rule_scope(id: u32) -> Option<String> {
+    list_rules().into_iter().find(|r| r.id == id).map(|r| r.scope)
 }
 
 pub fn delete_rule(id: u32) -> Result<Vec<FirewallRule>, String> {
@@ -193,6 +199,20 @@ pub fn update_rule(id: u32, req: UpdateFirewallRuleRequest) -> Result<Vec<Firewa
         } else {
             crate::kvm::sanitize_tag(sg)?
         };
+    }
+    if let Some(ref mv) = req.move_dir {
+        let target_scope = rule.scope.clone();
+        if let Some(pos) = rules.iter().position(|r| r.id == id) {
+            if mv == "up" {
+                if let Some(prev) = (0..pos).rev().find(|&i| rules[i].scope == target_scope) {
+                    rules.swap(pos, prev);
+                }
+            } else if mv == "down" {
+                if let Some(next) = ((pos + 1)..rules.len()).find(|&i| rules[i].scope == target_scope) {
+                    rules.swap(pos, next);
+                }
+            }
+        }
     }
     let json = serde_json::to_string_pretty(&rules).map_err(|e| e.to_string())?;
     fs::write(fw_path(), json).map_err(|e| e.to_string())?;
@@ -352,12 +372,50 @@ pub fn render_nftables_ruleset_v3(
             }
         }
     }
+    let resolve_guest_net0_mac = |scope: &str| -> Option<(String, String)> {
+        if let Some(vmid_s) = scope.strip_prefix("vm:") {
+            if let Ok(vid) = vmid_s.parse::<u32>() {
+                if let Ok(cfg) = crate::kvm::get_vm_config(vid) {
+                    let mac = if cfg.mac_addr.is_empty() {
+                        crate::kvm::default_mac_for_id(vid, 0)
+                    } else {
+                        cfg.mac_addr
+                    };
+                    return Some((format!("tap{vid}i0"), mac));
+                }
+            }
+        } else if let Some(ct_ref) = scope.strip_prefix("ct:") {
+            if let Ok(cfg) = fs::read_to_string(format!("/var/lib/lxc/{ct_ref}/config")) {
+                let cid = cfg
+                    .lines()
+                    .find_map(|l| l.trim().strip_prefix("# cero-ctid:").map(|s| s.trim().to_string()))
+                    .filter(|s| s.chars().all(|c| c.is_ascii_digit()))?;
+                let mac = cfg.lines().find_map(|l| {
+                    l.trim()
+                        .split_once('=')
+                        .filter(|(k, _)| k.trim() == "lxc.net.0.hwaddr")
+                        .map(|(_, v)| v.trim().to_string())
+                })?;
+                if mac.len() == 17 {
+                    return Some((format!("veth{cid}i0"), mac));
+                }
+            }
+        }
+        None
+    };
+
     for (scope, gopt) in guest_opts {
         if !gopt.enabled {
             continue;
         }
         if let Some(match_if) = scope_iface_pattern(scope) {
             let chain_if = match_if.replace('*', "all");
+            if gopt.macfilter {
+                if let Some((if0, mac0)) = resolve_guest_net0_mac(scope) {
+                    let entry = guest_chains.entry((match_if.clone(), chain_if.clone(), "out".into())).or_default();
+                    entry.insert(0, format!("    iifname \"{if0}\" ether saddr != {} drop\n", mac0.to_lowercase()));
+                }
+            }
             if gopt.policy_in != "ACCEPT" {
                 let entry = guest_chains.entry((match_if.clone(), chain_if.clone(), "in".into())).or_default();
                 if gopt.dhcp {

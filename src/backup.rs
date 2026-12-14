@@ -1616,6 +1616,21 @@ pub fn delete_schedule(id: u64) -> Result<(), String> {
     save_schedules(&list)
 }
 
+pub fn schedule_is_due(now: u64, last_run: u64, interval_hours: u64, start_time: &str) -> bool {
+    let st = start_time.trim();
+    if let Some((hh, mm)) = st.split_once(':') {
+        if let (Ok(h), Ok(m)) = (hh.parse::<u64>(), mm.parse::<u64>()) {
+            if h < 24 && m < 60 {
+                let day_start = (now / 86400) * 86400;
+                let target_ts = day_start + h * 3600 + m * 60;
+                let min_gap = interval_hours.saturating_mul(3600).min(3600);
+                return now >= target_ts && last_run < target_ts && now.saturating_sub(last_run) >= min_gap;
+            }
+        }
+    }
+    now.saturating_sub(last_run) >= interval_hours.saturating_mul(3600)
+}
+
 pub async fn run_due_schedules() {
     let mut list = list_schedules();
     let now = now_secs();
@@ -1624,8 +1639,7 @@ pub async fn run_due_schedules() {
         if !sched.enabled {
             continue;
         }
-        let interval_secs = sched.interval_hours.saturating_mul(3600);
-        if now.saturating_sub(sched.last_run) < interval_secs {
+        if !schedule_is_due(now, sched.last_run, sched.interval_hours, &sched.start_time) {
             continue;
         }
         let st = Some(sched.target_storage.as_str());
@@ -1639,17 +1653,21 @@ pub async fn run_due_schedules() {
                     .collect(),
             };
             for ct in ct_targets {
-                let was_running = sched.mode == "stop"
+                let was_running = (sched.mode == "stop" || sched.mode == "suspend")
                     && crate::lxc::list_containers()
                         .unwrap_or_default()
                         .iter()
                         .any(|c| c.name == ct && c.state == "running");
-                if was_running {
+                if was_running && sched.mode == "stop" {
                     let _ = crate::lxc::container_action(&ct, "stop");
+                } else if was_running && sched.mode == "suspend" {
+                    let _ = std::process::Command::new("lxc-freeze").args(["-n", &ct]).status();
                 }
                 let _ = create_ct_backup_in(&ct, st, &sched.compression).await;
-                if was_running {
+                if was_running && sched.mode == "stop" {
                     let _ = crate::lxc::container_action(&ct, "start");
+                } else if was_running && sched.mode == "suspend" {
+                    let _ = std::process::Command::new("lxc-unfreeze").args(["-n", &ct]).status();
                 }
                 if let Ok(all) = list_backups_in(st) {
                     let p_vzdump = format!("vzdump-lxc-{ct}-");
@@ -1681,19 +1699,7 @@ pub async fn run_due_schedules() {
                     .collect(),
             };
             for vmid in targets {
-                let was_running = sched.mode == "stop"
-                    && list_vms()
-                        .unwrap_or_default()
-                        .iter()
-                        .any(|v| v.config.id == vmid && v.status == "running");
-                if was_running {
-                    let _ = crate::kvm::stop_vm(vmid, false);
-                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                }
-                let _ = create_vm_backup_in(vmid, st, &sched.compression).await;
-                if was_running {
-                    let _ = crate::kvm::start_vm(vmid);
-                }
+                let _ = create_vm_backup_opts(vmid, st, &sched.compression, &sched.mode).await;
                 if let Ok(all) = list_backups_in(st) {
                     let prefix = format!("cero-backup-vm-{vmid}-");
                     let matching: Vec<_> = all
@@ -1712,6 +1718,13 @@ pub async fn run_due_schedules() {
                     }
                 }
             }
+        }
+        if crate::system::get_notification_config().notify_on_backup {
+            let _ = crate::system::dispatch_notification(
+                "Scheduled Backup Completed",
+                &format!("Backup job #{} ({}) finished on storage '{}'", sched.id, sched.mode, sched.target_storage),
+            )
+            .await;
         }
         sched.last_run = now;
         changed = true;
@@ -2020,6 +2033,9 @@ fn parse_vma_qemu_conf(vmid: u32, filename: &str, conf: &str, disk_bytes: u64) -
         os_type: "linux".into(),
         secure_boot: false,
         protection: false,
+        rng: true,
+        tablet: true,
+        localtime: false,
         extra_disk_meta: Vec::new(),
     }
 }
@@ -2307,5 +2323,14 @@ mod tests {
         assert!(del.contains(&"b1".to_string()));
         assert!(!del.contains(&"b0".to_string()));
         assert!(!del.contains(&"b2".to_string()));
+    }
+
+    #[test]
+    fn evaluates_schedule_start_time_window() {
+        let day0 = 1_700_000_000u64 / 86400 * 86400;
+        assert!(!schedule_is_due(day0 + 3600, 0, 24, "02:00"));
+        assert!(schedule_is_due(day0 + 7200, 0, 24, "02:00"));
+        assert!(!schedule_is_due(day0 + 7300, day0 + 7205, 24, "02:00"));
+        assert!(schedule_is_due(day0 + 86400 + 7200, day0 + 7205, 24, "02:00"));
     }
 }

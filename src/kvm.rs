@@ -261,6 +261,12 @@ pub struct VmConfig {
     pub secure_boot: bool,
     #[serde(default)]
     pub protection: bool,
+    #[serde(default = "default_true")]
+    pub rng: bool,
+    #[serde(default = "default_true")]
+    pub tablet: bool,
+    #[serde(default)]
+    pub localtime: bool,
     #[serde(default)]
     pub extra_disk_meta: Vec<ExtraDiskMeta>,
 }
@@ -360,6 +366,9 @@ pub struct CreateVmRequest {
     pub os_type: Option<String>,
     pub secure_boot: Option<bool>,
     pub protection: Option<bool>,
+    pub rng: Option<bool>,
+    pub tablet: Option<bool>,
+    pub localtime: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -399,9 +408,13 @@ pub struct UpdateVmRequest {
     pub tags: Option<Vec<String>>,
     pub clear_pending: Option<bool>,
     pub remove_cloudinit: Option<bool>,
+    pub remove_virtiofs_idx: Option<usize>,
     pub os_type: Option<String>,
     pub secure_boot: Option<bool>,
     pub protection: Option<bool>,
+    pub rng: Option<bool>,
+    pub tablet: Option<bool>,
+    pub localtime: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1308,6 +1321,9 @@ pub fn create_vm(req: CreateVmRequest) -> Result<VmView, String> {
         os_type: req.os_type.unwrap_or_else(|| "linux".into()),
         secure_boot: req.secure_boot.unwrap_or(false),
         protection: req.protection.unwrap_or(false),
+        rng: req.rng.unwrap_or(true),
+        tablet: req.tablet.unwrap_or(true),
+        localtime: req.localtime.unwrap_or(false),
         extra_disk_meta: Vec::new(),
     };
 
@@ -1479,6 +1495,20 @@ pub fn update_vm(id: u32, req: UpdateVmRequest) -> Result<VmConfig, String> {
     if let Some(pr) = req.protection {
         cfg.protection = pr;
     }
+    if let Some(r) = req.rng {
+        cfg.rng = r;
+    }
+    if let Some(tb) = req.tablet {
+        cfg.tablet = tb;
+    }
+    if let Some(lt) = req.localtime {
+        cfg.localtime = lt;
+    }
+    if let Some(rm_fs) = req.remove_virtiofs_idx {
+        if rm_fs < cfg.virtiofs_shares.len() {
+            cfg.virtiofs_shares.remove(rm_fs);
+        }
+    }
     if req.remove_cloudinit.unwrap_or(false) {
         cfg.cloudinit = None;
         let _ = fs::remove_file(vm_cloudinit_path(id));
@@ -1606,7 +1636,7 @@ pub fn start_vm_with_incoming(id: u32, incoming_port: Option<u16>) -> Result<(),
         cmd.args(["-loadvm", "cero-hibernate"]);
     }
 
-    if cfg.os_type == "windows" {
+    if cfg.os_type == "windows" || cfg.localtime {
         cmd.args(["-rtc", "base=localtime,driftfix=slew"]);
     }
 
@@ -1645,7 +1675,7 @@ pub fn start_vm_with_incoming(id: u32, incoming_port: Option<u16>) -> Result<(),
         "serial0" => { cmd.args(["-vga", "none"]); }
         _ => { cmd.args(["-vga", "std"]); }
     }
-    if cfg.display != "serial0" {
+    if cfg.display != "serial0" && cfg.tablet {
         cmd.args(["-usb", "-device", "usb-tablet"]);
     }
 
@@ -1660,6 +1690,11 @@ pub fn start_vm_with_incoming(id: u32, incoming_port: Option<u16>) -> Result<(),
     cmd.args(["-boot", &format!("order={}", if cfg.boot_order.is_empty() { "dc" } else { &cfg.boot_order })]);
 
     let ci_iso = vm_cloudinit_path(id);
+    if !ci_iso.exists() {
+        if let Some(ref ci) = cfg.cloudinit {
+            let _ = generate_cloudinit_iso(id, ci.clone());
+        }
+    }
     if ci_iso.exists() {
         cmd.args([
             "-drive",
@@ -1789,6 +1824,12 @@ pub fn start_vm_with_incoming(id: u32, incoming_port: Option<u16>) -> Result<(),
     }
 
     cmd.args(["-device", "virtio-balloon-pci"]);
+    if cfg.rng && Path::new("/dev/urandom").exists() {
+        cmd.args([
+            "-object", "rng-random,filename=/dev/urandom,id=rng0",
+            "-device", "virtio-rng-pci,rng=rng0,max-bytes=1024,period=1000",
+        ]);
+    }
     if cfg.agent {
         cmd.args([
             "-chardev", &format!("socket,path={},server=on,wait=off,id=qga0", vm_qga_path(id).display()),
@@ -1848,11 +1889,43 @@ pub fn start_vm_with_incoming(id: u32, incoming_port: Option<u16>) -> Result<(),
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
+    apply_vm_cgroup_and_balloon(id, &cfg);
     if cfg.hibernated {
         cfg.hibernated = false;
         let _ = fs::write(vm_config_path(id), serde_json::to_string_pretty(&cfg).unwrap_or_default());
     }
     Ok(())
+}
+
+fn apply_vm_cgroup_and_balloon(id: u32, cfg: &VmConfig) {
+    if let Some(pid) = read_running_pid(id) {
+        if Path::new("/sys/fs/cgroup/cgroup.controllers").exists() {
+            let cg_dir = format!("/sys/fs/cgroup/cero-vm-{id}");
+            if fs::create_dir_all(&cg_dir).is_ok() {
+                if cfg.cpu_limit > 0.0 {
+                    let quota = ((cfg.cpu_limit.clamp(0.05, 128.0) * 100_000.0).round() as u64).max(5_000);
+                    let _ = fs::write(format!("{cg_dir}/cpu.max"), format!("{quota} 100000"));
+                } else {
+                    let _ = fs::write(format!("{cg_dir}/cpu.max"), "max 100000");
+                }
+                let weight = (cfg.cpu_units.clamp(8, 10000) / 10).clamp(1, 10000);
+                let _ = fs::write(format!("{cg_dir}/cpu.weight"), weight.to_string());
+                let _ = fs::write(format!("{cg_dir}/cgroup.procs"), pid.to_string());
+            }
+        }
+    }
+    #[cfg(unix)]
+    if cfg.balloon_min_mb > 0 && cfg.balloon_min_mb <= cfg.memory_mb {
+        use std::io::Write;
+        use std::os::unix::net::UnixStream as StdUnixStream;
+        use std::time::Duration;
+        if let Ok(mut s) = StdUnixStream::connect(vm_qmp_path(id)) {
+            let _ = s.set_write_timeout(Some(Duration::from_millis(80)));
+            let bytes = cfg.memory_mb.saturating_mul(1024 * 1024);
+            let cmd = format!("{{\"execute\":\"qmp_capabilities\"}}\n{{\"execute\":\"balloon\",\"arguments\":{{\"value\":{bytes}}}}}\n");
+            let _ = s.write_all(cmd.as_bytes());
+        }
+    }
 }
 
 pub async fn qmp_shutdown(id: u32) -> Result<(), String> {
@@ -2323,6 +2396,9 @@ pub fn clone_vm_full_opts(
     cloned.protection = false;
     let json = serde_json::to_string_pretty(&cloned).map_err(|e| e.to_string())?;
     fs::write(vm_config_path(new_id), json).map_err(|e| e.to_string())?;
+    if let Some(ref ci) = cloned.cloudinit {
+        let _ = generate_cloudinit_iso(new_id, ci.clone());
+    }
     Ok(VmView {
         config: cloned,
         status: "stopped".into(),

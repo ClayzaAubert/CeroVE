@@ -545,6 +545,35 @@
       </form>
     </dialog>
 
+    <!-- Firewall Rule Edit Modal -->
+    <dialog class="modal modal-wizard" id="fw-edit-modal" aria-labelledby="fwem-title">
+      <form id="fw-edit-form" class="modal-card">
+        <div class="modal-header">
+          <h2 id="fwem-title">Edit Firewall Rule</h2>
+          <button type="button" class="icon-btn" data-close-modal="fw-edit-modal" aria-label="Close">&times;</button>
+        </div>
+        <input type="hidden" name="id" id="fwem-id" />
+        <div class="field-row">
+          <div class="field-group"><label for="fwem-dir">Direction</label><select id="fwem-dir" name="direction"><option value="IN">IN</option><option value="OUT">OUT</option></select></div>
+          <div class="field-group"><label for="fwem-act">Action</label><select id="fwem-act" name="action"><option value="ACCEPT">ACCEPT</option><option value="DROP">DROP</option><option value="REJECT">REJECT</option></select></div>
+          <div class="field-group"><label for="fwem-proto">Protocol</label><select id="fwem-proto" name="protocol"><option value="tcp">TCP</option><option value="udp">UDP</option><option value="icmp">ICMP</option><option value="icmpv6">ICMPv6</option></select></div>
+        </div>
+        <div class="field-row">
+          <div class="field-group"><label for="fwem-ip">Remote IP / Alias / +IPSet</label><input id="fwem-ip" name="target_ip" placeholder="any, lan_net, or +mgmt" /></div>
+          <div class="field-group"><label for="fwem-port">Port(s)</label><input id="fwem-port" name="port" placeholder="80,443 or any" /></div>
+        </div>
+        <div class="field-row">
+          <div class="field-group"><label for="fwem-sg">Security Group (opt.)</label><select id="fwem-sg" name="security_group"><option value="">Manual Proto/Port</option></select></div>
+          <div class="field-group"><label for="fwem-cmt">Comment</label><input id="fwem-cmt" name="comment" /></div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn-secondary" data-close-modal="fw-edit-modal">Cancel</button>
+          <div class="spacer"></div>
+          <button type="submit" class="btn-primary">Save Rule</button>
+        </div>
+      </form>
+    </dialog>
+
     <script src="/assets/app.js" defer></script>
   </body>
 </html>

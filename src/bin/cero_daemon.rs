@@ -50,10 +50,10 @@ use cero_core::enterprise::{
 };
 use cero_core::firewall::{
     add_alias, add_ipset, add_rule, add_security_group, apply_nftables, delete_alias, delete_ipset,
-    delete_rule, delete_security_group, get_fw_options, get_guest_fw_options, list_aliases,
-    list_ipsets, list_rules, list_security_groups, read_firewall_log, save_fw_options,
-    save_guest_fw_options, update_rule, AddFirewallRuleRequest, FwOptions, GuestFwOptions,
-    UpdateFirewallRuleRequest,
+    delete_rule, delete_security_group, get_fw_options, get_guest_fw_options, get_rule_scope,
+    list_aliases, list_ipsets, list_rules, list_security_groups, read_firewall_log,
+    save_fw_options, save_guest_fw_options, update_rule, AddFirewallRuleRequest, FwOptions,
+    GuestFwOptions, UpdateFirewallRuleRequest,
 };
 use cero_core::kvm::{
     add_vm_disk_opts, change_vm_cdrom, clone_vm_full_opts, convert_to_template, create_snapshot,
@@ -94,8 +94,9 @@ use cero_core::smb::{
     AddShareRequest, SetSmbUserRequest,
 };
 use cero_core::storage::{
-    delete_iso_in, download_iso_in, isos_dir_for, list_block_disks, list_isos_in,
-    sanitize_filename, DownloadIsoRequest,
+    delete_iso_in, delete_orphan_volume_in, delete_snippet_in, download_iso_in, isos_dir_for,
+    list_block_disks, list_isos_in, list_pool_volumes_in, list_snippets_in, read_snippet_in,
+    sanitize_filename, save_snippet_in, DownloadIsoRequest,
 };
 use cero_core::storage_pools::{
     add_pool, create_lvm_thin, create_zfs_pool, create_zfs_snapshot, delete_pool,
@@ -567,6 +568,10 @@ async fn main() {
         .route("/api/v1/storage/isos/download", post(api_download_iso))
         .route("/api/v1/storage/isos/upload", post(api_upload_iso).layer(DefaultBodyLimit::disable()))
         .route("/api/v1/storage/isos/{name}", delete(api_delete_iso))
+        .route("/api/v1/storage/volumes", get(api_list_pool_volumes))
+        .route("/api/v1/storage/volumes/{name}", delete(api_delete_orphan_volume))
+        .route("/api/v1/storage/snippets", get(api_list_snippets).post(api_save_snippet))
+        .route("/api/v1/storage/snippets/{name}", get(api_read_snippet).delete(api_delete_snippet))
         .with_state(state);
 
     let listener = tokio::net::TcpListener::bind(bind_addr)
@@ -1376,6 +1381,56 @@ async fn api_delete_iso(State(state): State<AppState>, headers: HeaderMap, Query
     }
 }
 
+#[derive(Deserialize)]
+struct SaveSnippetReq {
+    name: String,
+    content: String,
+}
+
+async fn api_list_pool_volumes(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<StorageQuery>) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": list_pool_volumes_in(q.storage.as_deref()) })).into_response()
+}
+
+async fn api_delete_orphan_volume(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<StorageQuery>, Path(name): Path<String>) -> impl IntoResponse {
+    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    let res = delete_orphan_volume_in(q.storage.as_deref(), &name);
+    state.tasks.record_instant("volume-delete", &name, &res).await;
+    match res {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_list_snippets(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<StorageQuery>) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": list_snippets_in(q.storage.as_deref()) })).into_response()
+}
+
+async fn api_read_snippet(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<StorageQuery>, Path(name): Path<String>) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    match read_snippet_in(q.storage.as_deref(), &name) {
+        Ok(content) => Json(json!({ "name": name, "content": content })).into_response(),
+        Err(e) => (StatusCode::NOT_FOUND, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_save_snippet(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<StorageQuery>, Json(req): Json<SaveSnippetReq>) -> impl IntoResponse {
+    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    match save_snippet_in(q.storage.as_deref(), &req.name, &req.content) {
+        Ok(()) => (StatusCode::CREATED, Json(json!({ "ok": true }))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_delete_snippet(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<StorageQuery>, Path(name): Path<String>) -> impl IntoResponse {
+    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    match delete_snippet_in(q.storage.as_deref(), &name) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
 async fn api_get_cluster(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
     Json(json!({ "data": load_cluster() })).into_response()
@@ -1459,7 +1514,19 @@ async fn api_update_fw(
     Path(id): Path<u32>,
     Json(req): Json<UpdateFirewallRuleRequest>,
 ) -> impl IntoResponse {
-    if let Err(e) = require_pve_admin(&state, &headers).await { return e.into_response(); }
+    let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let existing_scope = get_rule_scope(id).unwrap_or_else(|| "datacenter".into());
+    let req_scope = req.scope.as_deref().unwrap_or(&existing_scope);
+    let allowed = if let Some(vid) = existing_scope.strip_prefix("vm:") {
+        can_access_object(&info, &format!("/vms/{vid}"), true) && (req_scope == existing_scope || info.is_pve_admin())
+    } else if let Some(ct) = existing_scope.strip_prefix("ct:") {
+        can_access_object(&info, &format!("/cts/{ct}"), true) && (req_scope == existing_scope || info.is_pve_admin())
+    } else {
+        info.is_pve_admin()
+    };
+    if !allowed {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for firewall rule #{id}") }))).into_response();
+    }
     match update_rule(id, req) {
         Ok(rules) => Json(json!({ "data": rules })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
@@ -1467,7 +1534,18 @@ async fn api_update_fw(
 }
 
 async fn api_delete_fw(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<u32>) -> impl IntoResponse {
-    if let Err(e) = require_pve_admin(&state, &headers).await { return e.into_response(); }
+    let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let existing_scope = get_rule_scope(id).unwrap_or_else(|| "datacenter".into());
+    let allowed = if let Some(vid) = existing_scope.strip_prefix("vm:") {
+        can_access_object(&info, &format!("/vms/{vid}"), true)
+    } else if let Some(ct) = existing_scope.strip_prefix("ct:") {
+        can_access_object(&info, &format!("/cts/{ct}"), true)
+    } else {
+        info.is_pve_admin()
+    };
+    if !allowed {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for firewall rule #{id}") }))).into_response();
+    }
     match delete_rule(id) {
         Ok(rules) => Json(json!({ "data": rules })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
