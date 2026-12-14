@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
@@ -118,18 +119,162 @@ pub struct UpdateContainerRequest {
     pub remove_mount_idx: Option<usize>,
 }
 
+pub fn validate_ip_cidr(raw: &str, v6: bool) -> Result<String, String> {
+    let s = raw.trim();
+    let Some((ip_part, mask_part)) = s.split_once('/') else {
+        return Err(if v6 {
+            format!("Invalid IPv6 CIDR '{s}' (expected e.g. fd00::100/64)")
+        } else {
+            format!("Invalid IPv4 CIDR '{s}' (expected e.g. 192.168.100.100/24)")
+        });
+    };
+    let mask = mask_part.parse::<u8>().map_err(|_| {
+        format!(
+            "Invalid {} prefix mask in '{s}'",
+            if v6 { "IPv6" } else { "IPv4" }
+        )
+    })?;
+    if v6 {
+        ip_part
+            .parse::<Ipv6Addr>()
+            .map_err(|_| format!("Invalid IPv6 CIDR '{s}' (expected e.g. fd00::100/64)"))?;
+        if mask > 128 {
+            return Err(format!("Invalid IPv6 prefix /{mask} (must be 0-128)"));
+        }
+    } else {
+        ip_part
+            .parse::<Ipv4Addr>()
+            .map_err(|_| format!("Invalid IPv4 CIDR '{s}' (expected e.g. 192.168.100.100/24)"))?;
+        if mask > 32 {
+            return Err(format!("Invalid IPv4 prefix /{mask} (must be 0-32)"));
+        }
+    }
+    Ok(s.to_string())
+}
+
+pub fn validate_ip_addr(raw: &str, v6: bool) -> Result<String, String> {
+    let s = raw.trim();
+    if v6 {
+        s.parse::<Ipv6Addr>()
+            .map_err(|_| format!("Invalid IPv6 gateway '{s}'"))?;
+    } else {
+        s.parse::<Ipv4Addr>()
+            .map_err(|_| format!("Invalid IPv4 gateway '{s}' (expected e.g. 192.168.100.1)"))?;
+    }
+    Ok(s.to_string())
+}
+
+fn build_container_view(
+    name: String,
+    state: String,
+    ipv4: String,
+    ipv6: String,
+    autostart: bool,
+    pid_opt: Option<u32>,
+    fallback_idx: u32,
+) -> ContainerView {
+    let (
+        ctid_opt,
+        cores,
+        memory_max_mb,
+        swap_max_mb,
+        bridge,
+        arch,
+        unprivileged,
+        nesting,
+        is_template,
+        mounts,
+        devices,
+        tags,
+        startup_order,
+        rootfs_path,
+    ) = read_ct_config_meta(&name);
+    let ctid = ctid_opt.unwrap_or(100 + fallback_idx);
+    let (disk_gb, disk_used_bytes, disk_total_bytes) = read_ct_disk_usage(&rootfs_path);
+    let memory_used_bytes = read_ct_cgroup_u64(&name, "memory.current");
+    let swap_used_bytes = read_ct_cgroup_u64(&name, "memory.swap.current");
+    let cpu_usage_usec = read_ct_cpu_usec(&name);
+    let disk_io_bytes = read_ct_io_bytes(&name);
+    let pid = pid_opt.or_else(|| find_ct_pid(&name));
+    let uptime_secs = pid.map(proc_uptime_secs).unwrap_or(0);
+    let net_bytes = pid.map(read_proc_net_bytes).unwrap_or(0);
+    let dns = read_ct_dns(&name, &rootfs_path);
+    let (vlan, rate_mbps, mac_addr) = read_ct_net_extras(&name);
+    ContainerView {
+        ctid,
+        name,
+        state,
+        ipv4,
+        ipv6,
+        autostart,
+        cores,
+        memory_max_mb,
+        swap_max_mb,
+        memory_used_bytes,
+        swap_used_bytes,
+        cpu_usage_usec,
+        disk_io_bytes,
+        net_bytes,
+        uptime_secs,
+        bridge,
+        arch,
+        unprivileged,
+        nesting,
+        is_template,
+        mounts,
+        devices,
+        tags,
+        startup_order,
+        dns,
+        rootfs_path,
+        disk_gb,
+        disk_used_bytes,
+        disk_total_bytes,
+        vlan,
+        rate_mbps,
+        mac_addr,
+    }
+}
+
 pub fn list_containers() -> Result<Vec<ContainerView>, String> {
-    let Ok(out) = Command::new("lxc-ls")
+    let mut list = match Command::new("lxc-ls")
         .args(["-f", "-F", "NAME,STATE,IPV4,IPV6,AUTOSTART,PID"])
         .output()
-    else {
-        return Ok(Vec::new());
+    {
+        Ok(out) if out.status.success() => parse_lxc_ls(&String::from_utf8_lossy(&out.stdout)),
+        _ => Vec::new(),
     };
-    if !out.status.success() {
-        return Ok(Vec::new());
+    // Scan /var/lib/lxc/*/config so a single malformed config never hides a CT from the sidebar
+    if let Ok(entries) = fs::read_dir("/var/lib/lxc") {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let cfg_path = entry.path().join("config");
+            if !cfg_path.is_file() || list.iter().any(|c| c.name == name) {
+                continue;
+            }
+            let autostart = fs::read_to_string(&cfg_path)
+                .map(|raw| {
+                    raw.lines().any(|l| {
+                        l.split_once('=')
+                            .map(|(k, v)| k.trim() == "lxc.start.auto" && v.trim() == "1")
+                            .unwrap_or(false)
+                    })
+                })
+                .unwrap_or(false);
+            let idx = list.len() as u32;
+            list.push(build_container_view(
+                name,
+                "stopped".into(),
+                "-".into(),
+                "-".into(),
+                autostart,
+                None,
+                idx,
+            ));
+        }
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    Ok(parse_lxc_ls(&text))
+    list.sort_by_key(|c| c.ctid);
+    Ok(list)
 }
 
 pub fn parse_lxc_ls(output: &str) -> Vec<ContainerView> {
@@ -149,53 +294,9 @@ pub fn parse_lxc_ls(output: &str) -> Vec<ContainerView> {
             } else {
                 ("-".to_string(), cols[3], None)
             };
-            let (ctid_opt, cores, memory_max_mb, swap_max_mb, bridge, arch, unprivileged, nesting, is_template, mounts, devices, tags, startup_order, rootfs_path) =
-                read_ct_config_meta(&name);
-            let ctid = ctid_opt.unwrap_or(100 + (list.len() as u32));
-            let (disk_gb, disk_used_bytes, disk_total_bytes) = read_ct_disk_usage(&rootfs_path);
-            let memory_used_bytes = read_ct_cgroup_u64(&name, "memory.current");
-            let swap_used_bytes = read_ct_cgroup_u64(&name, "memory.swap.current");
-            let cpu_usage_usec = read_ct_cpu_usec(&name);
-            let disk_io_bytes = read_ct_io_bytes(&name);
-            let pid = pid_opt.or_else(|| find_ct_pid(&name));
-            let uptime_secs = pid.map(proc_uptime_secs).unwrap_or(0);
-            let net_bytes = pid.map(read_proc_net_bytes).unwrap_or(0);
-            let dns = read_ct_dns(&name, &rootfs_path);
-            let (vlan, rate_mbps, mac_addr) = read_ct_net_extras(&name);
-            list.push(ContainerView {
-                ctid,
-                name,
-                state,
-                ipv4,
-                ipv6,
-                autostart: autostart_col == "1" || autostart_col.eq_ignore_ascii_case("yes"),
-                cores,
-                memory_max_mb,
-                swap_max_mb,
-                memory_used_bytes,
-                swap_used_bytes,
-                cpu_usage_usec,
-                disk_io_bytes,
-                net_bytes,
-                uptime_secs,
-                bridge,
-                arch,
-                unprivileged,
-                nesting,
-                is_template,
-                mounts,
-                devices,
-                tags,
-                startup_order,
-                dns,
-                rootfs_path,
-                disk_gb,
-                disk_used_bytes,
-                disk_total_bytes,
-                vlan,
-                rate_mbps,
-                mac_addr,
-            });
+            let autostart = autostart_col == "1" || autostart_col.eq_ignore_ascii_case("yes");
+            let idx = list.len() as u32;
+            list.push(build_container_view(name, state, ipv4, ipv6, autostart, pid_opt, idx));
         }
     }
     list.sort_by_key(|c| c.ctid);
@@ -608,6 +709,20 @@ pub fn create_container(req: CreateContainerRequest) -> Result<(), String> {
     }
     let arch = sanitize_tag(req.arch.as_deref().unwrap_or("amd64"))?;
 
+    // Validate static IP/gateway format before running lxc-create (Proxmox JSONSchema parity)
+    if let Some(ip) = req.ip_cidr.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        validate_ip_cidr(ip, false)?;
+    }
+    if let Some(gw) = req.gateway.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        validate_ip_addr(gw, false)?;
+    }
+    if let Some(ip6) = req.ipv6_cidr.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        validate_ip_cidr(ip6, true)?;
+    }
+    if let Some(gw6) = req.ipv6_gateway.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        validate_ip_addr(gw6, true)?;
+    }
+
     let out = Command::new("lxc-create")
         .args([
             "-n",
@@ -731,9 +846,13 @@ pub fn create_container(req: CreateContainerRequest) -> Result<(), String> {
     let cfg_path = format!("/var/lib/lxc/{name}/config");
     if let Ok(raw_cfg) = fs::read_to_string(&cfg_path) {
         // Strip inherited lxc.net.0.* defaults (e.g. Debian 13 default `lxc.net.0.type = empty`) so veth bridge config is clean
+        let strip_aa = !has_lxc_apparmor_profile();
         let mut lines: Vec<String> = raw_cfg
             .lines()
-            .filter(|l| !l.trim().starts_with("lxc.net.0."))
+            .filter(|l| {
+                let t = l.trim();
+                !t.starts_with("lxc.net.0.") && !(strip_aa && t.starts_with("lxc.apparmor.profile"))
+            })
             .map(|l| {
                 if rootfs_path != orig_rootfs && l.trim().starts_with("lxc.rootfs.path") {
                     format!("lxc.rootfs.path = {rootfs_spec}")
@@ -867,6 +986,7 @@ pub fn update_container(name: &str, req: UpdateContainerRequest) -> Result<(), S
     let cfg_path = format!("/var/lib/lxc/{clean}/config");
     let raw = fs::read_to_string(&cfg_path).map_err(|_| format!("Container '{clean}' config not found"))?;
     let mut updates: Vec<(&str, String)> = Vec::new();
+    let mut removals: Vec<&str> = Vec::new();
     if let Some(mem) = req.memory_mb {
         updates.push(("lxc.cgroup2.memory.max", format!("{}M", mem.max(128))));
     }
@@ -879,21 +999,43 @@ pub fn update_container(name: &str, req: UpdateContainerRequest) -> Result<(), S
     if let Some(br) = req.bridge.as_deref().and_then(|b| sanitize_tag(b).ok()) {
         updates.push(("lxc.net.0.link", br));
     }
-    if let Some(ip) = req.ip_cidr.as_deref().map(str::trim).filter(|s| !s.contains('\n')) {
-        if !ip.is_empty() {
-            updates.push(("lxc.net.0.ipv4.address", ip.to_string()));
+    if let Some(ip_raw) = req.ip_cidr.as_deref() {
+        let ip = ip_raw.trim();
+        if ip.is_empty() {
+            removals.push("lxc.net.0.ipv4.address");
+            if req.gateway.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                removals.push("lxc.net.0.ipv4.gateway");
+            }
+        } else {
+            updates.push(("lxc.net.0.ipv4.address", validate_ip_cidr(ip, false)?));
         }
     }
-    if let Some(gw) = req.gateway.as_deref().map(str::trim).filter(|s| !s.contains('\n')) {
-        if !gw.is_empty() {
-            updates.push(("lxc.net.0.ipv4.gateway", gw.to_string()));
+    if let Some(gw_raw) = req.gateway.as_deref() {
+        let gw = gw_raw.trim();
+        if gw.is_empty() {
+            removals.push("lxc.net.0.ipv4.gateway");
+        } else {
+            updates.push(("lxc.net.0.ipv4.gateway", validate_ip_addr(gw, false)?));
         }
     }
-    if let Some(ip6) = req.ipv6_cidr.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.contains('\n')) {
-        updates.push(("lxc.net.0.ipv6.address", ip6.to_string()));
+    if let Some(ip6_raw) = req.ipv6_cidr.as_deref() {
+        let ip6 = ip6_raw.trim();
+        if ip6.is_empty() {
+            removals.push("lxc.net.0.ipv6.address");
+            if req.ipv6_gateway.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                removals.push("lxc.net.0.ipv6.gateway");
+            }
+        } else {
+            updates.push(("lxc.net.0.ipv6.address", validate_ip_cidr(ip6, true)?));
+        }
     }
-    if let Some(gw6) = req.ipv6_gateway.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.contains('\n')) {
-        updates.push(("lxc.net.0.ipv6.gateway", gw6.to_string()));
+    if let Some(gw6_raw) = req.ipv6_gateway.as_deref() {
+        let gw6 = gw6_raw.trim();
+        if gw6.is_empty() {
+            removals.push("lxc.net.0.ipv6.gateway");
+        } else {
+            updates.push(("lxc.net.0.ipv6.gateway", validate_ip_addr(gw6, true)?));
+        }
     }
     if let Some(mac) = req.mac_addr.as_deref().map(str::trim).filter(|m| m.len() == 17 && m.chars().all(|c| c.is_ascii_hexdigit() || c == ':')) {
         updates.push(("lxc.net.0.hwaddr", mac.to_string()));
@@ -913,6 +1055,7 @@ pub fn update_container(name: &str, req: UpdateContainerRequest) -> Result<(), S
         .filter(|l| {
             let t = l.trim();
             !updates.iter().any(|(k, _)| t.starts_with(k) && t[k.len()..].trim_start().starts_with('='))
+                && !removals.iter().any(|k| t.starts_with(k) && t[k.len()..].trim_start().starts_with('='))
         })
         .map(String::from)
         .collect();
@@ -1739,5 +1882,18 @@ mod tests {
         assert!(out.contains("via: 192.168.100.55"));
         assert!(out.contains("addresses: [1.1.1.1, 8.8.8.8]"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validates_ct_ip_cidr_and_gateway() {
+        assert_eq!(validate_ip_cidr("192.168.100.100/24", false).unwrap(), "192.168.100.100/24");
+        assert!(validate_ip_cidr("192.168.100/24", false).is_err());
+        assert!(validate_ip_cidr("192.168.100.100", false).is_err());
+        assert!(validate_ip_cidr("192.168.100.100/33", false).is_err());
+        assert_eq!(validate_ip_addr("192.168.100.55", false).unwrap(), "192.168.100.55");
+        assert!(validate_ip_addr("192.168.100", false).is_err());
+        assert_eq!(validate_ip_cidr("fd00::100/64", true).unwrap(), "fd00::100/64");
+        assert!(validate_ip_cidr("fd00::100/129", true).is_err());
+        assert_eq!(validate_ip_addr("fd00::1", true).unwrap(), "fd00::1");
     }
 }

@@ -78,7 +78,7 @@ const state = {
   permSubTab: "users",
   fwSubTab: "rules",
   activeTaskId: "",
-  version: "1.2.2",
+  version: "1.2.3",
   historyRange: "hour",
   lxcTemplates: [],
   localTemplates: [],
