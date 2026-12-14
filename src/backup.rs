@@ -420,6 +420,8 @@ pub struct RestoreOptions {
     pub target_id: Option<u32>,
     pub target_name: Option<String>,
     pub bridge: Option<String>,
+    #[serde(default)]
+    pub disk_gb: Option<u64>,
 }
 
 pub async fn restore_backup(name: &str) -> Result<String, String> {
@@ -537,38 +539,43 @@ pub async fn restore_backup_opts(
     // Peek Proxmox pct.conf early (usually first tar member) so we can extract directly into a sized .raw disk
     let peek_pct = peek_vzdump_pct_conf(&archive_path).await;
     let pct_size_gb = peek_pct.as_deref().and_then(parse_pct_rootfs_gb);
+    let target_gb = opts.disk_gb.filter(|g| *g >= 1).or(pct_size_gb);
 
     let images_dir = crate::storage_pools::pool_root(opts.target_storage.as_deref()).join("images");
     let _ = fs::create_dir_all(&images_dir);
     let raw_img = images_dir.join(format!("ct-{ct_name}.raw"));
     let raw_str = raw_img.to_string_lossy().to_string();
     let tmp_mnt = PathBuf::from(format!("/tmp/cero-restore-mnt-{ct_name}-{}", now_secs()));
+    let tmp_mnt_str = tmp_mnt.to_string_lossy().to_string();
 
-    // Try extracting directly into a Proxmox-sized sparse ext4 .raw loop image (falls back cleanly to dir rootfs)
+    // Try extracting directly into a sized sparse ext4 .raw loop image (falls back cleanly to dir rootfs)
     let mut used_raw = false;
-    let target_extract_dir = if let Some(sz_gb) = pct_size_gb {
+    let mut final_disk_gb: Option<u64> = None;
+    let target_extract_dir = if let Some(sz_gb) = target_gb {
         let alloc_gb = sz_gb.clamp(1, 4096);
         let _ = fs::create_dir_all(&tmp_mnt);
+        let _ = tokio::process::Command::new("modprobe").arg("loop").status().await;
         let ok_img = tokio::process::Command::new("truncate")
-            .args(["-s", &format!("{alloc_gb}G"), &raw_str])
+            .args(["-s", &format!("{alloc_gb}G"), raw_str.as_str()])
             .status()
             .await
             .map(|s| s.success())
             .unwrap_or(false)
             && tokio::process::Command::new("mkfs.ext4")
-                .args(["-q", "-F", "-m", "1", &raw_str])
+                .args(["-q", "-F", "-m", "1", raw_str.as_str()])
                 .status()
                 .await
                 .map(|s| s.success())
                 .unwrap_or(false)
             && tokio::process::Command::new("mount")
-                .args(["-o", "loop", &raw_str, &tmp_mnt.to_string_lossy()])
+                .args(["-o", "loop", raw_str.as_str(), tmp_mnt_str.as_str()])
                 .status()
                 .await
                 .map(|s| s.success())
                 .unwrap_or(false);
         if ok_img {
             used_raw = true;
+            final_disk_gb = Some(alloc_gb);
             tmp_mnt.clone()
         } else {
             let _ = fs::remove_file(&raw_img);
@@ -610,12 +617,45 @@ pub async fn restore_backup_opts(
         .unwrap_or_default();
     let _ = fs::remove_dir_all(target_extract_dir.join("etc/vzdump"));
 
-    // If pct.conf wasn't peeked earlier (e.g. located at end of archive), convert extracted dir to sized .raw now
+    // Always pack directory rootfs into an isolated .raw ext4 loop disk so df -h and quota match CT disk size
     if !used_raw {
-        if let Some(sz_gb) = parse_pct_rootfs_gb(&pct_raw) {
-            if let Ok(true) = pack_dir_into_raw(&rootfs_dir, &raw_img, sz_gb) {
-                used_raw = true;
+        let requested_gb = opts
+            .disk_gb
+            .filter(|g| *g >= 1)
+            .or_else(|| parse_pct_rootfs_gb(&pct_raw));
+        let src_clone = rootfs_dir.clone();
+        let raw_clone = raw_img.clone();
+        let packed_gb = tokio::task::spawn_blocking(move || {
+            let rootfs_str = src_clone.to_string_lossy().to_string();
+            let used_kb = std::process::Command::new("du")
+                .args(["-skx", rootfs_str.as_str()])
+                .output()
+                .ok()
+                .and_then(|o| {
+                    String::from_utf8_lossy(&o.stdout)
+                        .split_whitespace()
+                        .next()?
+                        .parse::<u64>()
+                        .ok()
+                })
+                .unwrap_or(1_048_576);
+            let min_fit_gb = used_kb.div_ceil(1_048_576).saturating_add(1);
+            let auto_gb = requested_gb
+                .map(|g| g.max(min_fit_gb))
+                .unwrap_or_else(|| used_kb.div_ceil(1_048_576).saturating_add(4).max(8))
+                .clamp(1, 4096);
+            if matches!(pack_dir_into_raw(&src_clone, &raw_clone, auto_gb), Ok(true)) {
+                Some(auto_gb)
+            } else {
+                None
             }
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(gb) = packed_gb {
+            used_raw = true;
+            final_disk_gb = Some(gb);
         }
     } else {
         let _ = tokio::process::Command::new("umount").arg(&tmp_mnt).status().await;
@@ -651,7 +691,10 @@ pub async fn restore_backup_opts(
     fs::write(ct_dir.join("config"), cfg).map_err(|e| format!("write lxc config failed: {e}"))?;
 
     let disk_note = if used_raw {
-        format!(" (.raw {} GiB)", parse_pct_rootfs_gb(&pct_raw).unwrap_or(8))
+        let gb = final_disk_gb
+            .or_else(|| fs::metadata(&raw_img).ok().map(|m| (m.len() / (1024 * 1024 * 1024)).max(1)))
+            .unwrap_or(8);
+        format!(" (.raw {gb} GiB)")
     } else {
         String::new()
     };
@@ -680,21 +723,23 @@ async fn peek_vzdump_pct_conf(archive_path: &Path) -> Option<String> {
 
 fn pack_dir_into_raw(src_dir: &Path, raw_img: &Path, size_gb: u64) -> Result<bool, String> {
     let raw_str = raw_img.to_string_lossy().to_string();
+    let src_str = src_dir.to_string_lossy().to_string();
     let tmp_mnt = format!("/tmp/cero-pack-mnt-{}", now_secs());
     let _ = fs::create_dir_all(&tmp_mnt);
+    let _ = std::process::Command::new("modprobe").arg("loop").status();
     let alloc_gb = size_gb.clamp(1, 4096);
     let ok = std::process::Command::new("truncate")
-        .args(["-s", &format!("{alloc_gb}G"), &raw_str])
+        .args(["-s", &format!("{alloc_gb}G"), raw_str.as_str()])
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
         && std::process::Command::new("mkfs.ext4")
-            .args(["-q", "-F", "-m", "1", &raw_str])
+            .args(["-q", "-F", "-m", "1", raw_str.as_str()])
             .status()
             .map(|s| s.success())
             .unwrap_or(false)
         && std::process::Command::new("mount")
-            .args(["-o", "loop", &raw_str, &tmp_mnt])
+            .args(["-o", "loop", raw_str.as_str(), tmp_mnt.as_str()])
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
@@ -703,11 +748,7 @@ fn pack_dir_into_raw(src_dir: &Path, raw_img: &Path, size_gb: u64) -> Result<boo
         let _ = fs::remove_dir(&tmp_mnt);
         return Ok(false);
     }
-    let copied = std::process::Command::new("cp")
-        .args(["-a", &format!("{}/.", src_dir.display()), &tmp_mnt])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
+    let copied = crate::lxc::copy_rootfs_tree(&src_str, &tmp_mnt).is_ok();
     let _ = std::process::Command::new("umount").arg(&tmp_mnt).status();
     let _ = fs::remove_dir(&tmp_mnt);
     if copied {
@@ -727,16 +768,22 @@ pub fn parse_pct_rootfs_gb(pct_conf: &str) -> Option<u64> {
                 if let Some(sz) = kv.trim().strip_prefix("size=") {
                     let s = sz.trim();
                     if let Some(num) = s.strip_suffix('G').or_else(|| s.strip_suffix('g')) {
-                        if let Ok(v) = num.parse::<u64>() {
-                            return Some(v.max(1));
+                        if let Ok(v) = num.parse::<f64>() {
+                            if v.is_finite() && v > 0.0 {
+                                return Some((v.ceil() as u64).max(1));
+                            }
                         }
                     } else if let Some(num) = s.strip_suffix('T').or_else(|| s.strip_suffix('t')) {
-                        if let Ok(v) = num.parse::<u64>() {
-                            return Some(v.saturating_mul(1024).max(1));
+                        if let Ok(v) = num.parse::<f64>() {
+                            if v.is_finite() && v > 0.0 {
+                                return Some(((v * 1024.0).ceil() as u64).max(1));
+                            }
                         }
                     } else if let Some(num) = s.strip_suffix('M').or_else(|| s.strip_suffix('m')) {
-                        if let Ok(v) = num.parse::<u64>() {
-                            return Some((v.div_ceil(1024)).max(1));
+                        if let Ok(v) = num.parse::<f64>() {
+                            if v.is_finite() && v > 0.0 {
+                                return Some(((v / 1024.0).ceil() as u64).max(1));
+                            }
                         }
                     }
                 }
@@ -1512,6 +1559,7 @@ mod tests {
             "arch: amd64\ncores: 4\nhostname: hermes\nmemory: 2048\nrootfs: local-lvm:vm-100-disk-0,size=20G\nfeatures: nesting=1\nnet0: name=eth0,bridge=vmbr0,ip=192.168.100.12/24,gw=192.168.100.1\nonboot: 1\n",
         );
         assert_eq!(parse_pct_rootfs_gb("rootfs: local-lvm:vm-100-disk-0,size=20G\n"), Some(20));
+        assert_eq!(parse_pct_rootfs_gb("rootfs: local:101,size=20.5G\n"), Some(21));
         assert_eq!(parse_pct_rootfs_gb("rootfs: tank:subvol-101,size=4096M\n"), Some(4));
         assert_eq!(parse_pct_rootfs_gb("rootfs: tank:subvol-101,size=1T\n"), Some(1024));
         assert!(cfg.contains("lxc.uts.name = hermes"));

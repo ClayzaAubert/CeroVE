@@ -65,7 +65,7 @@ use cero_core::lxc::{
     clone_container, container_action, convert_ct_to_template, create_container,
     create_ct_snapshot, delete_ct_snapshot, delete_lxc_template_in, download_lxc_template_in,
     download_lxc_template_url_in, list_containers, list_ct_snapshots, list_local_lxc_templates_in,
-    list_lxc_templates, resize_ct_disk, templates_cache_dir_for, update_container,
+    list_lxc_templates, resize_ct_disk_opts, templates_cache_dir_for, update_container,
     CreateContainerRequest, UpdateContainerRequest,
 };
 use cero_core::network::{
@@ -131,6 +131,12 @@ struct CloneVmRequest {
 #[derive(Deserialize)]
 struct AddDiskRequest {
     size_gb: u64,
+}
+
+#[derive(Deserialize)]
+struct ResizeCtRequest {
+    size_gb: u64,
+    mode: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1063,12 +1069,17 @@ async fn api_update_ct(
     }
 }
 
-async fn api_resize_ct(State(state): State<AppState>, headers: HeaderMap, Path(name): Path<String>, Json(req): Json<AddDiskRequest>) -> impl IntoResponse {
+async fn api_resize_ct(State(state): State<AppState>, headers: HeaderMap, Path(name): Path<String>, Json(req): Json<ResizeCtRequest>) -> impl IntoResponse {
     let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
     if !can_access_object(&info, &format!("/cts/{name}"), true) {
         return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /cts/{name}") }))).into_response();
     }
-    let res = resize_ct_disk(&name, req.size_gb);
+    let name_c = name.clone();
+    let sz = req.size_gb;
+    let mode = req.mode.unwrap_or_else(|| "add".into());
+    let res = tokio::task::spawn_blocking(move || resize_ct_disk_opts(&name_c, sz, &mode))
+        .await
+        .unwrap_or_else(|e| Err(format!("resize task panicked: {e}")));
     state.tasks.record_instant("ct-resize", &name, &res.as_ref().map(|_| ()).map_err(|e| e.clone())).await;
     match res {
         Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),

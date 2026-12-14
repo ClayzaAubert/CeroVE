@@ -64,7 +64,7 @@
           <div class="brand">
             <img src="/assets/logo.png" alt="CeroSphere" width="28" height="22" class="brand-logo" />
             <span class="brand-name"><strong>cero</strong><span>ve</span></span>
-            <span class="version-tag">v1.1.9</span>
+            <span class="version-tag">v1.2.0</span>
           </div>
           <div class="pve-search">
             <input type="search" id="tree-search" placeholder="Search VM, CT, ID, tag, or node..." autocomplete="off" />
@@ -402,6 +402,9 @@
         <div class="field-row">
           <div class="field-group"><label for="rm-name">Target Name / Hostname (optional)</label><input id="rm-name" name="target_name" placeholder="Default from archive" /></div>
           <div class="field-group"><label for="rm-bridge">Override Network Bridge (optional)</label><input id="rm-bridge" name="bridge" placeholder="vmbr0" /></div>
+        </div>
+        <div class="field-row">
+          <div class="field-group"><label for="rm-disk">CT Disk Size (GiB, optional)</label><input id="rm-disk" name="disk_gb" type="number" min="1" max="4096" placeholder="Auto (.raw isolated disk, min 8 GiB)" /></div>
         </div>
         <div class="modal-footer">
           <button type="button" class="btn-secondary" data-close-modal="restore-modal">Cancel</button>

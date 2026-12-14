@@ -78,7 +78,7 @@ const state = {
   permSubTab: "users",
   fwSubTab: "rules",
   activeTaskId: "",
-  version: "1.1.9",
+  version: "1.2.0",
   historyRange: "hour",
   lxcTemplates: [],
   localTemplates: [],
@@ -94,6 +94,7 @@ const state = {
   notice: "",
   error: "",
   uploading: false,
+  ctResizing: false,
 };
 
 let activeRfb = null;
@@ -1564,8 +1565,9 @@ function renderMain() {
           <button type="submit" class="btn-primary">Attach</button>
         </form>` : ""}
         ${state.openDrawer === "ct-resize" ? `<form id="ct-resize-form" class="drawer-form field-row" style="align-items:end;">
-          <div class="field-group" style="margin:0;"><label>${(ct?.rootfs_path || "").endsWith(".raw") ? "Add Size (+GiB, supports online resize)" : "Add Size (+GiB; stop CT to auto-convert dir -> .raw disk)"}</label><input name="size_gb" type="number" min="1" value="8" /></div>
-          <button type="submit" class="btn-primary">Resize</button>
+          <div class="field-group" style="margin:0;"><label>Mode</label><select name="mode" ${state.ctResizing ? "disabled" : ""}><option value="set">Set Exact Size (GiB)</option><option value="add">Add Increment (+GiB)</option></select></div>
+          <div class="field-group" style="margin:0;"><label>${(ct?.rootfs_path || "").endsWith(".raw") ? `Size (GiB; grow online, shrink requires CT stopped · current ${ct?.disk_gb || "?"} GiB)` : "Target Disk Size (GiB; stop CT to auto-convert dir -> .raw)"}</label><input name="size_gb" type="number" min="1" max="4096" value="${(ct?.rootfs_path || "").endsWith(".raw") ? (ct?.disk_gb || 20) : 20}" ${state.ctResizing ? "disabled" : ""} /></div>
+          <button type="submit" class="btn-primary" id="ct-resize-submit-btn" ${state.ctResizing ? "disabled" : ""}>${state.ctResizing ? "Resizing..." : "Resize"}</button>
         </form>` : ""}
         <div class="table-wrap"><table><thead><tr><th>Resource</th><th>Value</th></tr></thead><tbody>
           <tr><td>Memory</td><td><strong>${memMax} MiB</strong></td></tr>
@@ -2781,6 +2783,7 @@ function bindEvents() {
       if ($("#rm-id")) $("#rm-id").value = "";
       if ($("#rm-name")) $("#rm-name").value = "";
       if ($("#rm-bridge")) $("#rm-bridge").value = "";
+      if ($("#rm-disk")) $("#rm-disk").value = "";
       $("#restore-modal")?.showModal();
       return;
     }
@@ -3220,6 +3223,7 @@ function bindEvents() {
       const nameRaw = String(fd.get("target_name") || "").trim();
       const brRaw = String(fd.get("bridge") || "").trim();
       const stRaw = String(fd.get("target_storage") || "").trim();
+      const diskRaw = String(fd.get("disk_gb") || "").trim();
       $("#restore-modal")?.close();
       flash(`Restoring ${archive}...`);
       try {
@@ -3228,6 +3232,7 @@ function bindEvents() {
           target_id: idRaw ? Number(idRaw) : null,
           target_name: nameRaw || null,
           bridge: brRaw || null,
+          disk_gb: diskRaw ? Number(diskRaw) : null,
         });
         flash(res.message || res.restored || "Backup restored.");
         await refreshAll();
@@ -3906,13 +3911,27 @@ function bindEvents() {
     }
     if (e.target.id === "ct-resize-form") {
       e.preventDefault();
+      if (state.ctResizing) return;
       const fd = new FormData(e.target);
+      const size_gb = Number(fd.get("size_gb") || 20);
+      const mode = String(fd.get("mode") || "set");
+      const btn = e.target.querySelector("#ct-resize-submit-btn");
+      state.ctResizing = true;
+      if (btn) { btn.disabled = true; btn.textContent = "Resizing..."; }
+      flash("Resizing CT disk (please wait)...");
       try {
-        const res = await api(`/containers/${encodeURIComponent(state.scopeId)}/resize`, "POST", { size_gb: Number(fd.get("size_gb") || 8) });
+        const res = await api(`/containers/${encodeURIComponent(state.scopeId)}/resize`, "POST", { size_gb, mode });
         state.openDrawer = "";
         flash(res.message || "CT disk resized.");
         await refreshAll();
-      } catch (err) { state.error = err.message; renderMain(); }
+      } catch (err) {
+        state.error = err.message;
+        renderMain();
+      } finally {
+        state.ctResizing = false;
+        const curBtn = $("#ct-resize-submit-btn");
+        if (curBtn) { curBtn.disabled = false; curBtn.textContent = "Resize"; }
+      }
       return;
     }
     if (e.target.id === "download-iso-form") {

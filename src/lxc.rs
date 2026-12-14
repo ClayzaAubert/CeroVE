@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -600,13 +600,14 @@ pub fn create_container(req: CreateContainerRequest) -> Result<(), String> {
         shift_dir_uids(Path::new(&orig_rootfs), 100_000);
     }
 
+    let _ = Command::new("modprobe").arg("loop").status();
     let made_raw = Command::new("truncate")
         .args(["-s", &format!("{disk_gb}G"), &raw_str])
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
         && Command::new("mkfs.ext4")
-            .args(["-q", "-F", &raw_str])
+            .args(["-q", "-F", "-m", "1", &raw_str])
             .status()
             .map(|s| s.success())
             .unwrap_or(false)
@@ -617,11 +618,7 @@ pub fn create_container(req: CreateContainerRequest) -> Result<(), String> {
             .unwrap_or(false);
 
     if made_raw {
-        let copied = Command::new("cp")
-            .args(["-a", &format!("{orig_rootfs}/."), &tmp_mnt])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+        let copied = copy_rootfs_tree(&orig_rootfs, &tmp_mnt).is_ok();
         let _ = Command::new("umount").arg(&tmp_mnt).status();
         let _ = fs::remove_dir(&tmp_mnt);
         if copied {
@@ -939,9 +936,81 @@ pub fn update_container(name: &str, req: UpdateContainerRequest) -> Result<(), S
     Ok(())
 }
 
+struct ResizeLockGuard(String);
+
+impl Drop for ResizeLockGuard {
+    fn drop(&mut self) {
+        if let Some(m) = RESIZE_LOCKS.get() {
+            if let Ok(mut set) = m.lock() {
+                set.remove(&self.0);
+            }
+        }
+    }
+}
+
+static RESIZE_LOCKS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+pub fn copy_rootfs_tree(src: &str, dst: &str) -> Result<(), String> {
+    if src.contains('\'') || dst.contains('\'') {
+        return Err("Invalid rootfs path".into());
+    }
+    let pipe = format!(
+        "tar --numeric-owner --xattrs -C '{src}' -cf - . | tar --numeric-owner --xattrs -C '{dst}' -xf -"
+    );
+    let tar_out = Command::new("sh").args(["-c", &pipe]).output();
+    if let Ok(o) = tar_out {
+        if o.status.success() {
+            return Ok(());
+        }
+    }
+    let cp = Command::new("cp")
+        .args(["-a", &format!("{src}/."), dst])
+        .output()
+        .map_err(|e| format!("cp rootfs failed: {e}"))?;
+    if !cp.status.success() {
+        return Err(String::from_utf8_lossy(&cp.stderr).trim().to_string());
+    }
+    Ok(())
+}
+
+pub fn compute_ct_target_gb(
+    cur_gb: u64,
+    used_gb: u64,
+    req_gb: u64,
+    exact: bool,
+    is_dir: bool,
+) -> Result<u64, String> {
+    let r = req_gb.clamp(1, 4096);
+    if exact {
+        let min_safe = used_gb.saturating_add(1).max(2);
+        if r < min_safe {
+            return Err(format!(
+                "Target size ({r} GiB) must be at least {min_safe} GiB (used: {used_gb} GiB + 1 GiB safety headroom)"
+            ));
+        }
+        Ok(r)
+    } else {
+        let base = if is_dir { used_gb.max(1) } else { cur_gb.max(1) };
+        Ok(base.saturating_add(r).clamp(2, 4096))
+    }
+}
+
 pub fn resize_ct_disk(name: &str, add_gb: u64) -> Result<String, String> {
+    resize_ct_disk_opts(name, add_gb, "add")
+}
+
+pub fn resize_ct_disk_opts(name: &str, size_gb: u64, mode: &str) -> Result<String, String> {
     let clean = sanitize_tag(name)?;
-    let add = add_gb.clamp(1, 2048);
+    let exact = mode.eq_ignore_ascii_case("set");
+    {
+        let locks = RESIZE_LOCKS.get_or_init(|| Mutex::new(HashSet::new()));
+        let mut guard = locks.lock().map_err(|_| "Resize lock poisoned".to_string())?;
+        if !guard.insert(clean.clone()) {
+            return Err(format!("Disk resize already in progress for CT '{clean}' — wait for current operation to finish"));
+        }
+    }
+    let _resize_guard = ResizeLockGuard(clean.clone());
+
     let (_, _, _, _, _, _, _, _, _, _, _, _, _, rootfs_path) = read_ct_config_meta(&clean);
 
     // If CT currently uses directory rootfs (e.g. older restore), convert to a resizable .raw loop image when stopped
@@ -961,13 +1030,14 @@ pub fn resize_ct_disk(name: &str, add_gb: u64) -> Result<String, String> {
         }
         let used_bytes = cached_dir_usage_bytes(&rootfs_path).unwrap_or(0);
         let used_gb = used_bytes.div_ceil(1024 * 1024 * 1024).max(1);
-        let target_gb = (used_gb + add).clamp(2, 4096);
+        let target_gb = compute_ct_target_gb(0, used_gb, size_gb, exact, true)?;
         let images_dir = Path::new(DATA_ROOT).join("images");
         let _ = fs::create_dir_all(&images_dir);
         let raw_img = images_dir.join(format!("ct-{clean}.raw"));
         let raw_str = raw_img.to_string_lossy().to_string();
         let tmp_mnt = format!("/tmp/cero-ct-conv-{clean}");
         let _ = fs::create_dir_all(&tmp_mnt);
+        let _ = Command::new("modprobe").arg("loop").status();
 
         let trunc = Command::new("truncate")
             .args(["-s", &format!("{target_gb}G"), &raw_str])
@@ -995,15 +1065,12 @@ pub fn resize_ct_disk(name: &str, add_gb: u64) -> Result<String, String> {
             let _ = fs::remove_dir(&tmp_mnt);
             return Err(String::from_utf8_lossy(&mnt.stderr).trim().to_string());
         }
-        let cp = Command::new("cp")
-            .args(["-a", &format!("{rootfs_path}/."), &tmp_mnt])
-            .output()
-            .map_err(|e| format!("cp rootfs failed: {e}"))?;
+        let cp_res = copy_rootfs_tree(&rootfs_path, &tmp_mnt);
         let _ = Command::new("umount").arg(&tmp_mnt).status();
         let _ = fs::remove_dir(&tmp_mnt);
-        if !cp.status.success() {
+        if let Err(err) = cp_res {
             let _ = fs::remove_file(&raw_img);
-            return Err(String::from_utf8_lossy(&cp.stderr).trim().to_string());
+            return Err(err);
         }
 
         let cfg_path = format!("/var/lib/lxc/{clean}/config");
@@ -1025,7 +1092,7 @@ pub fn resize_ct_disk(name: &str, add_gb: u64) -> Result<String, String> {
         }
         let _ = fs::remove_dir_all(&rootfs_path);
         return Ok(format!(
-            "Converted CT '{clean}' to resizable {target_gb} GiB .raw disk ({used_gb} GiB used + {add} GiB)"
+            "Converted CT '{clean}' to resizable {target_gb} GiB .raw disk ({used_gb} GiB used)"
         ));
     }
 
@@ -1033,13 +1100,12 @@ pub fn resize_ct_disk(name: &str, add_gb: u64) -> Result<String, String> {
         return Err(format!("CT loop disk image not found at {rootfs_path}"));
     }
 
-    // Grow .raw sparse image; if attached to a live loop device, grow online with losetup -c + resize2fs
-    let out = Command::new("truncate")
-        .args(["-s", &format!("+{add}G"), &rootfs_path])
-        .output()
-        .map_err(|e| format!("truncate failed: {e}"))?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    let (cur_gb, used_bytes, _) = read_ct_disk_usage(&rootfs_path);
+    let cur_gb = cur_gb.max(1);
+    let used_gb = used_bytes.div_ceil(1024 * 1024 * 1024).max(1);
+    let target_gb = compute_ct_target_gb(cur_gb, used_gb, size_gb, exact, false)?;
+    if target_gb == cur_gb {
+        return Ok(format!("CT '{clean}' disk is already {cur_gb} GiB"));
     }
 
     let active_loop = Command::new("losetup")
@@ -1054,6 +1120,57 @@ pub fn resize_ct_disk(name: &str, add_gb: u64) -> Result<String, String> {
                 .filter(|s| s.starts_with("/dev/loop"))
         });
 
+    if target_gb < cur_gb {
+        // Safe offline ext4 shrink: requires CT stopped & loop detached; shrink filesystem FIRST, then truncate file
+        let running = Command::new("lxc-info")
+            .args(["-n", &clean, "-sH"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().eq_ignore_ascii_case("RUNNING"))
+            .unwrap_or(false);
+        if running || active_loop.is_some() {
+            return Err(format!(
+                "Stop CT '{clean}' first before shrinking disk from {cur_gb} GiB to {target_gb} GiB"
+            ));
+        }
+        let fsck = Command::new("e2fsck")
+            .args(["-f", "-y", &rootfs_path])
+            .output()
+            .map_err(|e| format!("e2fsck failed: {e}"))?;
+        let fsck_code = fsck.status.code().unwrap_or(8);
+        if fsck_code >= 4 {
+            return Err(format!(
+                "e2fsck reported filesystem errors (exit {fsck_code}): {}",
+                String::from_utf8_lossy(&fsck.stderr).trim()
+            ));
+        }
+        let r = Command::new("resize2fs")
+            .args([&rootfs_path, &format!("{target_gb}G")])
+            .output()
+            .map_err(|e| format!("resize2fs shrink failed: {e}"))?;
+        if !r.status.success() {
+            return Err(String::from_utf8_lossy(&r.stderr).trim().to_string());
+        }
+        let trunc = Command::new("truncate")
+            .args(["-s", &format!("{target_gb}G"), &rootfs_path])
+            .output()
+            .map_err(|e| format!("truncate shrink failed: {e}"))?;
+        if !trunc.status.success() {
+            return Err(String::from_utf8_lossy(&trunc.stderr).trim().to_string());
+        }
+        return Ok(format!(
+            "Shrunk CT '{clean}' disk safely from {cur_gb} GiB to {target_gb} GiB"
+        ));
+    }
+
+    // Grow .raw sparse image; if attached to a live loop device, grow online with losetup -c + resize2fs
+    let out = Command::new("truncate")
+        .args(["-s", &format!("{target_gb}G"), &rootfs_path])
+        .output()
+        .map_err(|e| format!("truncate failed: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+
     if let Some(loop_dev) = active_loop {
         let _ = Command::new("losetup").args(["-c", &loop_dev]).status();
         let r = Command::new("resize2fs")
@@ -1063,7 +1180,9 @@ pub fn resize_ct_disk(name: &str, add_gb: u64) -> Result<String, String> {
         if !r.status.success() {
             return Err(String::from_utf8_lossy(&r.stderr).trim().to_string());
         }
-        return Ok(format!("Resized running CT '{clean}' disk online by +{add} GiB"));
+        return Ok(format!(
+            "Resized running CT '{clean}' disk online from {cur_gb} GiB to {target_gb} GiB"
+        ));
     }
 
     let _ = Command::new("e2fsck").args(["-f", "-p", &rootfs_path]).output();
@@ -1074,7 +1193,9 @@ pub fn resize_ct_disk(name: &str, add_gb: u64) -> Result<String, String> {
     if !r.status.success() {
         return Err(String::from_utf8_lossy(&r.stderr).trim().to_string());
     }
-    Ok(format!("Resized CT '{clean}' disk by +{add} GiB"))
+    Ok(format!(
+        "Resized CT '{clean}' disk from {cur_gb} GiB to {target_gb} GiB"
+    ))
 }
 
 pub fn clone_container(src: &str, dst: &str) -> Result<String, String> {
@@ -1488,5 +1609,14 @@ mod tests {
         assert_eq!(compute_cpuset_range(101, 2, 4), Some("1,2".into()));
         assert_eq!(compute_cpuset_range(103, 2, 4), Some("0,3".into()));
         assert_eq!(compute_cpuset_range(100, 4, 4), None);
+    }
+
+    #[test]
+    fn computes_ct_resize_and_shrink_targets_safely() {
+        assert_eq!(compute_ct_target_gb(125, 5, 20, true, false).unwrap(), 20);
+        assert!(compute_ct_target_gb(125, 5, 5, true, false).is_err());
+        assert_eq!(compute_ct_target_gb(20, 5, 10, false, false).unwrap(), 30);
+        assert_eq!(compute_ct_target_gb(0, 5, 20, true, true).unwrap(), 20);
+        assert_eq!(compute_ct_target_gb(0, 5, 10, false, true).unwrap(), 15);
     }
 }
