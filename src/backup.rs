@@ -399,6 +399,9 @@ pub async fn create_ct_backup_in(
     let mut protection = false;
     let mut ctid_opt: Option<u32> = None;
     let mut tags = String::new();
+    let mut dns = String::new();
+    let mut searchdomain = String::new();
+    let mut startup_order = String::new();
     let mut vlan = String::new();
     let mut rate = String::new();
     let mut raw_mps: Vec<(String, String)> = Vec::new();
@@ -414,6 +417,18 @@ pub async fn create_ct_backup_in(
         }
         if let Some(rest) = t.strip_prefix("# cero-tags:") {
             tags = rest.trim().to_string();
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("# cero-dns:") {
+            dns = rest.trim().to_string();
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("# cero-searchdomain:") {
+            searchdomain = rest.trim().to_string();
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("# cero-order:") {
+            startup_order = rest.trim().to_string();
             continue;
         }
         if let Some(rest) = t.strip_prefix("# cero-vlan:") {
@@ -508,12 +523,11 @@ pub async fn create_ct_backup_in(
         if !dns.is_empty() { format!("nameserver: {dns}\n") } else { String::new() },
         if let Some(cid) = ctid_opt { format!("# cero-ctid: {cid}\n") } else { String::new() }
     );
-    let searchdomain = cfg_raw
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("# cero-searchdomain:").map(|s| s.trim().to_string()))
-        .unwrap_or_default();
     if !searchdomain.is_empty() {
         pct_conf.push_str(&format!("searchdomain: {searchdomain}\n"));
+    }
+    if !startup_order.is_empty() {
+        pct_conf.push_str(&format!("startup: order={startup_order}\n"));
     }
     for nic in extra_nics {
         let cols: Vec<&str> = nic.split('|').collect();
