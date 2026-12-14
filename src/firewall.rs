@@ -579,7 +579,9 @@ mod tests {
         );
         assert!(txt.contains("tcp dport { 22, 8006 } accept"));
         assert!(txt.contains("tcp dport { 8080 } drop"));
-        assert!(txt.contains("oifname \"veth100i0\" ip daddr 10.0.2.0/24 tcp dport { 80,443 } accept"));
+        assert!(txt.contains("oifname \"veth100i0\" jump guest_veth100i0_in"));
+        assert!(txt.contains("chain guest_veth100i0_in"));
+        assert!(txt.contains("ip daddr 10.0.2.0/24 tcp dport { 80,443 } accept"));
     }
 
     #[test]
