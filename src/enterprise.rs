@@ -414,12 +414,20 @@ pub async fn renew_acme_cert() -> Result<String, String> {
             "cloudflare" => {
                 let _ = fs::write(cred_file, format!("dns_cloudflare_api_token = {}\n", cfg.dns_api_token.trim()));
                 let _ = Command::new("chmod").args(["600", cred_file]).status();
-                args.extend(["--dns-cloudflare".into(), "--dns-cloudflare-credentials".into(), cred_file.into()]);
+                args.extend([
+                    "--dns-cloudflare".to_string(),
+                    "--dns-cloudflare-credentials".to_string(),
+                    cred_file.to_string(),
+                ]);
             }
             "digitalocean" => {
                 let _ = fs::write(cred_file, format!("dns_digitalocean_token = {}\n", cfg.dns_api_token.trim()));
                 let _ = Command::new("chmod").args(["600", cred_file]).status();
-                args.extend(["--dns-digitalocean".into(), "--dns-digitalocean-credentials".into(), cred_file.into()]);
+                args.extend([
+                    "--dns-digitalocean".to_string(),
+                    "--dns-digitalocean-credentials".to_string(),
+                    cred_file.to_string(),
+                ]);
             }
             "route53" => {
                 args.push("--dns-route53".into());
@@ -427,7 +435,11 @@ pub async fn renew_acme_cert() -> Result<String, String> {
             "rfc2136" => {
                 let _ = fs::write(cred_file, format!("{}\n", cfg.dns_api_token.trim()));
                 let _ = Command::new("chmod").args(["600", cred_file]).status();
-                args.extend(["--dns-rfc2136".into(), "--dns-rfc2136-credentials".into(), cred_file.into()]);
+                args.extend([
+                    "--dns-rfc2136".to_string(),
+                    "--dns-rfc2136-credentials".to_string(),
+                    cred_file.to_string(),
+                ]);
             }
             other => {
                 return Err(format!("Unsupported DNS-01 provider '{other}' (use cloudflare, digitalocean, route53, or rfc2136)"));

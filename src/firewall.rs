@@ -395,11 +395,13 @@ pub fn get_fw_options() -> FwOptions {
 
 pub fn save_fw_options(mut opts: FwOptions) -> Result<FwOptions, String> {
     ensure_dirs()?;
-    let norm = |p: &str| match p.trim().to_uppercase().as_str() {
-        "DROP" => Ok("DROP".to_string()),
-        "REJECT" => Ok("REJECT".to_string()),
-        "ACCEPT" => Ok("ACCEPT".to_string()),
-        _ => Err("Firewall policy must be ACCEPT, DROP, or REJECT".into()),
+    let norm = |p: &str| -> Result<String, String> {
+        match p.trim().to_uppercase().as_str() {
+            "DROP" => Ok("DROP".to_string()),
+            "REJECT" => Ok("REJECT".to_string()),
+            "ACCEPT" => Ok("ACCEPT".to_string()),
+            _ => Err("Firewall policy must be ACCEPT, DROP, or REJECT".to_string()),
+        }
     };
     opts.policy_in = norm(&opts.policy_in)?;
     opts.policy_out = norm(&opts.policy_out)?;

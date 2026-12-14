@@ -1639,6 +1639,8 @@ pub fn clone_vm_opts(
     if let Some(parent) = dst_disk.parent() {
         let _ = fs::create_dir_all(parent);
     }
+    let src_s = src_disk.to_string_lossy().to_string();
+    let dst_s = dst_disk.to_string_lossy().to_string();
     let out = if linked {
         Command::new("qemu-img")
             .args([
@@ -1648,8 +1650,8 @@ pub fn clone_vm_opts(
                 "-F",
                 "qcow2",
                 "-b",
-                &src_disk.to_string_lossy(),
-                &dst_disk.to_string_lossy(),
+                src_s.as_str(),
+                dst_s.as_str(),
             ])
             .output()
             .map_err(|e| format!("qemu-img linked clone failed: {e}"))?
@@ -1659,8 +1661,8 @@ pub fn clone_vm_opts(
                 "convert",
                 "-O",
                 "qcow2",
-                &src_disk.to_string_lossy(),
-                &dst_disk.to_string_lossy(),
+                src_s.as_str(),
+                dst_s.as_str(),
             ])
             .output()
             .map_err(|e| format!("qemu-img convert failed: {e}"))?

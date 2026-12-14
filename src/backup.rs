@@ -362,8 +362,9 @@ pub async fn create_ct_backup_in(
         } else {
             let mnt = PathBuf::from(format!("/tmp/cero-ctbak-mnt-{clean}-{ts}"));
             let _ = fs::create_dir_all(&mnt);
+            let mnt_str = mnt.to_string_lossy().to_string();
             let st = tokio::process::Command::new("mount")
-                .args(["-o", "loop,ro", &rootfs_path, &mnt.to_string_lossy()])
+                .args(["-o", "loop,ro", rootfs_path.as_str(), mnt_str.as_str()])
                 .status()
                 .await
                 .map_err(|e| format!("mount raw for backup failed: {e}"))?;
@@ -379,18 +380,21 @@ pub async fn create_ct_backup_in(
         PathBuf::from(&rootfs_path)
     };
 
+    let archive_str = archive_path.to_string_lossy().to_string();
+    let meta_str = meta_stage.to_string_lossy().to_string();
+    let root_str = src_root.to_string_lossy().to_string();
     let out = tokio::process::Command::new("tar")
         .args([
             "--numeric-owner",
             "--one-file-system",
             flag,
             "-cf",
-            &archive_path.to_string_lossy(),
+            archive_str.as_str(),
             "-C",
-            &meta_stage.to_string_lossy(),
+            meta_str.as_str(),
             "./etc/vzdump/pct.conf",
             "-C",
-            &src_root.to_string_lossy(),
+            root_str.as_str(),
             ".",
         ])
         .output()

@@ -384,26 +384,26 @@ pub async fn run_ha_watchdog() {
                     if peer.name == local_host || peer.endpoint.contains("127.0.0.1") {
                         continue;
                     }
-                    let alive_tel = peer_http_get(&peer.endpoint, "/api/v1/telemetry", None, None).await;
+                    let alive_tel = peer_http_get(&peer.endpoint, "/api/v1/node/telemetry", None, None).await;
                     let alive = alive_tel.is_some()
                         || peer_http_get(&peer.endpoint, "/api/v1/health", None, None).await.is_some();
                     if alive {
                         dead_streaks.insert(peer.name.clone(), 0);
                         let p_cpu = alive_tel
                             .as_ref()
-                            .and_then(|v| v.get("data"))
+                            .and_then(|v| v.get("telemetry"))
                             .and_then(|d| d.get("cpu_usage_pct"))
                             .and_then(|x| x.as_f64())
                             .unwrap_or(50.0);
                         let p_mem_u = alive_tel
                             .as_ref()
-                            .and_then(|v| v.get("data"))
+                            .and_then(|v| v.get("telemetry"))
                             .and_then(|d| d.get("mem_used_bytes"))
                             .and_then(|x| x.as_f64())
                             .unwrap_or(0.0);
                         let p_mem_t = alive_tel
                             .as_ref()
-                            .and_then(|v| v.get("data"))
+                            .and_then(|v| v.get("telemetry"))
                             .and_then(|d| d.get("mem_total_bytes"))
                             .and_then(|x| x.as_f64())
                             .unwrap_or(1.0);
