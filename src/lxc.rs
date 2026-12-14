@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::kvm::{sanitize_tag, DATA_ROOT};
 
@@ -266,6 +269,32 @@ fn read_ct_config_meta(name: &str) -> (Option<u32>, u32, u64, u64, String, Strin
     (ctid, cores, mem, swap, bridge, arch, unpriv, nesting, is_template, mounts, devices, tags, startup_order, rootfs)
 }
 
+fn cached_dir_usage_bytes(path: &str) -> Option<u64> {
+    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, u64)>>> = OnceLock::new();
+    let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = map.lock() {
+        if let Some((ts, bytes)) = guard.get(path) {
+            if ts.elapsed() < Duration::from_secs(60) {
+                return Some(*bytes);
+            }
+        }
+    }
+    let out = Command::new("du").args(["-skx", path]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let kb = String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .next()?
+        .parse::<u64>()
+        .ok()?;
+    let bytes = kb.saturating_mul(1024);
+    if let Ok(mut guard) = map.lock() {
+        guard.insert(path.to_string(), (Instant::now(), bytes));
+    }
+    Some(bytes)
+}
+
 fn read_ct_disk_usage(rootfs_path: &str) -> (u64, u64, u64) {
     if rootfs_path.ends_with(".raw") {
         if let Ok(meta) = fs::metadata(rootfs_path) {
@@ -281,6 +310,8 @@ fn read_ct_disk_usage(rootfs_path: &str) -> (u64, u64, u64) {
             return (total_gb, used, total_bytes);
         }
     } else if Path::new(rootfs_path).exists() {
+        let mut total = 0u64;
+        let mut fallback_used = 0u64;
         if let Ok(out) = Command::new("df")
             .args(["-B1", "--output=used,size", rootfs_path])
             .output()
@@ -289,14 +320,15 @@ fn read_ct_disk_usage(rootfs_path: &str) -> (u64, u64, u64) {
                 if let Some(line) = String::from_utf8_lossy(&out.stdout).lines().nth(1) {
                     let cols: Vec<&str> = line.split_whitespace().collect();
                     if cols.len() >= 2 {
-                        let used = cols[0].parse::<u64>().unwrap_or(0);
-                        let total = cols[1].parse::<u64>().unwrap_or(0);
-                        let total_gb = total / (1024 * 1024 * 1024);
-                        return (total_gb, used, total);
+                        fallback_used = cols[0].parse::<u64>().unwrap_or(0);
+                        total = cols[1].parse::<u64>().unwrap_or(0);
                     }
                 }
             }
         }
+        let used = cached_dir_usage_bytes(rootfs_path).unwrap_or(fallback_used);
+        let total_gb = total / (1024 * 1024 * 1024);
+        return (total_gb, used, total);
     }
     (0, 0, 0)
 }

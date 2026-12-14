@@ -71,7 +71,7 @@ const state = {
   permSubTab: "users",
   fwSubTab: "rules",
   activeTaskId: "",
-  version: "1.1.6",
+  version: "1.1.7",
   historyRange: "hour",
   lxcTemplates: [],
   localTemplates: [],
@@ -1744,10 +1744,12 @@ async function connectShell(target) {
   const fitCols = Math.max(52, Math.floor(((box.clientWidth || 720) - 24) / 8.2));
   const fitRows = Math.max(18, Math.floor(((box.clientHeight || 420) - 16) / 17.5));
   const proto = window.location.protocol === "https:" ? "wss" : "ws";
-  shellWs = new WebSocket(`${proto}://${window.location.host}/api/v1/shell/ws?target=${encodeURIComponent(target)}&cols=${fitCols}&rows=${fitRows}`);
+  const ws = new WebSocket(`${proto}://${window.location.host}/api/v1/shell/ws?target=${encodeURIComponent(target)}&cols=${fitCols}&rows=${fitRows}`);
+  shellWs = ws;
 
   // Try loading full xterm.js ANSI terminal when online; fall back to built-in shell box when offline
   let usingXterm = false;
+  let term = null;
   try {
     if (!document.getElementById("xterm-css")) {
       const link = document.createElement("link");
@@ -1757,11 +1759,12 @@ async function connectShell(target) {
       document.head.appendChild(link);
     }
     const mod = await import("https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/+esm");
+    if (ws !== shellWs) return;
     if (mod.Terminal) {
       box.innerHTML = "";
       box.className = "xterm-host";
       if (fallbackForm) fallbackForm.hidden = true;
-      xtermTerm = new mod.Terminal({
+      term = new mod.Terminal({
         cursorBlink: true,
         fontFamily: "IBM Plex Mono, monospace",
         fontSize: 13,
@@ -1769,9 +1772,10 @@ async function connectShell(target) {
         rows: fitRows,
         theme: { background: "#060911", foreground: "#f5f7fa", cursor: "#17e8c4" },
       });
-      xtermTerm.open(box);
-      xtermTerm.focus();
-      xtermTerm.onData((d) => { if (shellWs && shellWs.readyState === WebSocket.OPEN) shellWs.send(d); });
+      xtermTerm = term;
+      term.open(box);
+      term.focus();
+      term.onData((d) => { if (ws === shellWs && ws.readyState === WebSocket.OPEN) ws.send(d); });
       usingXterm = true;
     }
   } catch {
@@ -1779,11 +1783,20 @@ async function connectShell(target) {
   }
   if (!usingXterm && fallbackForm) fallbackForm.hidden = false;
 
-  shellWs.onopen = () => {
+  ws.onopen = () => {
+    if (ws !== shellWs) return;
     if (!usingXterm) appendShell(`[Connected to ${target}]\n`);
   };
-  shellWs.onmessage = (ev) => usingXterm ? xtermTerm.write(ev.data) : appendShell(ev.data);
-  shellWs.onclose = () => usingXterm ? xtermTerm.writeln("\r\n\x1b[33m[Session closed — click Reconnect]\x1b[0m") : appendShell("\n[Disconnected]\n");
+  ws.onmessage = (ev) => {
+    if (ws !== shellWs) return;
+    if (usingXterm && term && term === xtermTerm) term.write(ev.data);
+    else appendShell(ev.data);
+  };
+  ws.onclose = () => {
+    if (ws !== shellWs) return;
+    if (usingXterm && term && term === xtermTerm) term.writeln("\r\n\x1b[33m[Session closed — click Reconnect]\x1b[0m");
+    else appendShell("\n[Disconnected]\n");
+  };
 }
 
 async function connectInlineVnc(vmId) {
@@ -3031,7 +3044,7 @@ function bindEvents() {
           target_name: nameRaw || null,
           bridge: brRaw || null,
         });
-        flash(res.restored || "Backup restored.");
+        flash(res.message || res.restored || "Backup restored.");
         await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
       return;
@@ -3741,7 +3754,7 @@ async function boot() {
     const realms = Array.isArray(j.data) ? j.data : [];
     const sel = $("#login-realm");
     if (sel && realms.length) {
-      sel.innerHTML = `<option value="pam">Linux PAM / Local Argon2</option>` + realms.map((r) => `<option value="${r.kind === "oidc" ? `oidc:${esc(r.name)}` : esc(r.name)}">${esc(r.name)} (${esc((r.kind || "").toUpperCase())})</option>`).join("");
+      sel.innerHTML = `<option value="pam">Linux PAM / Local</option>` + realms.map((r) => `<option value="${r.kind === "oidc" ? `oidc:${esc(r.name)}` : esc(r.name)}">${esc(r.name)} (${esc((r.kind || "").toUpperCase())})</option>`).join("");
     }
     const wrap = $("#oidc-login-wrap");
     const oidcRealms = realms.filter((r) => r.kind === "oidc");

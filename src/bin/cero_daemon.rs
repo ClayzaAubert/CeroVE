@@ -664,8 +664,10 @@ async fn handle_shell_socket(ws: WebSocket, target: String, cols: u16, rows: u16
 
     let shell_cmd = if let Some(ct) = target.strip_prefix("lxc:") {
         let Ok(clean) = sanitize_tag(ct) else { return };
-        // Proxmox-style CT console: prompt for container root/user login via /bin/login
-        format!("stty cols {cols} rows {rows} 2>/dev/null; exec lxc-attach -n {clean} -- /bin/sh -c 'if [ -x /bin/login ]; then exec /bin/login; else exec /bin/sh -l; fi'")
+        // Allocate an in-container PTY via script so /bin/login displays the TTY login prompt immediately
+        format!(
+            "stty cols {cols} rows {rows} 2>/dev/null; exec lxc-attach -n {clean} -- /bin/sh -c 'export TERM=xterm-256color; if [ -x /usr/bin/script ] && [ -x /bin/login ]; then exec /usr/bin/script -qfc /bin/login /dev/null; elif [ -x /bin/bash ]; then exec /bin/bash -l; else exec /bin/sh -l; fi'"
+        )
     } else {
         format!("stty cols {cols} rows {rows} 2>/dev/null; exec /bin/bash -l")
     };

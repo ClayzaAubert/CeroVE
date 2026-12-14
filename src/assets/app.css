@@ -188,14 +188,15 @@ button:disabled { cursor: not-allowed; opacity: 0.55; }
 }
 
 .main-toolbar {
-  height: 40px;
-  padding: 0 16px;
+  min-height: 40px;
+  padding: 6px 16px;
   background: var(--surface);
   border-bottom: 1px solid var(--border);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  flex-wrap: wrap;
+  gap: 8px 10px;
   flex-shrink: 0;
 }
 

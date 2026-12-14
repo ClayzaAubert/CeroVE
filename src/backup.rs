@@ -362,10 +362,14 @@ pub async fn restore_backup_opts(
     }
 
     if clean.ends_with(".vma") || clean.ends_with(".vma.zst") || clean.ends_with(".vma.gz") {
-        let msg = restore_proxmox_vma(&archive_path, &clean).await?;
+        let msg = restore_proxmox_vma(&archive_path, &clean, opts.target_id).await?;
         // Apply post-restore overrides if requested
-        if let Some(last_vm) = list_vms().ok().and_then(|mut l| l.pop()) {
-            let mut cfg = last_vm.config;
+        let target_vm = if let Some(tid) = opts.target_id {
+            get_vm_config(tid).ok()
+        } else {
+            list_vms().ok().and_then(|mut l| l.pop()).map(|v| v.config)
+        };
+        if let Some(mut cfg) = target_vm {
             if let Some(n) = opts.target_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 cfg.name = n.to_string();
             }
@@ -443,7 +447,13 @@ pub async fn restore_backup_opts(
         cfg.push_str(&format!("# cero-ctid: {cid}\nlxc.net.0.veth.pair = veth{cid}i0\n"));
     }
     if let Some(br) = opts.bridge.as_deref().and_then(|b| crate::kvm::sanitize_tag(b).ok()) {
-        cfg.push_str(&format!("lxc.net.0.link = {br}\n"));
+        let mut lines: Vec<String> = cfg
+            .lines()
+            .filter(|l| !l.trim().starts_with("lxc.net.0.link"))
+            .map(String::from)
+            .collect();
+        lines.push(format!("lxc.net.0.link = {br}"));
+        cfg = format!("{}\n", lines.join("\n"));
     }
     fs::write(ct_dir.join("config"), cfg).map_err(|e| format!("write lxc config failed: {e}"))?;
     let _ = fs::remove_dir_all(rootfs_dir.join("etc/vzdump"));
@@ -482,6 +492,11 @@ pub fn build_lxc_config_from_pct(ct_name: &str, pct_conf: &str) -> String {
     let mut swap_mb: Option<u64> = None;
     let mut cores: u32 = 2;
     let mut bridge = "vmbr0".to_string();
+    let mut net_name = "eth0".to_string();
+    let mut ipv4_cidr: Option<String> = None;
+    let mut ipv4_gw: Option<String> = None;
+    let mut hwaddr: Option<String> = None;
+    let mut nesting = false;
     let mut onboot = false;
 
     for line in pct_conf.lines() {
@@ -519,11 +534,36 @@ pub fn build_lxc_config_from_pct(ct_name: &str, pct_conf: &str) -> String {
                     }
                 }
                 "onboot" => onboot = v == "1",
+                "features" => {
+                    if v.contains("nesting=1") {
+                        nesting = true;
+                    }
+                }
                 "net0" => {
                     for kv in v.split(',') {
-                        if let Some(br) = kv.trim().strip_prefix("bridge=") {
+                        let kv = kv.trim();
+                        if let Some(br) = kv.strip_prefix("bridge=") {
                             if let Ok(clean) = crate::kvm::sanitize_tag(br) {
                                 bridge = clean;
+                            }
+                        } else if let Some(nm) = kv.strip_prefix("name=") {
+                            if let Ok(clean) = crate::kvm::sanitize_tag(nm) {
+                                net_name = clean;
+                            }
+                        } else if let Some(ip) = kv.strip_prefix("ip=") {
+                            let ip = ip.trim();
+                            if ip.contains('/') && ip.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | '/')) {
+                                ipv4_cidr = Some(ip.to_string());
+                            }
+                        } else if let Some(gw) = kv.strip_prefix("gw=") {
+                            let gw = gw.trim();
+                            if !gw.is_empty() && gw.chars().all(|c| c.is_ascii_digit() || c == '.') {
+                                ipv4_gw = Some(gw.to_string());
+                            }
+                        } else if let Some(mac) = kv.strip_prefix("hwaddr=") {
+                            let mac = mac.trim();
+                            if mac.len() == 17 && mac.chars().all(|c| c.is_ascii_hexdigit() || c == ':') {
+                                hwaddr = Some(mac.to_string());
                             }
                         }
                     }
@@ -548,17 +588,30 @@ pub fn build_lxc_config_from_pct(ct_name: &str, pct_conf: &str) -> String {
          lxc.rootfs.path = dir:/var/lib/lxc/{ct_name}/rootfs\n\
          lxc.uts.name = {hostname}\n\
          lxc.net.0.type = veth\n\
+         lxc.net.0.name = {net_name}\n\
          lxc.net.0.link = {bridge}\n\
          lxc.net.0.flags = up\n\
          lxc.cgroup2.memory.max = {memory_mb}M\n\
          lxc.cgroup2.cpu.max = {}00000 100000\n",
         cores
     );
+    if let Some(ip) = ipv4_cidr {
+        cfg.push_str(&format!("lxc.net.0.ipv4.address = {ip}\n"));
+    }
+    if let Some(gw) = ipv4_gw {
+        cfg.push_str(&format!("lxc.net.0.ipv4.gateway = {gw}\n"));
+    }
+    if let Some(mac) = hwaddr {
+        cfg.push_str(&format!("lxc.net.0.hwaddr = {mac}\n"));
+    }
     if let Some(sw) = swap_mb {
         cfg.push_str(&format!("lxc.cgroup2.memory.swap.max = {sw}M\n"));
     }
     if onboot {
         cfg.push_str("lxc.start.auto = 1\n");
+    }
+    if nesting {
+        cfg.push_str("lxc.apparmor.allow_nesting = 1\n");
     }
     if !crate::lxc::has_lxc_apparmor_profile() {
         cfg.push_str("lxc.apparmor.profile = unconfined\n");
@@ -699,7 +752,11 @@ pub async fn run_due_schedules() {
 }
 
 /// Pure-Rust Proxmox VMA (.vma / .vma.zst / .vma.gz) extractor & VM restorer.
-pub async fn restore_proxmox_vma(archive_path: &Path, filename: &str) -> Result<String, String> {
+pub async fn restore_proxmox_vma(
+    archive_path: &Path,
+    filename: &str,
+    target_id: Option<u32>,
+) -> Result<String, String> {
     ensure_dirs()?;
     let ts = now_secs();
     let work = PathBuf::from(format!("/tmp/cero-vma-{ts}"));
@@ -734,7 +791,7 @@ pub async fn restore_proxmox_vma(archive_path: &Path, filename: &str) -> Result<
 
     let raw_disk = work.join("disk0.raw");
     let (qemu_conf, disk_bytes) = extract_vma_file(&vma_file, &raw_disk)?;
-    let vmid = next_available_vmid();
+    let vmid = target_id.filter(|id| *id >= 100 && get_vm_config(*id).is_err()).unwrap_or_else(next_available_vmid);
     let cfg = parse_vma_qemu_conf(vmid, filename, &qemu_conf, disk_bytes);
     let qcow2 = vm_disk_path_for(vmid, &cfg.storage);
     if let Some(parent) = qcow2.parent() {
@@ -1119,11 +1176,15 @@ mod tests {
         );
         let cfg = build_lxc_config_from_pct(
             "Hermes-Agent",
-            "arch: amd64\ncores: 4\nhostname: hermes\nmemory: 2048\nnet0: name=eth0,bridge=vmbr0,ip=dhcp\nonboot: 1\n",
+            "arch: amd64\ncores: 4\nhostname: hermes\nmemory: 2048\nfeatures: nesting=1\nnet0: name=eth0,bridge=vmbr0,ip=192.168.100.12/24,gw=192.168.100.1\nonboot: 1\n",
         );
         assert!(cfg.contains("lxc.uts.name = hermes"));
         assert!(cfg.contains("lxc.cgroup2.memory.max = 2048M"));
         assert!(cfg.contains("lxc.cgroup2.cpu.max = 400000 100000"));
+        assert!(cfg.contains("lxc.net.0.name = eth0"));
+        assert!(cfg.contains("lxc.net.0.ipv4.address = 192.168.100.12/24"));
+        assert!(cfg.contains("lxc.net.0.ipv4.gateway = 192.168.100.1"));
+        assert!(cfg.contains("lxc.apparmor.allow_nesting = 1"));
         assert!(cfg.contains("lxc.start.auto = 1"));
     }
 
