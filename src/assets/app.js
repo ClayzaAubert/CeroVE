@@ -78,7 +78,7 @@ const state = {
   permSubTab: "users",
   fwSubTab: "rules",
   activeTaskId: "",
-  version: "1.2.3",
+  version: "1.2.4",
   historyRange: "hour",
   lxcTemplates: [],
   localTemplates: [],
@@ -86,6 +86,9 @@ const state = {
   sdn: [],
   replications: [],
   pciDevices: [],
+  usbDevices: [],
+  peerDetail: null,
+  notesPreview: true,
   lastCreatedToken: "",
   lastTotpSecret: "",
   snapshots: [],
@@ -328,7 +331,25 @@ async function refreshAll(silent = false) {
       lazy.push(api("/ceph/status").then((r) => { state.ceph = r.data || null; }).catch(() => {}));
       lazy.push(api("/ceph/pools").then((r) => { state.cephPools = r.data || []; }).catch(() => {}));
     }
-    if (sc === "vm" && tb === "hardware") lazy.push(api("/storage/isos").then((r) => { state.isos = r.data || []; }).catch(() => {}));
+    if (sc === "vm" && tb === "hardware") {
+      lazy.push(api("/storage/isos").then((r) => { state.isos = r.data || []; }).catch(() => {}));
+      lazy.push(api("/node/usb").then((r) => { state.usbDevices = r.data || []; }).catch(() => {}));
+    }
+    if (sc === "peernode" && tb !== "summary") {
+      const peerMap = { services: "/api/v1/node/services", network: "/api/v1/network", updates: "/api/v1/node/updates", disks: "/api/v1/disks/detailed", tasks: "/api/v1/tasks" };
+      if (peerMap[tb]) {
+        lazy.push(api("/cluster/proxy", "POST", { node: state.scopeId, method: "GET", path: peerMap[tb] })
+          .then((r) => { state.peerDetail = r.data || r.upgrading !== undefined ? r : (r.data || []); }).catch(() => { state.peerDetail = null; }));
+      }
+    }
+    if ((sc === "peervm" || sc === "peerct") && (tb === "snapshots" || tb === "backup")) {
+      const [pNode, pId] = String(state.scopeId).split("::");
+      const rPath = tb === "backup"
+        ? "/api/v1/backups"
+        : (sc === "peervm" ? `/api/v1/vms/${pId}/snapshots` : `/api/v1/containers/${encodeURIComponent(pId)}/snapshots`);
+      lazy.push(api("/cluster/proxy", "POST", { node: pNode, method: "GET", path: rPath })
+        .then((r) => { state.peerDetail = r.data || []; }).catch(() => { state.peerDetail = null; }));
+    }
     if (sc === "vm" && tb === "snapshots") lazy.push(api(`/vms/${state.scopeId}/snapshots`).then((r) => { state.snapshots = r.data || []; }).catch(() => {}));
     if (sc === "ct" && tb === "snapshots") lazy.push(api(`/containers/${encodeURIComponent(state.scopeId)}/snapshots`).then((r) => { state.ctSnapshots = r.data || []; }).catch(() => {}));
     if ((sc === "vm" || sc === "ct") && tb === "backup") lazy.push(api("/backups").then((r) => { state.backups = r.data || []; }).catch(() => {}));
@@ -434,6 +455,21 @@ function renderRingGauge(title, pctVal, sub, strokeColor) {
   </div>`;
 }
 
+function renderMarkdown(raw = "") {
+  const txt = String(raw || "").trim();
+  if (!txt) return `<span class="helper-text" style="margin:0;">No notes yet. Click <strong>Edit</strong> to add Markdown notes.</span>`;
+  let h = esc(txt);
+  h = h.replace(/```([\s\S]*?)```/g, (_, code) => `<pre><code>${code.trim()}</code></pre>`);
+  h = h.replace(/^### (.+)$/gm, "<h3>$1</h3>");
+  h = h.replace(/^## (.+)$/gm, "<h2>$1</h2>");
+  h = h.replace(/^# (.+)$/gm, "<h1>$1</h1>");
+  h = h.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+  h = h.replace(/`([^`\n]+)`/g, "<code>$1</code>");
+  h = h.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+  h = h.replace(/(?:^|\n)((?:- .+(?:\n|$))+)/g, (_, block) => `<ul>${block.trim().split("\n").map((l) => `<li>${l.replace(/^- /, "")}</li>`).join("")}</ul>`);
+  return h.replace(/\n/g, "<br/>");
+}
+
 function getNotesKey() {
   return `cero-notes:${state.scopeType}:${state.scopeId}`;
 }
@@ -442,13 +478,35 @@ function renderNotesPanel() {
   const key = getNotesKey();
   const saved = state.notes[key] ?? localStorage.getItem(key) ?? "";
   return `<section class="panel">
-    <div class="panel-head"><h2>Notes</h2><button type="button" class="btn-secondary btn-xs" id="save-notes-btn">Save Notes</button></div>
-    <textarea id="scope-notes" class="notes-area" placeholder="Add operational notes, IPs, or runbook reminders (synced to server)...">${esc(saved)}</textarea>
+    <div class="panel-head"><h2>Notes</h2>
+      <div class="action-row">
+        <button type="button" class="btn-secondary btn-xs" id="toggle-notes-preview-btn">${state.notesPreview ? "Edit" : "Preview"}</button>
+        ${!state.notesPreview ? `<button type="button" class="btn-primary btn-xs" id="save-notes-btn">Save Notes</button>` : ""}
+      </div>
+    </div>
+    ${state.notesPreview ? `<div class="notes-md">${renderMarkdown(saved)}</div>` : `<textarea id="scope-notes" class="notes-area" placeholder="Add Markdown notes (# Title, **bold**, \`cmd\`, - list, https://...)...">${esc(saved)}</textarea>`}
   </section>`;
 }
 
+function getTagColorMap() {
+  const raw = state.notes["cero-tag-colors"] ?? localStorage.getItem("cero-tag-colors") ?? "";
+  const map = {};
+  for (const part of String(raw).split(",")) {
+    const [k, c] = part.split(":");
+    const key = (k || "").trim().toLowerCase();
+    const col = (c || "").trim();
+    if (key && /^#[0-9a-fA-F]{3,8}$/.test(col)) map[key] = col;
+  }
+  return map;
+}
+
 function renderTagPills(tags = []) {
-  return (tags || []).map((tg, i) => `<span class="tag-pill t${i % 4}">${esc(tg)}</span>`).join("");
+  const cmap = getTagColorMap();
+  return (tags || []).map((tg, i) => {
+    const custom = cmap[String(tg).toLowerCase()];
+    const style = custom ? ` style="background:${custom}22;color:${custom};border-color:${custom}66;"` : "";
+    return `<span class="tag-pill t${i % 4}"${style}>${esc(tg)}</span>`;
+  }).join("");
 }
 
 function renderTree() {
@@ -600,8 +658,31 @@ function getContextTabs() {
       ["firewall", "Firewall"],
     ];
   }
-  if (state.scopeType === "peernode" || state.scopeType === "peervm" || state.scopeType === "peerct") {
-    return [["summary", "Summary"]];
+  if (state.scopeType === "peernode") {
+    return [
+      ["summary", "Summary"],
+      ["services", "System / Services"],
+      ["network", "Network"],
+      ["updates", "Updates"],
+      ["disks", "Disks"],
+      ["tasks", "Task History"],
+    ];
+  }
+  if (state.scopeType === "peervm") {
+    return [
+      ["summary", "Summary"],
+      ["hardware", "Hardware"],
+      ["snapshots", "Snapshots"],
+      ["backup", "Backup"],
+    ];
+  }
+  if (state.scopeType === "peerct") {
+    return [
+      ["summary", "Summary"],
+      ["resources", "Resources"],
+      ["snapshots", "Snapshots"],
+      ["backup", "Backup"],
+    ];
   }
   return [
     ["summary", "Summary"],
@@ -697,9 +778,17 @@ function renderMain() {
           </div>
         </section>
         <section class="panel">
-          <div class="panel-head"><h2>Nodes</h2></div>
-          <div class="table-wrap"><table><thead><tr><th>Name</th><th>Status</th><th>CPU</th><th>Memory</th><th>Uptime</th></tr></thead>
+          <div class="panel-head"><h2>Nodes &amp; Operations</h2>
+            <div class="action-row">
+              <button type="button" class="btn-secondary btn-sm" id="open-bulk-modal-btn">Bulk Actions</button>
+            </div>
+          </div>
+          <div class="table-wrap" style="margin-bottom:10px;"><table><thead><tr><th>Name</th><th>Status</th><th>CPU</th><th>Memory</th><th>Uptime</th></tr></thead>
           <tbody><tr><td><strong>${esc(host)}</strong></td><td><span class="status-tag status-running">Online</span></td><td>${t?.cpu_usage_pct || 0}%</td><td>${memPct}%</td><td>${formatUptime(t?.uptime_secs)}</td></tr></tbody></table></div>
+          <form id="tag-color-form" class="field-row" style="align-items:end;border-top:1px solid var(--border);padding-top:10px;">
+            <div class="field-group" style="margin:0;flex:1;"><label>Tag Colors (tag:#hex, comma-separated)</label><input name="tag_colors" value="${esc(state.notes["cero-tag-colors"] ?? localStorage.getItem("cero-tag-colors") ?? "")}" placeholder="prod:#dc2626,dev:#2563eb,db:#16a34a" /></div>
+            <button type="submit" class="btn-secondary btn-sm">Save Tag Styles</button>
+          </form>
         </section>
         ${renderNotesPanel()}`;
     } else if (state.tab === "cluster") {
@@ -1081,7 +1170,8 @@ function renderMain() {
     }
   } else if (state.scopeType === "node") {
     heading = `Node '${host}' - ${state.tab[0].toUpperCase() + state.tab.slice(1)}`;
-    toolbar.innerHTML = `<button type="button" class="btn-secondary btn-sm" id="node-quick-shell">Shell</button>
+    toolbar.innerHTML = `<button type="button" class="btn-secondary btn-sm" id="open-bulk-modal-btn">Bulk Actions</button>
+      <button type="button" class="btn-secondary btn-sm" id="node-quick-shell">Shell</button>
       <button type="button" class="btn-secondary btn-sm" data-node-power="reboot">Reboot</button>
       <button type="button" class="btn-danger btn-sm" data-node-power="shutdown">Shutdown</button>`;
     if (state.tab === "summary") {
@@ -1400,12 +1490,17 @@ function renderMain() {
         html = `<section class="panel"><div class="panel-head"><h2>Hardware</h2>
           <div class="action-row">
             <button type="button" class="btn-primary btn-sm" data-toggle-drawer="vm-hw">Edit</button>
+            <button type="button" class="btn-secondary btn-sm" data-toggle-drawer="vm-cdrom">CD/DVD ISO (Live)</button>
             ${vm.status === "running" ? `<button type="button" class="btn-secondary btn-sm" data-toggle-drawer="vm-hotplug">Live Hotplug</button>` : ""}
             <button type="button" class="btn-secondary btn-sm" data-toggle-drawer="vm-disk">Add Disk</button>
             <button type="button" class="btn-secondary btn-sm" data-toggle-drawer="vm-resize">Resize Disk</button>
             <button type="button" class="btn-secondary btn-sm" data-toggle-drawer="vm-move">Move Disk</button>
             <button type="button" class="btn-secondary btn-sm" data-toggle-drawer="vm-import">Import Disk</button>
           </div></div>
+          ${state.openDrawer === "vm-cdrom" ? `<form id="vm-cdrom-form" class="drawer-form field-row" style="align-items:end;">
+            <div class="field-group" style="margin:0;flex:1;"><label>CD/DVD ISO Image (${vm.status === "running" ? "live QMP swap/eject" : "offline"})</label><select name="iso"><option value="">(Eject / Empty Drive)</option>${state.isos.map((i) => `<option value="${esc(i.name)}" ${vm.iso === i.name ? "selected" : ""}>${esc(i.name)} (${formatBytes(i.size_bytes)})</option>`).join("")}</select></div>
+            <button type="submit" class="btn-primary">Apply CD/DVD</button>
+          </form>` : ""}
           ${state.openDrawer === "vm-hw" ? `<form id="edit-vm-form" class="drawer-form field-row" style="align-items:end;">
             <div class="field-group" style="margin:0;"><label>Cores</label><input name="cores" type="number" min="1" max="128" value="${vm.cores}" /></div>
             <div class="field-group" style="margin:0;"><label>Memory (MiB)</label><input name="memory_mb" type="number" min="256" step="256" value="${vm.memory_mb}" /></div>
@@ -1414,7 +1509,8 @@ function renderMain() {
             <div class="field-group" style="margin:0;"><label>CD/DVD (ISO)</label><select name="iso"><option value="">None</option>${state.isos.map((i) => `<option value="${esc(i.name)}" ${vm.iso === i.name ? "selected" : ""}>${esc(i.name)}</option>`).join("")}</select></div>
             <div class="field-group" style="margin:0;"><label>Extra NICs (comma)</label><input name="extra_nics" value="${esc((vm.extra_nics || []).join(","))}" placeholder="vmbr1,vnet100" /></div>
             <div class="field-group" style="margin:0;"><label>PCIe BDF (comma)</label><input name="pci_devices" value="${esc((vm.pci_devices || []).join(","))}" placeholder="0000:01:00.0" /></div>
-            <div class="field-group" style="margin:0;"><label>USB Passthrough (vid:pid)</label><input name="usb_devices" value="${esc((vm.usb_devices || []).join(","))}" placeholder="046d:c52b" /></div>
+            <div class="field-group" style="margin:0;"><label>USB Passthrough (vid:pid)</label><input id="vm-usb-input" name="usb_devices" value="${esc((vm.usb_devices || []).join(","))}" placeholder="046d:c52b" /></div>
+            ${state.usbDevices.length ? `<div class="field-group" style="margin:0;"><label>Host USB Add</label><select id="vm-usb-pick"><option value="">+ Add Host USB...</option>${state.usbDevices.map((u) => `<option value="${esc(u.vid_pid)}">${esc(u.vid_pid)} ${esc(u.description)}</option>`).join("")}</select></div>` : ""}
             <div class="field-group" style="margin:0;"><label>VirtIO-FS Host Paths</label><input name="virtiofs_shares" value="${esc((vm.virtiofs_shares || []).join(","))}" placeholder="/mnt/cero-disks/naspool" /></div>
             <div class="field-group" style="margin:0;"><label>Disk TRIM/Discard</label><select name="discard"><option value="1" ${vm.discard !== false ? "selected" : ""}>Enabled (unmap)</option><option value="0" ${vm.discard === false ? "selected" : ""}>Disabled</option></select></div>
             <div class="field-group" style="margin:0;"><label>IO Limit (MB/s, 0=unlim)</label><input name="io_mbps" type="number" min="0" value="${vm.io_mbps || 0}" /></div>
@@ -1451,10 +1547,12 @@ function renderMain() {
             <tr data-hw-row="bios" class="${state.selectedHwRow === "bios" ? "hw-row-selected" : ""}"><td>BIOS / Machine</td><td>${vm.bios === "ovmf" ? "OVMF (UEFI)" : "Default (SeaBIOS)"} · <code>${esc(vm.machine)}</code></td></tr>
             <tr data-hw-row="iso" class="${state.selectedHwRow === "iso" ? "hw-row-selected" : ""}"><td>CD/DVD Drive (ide2)</td><td><code>${esc(vm.iso || "none")}</code></td></tr>
             <tr data-hw-row="disk0" class="${state.selectedHwRow === "disk0" ? "hw-row-selected" : ""}"><td>Hard Disk (${esc(vm.disk_bus)}0)</td><td><code>${esc(vm.volume_uri || `${vm.storage || "local"}:vm-${vm.id}.qcow2`)},size=${vm.disk_gb}G${vm.disk_cache ? `,cache=${esc(vm.disk_cache)}` : ""}${vm.iothread ? ",iothread=1" : ""}${vm.discard !== false ? ",discard=on" : ""}${vm.io_mbps ? `,mbps=${vm.io_mbps}` : ""}</code></td></tr>
-            ${(vm.extra_disks || []).map((sz, i) => `<tr data-hw-row="disk${i + 1}" class="${state.selectedHwRow === `disk${i + 1}` ? "hw-row-selected" : ""}"><td>Hard Disk (${esc(vm.disk_bus)}${i + 1})</td><td><code>${esc(vm.storage || "local")}:vm-${vm.id}-disk-${i + 1}.qcow2,size=${sz}G</code></td></tr>`).join("")}
+            ${(vm.extra_disks || []).map((sz, i) => `<tr data-hw-row="disk${i + 1}" class="${state.selectedHwRow === `disk${i + 1}` ? "hw-row-selected" : ""}"><td>Hard Disk (${esc(vm.disk_bus)}${i + 1})</td><td><code>${esc(vm.storage || "local")}:vm-${vm.id}-disk-${i + 1}.qcow2,size=${sz}G</code> <button type="button" class="btn-danger btn-xs" data-vm-rm-disk="${i}">Detach</button></td></tr>`).join("")}
             <tr data-hw-row="net0" class="${state.selectedHwRow === "net0" ? "hw-row-selected" : ""}"><td>Network Device (net0)</td><td><code>${esc(vm.nic_model || "virtio")}=${esc(vm.mac_addr || "auto")},bridge=${esc(vm.bridge)}${vm.vlan ? `,tag=${vm.vlan}` : ""}</code></td></tr>
-            ${(vm.extra_nics || []).map((br, i) => `<tr data-hw-row="net${i + 1}"><td>Network Device (net${i + 1})</td><td><code>${esc(vm.nic_model || "virtio")},bridge=${esc(br)}</code></td></tr>`).join("")}
-            ${(vm.pci_devices || []).map((bdf, i) => `<tr data-hw-row="pci${i}"><td>PCI Device (hostpci${i})</td><td><code>vfio-pci,host=${esc(bdf)}</code></td></tr>`).join("")}
+            ${(vm.extra_nics || []).map((br, i) => `<tr data-hw-row="net${i + 1}"><td>Network Device (net${i + 1})</td><td><code>${esc(vm.nic_model || "virtio")},bridge=${esc(br)}</code> <button type="button" class="btn-danger btn-xs" data-vm-rm-nic="${i}">Detach</button></td></tr>`).join("")}
+            ${(vm.pci_devices || []).map((bdf, i) => `<tr data-hw-row="pci${i}"><td>PCI Device (hostpci${i})</td><td><code>vfio-pci,host=${esc(bdf)}</code> <button type="button" class="btn-danger btn-xs" data-vm-rm-pci="${i}">Detach</button></td></tr>`).join("")}
+            ${(vm.usb_devices || []).map((usb, i) => `<tr data-hw-row="usb${i}"><td>USB Device (usb${i})</td><td><code>usb-host,${esc(usb)}</code> <button type="button" class="btn-danger btn-xs" data-vm-rm-usb="${i}">Detach</button></td></tr>`).join("")}
+            ${(vm.virtiofs_shares || []).map((fs, i) => `<tr data-hw-row="fs${i}"><td>VirtIO-FS (share${i})</td><td><code>${esc(fs)}</code></td></tr>`).join("")}
           </tbody></table></div>
           ${vm.pending && Object.keys(vm.pending).length ? `<div class="pending-box"><div style="display:flex;justify-content:space-between;align-items:center;"><strong>Pending Hardware Changes (applied on next Cold Stop → Start):</strong><button type="button" class="btn-secondary btn-xs" id="clear-vm-pending-btn">Acknowledge / Clear</button></div><div style="margin-top:4px;font-family:var(--font-mono);">${Object.entries(vm.pending).map(([k, v]) => `${esc(k)}: ${esc(v)}`).join(" | ")}</div></div>` : ""}
           </section>`;
@@ -1551,6 +1649,7 @@ function renderMain() {
           <button type="button" class="btn-secondary btn-sm" data-toggle-drawer="ct-res">Edit</button>
           <button type="button" class="btn-secondary btn-sm" data-toggle-drawer="ct-mp">Add Mount Point / GPU</button>
           <button type="button" class="btn-secondary btn-sm" data-toggle-drawer="ct-resize">Resize Disk</button>
+          <button type="button" class="btn-secondary btn-sm" data-toggle-drawer="ct-move-vol">Move Volume</button>
         </div></div>
         ${state.openDrawer === "ct-res" ? `<form id="ct-edit-form" class="drawer-form field-row" style="align-items:end;">
           <div class="field-group" style="margin:0;"><label>Memory (MiB)</label><input name="memory_mb" type="number" min="128" step="128" value="${memMax}" /></div>
@@ -1559,10 +1658,20 @@ function renderMain() {
           <div class="field-group" style="margin:0;"><label>IO Limit (MB/s, 0=unlim)</label><input name="io_mbps" type="number" min="0" value="0" /></div>
           <button type="submit" class="btn-primary">Save</button>
         </form>` : ""}
-        ${state.openDrawer === "ct-mp" ? `<form id="ct-edit-form" class="drawer-form field-row" style="align-items:end;">
+        ${state.openDrawer === "ct-mp" ? `<form id="ct-vol-mp-form" class="drawer-form field-row" style="align-items:end;">
+          <div class="field-group" style="margin:0;"><label>Allocated Volume Pool</label><select name="storage">${(state.pools.length ? state.pools : [{ id: "local" }]).map((p) => `<option value="${esc(p.id)}">${esc(p.id)}</option>`).join("")}</select></div>
+          <div class="field-group" style="margin:0;"><label>Size (GiB)</label><input name="size_gb" type="number" min="1" max="4096" value="10" required /></div>
+          <div class="field-group" style="margin:0;"><label>CT Path</label><input name="mp_path" value="mnt/data" required placeholder="mnt/data" /></div>
+          <button type="submit" class="btn-primary">Create Volume MP</button>
+        </form>
+        <form id="ct-edit-form" class="drawer-form field-row" style="align-items:end;">
           <div class="field-group" style="margin:0;"><label>Bind Mount (host:ct_path)</label><input name="add_mount" placeholder="/mnt/cero-disks/naspool:mnt/nas" /></div>
           <div class="field-group" style="margin:0;"><label>Device Passthrough</label><input name="add_device" placeholder="/dev/dri (iGPU)" /></div>
-          <button type="submit" class="btn-primary">Attach</button>
+          <button type="submit" class="btn-secondary">Attach Bind/Dev</button>
+        </form>` : ""}
+        ${state.openDrawer === "ct-move-vol" ? `<form id="ct-move-vol-form" class="drawer-form field-row" style="align-items:end;">
+          <div class="field-group" style="margin:0;"><label>Target Storage Pool (stop CT first)</label><select name="storage">${(state.pools.length ? state.pools : [{ id: "local" }]).map((p) => `<option value="${esc(p.id)}">${esc(p.id)}${p.kind ? ` (${esc(p.kind)})` : ""}</option>`).join("")}</select></div>
+          <button type="submit" class="btn-primary">Move Root Volume</button>
         </form>` : ""}
         ${state.openDrawer === "ct-resize" ? `<form id="ct-resize-form" class="drawer-form field-row" style="align-items:end;">
           <div class="field-group" style="margin:0;"><label>Mode</label><select name="mode" ${state.ctResizing ? "disabled" : ""}><option value="set">Set Exact Size (GiB)</option><option value="add">Add Increment (+GiB)</option></select></div>
@@ -1648,9 +1757,13 @@ function renderMain() {
         <div class="table-wrap"><table><thead><tr><th>#</th><th>IP / Alias</th><th>Dir</th><th>Action</th><th>Group / Proto</th><th>Port</th><th>Remove</th></tr></thead>
         <tbody>${ctRules.map((r) => `<tr><td>${r.id}</td><td><code>${esc(r.target_ip || r.iface || "any")}</code></td><td>${esc(r.direction)}</td><td><strong>${esc(r.action)}</strong></td><td>${r.security_group ? `<span class="tag-pill">${esc(r.security_group)}</span>` : esc(r.protocol)}</td><td>${esc(r.port)}</td><td><button type="button" class="btn-danger btn-xs" data-fw-del="${r.id}">Delete</button></td></tr>`).join("") || `<tr><td colspan="7">No CT-specific firewall rules yet.</td></tr>`}</tbody></table></div></section>`;
     } else if (state.tab === "snapshots") {
-      html = `<section class="panel"><div class="panel-head"><h2>Container Snapshots (lxc-snapshot)</h2><button type="button" class="btn-primary btn-sm" data-ct-snap-create="${esc(state.scopeId)}">Take Snapshot</button></div>
-        <div class="table-wrap"><table><thead><tr><th>Snapshot Entry</th><th>Action</th></tr></thead>
-        <tbody>${state.ctSnapshots.map((s) => { const sid = s.split(/\s+/)[0]; return `<tr><td><code>${esc(s)}</code></td><td><button type="button" class="btn-danger btn-xs" data-ct-snap-del="${esc(sid)}">Remove</button></td></tr>`; }).join("") || `<tr><td colspan="2">No container snapshots.</td></tr>`}</tbody></table></div></section>`;
+      html = `<section class="panel"><div class="panel-head"><h2>Container Snapshots</h2>
+        <form id="ct-snap-form" class="action-row">
+          <input name="name" placeholder="Snapshot name (opt.)" style="min-height:30px;padding:0 8px;border:1px solid var(--border);border-radius:4px;background:var(--bg);" />
+          <button type="submit" class="btn-primary btn-sm">Take Snapshot</button>
+        </form></div>
+        <div class="table-wrap"><table><thead><tr><th>Snapshot Entry</th><th>Actions</th></tr></thead>
+        <tbody>${state.ctSnapshots.map((s) => { const sid = s.split(/\s+/)[0]; return `<tr><td><code>${esc(s)}</code></td><td><div class="action-row"><button type="button" class="btn-secondary btn-xs" data-ct-snap-rb="${esc(sid)}">Rollback</button><button type="button" class="btn-danger btn-xs" data-ct-snap-del="${esc(sid)}">Remove</button></div></td></tr>`; }).join("") || `<tr><td colspan="2">No container snapshots.</td></tr>`}</tbody></table></div></section>`;
     } else if (state.tab === "backup") {
       html = `<section class="panel"><div class="panel-head"><h2>Container Backups</h2><button type="button" class="btn-primary btn-sm" data-ct-backup="${esc(state.scopeId)}">Backup Now (zstd)</button></div>
         <div class="table-wrap"><table><thead><tr><th>Archive</th><th>Size</th><th>Actions</th></tr></thead>
@@ -1697,17 +1810,54 @@ function renderMain() {
     if (state.scopeType === "peernode") {
       const peer = (state.clusterPeers || []).find((p) => p.name === state.scopeId) || { name: state.scopeId, online: false, vms: [], containers: [] };
       const pt = peer.telemetry || {};
-      heading = `Peer Node '${peer.name}' - Summary`;
-      html = `<section class="panel"><div class="panel-head"><h2>Peer Node '${esc(peer.name)}' (${esc(peer.endpoint || "")})</h2><span class="status-tag status-${peer.online ? "running" : "stopped"}">${peer.online ? "Online" : "Offline"}</span></div>
-        <div class="gauge-grid" style="margin-bottom:12px;">
-          ${renderRingGauge("CPU", pt.cpu_usage_pct || 0, `${pt.cpu_cores || 0} Cores`, "#17e8c4")}
-          ${renderRingGauge("Memory", pct(pt.mem_used_bytes, pt.mem_total_bytes), `${formatBytes(pt.mem_used_bytes)} / ${formatBytes(pt.mem_total_bytes)}`, "#5b6ef5")}
-          ${renderRingGauge("Disk", pct(pt.disk_used_bytes, pt.disk_total_bytes), `${formatBytes(pt.disk_used_bytes)} / ${formatBytes(pt.disk_total_bytes)}`, "#17e8c4")}
-        </div>
-        <div class="table-wrap"><table><thead><tr><th>Type</th><th>ID</th><th>Name</th><th>Status</th><th>Remote Action</th></tr></thead><tbody>
-          ${(peer.vms || []).map((v) => `<tr><td>VM</td><td>${v.id}</td><td><strong>${esc(v.name)}</strong></td><td><span class="status-tag status-${v.status === "running" ? "running" : "stopped"}">${esc(v.status)}</span></td><td><button type="button" class="btn-secondary btn-xs" data-peer-node="${esc(peer.name)}" data-peer-path="/api/v1/vms/${v.id}/${v.status === "running" ? "shutdown" : "start"}">${v.status === "running" ? "Shutdown" : "Start"}</button></td></tr>`).join("")}
-          ${(peer.containers || []).map((c) => `<tr><td>CT</td><td>${c.ctid || 100}</td><td><strong>${esc(c.name)}</strong></td><td><span class="status-tag status-${c.state === "running" ? "running" : "stopped"}">${esc(c.state)}</span></td><td><button type="button" class="btn-secondary btn-xs" data-peer-node="${esc(peer.name)}" data-peer-path="/api/v1/containers/${encodeURIComponent(c.name)}/${c.state === "running" ? "stop" : "start"}">${c.state === "running" ? "Shutdown" : "Start"}</button></td></tr>`).join("")}
-        </tbody></table></div></section>`;
+      const pd = state.peerDetail;
+      heading = `Peer Node '${peer.name}' - ${state.tab[0].toUpperCase() + state.tab.slice(1)}`;
+      if (state.tab === "services") {
+        const svcs = Array.isArray(pd) ? pd : [];
+        html = `<section class="panel"><div class="panel-head"><h2>Peer '${esc(peer.name)}' System Services</h2></div>
+          <div class="table-wrap"><table><thead><tr><th>Unit</th><th>Load / State</th><th>Action</th></tr></thead><tbody>
+          ${svcs.map((s) => `<tr><td><code>${esc(s.unit || s.name || "")}</code></td><td><span class="status-tag status-${s.active === "active" || s.sub === "running" ? "running" : "stopped"}">${esc(s.active || s.state || "-")}</span></td><td><button type="button" class="btn-secondary btn-xs" data-peer-node="${esc(peer.name)}" data-peer-path="/api/v1/node/services/${encodeURIComponent(s.unit || s.name)}/restart">Restart</button></td></tr>`).join("") || `<tr><td colspan="3">Loading peer services...</td></tr>`}
+          </tbody></table></div></section>`;
+      } else if (state.tab === "network") {
+        const ifaces = Array.isArray(pd) ? pd : [];
+        html = `<section class="panel"><div class="panel-head"><h2>Peer '${esc(peer.name)}' Network Interfaces</h2></div>
+          <div class="table-wrap"><table><thead><tr><th>Interface</th><th>Type / State</th><th>Address</th></tr></thead><tbody>
+          ${ifaces.map((n) => `<tr><td><code>${esc(n.name || n.iface || "")}</code></td><td>${esc(n.kind || n.state || "-")}</td><td><code>${esc(n.cidr || n.address || "-")}</code></td></tr>`).join("") || `<tr><td colspan="3">No peer interfaces loaded.</td></tr>`}
+          </tbody></table></div></section>`;
+      } else if (state.tab === "updates") {
+        const upd = Array.isArray(pd?.data) ? pd.data : (Array.isArray(pd) ? pd : []);
+        html = `<section class="panel"><div class="panel-head"><h2>Peer '${esc(peer.name)}' Updates</h2>
+          <div class="action-row">
+            <button type="button" class="btn-secondary btn-sm" data-peer-node="${esc(peer.name)}" data-peer-path="/api/v1/node/updates/refresh">Refresh</button>
+            <button type="button" class="btn-primary btn-sm" data-peer-node="${esc(peer.name)}" data-peer-path="/api/v1/node/updates/upgrade">Upgrade</button>
+          </div></div>
+          <div class="table-wrap"><table><thead><tr><th>Package</th><th>Version</th></tr></thead><tbody>
+          ${upd.map((u) => `<tr><td><code>${esc(u.package || u.name || u)}</code></td><td><code>${esc(u.candidate || u.version || "")}</code></td></tr>`).join("") || `<tr><td colspan="2">System up to date.</td></tr>`}
+          </tbody></table></div></section>`;
+      } else if (state.tab === "disks") {
+        const disks = Array.isArray(pd) ? pd : [];
+        html = `<section class="panel"><div class="panel-head"><h2>Peer '${esc(peer.name)}' Physical Disks</h2></div>
+          <div class="table-wrap"><table><thead><tr><th>Device</th><th>Model</th><th>Size</th><th>Mount / Usage</th></tr></thead><tbody>
+          ${disks.map((d) => `<tr><td><code>${esc(d.device || d.name || "")}</code></td><td>${esc(d.model || "-")}</td><td>${esc(d.size || formatBytes(d.size_bytes || 0))}</td><td><code>${esc(d.mountpoint || d.fstype || "-")}</code></td></tr>`).join("") || `<tr><td colspan="4">No peer disks reported.</td></tr>`}
+          </tbody></table></div></section>`;
+      } else if (state.tab === "tasks") {
+        const ptasks = Array.isArray(pd) ? pd : [];
+        html = `<section class="panel"><div class="panel-head"><h2>Peer '${esc(peer.name)}' Tasks</h2></div>
+          <div class="table-wrap"><table><thead><tr><th>Time</th><th>Action</th><th>Target</th><th>Status</th><th>Message</th></tr></thead><tbody>
+          ${ptasks.slice(0, 30).map((tk) => `<tr><td>${formatTime(tk.started_at)}</td><td><code>${esc(tk.action)}</code></td><td><code>${esc(tk.target)}</code></td><td><span class="status-tag status-${tk.status === "ok" || tk.status === "running" ? "running" : "stopped"}">${esc(tk.status)}</span></td><td>${esc(tk.output || "-")}</td></tr>`).join("") || `<tr><td colspan="5">No remote tasks found.</td></tr>`}
+          </tbody></table></div></section>`;
+      } else {
+        html = `<section class="panel"><div class="panel-head"><h2>Peer Node '${esc(peer.name)}' (${esc(peer.endpoint || "")})</h2><span class="status-tag status-${peer.online ? "running" : "stopped"}">${peer.online ? "Online" : "Offline"}</span></div>
+          <div class="gauge-grid" style="margin-bottom:12px;">
+            ${renderRingGauge("CPU", pt.cpu_usage_pct || 0, `${pt.cpu_cores || 0} Cores`, "#17e8c4")}
+            ${renderRingGauge("Memory", pct(pt.mem_used_bytes, pt.mem_total_bytes), `${formatBytes(pt.mem_used_bytes)} / ${formatBytes(pt.mem_total_bytes)}`, "#5b6ef5")}
+            ${renderRingGauge("Disk", pct(pt.disk_used_bytes, pt.disk_total_bytes), `${formatBytes(pt.disk_used_bytes)} / ${formatBytes(pt.disk_total_bytes)}`, "#17e8c4")}
+          </div>
+          <div class="table-wrap"><table><thead><tr><th>Type</th><th>ID</th><th>Name</th><th>Status</th><th>Remote Action</th></tr></thead><tbody>
+            ${(peer.vms || []).map((v) => `<tr><td>VM</td><td>${v.id}</td><td><strong>${esc(v.name)}</strong></td><td><span class="status-tag status-${v.status === "running" ? "running" : "stopped"}">${esc(v.status)}</span></td><td><button type="button" class="btn-secondary btn-xs" data-peer-node="${esc(peer.name)}" data-peer-path="/api/v1/vms/${v.id}/${v.status === "running" ? "shutdown" : "start"}">${v.status === "running" ? "Shutdown" : "Start"}</button></td></tr>`).join("")}
+            ${(peer.containers || []).map((c) => `<tr><td>CT</td><td>${c.ctid || 100}</td><td><strong>${esc(c.name)}</strong></td><td><span class="status-tag status-${c.state === "running" ? "running" : "stopped"}">${esc(c.state)}</span></td><td><button type="button" class="btn-secondary btn-xs" data-peer-node="${esc(peer.name)}" data-peer-path="/api/v1/containers/${encodeURIComponent(c.name)}/${c.state === "running" ? "stop" : "start"}">${c.state === "running" ? "Shutdown" : "Start"}</button></td></tr>`).join("")}
+          </tbody></table></div></section>`;
+      }
     } else {
       const [pNode, pId] = String(state.scopeId).split("::");
       const peer = (state.clusterPeers || []).find((p) => p.name === pNode);
@@ -1715,20 +1865,54 @@ function renderMain() {
       const obj = isVm ? (peer?.vms || []).find((v) => String(v.id) === pId) : (peer?.containers || []).find((c) => c.name === pId);
       const running = (obj?.status || obj?.state) === "running";
       const base = isVm ? `/api/v1/vms/${pId}` : `/api/v1/containers/${encodeURIComponent(pId)}`;
-      heading = `${isVm ? `VM ${pId}` : `CT ${obj?.ctid || 100} (${pId})`} on '${pNode}'`;
+      heading = `${isVm ? `VM ${pId}` : `CT ${obj?.ctid || 100} (${pId})`} on '${pNode}' - ${state.tab[0].toUpperCase() + state.tab.slice(1)}`;
       toolbar.innerHTML = running
         ? `<button type="button" class="btn-secondary btn-sm" data-peer-node="${esc(pNode)}" data-peer-path="${base}/${isVm ? "reset" : "reboot"}">${isVm ? "Reset" : "Reboot"}</button>
            <button type="button" class="btn-danger btn-sm" data-peer-node="${esc(pNode)}" data-peer-path="${base}/${isVm ? "shutdown" : "stop"}">Shutdown</button>
            <button type="button" class="btn-danger btn-sm" data-peer-node="${esc(pNode)}" data-peer-path="${base}/${isVm ? "stop" : "kill"}">Stop</button>`
         : `<button type="button" class="btn-primary btn-sm" data-peer-node="${esc(pNode)}" data-peer-path="${base}/start">Start</button>
            <button type="button" class="btn-secondary btn-sm" data-peer-node="${esc(pNode)}" data-peer-path="${base}/backup">Backup</button>`;
-      html = `<section class="panel"><div class="panel-head"><h2>Remote Guest on Peer '${esc(pNode)}'</h2><span class="status-tag status-${running ? "running" : "stopped"}">${running ? "running" : "stopped"}</span></div>
-        <table class="kv-table"><tbody>
-          <tr><td>Peer Node</td><td><strong>${esc(pNode)}</strong></td></tr>
-          <tr><td>Name</td><td><strong>${esc(obj?.name || pId)}</strong></td></tr>
-          <tr><td>Cores</td><td>${obj?.cores || "-"}</td></tr>
-          <tr><td>Memory</td><td>${obj?.memory_mb || obj?.memory_max_mb || "-"} MiB</td></tr>
-        </tbody></table></section>`;
+      if (state.tab === "hardware" && isVm) {
+        html = `<section class="panel"><div class="panel-head"><h2>Remote VM Hardware on '${esc(pNode)}'</h2></div>
+          <table class="kv-table"><tbody>
+            <tr><td>Processors</td><td>${obj?.cores || 1} core(s) [<code>${esc(obj?.cpu_type || "host")}</code>]</td></tr>
+            <tr><td>Memory</td><td>${obj?.memory_mb || "-"} MiB</td></tr>
+            <tr><td>Boot Disk</td><td><code>${esc(obj?.storage || "local")}:vm-${pId}.qcow2</code> (${obj?.disk_gb || "-"} GiB, ${esc(obj?.disk_bus || "virtio")})</td></tr>
+            <tr><td>Network (net0)</td><td><code>${esc(obj?.bridge || "vmbr0")}</code> (${esc(obj?.nic_model || "virtio")})</td></tr>
+            <tr><td>BIOS / ISO</td><td>${esc(obj?.bios || "seabios")} · <code>${esc(obj?.iso || "none")}</code></td></tr>
+          </tbody></table></section>`;
+      } else if (state.tab === "resources" && !isVm) {
+        html = `<section class="panel"><div class="panel-head"><h2>Remote CT Resources on '${esc(pNode)}'</h2></div>
+          <table class="kv-table"><tbody>
+            <tr><td>Memory / Swap</td><td>${obj?.memory_max_mb || "-"} MiB / ${obj?.swap_max_mb || 0} MiB</td></tr>
+            <tr><td>Cores</td><td>${obj?.cores || 1}</td></tr>
+            <tr><td>Rootfs</td><td><code>${esc(obj?.rootfs_path || "-")}</code> (${obj?.disk_gb || "-"} GiB)</td></tr>
+            <tr><td>Network</td><td><code>${esc(obj?.bridge || "vmbr0")}</code> · <code>${esc(obj?.ipv4 || "DHCP")}</code></td></tr>
+          </tbody></table></section>`;
+      } else if (state.tab === "snapshots") {
+        const snaps = Array.isArray(state.peerDetail) ? state.peerDetail : [];
+        html = `<section class="panel"><div class="panel-head"><h2>Remote Snapshots on '${esc(pNode)}'</h2>
+          <button type="button" class="btn-primary btn-sm" data-peer-node="${esc(pNode)}" data-peer-path="${base}/snapshots" data-peer-body='{"name":"remote-snap-${Math.floor(Date.now()/1000)}"}'>Take Snapshot</button></div>
+          <div class="table-wrap"><table><thead><tr><th>Snapshot</th><th>Action</th></tr></thead><tbody>
+          ${snaps.map((s) => { const stag = typeof s === "string" ? s.split(/\s+/)[0] : (s.tag || s.id); return `<tr><td><code>${esc(typeof s === "string" ? s : `${s.tag} (${s.date || ""})`)}</code></td><td><button type="button" class="btn-secondary btn-xs" data-peer-node="${esc(pNode)}" data-peer-path="${base}/snapshots/${encodeURIComponent(stag)}/rollback">Rollback</button></td></tr>`; }).join("") || `<tr><td colspan="2">No remote snapshots.</td></tr>`}
+          </tbody></table></div></section>`;
+      } else if (state.tab === "backup") {
+        const baks = (Array.isArray(state.peerDetail) ? state.peerDetail : []).filter((b) => isVm ? b.name?.includes(`vm-${pId}-`) : (b.name?.includes(`ct-${pId}-`) || b.name?.includes(`lxc-${pId}-`)));
+        html = `<section class="panel"><div class="panel-head"><h2>Remote Backups on '${esc(pNode)}'</h2>
+          <button type="button" class="btn-primary btn-sm" data-peer-node="${esc(pNode)}" data-peer-path="${base}/backup">Backup Now</button></div>
+          <div class="table-wrap"><table><thead><tr><th>Archive</th><th>Size</th></tr></thead><tbody>
+          ${baks.map((b) => `<tr><td><code>${esc(b.name)}</code></td><td>${formatBytes(b.size_bytes)}</td></tr>`).join("") || `<tr><td colspan="2">No backups found for this guest on '${esc(pNode)}'.</td></tr>`}
+          </tbody></table></div></section>`;
+      } else {
+        html = `<section class="panel"><div class="panel-head"><h2>Remote Guest on Peer '${esc(pNode)}'</h2><span class="status-tag status-${running ? "running" : "stopped"}">${running ? "running" : "stopped"}</span></div>
+          <table class="kv-table"><tbody>
+            <tr><td>Peer Node</td><td><strong>${esc(pNode)}</strong></td></tr>
+            <tr><td>Name</td><td><strong>${esc(obj?.name || pId)}</strong></td></tr>
+            <tr><td>Cores</td><td>${obj?.cores || "-"}</td></tr>
+            <tr><td>Memory</td><td>${obj?.memory_mb || obj?.memory_max_mb || "-"} MiB</td></tr>
+            <tr><td>Disk</td><td>${obj?.disk_gb || "-"} GiB</td></tr>
+          </tbody></table></section>`;
+      }
     }
   } else {
     const pool = state.pools.find((p) => p.id === state.scopeId) || { id: state.scopeId || "local", kind: "dir", target: "/var/lib/cero-ve", mountpoint: "/var/lib/cero-ve", content: "images, isos, backups, templates" };
@@ -1856,24 +2040,46 @@ async function connectShell(target) {
   const ws = new WebSocket(`${proto}://${window.location.host}/api/v1/shell/ws?target=${encodeURIComponent(target)}&cols=${fitCols}&rows=${fitRows}`);
   shellWs = ws;
 
-  // Try loading full xterm.js ANSI terminal when online; fall back to built-in shell box when offline
+  // Try loading offline Debian libjs-xterm (/xterm/*) first, then CDN, else built-in shell box
   let usingXterm = false;
   let term = null;
-  try {
-    if (!document.getElementById("xterm-css")) {
-      const link = document.createElement("link");
+  const loadScript = (src) => new Promise((res, rej) => {
+    const s = document.createElement("script");
+    s.src = src;
+    s.onload = res;
+    s.onerror = rej;
+    document.head.appendChild(s);
+  });
+  const ensureXtermCss = (href) => {
+    let link = document.getElementById("xterm-css");
+    if (!link) {
+      link = document.createElement("link");
       link.id = "xterm-css";
       link.rel = "stylesheet";
-      link.href = "https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/css/xterm.css";
       document.head.appendChild(link);
     }
-    const mod = await import("https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/+esm");
+    if (link.href !== href) link.href = href;
+  };
+  try {
+    let TermCtor = window.Terminal;
+    if (!TermCtor) {
+      try {
+        ensureXtermCss("/xterm/xterm.css");
+        await loadScript("/xterm/xterm.js");
+        TermCtor = window.Terminal;
+      } catch {}
+    }
+    if (!TermCtor) {
+      ensureXtermCss("https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/css/xterm.css");
+      const mod = await import("https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/+esm");
+      TermCtor = mod.Terminal;
+    }
     if (ws !== shellWs) return;
-    if (mod.Terminal) {
+    if (TermCtor) {
       box.innerHTML = "";
       box.className = "xterm-host";
       if (fallbackForm) fallbackForm.hidden = true;
-      term = new mod.Terminal({
+      term = new TermCtor({
         cursorBlink: true,
         fontFamily: "IBM Plex Mono, monospace",
         fontSize: 13,
@@ -2199,12 +2405,27 @@ function bindEvents() {
     setWizStep(0);
     $("#vm-modal").showModal();
   });
+  function renderCtTemplateSelect() {
+    const localOpts = (state.localTemplates || [])
+      .map((lt) => `<option value="local:${esc(lt.name)}">${esc(lt.name)} (${formatBytes(lt.size_bytes)})</option>`)
+      .join("");
+    const tpls = state.lxcTemplates.length
+      ? state.lxcTemplates
+      : [
+          { id: "debian-trixie-amd64", dist: "debian", release: "trixie", cached: false },
+          { id: "ubuntu-noble-amd64", dist: "ubuntu", release: "noble", cached: false },
+          { id: "alpine-3.21-amd64", dist: "alpine", release: "3.21", cached: false },
+        ];
+    const catalogOpts = tpls
+      .map((tpl) => `<option value="${esc(tpl.dist)}|${esc(tpl.release)}">${esc(tpl.id)} [${tpl.cached ? "Local Cache" : "Auto-Download"}]</option>`)
+      .join("");
+    $("#ct-template").innerHTML = `${localOpts ? `<optgroup label="Local Uploaded Templates (vztmpl)">${localOpts}</optgroup>` : ""}<optgroup label="Online Catalog (images.linuxcontainers.org)">${catalogOpts}</optgroup>`;
+  }
+
   $("#open-ct-modal-btn").addEventListener("click", async () => {
-    if (!state.lxcTemplates.length) {
-      const r = await api("/storage/lxc-templates").catch(() => ({ data: [], local: [] }));
-      state.lxcTemplates = r.data || [];
-      state.localTemplates = r.local || [];
-    }
+    const r = await api("/storage/lxc-templates").catch(() => ({ data: [], local: [] }));
+    state.lxcTemplates = r.data || state.lxcTemplates || [];
+    state.localTemplates = r.local || [];
     if (!state.rpools.length) {
       const rp = await api("/resource-pools").catch(() => ({ data: [] }));
       state.rpools = rp.data || [];
@@ -2214,16 +2435,7 @@ function bindEvents() {
     $("#ct-tpl-storage").innerHTML = (state.pools.length ? state.pools : [{ id: "local" }]).map((p) => `<option value="${esc(p.id)}">${esc(p.id)}</option>`).join("");
     $("#ct-disk-storage").innerHTML = (state.pools.length ? state.pools : [{ id: "local" }]).map((p) => `<option value="${esc(p.id)}">${esc(p.id)}</option>`).join("");
     if ($("#ct-rpool")) $("#ct-rpool").innerHTML = [`<option value="">None</option>`, ...state.rpools.map((r) => `<option value="${esc(r.id)}">${esc(r.id)}</option>`)].join("");
-    const tpls = state.lxcTemplates.length
-      ? state.lxcTemplates
-      : [
-          { id: "debian-trixie-amd64", dist: "debian", release: "trixie", cached: false },
-          { id: "ubuntu-noble-amd64", dist: "ubuntu", release: "noble", cached: false },
-          { id: "alpine-3.21-amd64", dist: "alpine", release: "3.21", cached: false },
-        ];
-    $("#ct-template").innerHTML = tpls
-      .map((tpl) => `<option value="${esc(tpl.dist)}|${esc(tpl.release)}">${esc(tpl.id)} [${tpl.cached ? "Local Cache" : "Auto-Download"}]</option>`)
-      .join("");
+    renderCtTemplateSelect();
     $("#ct-error").hidden = true;
     const isStatic4 = $("#create-ct-form")?.querySelector('input[name="ct_ip4_mode"]:checked')?.value === "static";
     if ($("#ct-ip4-row")) $("#ct-ip4-row").style.opacity = isStatic4 ? "1" : "0.55";
@@ -2242,7 +2454,8 @@ function bindEvents() {
     $("#ctwiz-finish-btn").hidden = state.ctWizStep !== 7;
     if (state.ctWizStep === 7) {
       const fd = new FormData($("#create-ct-form"));
-      const tplLabel = String(fd.get("template") || "debian|trixie").replace("|", " / ");
+      const tplRaw = String(fd.get("template") || "debian|trixie");
+      const tplLabel = tplRaw.startsWith("local:") ? tplRaw.slice(6) : tplRaw.replace("|", " / ");
       const rows = [
         ["CT ID", fd.get("ctid") || "Auto"],
         ["Hostname", fd.get("name") || "-"],
@@ -2325,6 +2538,27 @@ function bindEvents() {
       api("/disks/spindown", "POST", { device: state.activeDiskDevice, timeout_mins: Number(e.target.value) })
         .then((r) => flash(r.message || "Spindown timeout updated."))
         .catch((err) => alert(err.message));
+    }
+    if (e.target.id === "ct-tpl-storage") {
+      const st = encodeURIComponent(e.target.value || "local");
+      api(`/storage/lxc-templates?storage=${st}`).then((r) => {
+        state.lxcTemplates = r.data || state.lxcTemplates || [];
+        state.localTemplates = r.local || [];
+        renderCtTemplateSelect();
+      }).catch(() => {});
+    }
+    if (e.target.id === "bm-action") {
+      const wrap = $("#bm-target-wrap");
+      if (wrap) wrap.hidden = e.target.value !== "migrate";
+    }
+    if (e.target.id === "vm-usb-pick" && e.target.value) {
+      const inp = $("#vm-usb-input");
+      if (inp) {
+        const cur = inp.value.split(",").map((s) => s.trim()).filter(Boolean);
+        if (!cur.includes(e.target.value)) cur.push(e.target.value);
+        inp.value = cur.join(",");
+      }
+      e.target.value = "";
     }
     if (e.target.id === "vm-ostype") {
       const verSel = $("#vm-osver");
@@ -2439,7 +2673,9 @@ function bindEvents() {
       const ctidRaw = String(fd.get("ctid") || "").trim();
       const tags = String(fd.get("tags") || "").split(",").map((s) => s.trim()).filter(Boolean);
       const rpoolId = String(fd.get("resource_pool") || "").trim();
-      const [dist, release] = String(fd.get("template") || "debian|trixie").split("|");
+      const tplRaw = String(fd.get("template") || "debian|trixie");
+      const isLocalTpl = tplRaw.startsWith("local:");
+      const [dist, release] = isLocalTpl ? ["debian", "local"] : tplRaw.split("|");
       const vlanRaw = String(fd.get("vlan") || "").trim();
       const rateRaw = String(fd.get("rate_mbps") || "").trim();
       const isStatic4 = fd.get("ct_ip4_mode") === "static";
@@ -2448,6 +2684,8 @@ function bindEvents() {
         name,
         dist: dist || "debian",
         release: release || "trixie",
+        local_template: isLocalTpl ? tplRaw.slice(6) : null,
+        tpl_storage: String(fd.get("tpl_storage") || "local"),
         storage: String(fd.get("disk_storage") || fd.get("storage") || "local"),
         disk_gb: Number(fd.get("disk_gb") || 8),
         cores: Number(fd.get("cores") || 1),
@@ -2888,12 +3126,36 @@ function bindEvents() {
       return;
     }
 
+    if (e.target.id === "toggle-notes-preview-btn") {
+      state.notesPreview = !state.notesPreview;
+      renderMain();
+      return;
+    }
+
     if (e.target.id === "save-notes-btn") {
       const txt = $("#scope-notes")?.value || "";
       const key = getNotesKey();
       localStorage.setItem(key, txt);
-      try { await api("/notes", "PUT", { key, text: txt }); state.notes[key] = txt; flash("Notes saved to server."); }
+      try { await api("/notes", "PUT", { key, text: txt }); state.notes[key] = txt; state.notesPreview = true; flash("Notes saved to server."); renderMain(); }
       catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+
+    if (e.target.id === "open-bulk-modal-btn") {
+      const rows = [
+        ...state.vms.filter((v) => !v.is_template).map((v) => `<label class="check-row" style="padding:3px 0;"><input type="checkbox" class="bm-check" value="vm:${v.id}" ${v.status === "running" ? "" : "checked"} /> VM ${v.id} (${esc(v.name)}) — <span class="muted">${esc(v.status)}</span></label>`),
+        ...state.containers.filter((c) => !c.is_template).map((c) => `<label class="check-row" style="padding:3px 0;"><input type="checkbox" class="bm-check" value="ct:${esc(c.name)}" ${c.state === "running" ? "" : "checked"} /> CT ${c.ctid || 100} (${esc(c.name)}) — <span class="muted">${esc(c.state)}</span></label>`),
+      ];
+      if ($("#bulk-guest-list")) $("#bulk-guest-list").innerHTML = rows.join("") || `<span class="muted">No guests available.</span>`;
+      if ($("#bm-target-wrap") && $("#bm-action")) $("#bm-target-wrap").hidden = $("#bm-action").value !== "migrate";
+      $("#bulk-modal")?.showModal();
+      return;
+    }
+
+    if (e.target.id === "bm-toggle-all") {
+      const boxes = [...document.querySelectorAll(".bm-check")];
+      const allChecked = boxes.length && boxes.every((b) => b.checked);
+      boxes.forEach((b) => { b.checked = !allChecked; });
       return;
     }
 
@@ -2950,10 +3212,58 @@ function bindEvents() {
       return;
     }
 
+    const ctSnapRb = e.target.closest("[data-ct-snap-rb]");
+    if (ctSnapRb && confirm(`Rollback CT '${state.scopeId}' to snapshot '${ctSnapRb.dataset.ctSnapRb}'? Running CT will be stopped.`)) {
+      flash(`Rolling back CT '${state.scopeId}' to '${ctSnapRb.dataset.ctSnapRb}'...`);
+      try {
+        const r = await api(`/containers/${encodeURIComponent(state.scopeId)}/snapshots/${encodeURIComponent(ctSnapRb.dataset.ctSnapRb)}/rollback`, "POST");
+        flash(r.message || "Rollback complete.");
+        await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+
     const ctSnapDel = e.target.closest("[data-ct-snap-del]");
     if (ctSnapDel) {
       try { await api(`/containers/${encodeURIComponent(state.scopeId)}/snapshots/${encodeURIComponent(ctSnapDel.dataset.ctSnapDel)}`, "DELETE"); await refreshAll(); }
       catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+
+    const vmRmDisk = e.target.closest("[data-vm-rm-disk]");
+    if (vmRmDisk && confirm(`Detach and delete extra disk #${Number(vmRmDisk.dataset.vmRmDisk) + 1}? (VM must be stopped)`)) {
+      try { await api(`/vms/${state.scopeId}/disks/${vmRmDisk.dataset.vmRmDisk}`, "DELETE"); flash("Extra disk deleted."); await refreshAll(); }
+      catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+    const vmRmNic = e.target.closest("[data-vm-rm-nic]");
+    if (vmRmNic && confirm("Remove extra NIC from VM?")) {
+      const vm = state.vms.find((v) => String(v.id) === String(state.scopeId));
+      if (vm) {
+        const next = (vm.extra_nics || []).filter((_, i) => i !== Number(vmRmNic.dataset.vmRmNic));
+        try { await api(`/vms/${state.scopeId}`, "PUT", { extra_nics: next }); flash("Extra NIC removed."); await refreshAll(); }
+        catch (err) { state.error = err.message; renderMain(); }
+      }
+      return;
+    }
+    const vmRmPci = e.target.closest("[data-vm-rm-pci]");
+    if (vmRmPci && confirm("Detach PCIe device from VM?")) {
+      const vm = state.vms.find((v) => String(v.id) === String(state.scopeId));
+      if (vm) {
+        const next = (vm.pci_devices || []).filter((_, i) => i !== Number(vmRmPci.dataset.vmRmPci));
+        try { await api(`/vms/${state.scopeId}`, "PUT", { pci_devices: next }); flash("PCIe device detached."); await refreshAll(); }
+        catch (err) { state.error = err.message; renderMain(); }
+      }
+      return;
+    }
+    const vmRmUsb = e.target.closest("[data-vm-rm-usb]");
+    if (vmRmUsb && confirm("Detach USB device from VM?")) {
+      const vm = state.vms.find((v) => String(v.id) === String(state.scopeId));
+      if (vm) {
+        const next = (vm.usb_devices || []).filter((_, i) => i !== Number(vmRmUsb.dataset.vmRmUsb));
+        try { await api(`/vms/${state.scopeId}`, "PUT", { usb_devices: next }); flash("USB device detached."); await refreshAll(); }
+        catch (err) { state.error = err.message; renderMain(); }
+      }
       return;
     }
 
@@ -3118,7 +3428,8 @@ function bindEvents() {
     const peerBtn = e.target.closest("[data-peer-node]");
     if (peerBtn && confirm(`Send action to peer node '${peerBtn.dataset.peerNode}' (${peerBtn.dataset.peerPath})?`)) {
       try {
-        await api("/cluster/proxy", "POST", { node: peerBtn.dataset.peerNode, method: "POST", path: peerBtn.dataset.peerPath });
+        const body = peerBtn.dataset.peerBody ? JSON.parse(peerBtn.dataset.peerBody) : null;
+        await api("/cluster/proxy", "POST", { node: peerBtn.dataset.peerNode, method: "POST", path: peerBtn.dataset.peerPath, body });
         flash(`Proxied action to peer '${peerBtn.dataset.peerNode}'.`);
         await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
@@ -3836,6 +4147,99 @@ function bindEvents() {
         flash("Extra disk attached. Restart VM to see new disk.");
         await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+    if (e.target.id === "vm-cdrom-form") {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      const iso = String(fd.get("iso") || "").trim();
+      try {
+        const res = await api(`/vms/${state.scopeId}/cdrom`, "POST", { iso: iso || null });
+        state.openDrawer = "";
+        flash(res.message || "CD/DVD drive updated.");
+        await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+    if (e.target.id === "ct-vol-mp-form") {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      flash("Creating and formatting mount point volume...");
+      try {
+        await api(`/containers/${encodeURIComponent(state.scopeId)}`, "PUT", {
+          add_volume_mp: {
+            storage: String(fd.get("storage") || "local"),
+            size_gb: Number(fd.get("size_gb") || 10),
+            mp_path: String(fd.get("mp_path") || "mnt/data"),
+          },
+        });
+        state.openDrawer = "";
+        flash("Allocated volume mount point attached (restart CT to mount).");
+        await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+    if (e.target.id === "ct-move-vol-form") {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      flash("Moving CT root volume to target storage pool...");
+      try {
+        const res = await api(`/containers/${encodeURIComponent(state.scopeId)}/move-volume`, "POST", { storage: String(fd.get("storage") || "local") });
+        state.openDrawer = "";
+        flash(res.message || "CT volume moved.");
+        await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+    if (e.target.id === "ct-snap-form") {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      const name = String(fd.get("name") || "").trim();
+      flash("Creating CT snapshot...");
+      try {
+        await api(`/containers/${encodeURIComponent(state.scopeId)}/snapshots`, "POST", { name: name || null });
+        e.target.reset();
+        flash("CT snapshot created.");
+        await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+    if (e.target.id === "tag-color-form") {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      const val = String(fd.get("tag_colors") || "").trim();
+      localStorage.setItem("cero-tag-colors", val);
+      try { await api("/notes", "PUT", { key: "cero-tag-colors", text: val }); state.notes["cero-tag-colors"] = val; flash("Tag colors updated."); renderAll(); }
+      catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+    if (e.target.id === "bulk-modal-form") {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      const act = String(fd.get("action") || "start");
+      const targetNode = String(fd.get("target_node") || "").trim();
+      const selected = [...document.querySelectorAll(".bm-check:checked")].map((b) => b.value);
+      if (!selected.length) return;
+      if (act === "migrate" && !targetNode) { alert("Specify Target Cluster Peer node."); return; }
+      $("#bulk-modal")?.close();
+      flash(`Running bulk ${act} on ${selected.length} guest(s)...`);
+      let ok = 0; let fail = 0;
+      for (const item of selected) {
+        const [kind, id] = item.split(":");
+        try {
+          if (act === "migrate") {
+            const path = kind === "vm" ? `/vms/${id}/migrate` : `/containers/${encodeURIComponent(id)}/migrate`;
+            await api(path, "POST", { target_node: targetNode, online: true });
+          } else {
+            const ctAct = act === "shutdown" ? "stop" : (act === "stop" ? "kill" : act);
+            const path = kind === "vm" ? `/vms/${id}/${act}` : `/containers/${encodeURIComponent(id)}/${ctAct}`;
+            await api(path, "POST");
+          }
+          ok += 1;
+        } catch { fail += 1; }
+      }
+      flash(`Bulk ${act} finished: ${ok} ok${fail ? `, ${fail} failed` : ""}.`);
+      await refreshAll();
       return;
     }
     if (e.target.id === "resize-disk-form") {

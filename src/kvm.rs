@@ -123,6 +123,12 @@ pub struct PciDeviceView {
     pub description: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct UsbDeviceView {
+    pub vid_pid: String,
+    pub description: String,
+}
+
 fn default_sockets() -> u32 {
     1
 }
@@ -784,6 +790,40 @@ pub fn list_vms() -> Result<Vec<VmView>, String> {
     Ok(out)
 }
 
+pub fn local_vm_ids() -> std::collections::HashSet<u32> {
+    let mut ids = std::collections::HashSet::new();
+    if let Ok(entries) = fs::read_dir(vms_dir()) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if let Some(rest) = name.strip_prefix("vm-").and_then(|s| s.strip_suffix(".json")) {
+                if let Ok(id) = rest.parse::<u32>() {
+                    ids.insert(id);
+                }
+            }
+        }
+    }
+    ids
+}
+
+pub fn guest_id_in_use(id: u32) -> Option<String> {
+    if vm_config_path(id).exists() {
+        return Some(format!("VM {id}"));
+    }
+    if let Ok(cts) = crate::lxc::list_containers() {
+        if let Some(ct) = cts.into_iter().find(|c| c.ctid == id) {
+            return Some(format!("CT '{}' ({id})", ct.name));
+        }
+    }
+    if let Ok(raw) = fs::read_to_string(Path::new(DATA_ROOT).join("cluster-guests.json")) {
+        if let Ok(ids) = serde_json::from_str::<Vec<u32>>(&raw) {
+            if ids.contains(&id) {
+                return Some(format!("cluster guest {id}"));
+            }
+        }
+    }
+    None
+}
+
 pub fn next_vm_id(existing: &[VmView]) -> u32 {
     let mut max_id = existing.iter().map(|v| v.config.id).max().unwrap_or(99);
     if let Ok(cts) = crate::lxc::list_containers() {
@@ -809,8 +849,8 @@ pub fn create_vm(req: CreateVmRequest) -> Result<VmView, String> {
     }
     let existing = list_vms()?;
     let id = req.id.unwrap_or_else(|| next_vm_id(&existing));
-    if vm_config_path(id).exists() {
-        return Err(format!("VM ID {id} already exists"));
+    if let Some(owner) = guest_id_in_use(id) {
+        return Err(format!("Guest ID {id} is already used by {owner}"));
     }
 
     let storage_id = req
@@ -1162,10 +1202,13 @@ pub fn start_vm_with_incoming(id: u32, incoming_port: Option<u16>) -> Result<(),
         _ => { cmd.args(["-vga", "std"]); }
     }
 
-    if let Some(iso_name) = &cfg.iso {
-        if let Some(iso_path) = resolve_iso_path(iso_name) {
-            cmd.args(["-cdrom", &iso_path.to_string_lossy()]);
-        }
+    if let Some(iso_path) = cfg.iso.as_deref().and_then(resolve_iso_path) {
+        cmd.args([
+            "-drive",
+            &format!("file={},media=cdrom,id=cdrom0,readonly=on", iso_path.display()),
+        ]);
+    } else {
+        cmd.args(["-drive", "media=cdrom,id=cdrom0,readonly=on"]);
     }
     cmd.args(["-boot", &format!("order={}", if cfg.boot_order.is_empty() { "dc" } else { &cfg.boot_order })]);
 
@@ -1628,8 +1671,8 @@ pub fn clone_vm_opts(
     let src = get_vm_config(source_id)?;
     let existing = list_vms()?;
     let new_id = target_id.unwrap_or_else(|| next_vm_id(&existing));
-    if vm_config_path(new_id).exists() {
-        return Err(format!("VM ID {new_id} already exists"));
+    if let Some(owner) = guest_id_in_use(new_id) {
+        return Err(format!("Guest ID {new_id} is already used by {owner}"));
     }
     let src_disk = vm_disk_path_for(source_id, &src.storage);
     let dst_disk = vm_disk_path_for(new_id, &src.storage);
@@ -1723,6 +1766,67 @@ pub fn add_vm_disk(id: u32, size_gb: u64) -> Result<VmConfig, String> {
     Ok(cfg)
 }
 
+pub fn remove_vm_extra_disk(id: u32, idx: usize) -> Result<VmConfig, String> {
+    if read_running_pid(id).is_some() {
+        return Err(format!("Stop VM {id} before removing an extra disk"));
+    }
+    let mut cfg = get_vm_config(id)?;
+    if idx >= cfg.extra_disks.len() {
+        return Err(format!("Extra disk index {idx} not found on VM {id}"));
+    }
+    let total = cfg.extra_disks.len();
+    let rm_path = vm_extra_disk_path_for(id, idx + 1, &cfg.storage);
+    let _ = fs::remove_file(&rm_path);
+    for k in (idx + 1)..total {
+        let from = vm_extra_disk_path_for(id, k + 1, &cfg.storage);
+        let to = vm_extra_disk_path_for(id, k, &cfg.storage);
+        if from.exists() {
+            let _ = fs::rename(from, to);
+        }
+    }
+    cfg.extra_disks.remove(idx);
+    let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
+    fs::write(vm_config_path(id), json).map_err(|e| e.to_string())?;
+    Ok(cfg)
+}
+
+pub async fn change_vm_cdrom(id: u32, iso: Option<String>) -> Result<String, String> {
+    let mut cfg = get_vm_config(id)?;
+    let clean_iso = iso
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let resolved_path = if let Some(ref name) = clean_iso {
+        Some(
+            resolve_iso_path(name)
+                .ok_or_else(|| format!("ISO image '{name}' not found"))?,
+        )
+    } else {
+        None
+    };
+    cfg.iso = clean_iso.clone();
+    let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
+    fs::write(vm_config_path(id), json).map_err(|e| e.to_string())?;
+
+    if read_running_pid(id).is_some() && vm_qmp_path(id).exists() {
+        if let Some(path) = resolved_path {
+            let cmd = format!("change cdrom0 \"{}\"", path.display());
+            if qmp_monitor_command(id, &cmd).await.is_err() {
+                let _ = qmp_monitor_command(id, &format!("change ide0-cd0 \"{}\"", path.display())).await;
+            }
+            return Ok(format!("Inserted ISO '{}' into live VM {id} CD/DVD drive", clean_iso.unwrap_or_default()));
+        } else {
+            if qmp_monitor_command(id, "eject -f cdrom0").await.is_err() {
+                let _ = qmp_monitor_command(id, "eject -f ide0-cd0").await;
+            }
+            return Ok(format!("Ejected CD/DVD from live VM {id}"));
+        }
+    }
+    Ok(match clean_iso {
+        Some(name) => format!("Attached ISO '{name}' to VM {id}"),
+        None => format!("Ejected CD/DVD on VM {id}"),
+    })
+}
+
 pub fn resize_vm_disk(id: u32, add_gb: u64) -> Result<VmConfig, String> {
     let add = add_gb.clamp(1, 10240);
     let mut cfg = get_vm_config(id)?;
@@ -1783,6 +1887,26 @@ pub fn list_pci_devices() -> Vec<PciDeviceView> {
                 bdf: bdf.trim().to_string(),
                 description: desc.trim().to_string(),
             })
+        })
+        .collect()
+}
+
+pub fn list_usb_devices() -> Vec<UsbDeviceView> {
+    let Ok(out) = Command::new("lsusb").output() else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let (_, after_id) = line.split_once(" ID ")?;
+            let mut parts = after_id.splitn(2, ' ');
+            let vid_pid = parts.next()?.trim().to_string();
+            let description = parts.next().unwrap_or("").trim().to_string();
+            if vid_pid.contains(':') {
+                Some(UsbDeviceView { vid_pid, description })
+            } else {
+                None
+            }
         })
         .collect()
 }

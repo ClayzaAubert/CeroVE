@@ -53,20 +53,21 @@ use cero_core::firewall::{
     list_security_groups, read_firewall_log, save_fw_options, AddFirewallRuleRequest, FwOptions,
 };
 use cero_core::kvm::{
-    add_vm_disk, clone_vm_opts, convert_to_template, create_snapshot, create_vm, delete_mapping,
-    delete_snapshot, delete_vm, ensure_dirs, generate_cloudinit_iso, get_vm_config,
-    import_vm_disk, list_mappings, list_pci_devices, list_snapshots, list_vms, move_vm_disk,
-    qmp_hotplug_disk, qmp_hotplug_memory, qmp_hotplug_nic, qmp_hotplug_vcpu, qmp_live_rollback,
-    qmp_live_snapshot, qmp_monitor_command, qmp_shutdown, qmp_simple_action, record_snapshot_meta,
-    resize_vm_disk, rollback_snapshot, sanitize_tag, start_vm, stop_vm, update_vm, upsert_mapping,
-    vm_serial_path, CloudInitConfig, CreateVmRequest, ResourceMapping, UpdateVmRequest,
+    add_vm_disk, change_vm_cdrom, clone_vm_opts, convert_to_template, create_snapshot, create_vm,
+    delete_mapping, delete_snapshot, delete_vm, ensure_dirs, generate_cloudinit_iso, get_vm_config,
+    import_vm_disk, list_mappings, list_pci_devices, list_snapshots, list_usb_devices, list_vms,
+    move_vm_disk, qmp_hotplug_disk, qmp_hotplug_memory, qmp_hotplug_nic, qmp_hotplug_vcpu,
+    qmp_live_rollback, qmp_live_snapshot, qmp_monitor_command, qmp_shutdown, qmp_simple_action,
+    record_snapshot_meta, remove_vm_extra_disk, resize_vm_disk, rollback_snapshot, sanitize_tag,
+    start_vm, stop_vm, update_vm, upsert_mapping, vm_serial_path, CloudInitConfig,
+    CreateVmRequest, ResourceMapping, UpdateVmRequest,
 };
 use cero_core::lxc::{
     clone_container, container_action, convert_ct_to_template, create_container,
-    create_ct_snapshot, delete_ct_snapshot, delete_lxc_template_in, download_lxc_template_in,
+    create_ct_snapshot_named, delete_ct_snapshot, delete_lxc_template_in, download_lxc_template_in,
     download_lxc_template_url_in, list_containers, list_ct_snapshots, list_local_lxc_templates_in,
-    list_lxc_templates, resize_ct_disk_opts, templates_cache_dir_for, update_container,
-    CreateContainerRequest, UpdateContainerRequest,
+    list_lxc_templates, move_ct_volume, resize_ct_disk_opts, rollback_ct_snapshot,
+    templates_cache_dir_for, update_container, CreateContainerRequest, UpdateContainerRequest,
 };
 use cero_core::network::{
     add_bond, add_bridge, add_vlan, apply_network, delete_interface, get_network_pending_diff,
@@ -358,6 +359,7 @@ async fn main() {
         .route("/assets/app.js", get(|| async { ([(header::CONTENT_TYPE, "application/javascript; charset=utf-8"), (header::CACHE_CONTROL, "no-store, no-cache, must-revalidate")], include_bytes!("../assets/app.js").as_slice()) }))
         .route("/assets/logo.png", get(|| async { ([(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "no-store, no-cache, must-revalidate")], include_bytes!("../assets/logo.png").as_slice()) }))
         .route("/novnc/{*path}", get(serve_novnc_asset))
+        .route("/xterm/{*path}", get(serve_xterm_asset))
         .route("/metrics", get(api_prometheus_metrics))
         .route("/api/v1/health", get(api_health))
         .route("/api/v1/auth/login", post(api_login))
@@ -370,6 +372,7 @@ async fn main() {
         .route("/api/v1/node/telemetry", get(api_telemetry))
         .route("/api/v1/node/history", get(api_history))
         .route("/api/v1/node/pci", get(api_list_pci))
+        .route("/api/v1/node/usb", get(api_list_usb))
         .route("/api/v1/node/ksm", get(api_get_ksm).post(api_set_ksm))
         .route("/api/v1/mappings", get(api_list_mappings).post(api_upsert_mapping))
         .route("/api/v1/mappings/{id}", delete(api_delete_mapping))
@@ -454,6 +457,8 @@ async fn main() {
         .route("/api/v1/vms/{id}/clone", post(api_clone_vm))
         .route("/api/v1/vms/{id}/template", post(api_template_vm))
         .route("/api/v1/vms/{id}/disks", post(api_add_vm_disk))
+        .route("/api/v1/vms/{id}/disks/{idx}", delete(api_remove_vm_disk))
+        .route("/api/v1/vms/{id}/cdrom", post(api_change_vm_cdrom))
         .route("/api/v1/vms/{id}/resize", post(api_resize_vm_disk))
         .route("/api/v1/vms/{id}/move-disk", post(api_move_vm_disk))
         .route("/api/v1/vms/{id}/monitor", post(api_vm_monitor))
@@ -485,12 +490,14 @@ async fn main() {
         .route("/api/v1/containers", get(api_list_cts).post(api_create_ct))
         .route("/api/v1/containers/{name}", put(api_update_ct))
         .route("/api/v1/containers/{name}/resize", post(api_resize_ct))
+        .route("/api/v1/containers/{name}/move-volume", post(api_move_ct_volume))
         .route("/api/v1/containers/{name}/clone", post(api_clone_ct))
         .route("/api/v1/containers/{name}/template", post(api_template_ct))
         .route("/api/v1/containers/{name}/migrate", post(api_migrate_ct))
         .route("/api/v1/containers/{name}/backup", post(api_backup_ct))
         .route("/api/v1/containers/{name}/snapshots", get(api_list_ct_snaps).post(api_create_ct_snap))
         .route("/api/v1/containers/{name}/snapshots/{snap}", delete(api_delete_ct_snap))
+        .route("/api/v1/containers/{name}/snapshots/{snap}/rollback", post(api_rollback_ct_snap))
         .route("/api/v1/containers/{name}/{action}", post(api_ct_action))
         .route("/api/v1/backups", get(api_list_backups))
         .route("/api/v1/backups/remote-config", get(api_get_remote_backup).put(api_save_remote_backup))
@@ -626,17 +633,17 @@ async fn api_list_tasks(State(state): State<AppState>, headers: HeaderMap) -> im
     Json(json!({ "data": state.tasks.list().await })).into_response()
 }
 
-async fn serve_novnc_asset(Path(path): Path<String>) -> impl IntoResponse {
+async fn serve_static_dir_asset(base_dir: &str, path: &str, missing_msg: &str) -> axum::response::Response {
     let clean = path.trim_start_matches('/');
     if clean.is_empty() || clean.contains("..") || clean.contains('\0') {
-        return (StatusCode::BAD_REQUEST, "Invalid noVNC asset path").into_response();
+        return (StatusCode::BAD_REQUEST, "Invalid asset path").into_response();
     }
-    let full = std::path::Path::new("/usr/share/novnc").join(clean);
+    let full = std::path::Path::new(base_dir).join(clean);
     let Ok(bytes) = tokio::fs::read(&full).await else {
-        return (StatusCode::NOT_FOUND, "noVNC asset not found (apt install novnc)").into_response();
+        return (StatusCode::NOT_FOUND, missing_msg.to_string()).into_response();
     };
     let mime = match full.extension().and_then(|s| s.to_str()).unwrap_or("") {
-        "js" | "mjs" => "application/javascript; charset=utf-8",
+        "js" | "mjs" | "cjs" => "application/javascript; charset=utf-8",
         "css" => "text/css; charset=utf-8",
         "html" => "text/html; charset=utf-8",
         "svg" => "image/svg+xml",
@@ -647,6 +654,14 @@ async fn serve_novnc_asset(Path(path): Path<String>) -> impl IntoResponse {
         _ => "application/octet-stream",
     };
     ([(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, "public, max-age=3600")], bytes).into_response()
+}
+
+async fn serve_novnc_asset(Path(path): Path<String>) -> impl IntoResponse {
+    serve_static_dir_asset("/usr/share/novnc", &path, "noVNC asset not found (apt install novnc)").await
+}
+
+async fn serve_xterm_asset(Path(path): Path<String>) -> impl IntoResponse {
+    serve_static_dir_asset("/usr/share/javascript/xterm", &path, "xterm asset not found (apt install libjs-xterm)").await
 }
 
 async fn ws_vnc_proxy(
@@ -1095,6 +1110,33 @@ async fn api_resize_ct(State(state): State<AppState>, headers: HeaderMap, Path(n
     }
 }
 
+#[derive(Deserialize)]
+struct MoveStorageReq {
+    storage: String,
+}
+
+async fn api_move_ct_volume(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(req): Json<MoveStorageReq>,
+) -> impl IntoResponse {
+    let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    if !can_access_object(&info, &format!("/cts/{name}"), true) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /cts/{name}") }))).into_response();
+    }
+    let name_c = name.clone();
+    let st = req.storage.clone();
+    let res = tokio::task::spawn_blocking(move || move_ct_volume(&name_c, &st))
+        .await
+        .unwrap_or_else(|e| Err(format!("move-volume task panicked: {e}")));
+    state.tasks.record_instant("ct-move-vol", &name, &res.as_ref().map(|_| ()).map_err(|e| e.clone())).await;
+    match res {
+        Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
 async fn api_clone_ct(State(state): State<AppState>, headers: HeaderMap, Path(name): Path<String>, Json(req): Json<CloneVmRequest>) -> impl IntoResponse {
     let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
     if !can_access_object(&info, &format!("/cts/{name}"), true) {
@@ -1464,6 +1506,11 @@ async fn api_list_pci(State(state): State<AppState>, headers: HeaderMap) -> impl
     Json(json!({ "data": list_pci_devices() })).into_response()
 }
 
+async fn api_list_usb(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": list_usb_devices() })).into_response()
+}
+
 async fn api_clone_vm(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1513,6 +1560,46 @@ async fn api_add_vm_disk(
         .await;
     match res {
         Ok(cfg) => (StatusCode::CREATED, Json(json!({ "data": cfg }))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_remove_vm_disk(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, idx)): Path<(u32, usize)>,
+) -> impl IntoResponse {
+    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    let res = remove_vm_extra_disk(id, idx);
+    state
+        .tasks
+        .record_instant("vm-del-disk", &format!("vm/{id}/disk{}", idx + 1), &res.as_ref().map(|_| ()).map_err(|e| e.clone()))
+        .await;
+    match res {
+        Ok(cfg) => Json(json!({ "data": cfg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ChangeCdromReq {
+    iso: Option<String>,
+}
+
+async fn api_change_vm_cdrom(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<u32>,
+    Json(req): Json<ChangeCdromReq>,
+) -> impl IntoResponse {
+    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    let res = change_vm_cdrom(id, req.iso).await;
+    state
+        .tasks
+        .record_instant("vm-cdrom", &format!("vm/{id}"), &res.as_ref().map(|_| ()).map_err(|e| e.clone()))
+        .await;
+    match res {
+        Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
 }
@@ -2183,13 +2270,23 @@ async fn api_list_ct_snaps(
     Json(json!({ "data": list_ct_snapshots(&name) })).into_response()
 }
 
+#[derive(Deserialize)]
+struct CreateCtSnapReq {
+    name: Option<String>,
+}
+
 async fn api_create_ct_snap(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(name): Path<String>,
+    body: Option<Json<CreateCtSnapReq>>,
 ) -> impl IntoResponse {
     if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
-    let res = create_ct_snapshot(&name);
+    let snap_name = body.and_then(|Json(b)| b.name);
+    let name_c = name.clone();
+    let res = tokio::task::spawn_blocking(move || create_ct_snapshot_named(&name_c, snap_name.as_deref()))
+        .await
+        .unwrap_or_else(|e| Err(format!("ct-snapshot panicked: {e}")));
     state.tasks.record_instant("ct-snapshot", &format!("ct/{name}"), &res).await;
     match res {
         Ok(()) => (StatusCode::CREATED, Json(json!({ "ok": true }))).into_response(),
@@ -2205,6 +2302,27 @@ async fn api_delete_ct_snap(
     if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
     match delete_ct_snapshot(&name, &snap) {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_rollback_ct_snap(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((name, snap)): Path<(String, String)>,
+) -> impl IntoResponse {
+    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    let name_c = name.clone();
+    let snap_c = snap.clone();
+    let res = tokio::task::spawn_blocking(move || rollback_ct_snapshot(&name_c, &snap_c))
+        .await
+        .unwrap_or_else(|e| Err(format!("ct-rollback panicked: {e}")));
+    state
+        .tasks
+        .record_instant("ct-rollback", &format!("ct/{name}@{snap}"), &res.as_ref().map(|_| ()).map_err(|e| e.clone()))
+        .await;
+    match res {
+        Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
 }

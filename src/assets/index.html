@@ -64,7 +64,7 @@
           <div class="brand">
             <img src="/assets/logo.png" alt="CeroSphere" width="28" height="22" class="brand-logo" />
             <span class="brand-name"><strong>cero</strong><span>ve</span></span>
-            <span class="version-tag">v1.2.3</span>
+            <span class="version-tag">v1.2.4</span>
           </div>
           <div class="pve-search">
             <input type="search" id="tree-search" placeholder="Search VM, CT, ID, tag, or node..." autocomplete="off" />
@@ -410,6 +410,30 @@
           <button type="button" class="btn-secondary" data-close-modal="restore-modal">Cancel</button>
           <div class="spacer"></div>
           <button type="submit" class="btn-primary">Restore Now</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- Proxmox 1:1 Bulk Actions Modal (Start / Shutdown / Stop / Backup / Migrate) -->
+    <dialog class="modal modal-wizard" id="bulk-modal" aria-labelledby="bm-title">
+      <form id="bulk-modal-form" class="modal-card">
+        <div class="modal-header">
+          <h2 id="bm-title">Bulk Guest Actions (VMs &amp; Containers)</h2>
+          <button type="button" class="icon-btn" data-close-modal="bulk-modal" aria-label="Close">&times;</button>
+        </div>
+        <div class="field-row">
+          <div class="field-group"><label for="bm-action">Action</label><select id="bm-action" name="action"><option value="start">Bulk Start</option><option value="shutdown">Bulk Shutdown</option><option value="stop">Bulk Stop (Force)</option><option value="backup">Bulk Backup (zstd)</option><option value="migrate">Bulk Migrate</option></select></div>
+          <div class="field-group" id="bm-target-wrap" hidden><label for="bm-target">Target Cluster Peer</label><input id="bm-target" name="target_node" placeholder="cerove-02" /></div>
+        </div>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+          <span class="helper-text" style="margin:0;">Select VMs / Containers:</span>
+          <button type="button" class="btn-secondary btn-xs" id="bm-toggle-all">Toggle All</button>
+        </div>
+        <div id="bulk-guest-list" class="table-wrap" style="max-height:260px;overflow-y:auto;border:1px solid var(--border);border-radius:6px;padding:8px;"></div>
+        <div class="modal-footer">
+          <button type="button" class="btn-secondary" data-close-modal="bulk-modal">Cancel</button>
+          <div class="spacer"></div>
+          <button type="submit" class="btn-primary" id="bm-submit-btn">Run Bulk Action</button>
         </div>
       </form>
     </dialog>

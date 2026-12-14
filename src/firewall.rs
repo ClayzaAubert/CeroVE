@@ -193,6 +193,16 @@ pub fn render_nftables_ruleset_v2(
                 if !vmid.is_empty() && vmid.chars().all(|c| c.is_ascii_digit()) {
                     cloned.iface = format!("tap{vmid}i0");
                 }
+            } else if let Some(ct_ref) = cloned.scope.strip_prefix("ct:") {
+                if !ct_ref.is_empty() && ct_ref.chars().all(|c| c.is_ascii_digit()) {
+                    cloned.iface = format!("veth{ct_ref}i0");
+                } else if let Ok(cfg) = fs::read_to_string(format!("/var/lib/lxc/{ct_ref}/config")) {
+                    if let Some(cid) = cfg.lines().find_map(|l| l.trim().strip_prefix("# cero-ctid:").map(|s| s.trim().to_string())) {
+                        if cid.chars().all(|c| c.is_ascii_digit()) {
+                            cloned.iface = format!("veth{cid}i0");
+                        }
+                    }
+                }
             }
         }
         if !cloned.security_group.is_empty() {
@@ -206,6 +216,8 @@ pub fn render_nftables_ruleset_v2(
 
     let policy_in_base = if opts.policy_in == "DROP" { "drop" } else { "accept" };
     let policy_out_base = if opts.policy_out == "DROP" { "drop" } else { "accept" };
+
+    let mut guest_chains: std::collections::BTreeMap<(String, String), Vec<String>> = std::collections::BTreeMap::new();
 
     let mut out = format!(
         "table inet cero_fw\ndelete table inet cero_fw\ntable inet cero_fw {{\n  chain input {{\n    type filter hook input priority 0; policy {policy_in_base};\n    iif \"lo\" accept\n    ct state established,related accept\n    tcp dport {{ 22, 8006 }} accept\n"
@@ -222,19 +234,23 @@ pub fn render_nftables_ruleset_v2(
     out.push_str("  }\n  chain forward {\n    type filter hook forward priority 0; policy accept;\n    ct state established,related accept\n");
     for raw in rules.iter().filter(|r| r.enabled && r.scope != "datacenter") {
         let r = expand_rule(raw);
-        let iface_p = if !r.iface.is_empty() {
-            if r.direction == "IN" {
-                format!("oifname \"{}\" ", r.iface)
-            } else {
-                format!("iifname \"{}\" ", r.iface)
+        let dir_kw = if r.direction == "IN" { "daddr" } else { "saddr" };
+        let clean_if: String = r.iface.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
+        if !clean_if.is_empty() {
+            let dir_tag = if r.direction == "IN" { "in" } else { "out" };
+            let entry = guest_chains.entry((clean_if, dir_tag.to_string())).or_default();
+            for addr_p in expand_addr_prefixes(&r.target_ip, dir_kw, aliases, ipsets) {
+                entry.push(format_nft_rule(&r, &addr_p));
             }
         } else {
-            String::new()
-        };
-        let dir_kw = if r.direction == "IN" { "daddr" } else { "saddr" };
-        for addr_p in expand_addr_prefixes(&r.target_ip, dir_kw, aliases, ipsets) {
-            out.push_str(&format_nft_rule(&r, &format!("{iface_p}{addr_p}")));
+            for addr_p in expand_addr_prefixes(&r.target_ip, dir_kw, aliases, ipsets) {
+                out.push_str(&format_nft_rule(&r, &addr_p));
+            }
         }
+    }
+    for (iface, dir_tag) in guest_chains.keys() {
+        let hook_if = if dir_tag == "in" { "oifname" } else { "iifname" };
+        out.push_str(&format!("    {hook_if} \"{iface}\" jump guest_{iface}_{dir_tag}\n"));
     }
     out.push_str(&format!(
         "  }}\n  chain output {{\n    type filter hook output priority 0; policy {policy_out_base};\n"
@@ -251,7 +267,15 @@ pub fn render_nftables_ruleset_v2(
     if opts.policy_out == "REJECT" {
         out.push_str("    reject\n");
     }
-    out.push_str("  }\n}\n");
+    out.push_str("  }\n");
+    for ((iface, dir_tag), chain_rules) in guest_chains {
+        out.push_str(&format!("  chain guest_{iface}_{dir_tag} {{\n"));
+        for line in chain_rules {
+            out.push_str(&line);
+        }
+        out.push_str("  }\n");
+    }
+    out.push_str("}\n");
     out
 }
 
@@ -606,6 +630,8 @@ mod tests {
         assert!(txt.contains("tcp dport { 22, 8006 } accept"));
         assert!(txt.contains("ip saddr { 192.168.100.0/24 } tcp dport { 443 } accept"));
         assert!(txt.contains("ip6 saddr { fd00::/64 } tcp dport { 443 } accept"));
-        assert!(txt.contains("oifname \"tap105i0\" tcp dport { 3306 } drop"));
+        assert!(txt.contains("oifname \"tap105i0\" jump guest_tap105i0_in"));
+        assert!(txt.contains("chain guest_tap105i0_in"));
+        assert!(txt.contains("tcp dport { 3306 } drop"));
     }
 }
