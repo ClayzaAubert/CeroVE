@@ -254,6 +254,8 @@ th { font-family: var(--font-mono); font-size: 0.72rem; text-transform: uppercas
 
 .status-tag { display: inline-flex; padding: 2px 7px; border-radius: 4px; font-size: 0.75rem; font-weight: 600; }
 .status-running { background: var(--ok-bg); color: var(--ok); }
+.status-paused { background: rgba(234, 179, 8, 0.16); color: #ca8a04; }
+.status-hibernated { background: rgba(99, 102, 241, 0.16); color: var(--indigo); }
 .status-stopped { background: var(--surface-alt); color: var(--text-muted); }
 
 .btn-primary, .btn-secondary, .btn-danger, .icon-btn {

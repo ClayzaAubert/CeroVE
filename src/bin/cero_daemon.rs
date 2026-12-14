@@ -4,6 +4,7 @@ use std::net::SocketAddr;
 use std::process::Stdio;
 
 use axum::{
+    body::Body,
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         DefaultBodyLimit, Multipart, Path, Query, State,
@@ -13,7 +14,7 @@ use axum::{
     routing::{delete, get, post, put},
     Json, Router,
 };
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{stream, SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -23,14 +24,14 @@ use cero_core::auth::{
     add_acl, can_access_object, create_token, create_user, delete_acl, delete_group,
     delete_resource_pool, delete_token, delete_user, extract_cookie_token, get_security_policy,
     list_acls, list_audit_log, list_groups, list_resource_pools, list_tokens, list_users,
-    record_audit, save_security_policy, upsert_group, upsert_resource_pool, AddAclRequest,
-    AuthStore, CreateTokenRequest, CreateUserRequest, SecurityPolicy, SessionInfo,
-    UpsertGroupRequest, UpsertResourcePoolRequest,
+    record_audit, save_security_policy, update_user, upsert_group, upsert_resource_pool,
+    AddAclRequest, AuthStore, CreateTokenRequest, CreateUserRequest, SecurityPolicy, SessionInfo,
+    UpdateUserRequest, UpsertGroupRequest, UpsertResourcePoolRequest,
 };
 use cero_core::backup::{
     add_schedule, backups_dir_for, create_ct_backup_in, create_vm_backup_opts, delete_backup_in,
     delete_schedule, encrypt_backup_in, extract_backup_file, get_remote_backup_config,
-    list_backup_files, list_backups_in, list_schedules, restore_backup_opts,
+    inspect_backup_config, list_backup_files, list_backups_in, list_schedules, restore_backup_opts,
     save_remote_backup_config, set_backup_protection_in, sync_backup_to_remote,
     AddScheduleRequest, RemoteBackupConfig, RestoreOptions,
 };
@@ -49,14 +50,16 @@ use cero_core::enterprise::{
 };
 use cero_core::firewall::{
     add_alias, add_ipset, add_rule, add_security_group, apply_nftables, delete_alias, delete_ipset,
-    delete_rule, delete_security_group, get_fw_options, list_aliases, list_ipsets, list_rules,
-    list_security_groups, read_firewall_log, save_fw_options, AddFirewallRuleRequest, FwOptions,
+    delete_rule, delete_security_group, get_fw_options, get_guest_fw_options, list_aliases,
+    list_ipsets, list_rules, list_security_groups, read_firewall_log, save_fw_options,
+    save_guest_fw_options, update_rule, AddFirewallRuleRequest, FwOptions, GuestFwOptions,
+    UpdateFirewallRuleRequest,
 };
 use cero_core::kvm::{
-    add_vm_disk_opts, change_vm_cdrom, clone_vm_opts, convert_to_template, create_snapshot,
+    add_vm_disk_opts, change_vm_cdrom, clone_vm_full_opts, convert_to_template, create_snapshot,
     create_vm, delete_mapping, delete_snapshot, delete_vm, ensure_dirs, generate_cloudinit_iso,
     get_vm_config, import_vm_disk, list_mappings, list_pci_devices, list_snapshots,
-    list_usb_devices, list_vms, move_vm_disk, qmp_hotplug_disk, qmp_hotplug_memory,
+    list_usb_devices, list_vms, move_vm_disk_live_opts, qmp_hotplug_disk, qmp_hotplug_memory,
     qmp_hotplug_nic, qmp_hotplug_vcpu, qmp_live_rollback, qmp_live_snapshot, qmp_monitor_command,
     qmp_shutdown, qmp_simple_action, record_snapshot_meta, remove_vm_extra_disk,
     resize_vm_disk_idx, rollback_snapshot, sanitize_tag, start_vm, stop_vm, update_vm,
@@ -67,14 +70,14 @@ use cero_core::lxc::{
     clone_container_opts, container_action, convert_ct_to_template, create_container,
     create_ct_snapshot_named, delete_ct_snapshot, delete_lxc_template_in,
     download_lxc_template_in, download_lxc_template_url_in, list_containers, list_ct_snapshots,
-    list_local_lxc_templates_in, list_lxc_templates, move_ct_volume, read_ct_extended_meta,
-    resize_ct_disk_opts, rollback_ct_snapshot, templates_cache_dir_for, update_container,
+    list_local_lxc_templates_in, list_lxc_templates, move_ct_volume_opts, read_ct_extended_meta,
+    resize_ct_volume_opts, rollback_ct_snapshot, templates_cache_dir_for, update_container,
     CreateContainerRequest, UpdateContainerRequest,
 };
 use cero_core::network::{
     add_bond, add_bridge, add_vlan, apply_network, delete_interface, get_network_pending_diff,
-    list_interfaces, revert_network_pending, CreateBondRequest, CreateBridgeRequest,
-    CreateVlanRequest,
+    list_interfaces, revert_network_pending, update_interface, CreateBondRequest,
+    CreateBridgeRequest, CreateVlanRequest, UpdateInterfaceRequest,
 };
 use cero_core::raid::{
     create_raid_array, format_physical_disk, get_disk_detail, list_disks_detailed,
@@ -95,16 +98,17 @@ use cero_core::storage::{
     sanitize_filename, DownloadIsoRequest,
 };
 use cero_core::storage_pools::{
-    add_pool, create_lvm_thin, create_zfs_pool, create_zfs_snapshot, delete_pool, list_iscsi_sessions,
-    list_lvm_thin, list_pools, list_zfs_pools, list_zfs_snapshots, login_iscsi, logout_iscsi,
-    zfs_scrub, AddPoolRequest,
+    add_pool, create_lvm_thin, create_zfs_pool, create_zfs_snapshot, delete_pool,
+    list_iscsi_sessions, list_lvm_thin, list_pools, list_zfs_pools, list_zfs_snapshots,
+    login_iscsi, logout_iscsi, update_pool, zfs_scrub, AddPoolRequest, UpdatePoolRequest,
 };
 use cero_core::system::{
-    apt_upgrade_status, dispatch_notification, get_host_system_info, get_ksm_status,
-    get_notification_config, list_apt_updates, list_notes, list_services, node_power_action,
-    read_syslog, refresh_apt_updates, render_prometheus_metrics, save_note,
-    save_notification_config, service_action, set_host_timezone, set_ksm, update_host_dns,
-    update_host_hosts, upgrade_apt_packages, NotificationConfig,
+    add_apt_repo, apt_upgrade_status, dispatch_notification, get_host_system_info, get_ksm_status,
+    get_notification_config, get_tls_cert_info, list_apt_repos, list_apt_updates, list_notes,
+    list_services, node_power_action, read_syslog, refresh_apt_updates, render_prometheus_metrics,
+    save_note, save_notification_config, service_action, set_host_timezone, set_ksm,
+    toggle_apt_repo, update_host_dns, update_host_hosts, upgrade_apt_packages,
+    upload_custom_tls_cert, NotificationConfig,
 };
 use cero_core::tasks::TaskStore;
 use cero_core::telemetry::{
@@ -122,6 +126,8 @@ struct LoginRequest {
     username: String,
     password: String,
     totp_code: Option<String>,
+    #[serde(default)]
+    realm: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -129,6 +135,7 @@ struct CloneVmRequest {
     name: String,
     target_id: Option<u32>,
     linked: Option<bool>,
+    target_storage: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -161,6 +168,7 @@ struct BackupProtectRequest {
 struct ResizeCtRequest {
     size_gb: u64,
     mode: Option<String>,
+    volume: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -245,6 +253,8 @@ struct MonitorRequest {
 #[derive(Deserialize)]
 struct MoveDiskRequest {
     storage: String,
+    disk_idx: Option<usize>,
+    delete_source: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -387,6 +397,7 @@ async fn main() {
         .route("/api/v1/health", get(api_health))
         .route("/api/v1/auth/login", post(api_login))
         .route("/api/v1/auth/logout", post(api_logout))
+        .route("/api/v1/auth/me", get(api_auth_me))
         .route("/api/v1/auth/realms-public", get(api_realms_public))
         .route("/api/v1/auth/oidc/start", get(api_oidc_start))
         .route("/api/v1/auth/oidc/callback", get(api_oidc_callback))
@@ -407,6 +418,10 @@ async fn main() {
         .route("/api/v1/node/updates", get(api_list_updates))
         .route("/api/v1/node/updates/refresh", post(api_refresh_updates))
         .route("/api/v1/node/updates/upgrade", post(api_upgrade_updates))
+        .route("/api/v1/node/apt-repos", get(api_list_apt_repos).post(api_add_apt_repo))
+        .route("/api/v1/node/apt-repos/toggle", post(api_toggle_apt_repo))
+        .route("/api/v1/node/certificates", get(api_get_certificates))
+        .route("/api/v1/node/certificates/upload", post(api_upload_certificate))
         .route("/api/v1/notes", get(api_list_notes).put(api_save_note))
         .route("/api/v1/notifications", get(api_get_notifications).put(api_save_notifications))
         .route("/api/v1/notifications/test", post(api_test_notifications))
@@ -428,7 +443,7 @@ async fn main() {
         .route("/api/v1/network/vlan", post(api_add_vlan))
         .route("/api/v1/network/apply", post(api_apply_network))
         .route("/api/v1/network/revert", post(api_revert_network))
-        .route("/api/v1/network/{name}", delete(api_delete_interface))
+        .route("/api/v1/network/{name}", put(api_update_interface).delete(api_delete_interface))
         .route("/api/v1/tasks", get(api_list_tasks))
         .route("/api/v1/tasks/{id}", get(api_task_detail))
         .route("/api/v1/tasks/{id}/cancel", post(api_task_cancel))
@@ -448,6 +463,7 @@ async fn main() {
         .route("/api/v1/firewall", get(api_list_fw).post(api_add_fw))
         .route("/api/v1/firewall/apply", post(api_apply_fw))
         .route("/api/v1/firewall/options", get(api_get_fw_options).put(api_save_fw_options))
+        .route("/api/v1/firewall/guest-options", get(api_get_guest_fw_options).put(api_save_guest_fw_options))
         .route("/api/v1/firewall/ipsets", get(api_list_fw_ipsets).post(api_add_fw_ipset))
         .route("/api/v1/firewall/ipsets/{name}", delete(api_del_fw_ipset))
         .route("/api/v1/firewall/aliases", get(api_list_fw_aliases).post(api_add_fw_alias))
@@ -455,7 +471,7 @@ async fn main() {
         .route("/api/v1/firewall/groups", get(api_list_fw_groups).post(api_add_fw_group))
         .route("/api/v1/firewall/groups/{name}", delete(api_del_fw_group))
         .route("/api/v1/firewall/log", get(api_fw_log))
-        .route("/api/v1/firewall/{id}", delete(api_delete_fw))
+        .route("/api/v1/firewall/{id}", put(api_update_fw).delete(api_delete_fw))
         .route("/api/v1/sdn", get(api_list_sdn).post(api_add_sdn))
         .route("/api/v1/sdn/ipam", get(api_sdn_ipam))
         .route("/api/v1/sdn/apply", post(api_apply_sdn))
@@ -465,7 +481,7 @@ async fn main() {
         .route("/api/v1/schedules", get(api_list_schedules).post(api_add_schedule))
         .route("/api/v1/schedules/{id}", delete(api_delete_schedule))
         .route("/api/v1/users", get(api_list_users).post(api_create_user))
-        .route("/api/v1/users/{username}", delete(api_delete_user))
+        .route("/api/v1/users/{username}", put(api_update_user).delete(api_delete_user))
         .route("/api/v1/groups", get(api_list_groups).post(api_upsert_group))
         .route("/api/v1/groups/{name}", delete(api_delete_group))
         .route("/api/v1/tokens", get(api_list_tokens).post(api_create_token))
@@ -531,9 +547,11 @@ async fn main() {
         .route("/api/v1/backups/{name}/encrypt", post(api_encrypt_backup))
         .route("/api/v1/backups/{name}/sync", post(api_sync_backup))
         .route("/api/v1/backups/{name}/files", get(api_list_backup_files))
+        .route("/api/v1/backups/{name}/config", get(api_inspect_backup_config))
+        .route("/api/v1/backups/{name}/download", get(api_download_backup))
         .route("/api/v1/backups/{name}/download-file", get(api_download_backup_file))
         .route("/api/v1/storage/pools", get(api_list_pools).post(api_add_pool))
-        .route("/api/v1/storage/pools/{id}", delete(api_delete_pool))
+        .route("/api/v1/storage/pools/{id}", put(api_update_pool).delete(api_delete_pool))
         .route("/api/v1/storage/zfs", get(api_list_zfs).post(api_create_zfs_pool))
         .route("/api/v1/storage/zfs/scrub", post(api_zfs_scrub))
         .route("/api/v1/storage/zfs/snapshots", get(api_list_zfs_snaps).post(api_create_zfs_snap))
@@ -599,6 +617,17 @@ async fn require_admin(
     Ok(info)
 }
 
+async fn require_pve_admin(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<SessionInfo, (StatusCode, Json<serde_json::Value>)> {
+    let info = require_auth(state, headers).await?;
+    if !info.is_pve_admin() {
+        return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "PVEAdmin or Administrator role required" }))));
+    }
+    Ok(info)
+}
+
 async fn api_health() -> impl IntoResponse {
     Json(json!({
         "status": "ok",
@@ -611,7 +640,7 @@ async fn api_health() -> impl IntoResponse {
 
 async fn api_login(State(state): State<AppState>, Json(req): Json<LoginRequest>) -> impl IntoResponse {
     let missing_totp = req.totp_code.as_deref().map(str::trim).unwrap_or("").is_empty();
-    let Some(role) = state.auth.verify_credentials(&req.username, &req.password, req.totp_code.as_deref()) else {
+    let Some(role) = state.auth.verify_credentials_in_realm(&req.username, &req.password, req.totp_code.as_deref(), req.realm.as_deref()) else {
         if missing_totp && state.auth.user_requires_totp(&req.username) {
             return (
                 StatusCode::UNAUTHORIZED,
@@ -632,6 +661,13 @@ async fn api_login(State(state): State<AppState>, Json(req): Json<LoginRequest>)
     (StatusCode::OK, headers, Json(json!({ "ok": true, "username": req.username, "role": role })))
 }
 
+async fn api_auth_me(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    match require_auth(&state, &headers).await {
+        Ok(info) => Json(json!({ "username": info.username, "role": info.role })).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
 async fn api_logout(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
     if let Some(tok) = extract_cookie_token(cookie) {
@@ -643,13 +679,13 @@ async fn api_logout(State(state): State<AppState>, headers: HeaderMap) -> impl I
 }
 
 async fn api_telemetry(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
-    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    let info = match require_auth(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
     // Prefer cached telemetry written by cero-statd, fallback to live collection
     let telemetry: NodeTelemetry = fs::read_to_string(TELEMETRY_CACHE_PATH)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_else(collect_telemetry);
-    Json(json!({ "version": env!("CARGO_PKG_VERSION"), "telemetry": telemetry, "disks": list_block_disks() })).into_response()
+    Json(json!({ "version": env!("CARGO_PKG_VERSION"), "user": info.username, "role": info.role, "telemetry": telemetry, "disks": list_block_disks() })).into_response()
 }
 
 async fn api_list_tasks(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
@@ -950,7 +986,7 @@ async fn api_move_vm_disk(State(state): State<AppState>, headers: HeaderMap, Pat
     if !can_access_object(&info, &format!("/vms/{id}"), true) {
         return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /vms/{id}") }))).into_response();
     }
-    let res = move_vm_disk(id, &req.storage);
+    let res = move_vm_disk_live_opts(id, req.disk_idx.unwrap_or(0), &req.storage, req.delete_source.unwrap_or(true)).await;
     state.tasks.record_instant("vm-move-disk", &format!("vm-{id}->{}", req.storage), &res.as_ref().map(|_| ()).map_err(|e| e.clone())).await;
     match res {
         Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
@@ -1198,7 +1234,8 @@ async fn api_resize_ct(State(state): State<AppState>, headers: HeaderMap, Path(n
     let name_c = name.clone();
     let sz = req.size_gb;
     let mode = req.mode.unwrap_or_else(|| "add".into());
-    let res = tokio::task::spawn_blocking(move || resize_ct_disk_opts(&name_c, sz, &mode))
+    let vol = req.volume;
+    let res = tokio::task::spawn_blocking(move || resize_ct_volume_opts(&name_c, vol.as_deref(), sz, &mode))
         .await
         .unwrap_or_else(|e| Err(format!("resize task panicked: {e}")));
     state.tasks.record_instant("ct-resize", &name, &res.as_ref().map(|_| ()).map_err(|e| e.clone())).await;
@@ -1211,6 +1248,8 @@ async fn api_resize_ct(State(state): State<AppState>, headers: HeaderMap, Path(n
 #[derive(Deserialize)]
 struct MoveStorageReq {
     storage: String,
+    volume: Option<String>,
+    delete_source: Option<bool>,
 }
 
 async fn api_move_ct_volume(
@@ -1225,7 +1264,9 @@ async fn api_move_ct_volume(
     }
     let name_c = name.clone();
     let st = req.storage.clone();
-    let res = tokio::task::spawn_blocking(move || move_ct_volume(&name_c, &st))
+    let vol = req.volume.clone();
+    let del = req.delete_source.unwrap_or(true);
+    let res = tokio::task::spawn_blocking(move || move_ct_volume_opts(&name_c, vol.as_deref(), &st, del))
         .await
         .unwrap_or_else(|e| Err(format!("move-volume task panicked: {e}")));
     state.tasks.record_instant("ct-move-vol", &name, &res.as_ref().map(|_| ()).map_err(|e| e.clone())).await;
@@ -1393,15 +1434,40 @@ async fn api_list_fw(State(state): State<AppState>, headers: HeaderMap) -> impl 
 }
 
 async fn api_add_fw(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<AddFirewallRuleRequest>) -> impl IntoResponse {
-    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let sc = req.scope.as_deref().unwrap_or("datacenter");
+    if let Some(id) = sc.strip_prefix("vm:") {
+        if !can_access_object(&info, &format!("/vms/{id}"), true) {
+            return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /vms/{id}") }))).into_response();
+        }
+    } else if let Some(ct) = sc.strip_prefix("ct:") {
+        if !can_access_object(&info, &format!("/cts/{ct}"), true) {
+            return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /cts/{ct}") }))).into_response();
+        }
+    } else if !info.is_pve_admin() {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "PVEAdmin or Administrator role required" }))).into_response();
+    }
     match add_rule(req) {
-        Ok(rules) => { state.tasks.record_instant("firewall-add", "datacenter", &Ok(())).await; (StatusCode::CREATED, Json(json!({ "data": rules }))).into_response() }
+        Ok(rules) => { state.tasks.record_instant("firewall-add", sc, &Ok(())).await; (StatusCode::CREATED, Json(json!({ "data": rules }))).into_response() }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_update_fw(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<u32>,
+    Json(req): Json<UpdateFirewallRuleRequest>,
+) -> impl IntoResponse {
+    if let Err(e) = require_pve_admin(&state, &headers).await { return e.into_response(); }
+    match update_rule(id, req) {
+        Ok(rules) => Json(json!({ "data": rules })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
 }
 
 async fn api_delete_fw(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<u32>) -> impl IntoResponse {
-    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    if let Err(e) = require_pve_admin(&state, &headers).await { return e.into_response(); }
     match delete_rule(id) {
         Ok(rules) => Json(json!({ "data": rules })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
@@ -1409,11 +1475,52 @@ async fn api_delete_fw(State(state): State<AppState>, headers: HeaderMap, Path(i
 }
 
 async fn api_apply_fw(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
-    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    if let Err(e) = require_pve_admin(&state, &headers).await { return e.into_response(); }
     let res = apply_nftables();
     state.tasks.record_instant("firewall-apply", "nftables", &res).await;
     match res {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct GuestFwScopeQuery {
+    scope: String,
+}
+
+async fn api_get_guest_fw_options(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<GuestFwScopeQuery>,
+) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": get_guest_fw_options(&q.scope) })).into_response()
+}
+
+async fn api_save_guest_fw_options(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<GuestFwScopeQuery>,
+    Json(req): Json<GuestFwOptions>,
+) -> impl IntoResponse {
+    let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let allowed = if let Some(id) = q.scope.strip_prefix("vm:") {
+        can_access_object(&info, &format!("/vms/{id}"), true)
+    } else if let Some(ct) = q.scope.strip_prefix("ct:") {
+        can_access_object(&info, &format!("/cts/{ct}"), true)
+    } else {
+        info.is_pve_admin()
+    };
+    if !allowed {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for {}", q.scope) }))).into_response();
+    }
+    match save_guest_fw_options(&q.scope, req) {
+        Ok(opts) => {
+            let _ = apply_nftables();
+            state.tasks.record_instant("firewall-guest-opts", &q.scope, &Ok(())).await;
+            Json(json!({ "data": opts })).into_response()
+        }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
 }
@@ -1541,6 +1648,29 @@ async fn api_create_user(
     }
 }
 
+async fn api_update_user(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(username): Path<String>,
+    Json(req): Json<UpdateUserRequest>,
+) -> impl IntoResponse {
+    let info = match require_auth(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let is_self_password_only = info.username == username
+        && req.role.is_none()
+        && req.enabled.is_none()
+        && req.enable_totp.is_none();
+    if !info.is_admin() && !is_self_password_only {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "Administrator role required" }))).into_response();
+    }
+    match update_user(&username, req) {
+        Ok((user, totp_secret)) => {
+            state.tasks.record_instant("user-update", &user.username, &Ok(())).await;
+            Json(json!({ "data": user, "totp_secret": totp_secret })).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
 async fn api_delete_user(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1630,8 +1760,11 @@ async fn api_clone_vm(
     Path(id): Path<u32>,
     Json(req): Json<CloneVmRequest>,
 ) -> impl IntoResponse {
-    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
-    let res = clone_vm_opts(id, &req.name, req.target_id, req.linked.unwrap_or(false));
+    let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    if !can_access_object(&info, &format!("/vms/{id}"), true) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /vms/{id}") }))).into_response();
+    }
+    let res = clone_vm_full_opts(id, &req.name, req.target_id, req.linked.unwrap_or(false), req.target_storage.as_deref());
     state
         .tasks
         .record_instant("vm-clone", &format!("vm/{id}"), &res.as_ref().map(|_| ()).map_err(|e| e.clone()))
@@ -1647,7 +1780,10 @@ async fn api_template_vm(
     headers: HeaderMap,
     Path(id): Path<u32>,
 ) -> impl IntoResponse {
-    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    if !can_access_object(&info, &format!("/vms/{id}"), true) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /vms/{id}") }))).into_response();
+    }
     let res = convert_to_template(id);
     state
         .tasks
@@ -1665,7 +1801,10 @@ async fn api_add_vm_disk(
     Path(id): Path<u32>,
     Json(req): Json<AddDiskRequest>,
 ) -> impl IntoResponse {
-    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    if !can_access_object(&info, &format!("/vms/{id}"), true) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /vms/{id}") }))).into_response();
+    }
     let res = add_vm_disk_opts(id, req.size_gb, req.storage.as_deref(), req.bus.as_deref());
     state
         .tasks
@@ -1682,7 +1821,10 @@ async fn api_remove_vm_disk(
     headers: HeaderMap,
     Path((id, idx)): Path<(u32, usize)>,
 ) -> impl IntoResponse {
-    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    if !can_access_object(&info, &format!("/vms/{id}"), true) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /vms/{id}") }))).into_response();
+    }
     let res = remove_vm_extra_disk(id, idx);
     state
         .tasks
@@ -1705,7 +1847,10 @@ async fn api_change_vm_cdrom(
     Path(id): Path<u32>,
     Json(req): Json<ChangeCdromReq>,
 ) -> impl IntoResponse {
-    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    if !can_access_object(&info, &format!("/vms/{id}"), true) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /vms/{id}") }))).into_response();
+    }
     let res = change_vm_cdrom(id, req.iso).await;
     state
         .tasks
@@ -1723,7 +1868,10 @@ async fn api_migrate_vm(
     Path(id): Path<u32>,
     Json(req): Json<MigrateVmRequest>,
 ) -> impl IntoResponse {
-    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    if !can_access_object(&info, &format!("/vms/{id}"), true) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /vms/{id}") }))).into_response();
+    }
     let res = migrate_vm_to_peer(id, &req.target_node, req.online.unwrap_or(false)).await;
     state
         .tasks
@@ -1761,6 +1909,22 @@ async fn api_add_pool(
         Ok(p) => {
             state.tasks.record_instant("storage-add", &p.id, &Ok(())).await;
             (StatusCode::CREATED, Json(json!({ "data": p }))).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_update_pool(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<UpdatePoolRequest>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match update_pool(&id, req) {
+        Ok(p) => {
+            state.tasks.record_instant("storage-update", &p.id, &Ok(())).await;
+            Json(json!({ "data": p })).into_response()
         }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
@@ -1822,6 +1986,21 @@ async fn api_add_vlan(State(state): State<AppState>, headers: HeaderMap, Json(re
     state.tasks.record_instant("net-vlan", &name, &res).await;
     match res {
         Ok(()) => (StatusCode::CREATED, Json(json!({ "ok": true }))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_update_interface(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(req): Json<UpdateInterfaceRequest>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    let res = update_interface(&name, req);
+    state.tasks.record_instant("net-edit", &name, &res).await;
+    match res {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
 }
@@ -2198,7 +2377,10 @@ async fn api_resize_vm_disk(
     Path(id): Path<u32>,
     Json(req): Json<ResizeVmDiskRequest>,
 ) -> impl IntoResponse {
-    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    if !can_access_object(&info, &format!("/vms/{id}"), true) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /vms/{id}") }))).into_response();
+    }
     let res = resize_vm_disk_idx(id, req.size_gb, req.disk_idx.unwrap_or(0));
     state
         .tasks
@@ -2394,7 +2576,10 @@ async fn api_create_ct_snap(
     Path(name): Path<String>,
     body: Option<Json<CreateCtSnapReq>>,
 ) -> impl IntoResponse {
-    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    if !can_access_object(&info, &format!("/cts/{name}"), true) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /cts/{name}") }))).into_response();
+    }
     let snap_name = body.and_then(|Json(b)| b.name);
     let name_c = name.clone();
     let res = tokio::task::spawn_blocking(move || create_ct_snapshot_named(&name_c, snap_name.as_deref()))
@@ -2412,7 +2597,10 @@ async fn api_delete_ct_snap(
     headers: HeaderMap,
     Path((name, snap)): Path<(String, String)>,
 ) -> impl IntoResponse {
-    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    if !can_access_object(&info, &format!("/cts/{name}"), true) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /cts/{name}") }))).into_response();
+    }
     match delete_ct_snapshot(&name, &snap) {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
@@ -2424,7 +2612,10 @@ async fn api_rollback_ct_snap(
     headers: HeaderMap,
     Path((name, snap)): Path<(String, String)>,
 ) -> impl IntoResponse {
-    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    if !can_access_object(&info, &format!("/cts/{name}"), true) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /cts/{name}") }))).into_response();
+    }
     let name_c = name.clone();
     let snap_c = snap.clone();
     let res = tokio::task::spawn_blocking(move || rollback_ct_snapshot(&name_c, &snap_c))
@@ -2465,7 +2656,10 @@ async fn api_import_vm_disk(
     Path(id): Path<u32>,
     Json(req): Json<ImportDiskRequest>,
 ) -> impl IntoResponse {
-    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    if !can_access_object(&info, &format!("/vms/{id}"), true) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /vms/{id}") }))).into_response();
+    }
     let res = import_vm_disk(id, &req.source_path);
     state
         .tasks
@@ -2804,6 +2998,124 @@ async fn api_list_backup_files(State(state): State<AppState>, headers: HeaderMap
     if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
     match list_backup_files(q.storage.as_deref(), &name).await {
         Ok(files) => Json(json!({ "data": files })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_inspect_backup_config(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<StorageQuery>,
+    Path(name): Path<String>,
+) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    match inspect_backup_config(q.storage.as_deref(), &name) {
+        Ok(cfg) => Json(json!({ "config": cfg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_download_backup(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<StorageQuery>,
+    Path(name): Path<String>,
+) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    let clean = match sanitize_filename(&name) {
+        Ok(n) => n,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    };
+    let path = backups_dir_for(q.storage.as_deref()).join(&clean);
+    let Ok(file) = tokio::fs::File::open(&path).await else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": format!("Backup '{clean}' not found") }))).into_response();
+    };
+    let file_stream = stream::unfold(file, |mut f| async move {
+        let mut buf = vec![0u8; 65536];
+        match f.read(&mut buf).await {
+            Ok(0) => None,
+            Ok(n) => {
+                buf.truncate(n);
+                Some((Ok::<Vec<u8>, std::io::Error>(buf), f))
+            }
+            Err(e) => Some((Err(e), f)),
+        }
+    });
+    let disp = format!("attachment; filename=\"{}\"", clean.replace('"', ""));
+    let mut out_headers = HeaderMap::new();
+    out_headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+    if let Ok(hv) = HeaderValue::from_str(&disp) {
+        out_headers.insert(header::CONTENT_DISPOSITION, hv);
+    }
+    (StatusCode::OK, out_headers, Body::from_stream(file_stream)).into_response()
+}
+
+#[derive(Deserialize)]
+struct UploadCertRequest {
+    cert_pem: String,
+    key_pem: String,
+}
+
+async fn api_get_certificates(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": get_tls_cert_info() })).into_response()
+}
+
+async fn api_upload_certificate(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<UploadCertRequest>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    let res = upload_custom_tls_cert(&req.cert_pem, &req.key_pem);
+    state.tasks.record_instant("node-cert-upload", "tls", &res.as_ref().map(|_| ()).map_err(|e| e.clone())).await;
+    match res {
+        Ok(info) => Json(json!({ "ok": true, "data": info })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct AddAptRepoReq {
+    line: String,
+    filename: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ToggleAptRepoReq {
+    file: String,
+    index: usize,
+    enabled: bool,
+}
+
+async fn api_list_apt_repos(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": list_apt_repos() })).into_response()
+}
+
+async fn api_add_apt_repo(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AddAptRepoReq>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match add_apt_repo(&req.line, req.filename.as_deref()) {
+        Ok(repos) => {
+            state.tasks.record_instant("apt-repo-add", "node", &Ok(())).await;
+            (StatusCode::CREATED, Json(json!({ "data": repos }))).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_toggle_apt_repo(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ToggleAptRepoReq>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match toggle_apt_repo(&req.file, req.index, req.enabled) {
+        Ok(repos) => Json(json!({ "data": repos })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
 }

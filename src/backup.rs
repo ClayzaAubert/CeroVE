@@ -31,8 +31,16 @@ pub struct BackupSchedule {
     pub keep_weekly: usize,
     #[serde(default)]
     pub keep_monthly: usize,
+    #[serde(default = "default_sched_mode")]
+    pub mode: String,
+    #[serde(default)]
+    pub start_time: String,
     pub enabled: bool,
     pub last_run: u64,
+}
+
+fn default_sched_mode() -> String {
+    "snapshot".into()
 }
 
 fn default_keep_last() -> usize {
@@ -60,6 +68,10 @@ pub struct AddScheduleRequest {
     pub keep_daily: Option<usize>,
     pub keep_weekly: Option<usize>,
     pub keep_monthly: Option<usize>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub start_time: Option<String>,
     pub enabled: Option<bool>,
 }
 
@@ -476,15 +488,44 @@ pub async fn create_ct_backup_in(
     if !rate.is_empty() {
         net0.push_str(&format!(",rate={rate}"));
     }
+    let (_, f_keyctl, f_fuse, _, extra_nics) = crate::lxc::read_ct_extended_meta(&clean);
+    let mut feats = Vec::new();
+    if nesting { feats.push("nesting=1"); }
+    if f_keyctl { feats.push("keyctl=1"); }
+    if f_fuse { feats.push("fuse=1"); }
+    let features_line = if feats.is_empty() {
+        String::new()
+    } else {
+        format!("features: {}\n", feats.join(","))
+    };
     let mut pct_conf = format!(
-        "arch: {arch}\ncores: {cores}\nhostname: {clean}\nmemory: {mem_mb}\nswap: {swap_mb}\nonboot: {}\nrootfs: local:ct-{clean}.raw,size={disk_gb}G\nnet0: {net0}\n{}{}{}{}{}",
+        "arch: {arch}\ncores: {cores}\nhostname: {clean}\nmemory: {mem_mb}\nswap: {swap_mb}\nonboot: {}\nrootfs: local:ct-{clean}.raw,size={disk_gb}G\nnet0: {net0}\n{}{}{}{}{}{}",
         if onboot { 1 } else { 0 },
-        if nesting { "features: nesting=1\n" } else { "" },
+        features_line,
         if unpriv { "unprivileged: 1\n" } else { "" },
         if protection { "protection: 1\n" } else { "" },
         if !tags.is_empty() { format!("tags: {tags}\n") } else { String::new() },
+        if !dns.is_empty() { format!("nameserver: {dns}\n") } else { String::new() },
         if let Some(cid) = ctid_opt { format!("# cero-ctid: {cid}\n") } else { String::new() }
     );
+    let searchdomain = cfg_raw
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("# cero-searchdomain:").map(|s| s.trim().to_string()))
+        .unwrap_or_default();
+    if !searchdomain.is_empty() {
+        pct_conf.push_str(&format!("searchdomain: {searchdomain}\n"));
+    }
+    for nic in extra_nics {
+        let cols: Vec<&str> = nic.split('|').collect();
+        if cols.len() >= 7 {
+            let mut s = format!("name={},bridge={}", cols[1], cols[2]);
+            if !cols[3].is_empty() { s.push_str(&format!(",ip={}", cols[3])); }
+            if !cols[4].is_empty() { s.push_str(&format!(",gw={}", cols[4])); }
+            if !cols[5].is_empty() { s.push_str(&format!(",tag={}", cols[5])); }
+            if !cols[6].is_empty() { s.push_str(&format!(",hwaddr={}", cols[6])); }
+            pct_conf.push_str(&format!("{}: {s}\n", cols[0]));
+        }
+    }
     for (i, (mp_src, mp_rel)) in raw_mps.iter().enumerate() {
         let mgb = fs::metadata(mp_src).map(|m| (m.len() / (1024 * 1024 * 1024)).max(1)).unwrap_or(8);
         pct_conf.push_str(&format!("mp{i}: local:ct-{clean}-mp{i}.raw,mp=/{mp_rel},size={mgb}G\n"));
@@ -1128,11 +1169,17 @@ pub fn build_lxc_config_from_pct(ct_name: &str, pct_conf: &str) -> String {
     let mut vlan_tag: Option<u16> = None;
     let mut rate_mbps: Option<u32> = None;
     let mut nesting = false;
+    let mut keyctl = false;
+    let mut fuse = false;
     let mut unprivileged = false;
     let mut protection = false;
     let mut onboot = false;
     let mut ctid_hint: Option<u32> = None;
     let mut tags_hint = String::new();
+    let mut dns_hint = String::new();
+    let mut searchdomain_hint = String::new();
+    let mut startup_order: Option<u32> = None;
+    let mut extra_nets: Vec<String> = Vec::new();
 
     for line in pct_conf.lines() {
         let line = line.trim();
@@ -1176,9 +1223,55 @@ pub fn build_lxc_config_from_pct(ct_name: &str, pct_conf: &str) -> String {
                 "unprivileged" => unprivileged = v == "1",
                 "protection" => protection = v == "1",
                 "tags" => tags_hint = v.replace(';', ","),
+                "nameserver" => dns_hint = v.replace(',', " "),
+                "searchdomain" => searchdomain_hint = v.to_string(),
+                "startup" => {
+                    if let Some(ord) = v.split(',').find_map(|p| p.trim().strip_prefix("order=")) {
+                        startup_order = ord.parse::<u32>().ok();
+                    }
+                }
                 "features" => {
                     if v.contains("nesting=1") {
                         nesting = true;
+                    }
+                    if v.contains("keyctl=1") {
+                        keyctl = true;
+                    }
+                    if v.contains("fuse=1") {
+                        fuse = true;
+                    }
+                }
+                k_net if k_net.starts_with("net") && k_net.len() == 4 && k_net != "net0" => {
+                    if let Ok(idx) = k_net[3..].parse::<usize>() {
+                        if (1..=7).contains(&idx) {
+                            let mut iface = format!("eth{idx}");
+                            let mut br = "vmbr0".to_string();
+                            let mut ip4 = None;
+                            let mut gw4 = None;
+                            let mut hw = None;
+                            let mut tag_v = None;
+                            for kv in v.split(',') {
+                                let kv = kv.trim();
+                                if let Some(b) = kv.strip_prefix("bridge=").and_then(|x| crate::kvm::sanitize_tag(x).ok()) {
+                                    br = b;
+                                } else if let Some(n) = kv.strip_prefix("name=").and_then(|x| crate::kvm::sanitize_tag(x).ok()) {
+                                    iface = n;
+                                } else if let Some(ip) = kv.strip_prefix("ip=").filter(|x| x.contains('/')) {
+                                    ip4 = Some(ip.to_string());
+                                } else if let Some(gw) = kv.strip_prefix("gw=").filter(|x| !x.is_empty()) {
+                                    gw4 = Some(gw.to_string());
+                                } else if let Some(mac) = kv.strip_prefix("hwaddr=").filter(|m| m.len() == 17) {
+                                    hw = Some(mac.to_string());
+                                } else if let Some(tg) = kv.strip_prefix("tag=").and_then(|x| x.parse::<u16>().ok()) {
+                                    tag_v = Some(tg);
+                                }
+                            }
+                            extra_nets.push(format!("lxc.net.{idx}.type = veth\nlxc.net.{idx}.name = {iface}\nlxc.net.{idx}.link = {br}\nlxc.net.{idx}.flags = up"));
+                            if let Some(ip) = ip4 { extra_nets.push(format!("lxc.net.{idx}.ipv4.address = {ip}")); }
+                            if let Some(gw) = gw4 { extra_nets.push(format!("lxc.net.{idx}.ipv4.gateway = {gw}")); }
+                            if let Some(mac) = hw { extra_nets.push(format!("lxc.net.{idx}.hwaddr = {mac}")); }
+                            if let Some(tg) = tag_v { extra_nets.push(format!("# cero-net{idx}-vlan: {tg}")); }
+                        }
                     }
                 }
                 "net0" => {
@@ -1290,8 +1383,27 @@ pub fn build_lxc_config_from_pct(ct_name: &str, pct_conf: &str) -> String {
     if let Some(cid) = ctid_hint {
         cfg.push_str(&format!("# cero-ctid: {cid}\nlxc.net.0.veth.pair = veth{cid}i0\n"));
     }
+    if !dns_hint.is_empty() {
+        cfg.push_str(&format!("# cero-dns: {dns_hint}\n"));
+    }
+    if !searchdomain_hint.is_empty() {
+        cfg.push_str(&format!("# cero-searchdomain: {searchdomain_hint}\n"));
+    }
+    if let Some(ord) = startup_order {
+        cfg.push_str(&format!("# cero-order: {ord}\n"));
+    }
     if nesting {
         cfg.push_str("lxc.apparmor.allow_nesting = 1\n");
+    }
+    if keyctl {
+        cfg.push_str("lxc.seccomp.profile =\n");
+    }
+    if fuse {
+        cfg.push_str("lxc.cgroup2.devices.allow = c 10:229 rwm\nlxc.mount.entry = /dev/fuse dev/fuse none bind,optional,create=file\n");
+    }
+    for l in extra_nets {
+        cfg.push_str(&l);
+        cfg.push('\n');
     }
     if !crate::lxc::has_lxc_apparmor_profile() {
         cfg.push_str("lxc.apparmor.profile = unconfined\n");
@@ -1314,6 +1426,116 @@ pub fn delete_backup_in_dir(dir: &Path, name: &str) -> Result<(), String> {
 
 pub fn delete_backup_in(storage: Option<&str>, name: &str) -> Result<(), String> {
     delete_backup_in_dir(&backups_dir_for(storage), name)
+}
+
+pub fn inspect_backup_config(storage: Option<&str>, name: &str) -> Result<String, String> {
+    let clean = sanitize_filename(name)?;
+    let path = backups_dir_for(storage).join(&clean);
+    if !path.exists() {
+        return Err(format!("Backup '{clean}' not found"));
+    }
+    let path_str = path.to_string_lossy().to_string();
+    if clean.ends_with(".tar.zst") || clean.ends_with(".tar.gz") || clean.ends_with(".tar.xz") {
+        let targets = if clean.contains("vzdump-lxc") {
+            ["./etc/vzdump/pct.conf", "etc/vzdump/pct.conf"]
+        } else {
+            ["./config.json", "config.json"]
+        };
+        for cand in targets {
+            let out = std::process::Command::new("tar")
+                .args(["-xOf", &path_str, cand])
+                .output();
+            if let Ok(o) = out {
+                if o.status.success() && !o.stdout.is_empty() {
+                    return Ok(String::from_utf8_lossy(&o.stdout).to_string());
+                }
+            }
+        }
+        return Err(format!("No embedded configuration found inside {clean}"));
+    }
+    if clean.contains(".vma") {
+        // VMA config blobs sit in header before disk extents; decode readable ASCII config lines from first 64 KiB
+        let raw_bytes = if clean.ends_with(".vma.zst") {
+            std::process::Command::new("zstd").args(["-dc", &path_str]).output().map(|o| o.stdout).unwrap_or_default()
+        } else if clean.ends_with(".vma.gz") {
+            std::process::Command::new("gzip").args(["-dc", &path_str]).output().map(|o| o.stdout).unwrap_or_default()
+        } else {
+            fs::read(&path).unwrap_or_default()
+        };
+        let slice = &raw_bytes[..raw_bytes.len().min(65536)];
+        let lines: Vec<String> = String::from_utf8_lossy(slice)
+            .split('\0')
+            .filter(|s| s.contains(": ") && (s.contains("cores:") || s.contains("memory:") || s.contains("name:")))
+            .map(str::to_string)
+            .collect();
+        if !lines.is_empty() {
+            return Ok(lines.join("\n"));
+        }
+        return Err("Unable to extract VMA qemu-server config".into());
+    }
+    Err(format!("Unsupported archive format for inspection: {clean}"))
+}
+
+fn unix_year_month(ts: u64) -> (i64, u32) {
+    let days = (ts / 86400) as i64;
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let y = y + if m <= 2 { 1 } else { 0 };
+    (y, m)
+}
+
+pub fn select_gfs_to_delete(
+    entries: &[BackupEntry],
+    keep_last: usize,
+    keep_daily: usize,
+    keep_weekly: usize,
+    keep_monthly: usize,
+) -> Vec<String> {
+    let mut sorted: Vec<&BackupEntry> = entries.iter().filter(|b| !b.protected).collect();
+    sorted.sort_by(|a, b| b.modified_at.cmp(&a.modified_at));
+
+    let mut keep_names = std::collections::HashSet::new();
+    for b in sorted.iter().take(keep_last) {
+        keep_names.insert(b.name.clone());
+    }
+    if keep_daily > 0 {
+        let mut days = std::collections::HashSet::new();
+        for b in &sorted {
+            let d = b.modified_at / 86400;
+            if days.len() < keep_daily && days.insert(d) {
+                keep_names.insert(b.name.clone());
+            }
+        }
+    }
+    if keep_weekly > 0 {
+        let mut weeks = std::collections::HashSet::new();
+        for b in &sorted {
+            let w = (b.modified_at / 86400 + 3) / 7;
+            if weeks.len() < keep_weekly && weeks.insert(w) {
+                keep_names.insert(b.name.clone());
+            }
+        }
+    }
+    if keep_monthly > 0 {
+        let mut months = std::collections::HashSet::new();
+        for b in &sorted {
+            let ym = unix_year_month(b.modified_at);
+            if months.len() < keep_monthly && months.insert(ym) {
+                keep_names.insert(b.name.clone());
+            }
+        }
+    }
+    sorted
+        .into_iter()
+        .filter(|b| !keep_names.contains(&b.name))
+        .map(|b| b.name.clone())
+        .collect()
 }
 
 fn now_secs() -> u64 {
@@ -1360,6 +1582,12 @@ pub fn add_schedule(req: AddScheduleRequest) -> Result<BackupSchedule, String> {
         keep_daily: req.keep_daily.unwrap_or(0).min(365),
         keep_weekly: req.keep_weekly.unwrap_or(0).min(52),
         keep_monthly: req.keep_monthly.unwrap_or(0).min(24),
+        mode: match req.mode.as_deref() {
+            Some("stop") => "stop".into(),
+            Some("suspend") => "suspend".into(),
+            _ => "snapshot".into(),
+        },
+        start_time: req.start_time.unwrap_or_default().trim().chars().take(5).collect(),
         enabled: req.enabled.unwrap_or(true),
         last_run: 0,
     };
@@ -1386,10 +1614,6 @@ pub async fn run_due_schedules() {
         if now.saturating_sub(sched.last_run) < interval_secs {
             continue;
         }
-        let keep = sched
-            .keep_last
-            .max(sched.keep_daily + sched.keep_weekly + sched.keep_monthly)
-            .max(1);
         let st = Some(sched.target_storage.as_str());
         if sched.target_type == "ct" || sched.target_type == "all" {
             let ct_targets: Vec<String> = match &sched.ct_name {
@@ -1401,16 +1625,34 @@ pub async fn run_due_schedules() {
                     .collect(),
             };
             for ct in ct_targets {
+                let was_running = sched.mode == "stop"
+                    && crate::lxc::list_containers()
+                        .unwrap_or_default()
+                        .iter()
+                        .any(|c| c.name == ct && c.state == "running");
+                if was_running {
+                    let _ = crate::lxc::container_action(&ct, "stop");
+                }
                 let _ = create_ct_backup_in(&ct, st, &sched.compression).await;
+                if was_running {
+                    let _ = crate::lxc::container_action(&ct, "start");
+                }
                 if let Ok(all) = list_backups_in(st) {
                     let p_vzdump = format!("vzdump-lxc-{ct}-");
                     let p_cero = format!("cero-backup-ct-{ct}-");
                     let matching: Vec<_> = all
                         .into_iter()
-                        .filter(|b| !b.protected && (b.name.starts_with(&p_vzdump) || b.name.starts_with(&p_cero)))
+                        .filter(|b| b.name.starts_with(&p_vzdump) || b.name.starts_with(&p_cero))
                         .collect();
-                    for old in matching.into_iter().skip(keep) {
-                        let _ = delete_backup_in(st, &old.name);
+                    let to_del = select_gfs_to_delete(
+                        &matching,
+                        sched.keep_last,
+                        sched.keep_daily,
+                        sched.keep_weekly,
+                        sched.keep_monthly,
+                    );
+                    for old_name in to_del {
+                        let _ = delete_backup_in(st, &old_name);
                     }
                 }
             }
@@ -1425,15 +1667,34 @@ pub async fn run_due_schedules() {
                     .collect(),
             };
             for vmid in targets {
+                let was_running = sched.mode == "stop"
+                    && list_vms()
+                        .unwrap_or_default()
+                        .iter()
+                        .any(|v| v.config.id == vmid && v.status == "running");
+                if was_running {
+                    let _ = crate::kvm::stop_vm(vmid, false);
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                }
                 let _ = create_vm_backup_in(vmid, st, &sched.compression).await;
+                if was_running {
+                    let _ = crate::kvm::start_vm(vmid);
+                }
                 if let Ok(all) = list_backups_in(st) {
                     let prefix = format!("cero-backup-vm-{vmid}-");
                     let matching: Vec<_> = all
                         .into_iter()
-                        .filter(|b| !b.protected && b.name.starts_with(&prefix))
+                        .filter(|b| b.name.starts_with(&prefix))
                         .collect();
-                    for old in matching.into_iter().skip(keep) {
-                        let _ = delete_backup_in(st, &old.name);
+                    let to_del = select_gfs_to_delete(
+                        &matching,
+                        sched.keep_last,
+                        sched.keep_daily,
+                        sched.keep_weekly,
+                        sched.keep_monthly,
+                    );
+                    for old_name in to_del {
+                        let _ = delete_backup_in(st, &old_name);
                     }
                 }
             }
@@ -1703,18 +1964,24 @@ fn parse_vma_qemu_conf(vmid: u32, filename: &str, conf: &str, disk_bytes: u64) -
         cores,
         cpu_type: "host".into(),
         memory_mb,
+        balloon_min_mb: 0,
+        numa: false,
+        cpu_limit: 0.0,
+        cpu_units: 1024,
         disk_gb: (disk_bytes / (1024 * 1024 * 1024)).max(1),
         storage: "local".into(),
         disk_bus: "virtio".into(),
         iso: None,
         bridge,
         vlan: None,
+        net0_rate_mbps: 0,
         bios,
         machine,
         onboot,
         vnc_port: 5900 + ((vmid % 900) as u16),
         cloudinit: None,
         is_template: false,
+        hibernated: false,
         extra_disks: Vec::new(),
         extra_nics: Vec::new(),
         pci_devices: Vec::new(),
@@ -2009,5 +2276,22 @@ mod tests {
         assert!(!unlocked.protected);
         assert!(delete_backup_in_dir(&dir, "test-bak.tar.zst").is_ok());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enforces_gfs_calendar_retention() {
+        let day = 86400u64;
+        let base = 1_700_000_000u64;
+        let items = vec![
+            BackupEntry { name: "b0".into(), size_bytes: 1, modified_at: base, protected: false, notes: String::new() },
+            BackupEntry { name: "b1".into(), size_bytes: 1, modified_at: base - 10, protected: false, notes: String::new() },
+            BackupEntry { name: "b2".into(), size_bytes: 1, modified_at: base - day, protected: false, notes: String::new() },
+            BackupEntry { name: "b3".into(), size_bytes: 1, modified_at: base - 10 * day, protected: false, notes: String::new() },
+            BackupEntry { name: "b4".into(), size_bytes: 1, modified_at: base - 45 * day, protected: false, notes: String::new() },
+        ];
+        let del = select_gfs_to_delete(&items, 1, 2, 1, 1);
+        assert!(del.contains(&"b1".to_string()));
+        assert!(!del.contains(&"b0".to_string()));
+        assert!(!del.contains(&"b2".to_string()));
     }
 }

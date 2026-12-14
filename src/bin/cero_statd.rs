@@ -50,6 +50,8 @@ async fn main() {
             mem_pct,
             net_rx_kbs: (rx_kbs * 10.0).round() / 10.0,
             net_tx_kbs: (tx_kbs * 10.0).round() / 10.0,
+            iowait_pct: snap.cpu_iowait_pct,
+            load1: (snap.load_avg[0] * 100.0).round() / 100.0,
         };
         if history.len() >= 60 {
             history.pop_front();

@@ -554,7 +554,7 @@ pub async fn fetch_cluster_peers(cookie: Option<&str>, auth: Option<&str>) -> Ve
         if node.name == local_host || node.endpoint.contains("127.0.0.1") {
             continue;
         }
-        let tel = peer_http_get(&node.endpoint, "/api/v1/telemetry", cookie, auth).await;
+        let tel = peer_http_get(&node.endpoint, "/api/v1/node/telemetry", cookie, auth).await;
         let online = tel.is_some();
         let vms = if online {
             peer_http_get(&node.endpoint, "/api/v1/vms", cookie, auth)
@@ -577,7 +577,7 @@ pub async fn fetch_cluster_peers(cookie: Option<&str>, auth: Option<&str>) -> Ve
             endpoint: node.endpoint,
             role: node.role,
             online,
-            telemetry: tel.and_then(|v| v.get("data").cloned()),
+            telemetry: tel.and_then(|v| v.get("telemetry").cloned()),
             vms,
             containers,
         });
@@ -706,9 +706,11 @@ pub async fn migrate_vm_to_peer(vmid: u32, target_node: &str, online: bool) -> R
     }
 
     let cfg = vm_config_path(vmid);
-    let vm_storage = crate::kvm::get_vm_config(vmid)
-        .map(|c| c.storage)
-        .unwrap_or_else(|_| "local".into());
+    let vm_cfg = crate::kvm::get_vm_config(vmid).ok();
+    let vm_storage = vm_cfg
+        .as_ref()
+        .map(|c| c.storage.clone())
+        .unwrap_or_else(|| "local".into());
     let disk = crate::kvm::vm_disk_path_for(vmid, &vm_storage);
     if !cfg.exists() || !disk.exists() {
         return Err(format!("VM {vmid} files not found"));
@@ -731,19 +733,50 @@ pub async fn migrate_vm_to_peer(vmid: u32, target_node: &str, online: bool) -> R
         ));
     }
 
-    if online {
-        // Pre-copy disk to peer, launch incoming QEMU listener, then execute QMP live TCP RAM migration
-        let _ = tokio::process::Command::new("rsync")
+    // Copy OVMF efivars if present
+    let efivars = Path::new(DATA_ROOT).join("vms").join(format!("vm-{vmid}-efivars.fd"));
+    if efivars.exists() {
+        let _ = tokio::process::Command::new("scp")
             .args([
-                "-a",
-                "--sparse",
-                "-e",
-                "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new",
-                &disk.to_string_lossy(),
-                &format!("root@{host}:/var/lib/cero-ve/images/vm-{vmid}.qcow2"),
+                "-o", "BatchMode=yes",
+                "-o", "StrictHostKeyChecking=accept-new",
+                &efivars.to_string_lossy(),
+                &format!("root@{host}:/var/lib/cero-ve/vms/vm-{vmid}-efivars.fd"),
             ])
             .status()
             .await;
+    }
+
+    // Build list of disks (primary + extra disks)
+    let mut disk_transfers: Vec<(std::path::PathBuf, String)> = vec![(
+        disk.clone(),
+        disk.to_string_lossy().to_string(),
+    )];
+    if let Some(ref c) = vm_cfg {
+        for (idx, _) in c.extra_disks.iter().enumerate() {
+            let (st, _) = crate::kvm::extra_disk_storage_and_bus(c, idx);
+            let p = crate::kvm::vm_extra_disk_path_for(vmid, idx + 1, &st);
+            if p.exists() {
+                disk_transfers.push((p.clone(), p.to_string_lossy().to_string()));
+            }
+        }
+    }
+
+    if online {
+        // Pre-copy all disks to peer, launch incoming QEMU listener, then execute QMP live TCP RAM migration
+        for (src_p, dst_p) in &disk_transfers {
+            let _ = tokio::process::Command::new("rsync")
+                .args([
+                    "-a",
+                    "--sparse",
+                    "-e",
+                    "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new",
+                    &src_p.to_string_lossy(),
+                    &format!("root@{host}:{dst_p}"),
+                ])
+                .status()
+                .await;
+        }
         let _ = tokio::process::Command::new("ssh")
             .args([
                 "-o", "BatchMode=yes",
@@ -763,20 +796,22 @@ pub async fn migrate_vm_to_peer(vmid: u32, target_node: &str, online: bool) -> R
         }
     }
 
-    let scp_disk = tokio::process::Command::new("scp")
-        .args([
-            "-o", "BatchMode=yes",
-            "-o", "StrictHostKeyChecking=accept-new",
-            &disk.to_string_lossy(),
-            &format!("root@{host}:/var/lib/cero-ve/images/vm-{vmid}.qcow2"),
-        ])
-        .output()
-        .await
-        .map_err(|e| format!("scp disk failed: {e}"))?;
-    if !scp_disk.status.success() {
-        return Err(String::from_utf8_lossy(&scp_disk.stderr).trim().to_string());
+    for (i, (src_p, dst_p)) in disk_transfers.iter().enumerate() {
+        let scp_disk = tokio::process::Command::new("scp")
+            .args([
+                "-o", "BatchMode=yes",
+                "-o", "StrictHostKeyChecking=accept-new",
+                &src_p.to_string_lossy(),
+                &format!("root@{host}:{dst_p}"),
+            ])
+            .output()
+            .await
+            .map_err(|e| format!("scp disk failed: {e}"))?;
+        if i == 0 && !scp_disk.status.success() {
+            return Err(String::from_utf8_lossy(&scp_disk.stderr).trim().to_string());
+        }
     }
-    Ok(format!("VM {vmid} migrated to {target_node} ({host})"))
+    Ok(format!("VM {vmid} migrated ({} disk(s)) to {target_node} ({host})", disk_transfers.len()))
 }
 
 pub async fn sync_cluster_configs() -> Result<usize, String> {

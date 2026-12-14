@@ -149,8 +149,13 @@ pub fn delete_resource_pool(id: &str) -> Result<Vec<ResourcePool>, String> {
 }
 
 /// Optional live LDAP/OIDC external realm check when configured under Realms.
-pub fn verify_external_realm(username: &str, password: &str) -> Option<String> {
+pub fn verify_external_realm(username: &str, password: &str, realm_filter: Option<&str>) -> Option<String> {
     for realm in crate::enterprise::list_realms() {
+        if let Some(rf) = realm_filter {
+            if !rf.is_empty() && realm.name != rf {
+                continue;
+            }
+        }
         if realm.kind == "ldap" || realm.kind == "ad" {
             let bind_dn = if realm.kind == "ad" {
                 format!("{username}@{}", realm.base_dn_or_client)
@@ -162,7 +167,12 @@ pub fn verify_external_realm(username: &str, password: &str) -> Option<String> {
                 .output()
             {
                 if out.status.success() {
-                    return Some("PVEAdmin".into());
+                    let role = if realm.default_role.is_empty() {
+                        "PVEAdmin".to_string()
+                    } else {
+                        realm.default_role
+                    };
+                    return Some(role);
                 }
             }
         }
@@ -301,11 +311,21 @@ pub fn can_access_object(info: &SessionInfo, object_path: &str, write: bool) -> 
     }
     user_acls.iter().any(|a| {
         let matches = a.path == "/" || object_path == a.path || object_path.starts_with(&format!("{}/", a.path));
-        matches && (!write || a.role != "PVEAuditor")
+        if !matches {
+            return false;
+        }
+        if !write {
+            return true;
+        }
+        match a.role.as_str() {
+            "Administrator" | "PVEAdmin" => true,
+            "PVEVMUser" => object_path.starts_with("/vms") || object_path.starts_with("/cts") || object_path.starts_with("/containers"),
+            _ => false,
+        }
     })
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionInfo {
     pub username: String,
     pub role: String,
@@ -314,6 +334,10 @@ pub struct SessionInfo {
 impl SessionInfo {
     pub fn can_write(&self) -> bool {
         self.role != "PVEAuditor"
+    }
+
+    pub fn is_pve_admin(&self) -> bool {
+        matches!(self.role.as_str(), "Administrator" | "PVEAdmin")
     }
 
     pub fn is_admin(&self) -> bool {
@@ -388,6 +412,25 @@ pub struct CreateTokenRequest {
     pub role: String,
 }
 
+const SESSIONS_FILE: &str = "/run/cero-ve/sessions.json";
+
+fn load_persisted_sessions() -> HashMap<String, SessionInfo> {
+    fs::read_to_string(SESSIONS_FILE)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn persist_sessions(map: &HashMap<String, SessionInfo>) {
+    let _ = fs::create_dir_all("/run/cero-ve");
+    if let Ok(json) = serde_json::to_string(map) {
+        let tmp = format!("{SESSIONS_FILE}.tmp");
+        if fs::write(&tmp, json).is_ok() {
+            let _ = fs::rename(&tmp, SESSIONS_FILE);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct AuthStore {
     sessions: Arc<RwLock<HashMap<String, SessionInfo>>>,
@@ -397,7 +440,7 @@ pub struct AuthStore {
 impl AuthStore {
     pub fn new() -> Self {
         Self {
-            sessions: Arc::new(RwLock::new(HashMap::new())),
+            sessions: Arc::new(RwLock::new(load_persisted_sessions())),
             oidc_states: Arc::new(RwLock::new(HashMap::new())),
         }
     }
@@ -424,26 +467,49 @@ impl AuthStore {
         pass: &str,
         totp_code: Option<&str>,
     ) -> Option<String> {
-        let (expected_user, expected_pass) = load_admin_credentials();
-        if user == expected_user && verify_password(pass, &expected_pass) {
-            return Some("Administrator".into());
-        }
-        for u in load_users() {
-            if u.enabled && u.username == user && verify_password(pass, &u.password) {
-                if let Some(ref secret) = u.totp_secret {
-                    let Some(code) = totp_code.map(str::trim).filter(|c| !c.is_empty()) else {
-                        return None;
-                    };
-                    if !verify_totp(secret, code) {
-                        return None;
-                    }
-                } else if get_security_policy().enforce_2fa {
-                    return None;
-                }
-                return Some(u.role);
+        self.verify_credentials_in_realm(user, pass, totp_code, None)
+    }
+
+    pub fn verify_credentials_in_realm(
+        &self,
+        user: &str,
+        pass: &str,
+        totp_code: Option<&str>,
+        realm: Option<&str>,
+    ) -> Option<String> {
+        let r = realm.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(rf) = r {
+            if rf != "pam" && rf != "pve" {
+                return verify_external_realm(user, pass, Some(rf));
             }
         }
-        verify_external_realm(user, pass)
+        if r.is_none() || r == Some("pam") {
+            let (expected_user, expected_pass) = load_admin_credentials();
+            if user == expected_user && verify_password(pass, &expected_pass) {
+                return Some("Administrator".into());
+            }
+        }
+        if r.is_none() || r == Some("pve") || r == Some("pam") {
+            for u in load_users() {
+                if u.enabled && u.username == user && verify_password(pass, &u.password) {
+                    if let Some(ref secret) = u.totp_secret {
+                        let Some(code) = totp_code.map(str::trim).filter(|c| !c.is_empty()) else {
+                            return None;
+                        };
+                        if !verify_totp(secret, code) {
+                            return None;
+                        }
+                    } else if get_security_policy().enforce_2fa {
+                        return None;
+                    }
+                    return Some(u.role);
+                }
+            }
+        }
+        if r.is_none() {
+            return verify_external_realm(user, pass, None);
+        }
+        None
     }
 
     /// Perform OIDC authorization URL discovery using <issuer>/.well-known/openid-configuration.
@@ -527,13 +593,15 @@ impl AuthStore {
 
     pub async fn create_session(&self, username: &str, role: &str) -> String {
         let token = format!("cero_{}", random_hex(16));
-        self.sessions.write().await.insert(
+        let mut guard = self.sessions.write().await;
+        guard.insert(
             token.clone(),
             SessionInfo {
                 username: username.to_string(),
                 role: role.to_string(),
             },
         );
+        persist_sessions(&guard);
         token
     }
 
@@ -565,7 +633,9 @@ impl AuthStore {
     }
 
     pub async fn revoke(&self, token: &str) {
-        self.sessions.write().await.remove(token);
+        let mut guard = self.sessions.write().await;
+        guard.remove(token);
+        persist_sessions(&guard);
     }
 }
 
@@ -614,8 +684,8 @@ fn random_hex(bytes: usize) -> String {
 
 fn normalize_role(raw: &str) -> Result<String, String> {
     match raw.trim() {
-        "Administrator" | "PVEAdmin" | "PVEAuditor" => Ok(raw.trim().to_string()),
-        _ => Err("Role must be Administrator, PVEAdmin, or PVEAuditor".into()),
+        "Administrator" | "PVEAdmin" | "PVEVMUser" | "PVEAuditor" => Ok(raw.trim().to_string()),
+        _ => Err("Role must be Administrator, PVEAdmin, PVEVMUser, or PVEAuditor".into()),
     }
 }
 
@@ -714,6 +784,82 @@ pub fn create_user(req: CreateUserRequest) -> Result<(UserView, Option<String>),
         },
         totp_secret,
     ))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateUserRequest {
+    pub password: Option<String>,
+    pub role: Option<String>,
+    pub enabled: Option<bool>,
+    pub comment: Option<String>,
+    pub enable_totp: Option<bool>,
+}
+
+pub fn update_user(username: &str, req: UpdateUserRequest) -> Result<(UserView, Option<String>), String> {
+    let username = sanitize_tag(username)?;
+    if username == "root" {
+        if let Some(ref pass) = req.password {
+            if pass.len() < 4 {
+                return Err("Password must be at least 4 characters".into());
+            }
+            let _ = fs::create_dir_all("/etc/cero-ve");
+            fs::write(AUTH_FILE, format!("user=root\npass={pass}\n")).map_err(|e| e.to_string())?;
+            return Ok((
+                UserView {
+                    username: "root".into(),
+                    role: "Administrator".into(),
+                    enabled: true,
+                    comment: "Built-in system administrator".into(),
+                    totp_enabled: false,
+                },
+                None,
+            ));
+        }
+        return Err("Built-in root user only allows password update".into());
+    }
+    let mut list = load_users();
+    let rec = list
+        .iter_mut()
+        .find(|u| u.username == username)
+        .ok_or_else(|| format!("User {username} not found"))?;
+    if let Some(ref role) = req.role {
+        rec.role = normalize_role(role)?;
+    }
+    if let Some(enabled) = req.enabled {
+        rec.enabled = enabled;
+    }
+    if let Some(comment) = req.comment {
+        rec.comment = comment;
+    }
+    if let Some(ref pass) = req.password {
+        if !pass.is_empty() {
+            if pass.len() < 4 {
+                return Err("Password must be at least 4 characters".into());
+            }
+            rec.password = hash_password(pass)?;
+        }
+    }
+    let mut new_totp = None;
+    if let Some(enable_totp) = req.enable_totp {
+        if enable_totp {
+            if rec.totp_secret.is_none() {
+                let sec = base32_encode(&random_bytes(20));
+                rec.totp_secret = Some(sec.clone());
+                new_totp = Some(sec);
+            }
+        } else {
+            rec.totp_secret = None;
+        }
+    }
+    let view = UserView {
+        username: rec.username.clone(),
+        role: rec.role.clone(),
+        enabled: rec.enabled,
+        comment: rec.comment.clone(),
+        totp_enabled: rec.totp_secret.is_some(),
+    };
+    save_users(&list)?;
+    Ok((view, new_totp))
 }
 
 pub fn delete_user(username: &str) -> Result<(), String> {
@@ -996,5 +1142,17 @@ mod tests {
     #[test]
     fn encodes_oidc_url_params() {
         assert_eq!(url_encode("https://a.b/c?x=1"), "https%3A%2F%2Fa.b%2Fc%3Fx%3D1");
+    }
+
+    #[test]
+    fn allows_pve_vm_user_role() {
+        assert_eq!(normalize_role("PVEVMUser").as_deref(), Ok("PVEVMUser"));
+        let vm_user = SessionInfo {
+            username: "op".into(),
+            role: "PVEVMUser".into(),
+        };
+        assert!(vm_user.can_write());
+        assert!(!vm_user.is_pve_admin());
+        assert!(!vm_user.is_admin());
     }
 }

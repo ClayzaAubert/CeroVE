@@ -64,7 +64,7 @@
           <div class="brand">
             <img src="/assets/logo.png" alt="CeroSphere" width="28" height="22" class="brand-logo" />
             <span class="brand-name"><strong>cero</strong><span>ve</span></span>
-            <span class="version-tag">v1.2.5</span>
+            <span class="version-tag">v1.2.6</span>
           </div>
           <div class="pve-search">
             <input type="search" id="tree-search" placeholder="Search VM, CT, ID, tag, or node..." autocomplete="off" />
@@ -205,17 +205,28 @@
           <div class="field-row">
             <div class="field-group"><label for="vm-sockets">Sockets</label><input id="vm-sockets" name="sockets" type="number" min="1" max="4" value="1" required /></div>
             <div class="field-group"><label for="vm-cores">Cores</label><input id="vm-cores" name="cores" type="number" min="1" max="64" value="2" required /></div>
-            <div class="field-group"><label for="vm-cputype">Type</label><select id="vm-cputype" name="cpu_type"><option value="host">host</option><option value="qemu64">qemu64</option></select></div>
+            <div class="field-group"><label for="vm-cputype">Type</label><select id="vm-cputype" name="cpu_type"><option value="host">host</option><option value="x86-64-v2-AES">x86-64-v2-AES</option><option value="x86-64-v2">x86-64-v2</option><option value="x86-64-v3">x86-64-v3</option><option value="x86-64-v4">x86-64-v4</option><option value="kvm64">kvm64</option><option value="qemu64">qemu64</option><option value="max">max</option><option value="EPYC">EPYC</option><option value="EPYC-Rome">EPYC-Rome</option><option value="EPYC-Milan">EPYC-Milan</option><option value="Skylake-Client">Skylake-Client</option><option value="Cascadelake-Server">Cascadelake-Server</option><option value="SapphireRapids">SapphireRapids</option></select></div>
+          </div>
+          <div class="field-row" style="margin-top:6px;">
+            <div class="field-group"><label for="vm-cpulimit">CPU Limit (0 = unlimited)</label><input id="vm-cpulimit" name="cpu_limit" type="number" min="0" max="128" step="0.5" value="0" /></div>
+            <div class="field-group"><label for="vm-cpuunits">CPU Units (Weight)</label><input id="vm-cpuunits" name="cpu_units" type="number" min="8" max="10000" value="1024" /></div>
           </div>
         </div>
         <div class="wiz-panel" data-wiz-panel="5" hidden>
-          <div class="field-group"><label for="vm-mem">Memory (MiB)</label><input id="vm-mem" name="memory_mb" type="number" min="256" step="256" value="2048" required /></div>
+          <div class="field-row">
+            <div class="field-group"><label for="vm-mem">Memory (MiB)</label><input id="vm-mem" name="memory_mb" type="number" min="256" step="256" value="2048" required /></div>
+            <div class="field-group"><label for="vm-balloon-min">Minimum Memory (Ballooning, 0 = fixed)</label><input id="vm-balloon-min" name="balloon_min_mb" type="number" min="0" step="128" value="0" /></div>
+          </div>
+          <div class="field-row" style="margin-top:6px;">
+            <label class="check-row"><input type="checkbox" name="numa" value="1" /> Enable NUMA</label>
+          </div>
         </div>
         <div class="wiz-panel" data-wiz-panel="6" hidden>
           <div class="field-row">
             <div class="field-group"><label for="vm-bridge">Bridge</label><select id="vm-bridge" name="bridge"></select></div>
             <div class="field-group"><label for="vm-nic-model">Model</label><select id="vm-nic-model" name="nic_model"><option value="virtio">VirtIO (paravirtualized)</option><option value="e1000">Intel E1000</option><option value="vmxnet3">VMware vmxnet3</option><option value="rtl8139">Realtek RTL8139</option></select></div>
             <div class="field-group"><label for="vm-vlan">VLAN Tag</label><input id="vm-vlan" name="vlan" type="number" min="1" max="4094" placeholder="no VLAN" /></div>
+            <div class="field-group"><label for="vm-net-rate">Rate Limit (MB/s)</label><input id="vm-net-rate" name="net0_rate_mbps" type="number" min="0" placeholder="unlimited" /></div>
             <div class="field-group"><label for="vm-mac">MAC Address</label><input id="vm-mac" name="mac_addr" placeholder="auto (52:54:00:...)" /></div>
           </div>
         </div>
@@ -281,7 +292,11 @@
           </div>
         </div>
         <div class="wiz-panel" data-ctwiz-panel="3" hidden>
-          <div class="field-group"><label for="ct-cores">Cores</label><input id="ct-cores" name="cores" type="number" min="1" max="64" value="1" required /></div>
+          <div class="field-row">
+            <div class="field-group"><label for="ct-cores">Cores</label><input id="ct-cores" name="cores" type="number" min="1" max="64" value="1" required /></div>
+            <div class="field-group"><label for="ct-cpulimit">CPU Limit (0 = unlimited)</label><input id="ct-cpulimit" name="cpu_limit" type="number" min="0" max="64" step="0.5" value="0" /></div>
+            <div class="field-group"><label for="ct-cpuunits">CPU Units</label><input id="ct-cpuunits" name="cpu_units" type="number" min="8" max="10000" value="1024" /></div>
+          </div>
         </div>
         <div class="wiz-panel" data-ctwiz-panel="4" hidden>
           <div class="field-row">
@@ -310,7 +325,10 @@
           </div>
         </div>
         <div class="wiz-panel" data-ctwiz-panel="6" hidden>
-          <div class="field-group"><label for="ct-dns">DNS Server (optional)</label><input id="ct-dns" name="dns" placeholder="e.g. 1.1.1.1" /></div>
+          <div class="field-row">
+            <div class="field-group"><label for="ct-searchdomain">DNS Search Domain</label><input id="ct-searchdomain" name="searchdomain" placeholder="e.g. home.arpa" /></div>
+            <div class="field-group"><label for="ct-dns">DNS Servers (optional)</label><input id="ct-dns" name="dns" placeholder="e.g. 1.1.1.1 8.8.8.8" /></div>
+          </div>
         </div>
         <div class="wiz-panel" data-ctwiz-panel="7" hidden>
           <div id="ct-confirm-summary" class="table-wrap"></div>
@@ -436,6 +454,93 @@
           <button type="button" class="btn-secondary" data-close-modal="bulk-modal">Cancel</button>
           <div class="spacer"></div>
           <button type="submit" class="btn-primary" id="bm-submit-btn">Run Bulk Action</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- Clone Modal (1:1 Proxmox Clone Dialog for VM & CT) -->
+    <dialog class="modal modal-wizard" id="clone-modal" aria-labelledby="clm-title">
+      <form id="clone-modal-form" class="modal-card">
+        <div class="modal-header">
+          <h2 id="clm-title">Clone Guest</h2>
+          <button type="button" class="icon-btn" data-close-modal="clone-modal" aria-label="Close">&times;</button>
+        </div>
+        <input type="hidden" name="kind" id="clm-kind" />
+        <input type="hidden" name="source_id" id="clm-source" />
+        <div class="field-row">
+          <div class="field-group"><label for="clm-tid">Target ID (blank = auto)</label><input id="clm-tid" name="target_id" type="number" min="100" max="999999" placeholder="Auto" /></div>
+          <div class="field-group"><label for="clm-name">Name / Hostname</label><input id="clm-name" name="name" required /></div>
+        </div>
+        <div class="field-row">
+          <div class="field-group"><label for="clm-storage">Target Storage</label><select id="clm-storage" name="target_storage"><option value="">Same as source</option></select></div>
+          <div class="field-group" id="clm-mode-wrap"><label for="clm-linked">Clone Mode</label><select id="clm-linked" name="linked"><option value="0">Full Clone</option><option value="1">Linked Clone (qcow2 backing)</option></select></div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn-secondary" data-close-modal="clone-modal">Cancel</button>
+          <div class="spacer"></div>
+          <button type="submit" class="btn-primary">Clone</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- Migrate Modal (1:1 Proxmox Migrate Dialog for VM & CT) -->
+    <dialog class="modal modal-wizard" id="migrate-modal" aria-labelledby="mgm-title">
+      <form id="migrate-modal-form" class="modal-card">
+        <div class="modal-header">
+          <h2 id="mgm-title">Migrate Guest</h2>
+          <button type="button" class="icon-btn" data-close-modal="migrate-modal" aria-label="Close">&times;</button>
+        </div>
+        <input type="hidden" name="kind" id="mgm-kind" />
+        <input type="hidden" name="source_id" id="mgm-source" />
+        <div class="field-row">
+          <div class="field-group"><label for="mgm-target">Target Node</label><select id="mgm-target" name="target_node" required></select></div>
+        </div>
+        <label class="check-row" style="margin-bottom:10px;"><input type="checkbox" name="online" id="mgm-online" value="1" checked /> Online / Live Migration (pre-copy + QMP RAM / CRIU)</label>
+        <div class="modal-footer">
+          <button type="button" class="btn-secondary" data-close-modal="migrate-modal">Cancel</button>
+          <div class="spacer"></div>
+          <button type="submit" class="btn-primary">Migrate</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- Config Preview Modal (Backup Show Config / Inspection) -->
+    <dialog class="modal modal-wizard" id="config-preview-modal" aria-labelledby="cp-title">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h2 id="cp-title">Configuration Preview</h2>
+          <button type="button" class="icon-btn" data-close-modal="config-preview-modal" aria-label="Close">&times;</button>
+        </div>
+        <pre id="cp-body" style="max-height:420px;overflow:auto;background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:10px;font-family:var(--font-mono);font-size:0.78rem;white-space:pre-wrap;"></pre>
+        <div class="modal-footer">
+          <div class="spacer"></div>
+          <button type="button" class="btn-secondary" data-close-modal="config-preview-modal">Close</button>
+        </div>
+      </div>
+    </dialog>
+
+    <!-- User Edit / Password Modal -->
+    <dialog class="modal modal-wizard" id="user-edit-modal" aria-labelledby="uem-title">
+      <form id="user-edit-form" class="modal-card">
+        <div class="modal-header">
+          <h2 id="uem-title">Edit User</h2>
+          <button type="button" class="icon-btn" data-close-modal="user-edit-modal" aria-label="Close">&times;</button>
+        </div>
+        <input type="hidden" name="username" id="uem-user" />
+        <div class="field-row">
+          <div class="field-group"><label for="uem-role">Role</label><select id="uem-role" name="role"><option value="Administrator">Administrator</option><option value="PVEAdmin">PVEAdmin</option><option value="PVEVMUser">PVEVMUser</option><option value="PVEAuditor">PVEAuditor</option></select></div>
+          <div class="field-group"><label for="uem-pass">New Password (leave blank to keep)</label><input id="uem-pass" name="password" type="password" placeholder="Optional new password" /></div>
+        </div>
+        <div class="field-row">
+          <div class="field-group"><label for="uem-comment">Comment</label><input id="uem-comment" name="comment" /></div>
+        </div>
+        <div class="field-row" style="margin-bottom:8px;">
+          <label class="check-row"><input type="checkbox" name="enabled" id="uem-enabled" value="1" checked /> Enabled</label>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn-secondary" data-close-modal="user-edit-modal">Cancel</button>
+          <div class="spacer"></div>
+          <button type="submit" class="btn-primary">Save User</button>
         </div>
       </form>
     </dialog>

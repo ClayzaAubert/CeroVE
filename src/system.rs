@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
+use std::path::Path;
 use std::process::Command;
 
 use crate::kvm::list_vms;
@@ -495,7 +496,7 @@ pub fn render_prometheus_metrics() -> String {
          # HELP cero_containers_running Running LXC containers\n\
          # TYPE cero_containers_running gauge\n\
          cero_containers_running {}\n",
-        t.cpu_usage_pct,
+         t.cpu_usage_pct,
         t.mem_used_bytes,
         t.mem_total_bytes,
         vms.len(),
@@ -503,4 +504,249 @@ pub fn render_prometheus_metrics() -> String {
         cts.len(),
         cts_running
     )
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TlsCertInfo {
+    pub present: bool,
+    pub subject: String,
+    pub issuer: String,
+    pub not_before: String,
+    pub not_after: String,
+    pub san: Vec<String>,
+    pub sha256: String,
+}
+
+const TLS_CERT_PATH: &str = "/etc/cero-ve/tls/cert.pem";
+const TLS_KEY_PATH: &str = "/etc/cero-ve/tls/key.pem";
+
+pub fn get_tls_cert_info() -> TlsCertInfo {
+    if !Path::new(TLS_CERT_PATH).exists() {
+        return TlsCertInfo {
+            present: false,
+            subject: "-".into(),
+            issuer: "-".into(),
+            not_before: "-".into(),
+            not_after: "-".into(),
+            san: Vec::new(),
+            sha256: "-".into(),
+        };
+    }
+    let out = Command::new("openssl")
+        .args(["x509", "-in", TLS_CERT_PATH, "-noout", "-subject", "-issuer", "-dates", "-fingerprint", "-sha256", "-ext", "subjectAltName"])
+        .output();
+    let Ok(o) = out else {
+        return TlsCertInfo {
+            present: true,
+            subject: "Unknown".into(),
+            issuer: "Unknown".into(),
+            not_before: "-".into(),
+            not_after: "-".into(),
+            san: Vec::new(),
+            sha256: "-".into(),
+        };
+    };
+    let text = String::from_utf8_lossy(&o.stdout);
+    let mut subject = String::new();
+    let mut issuer = String::new();
+    let mut not_before = String::new();
+    let mut not_after = String::new();
+    let mut sha256 = String::new();
+    let mut san = Vec::new();
+    let mut next_is_san = false;
+    for line in text.lines() {
+        let t = line.trim();
+        if next_is_san {
+            next_is_san = false;
+            san = t.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+            continue;
+        }
+        if let Some(v) = t.strip_prefix("subject=") {
+            subject = v.trim().to_string();
+        } else if let Some(v) = t.strip_prefix("issuer=") {
+            issuer = v.trim().to_string();
+        } else if let Some(v) = t.strip_prefix("notBefore=") {
+            not_before = v.trim().to_string();
+        } else if let Some(v) = t.strip_prefix("notAfter=") {
+            not_after = v.trim().to_string();
+        } else if let Some(v) = t.strip_prefix("sha256 Fingerprint=") {
+            sha256 = v.trim().to_string();
+        } else if t.contains("Subject Alternative Name") {
+            next_is_san = true;
+        }
+    }
+    TlsCertInfo {
+        present: true,
+        subject,
+        issuer,
+        not_before,
+        not_after,
+        san,
+        sha256,
+    }
+}
+
+pub fn upload_custom_tls_cert(cert_pem: &str, key_pem: &str) -> Result<TlsCertInfo, String> {
+    let cert = cert_pem.trim();
+    let key = key_pem.trim();
+    if !cert.contains("BEGIN CERTIFICATE") || !key.contains("PRIVATE KEY") {
+        return Err("Provide valid PEM certificate and private key".into());
+    }
+    let tmp_cert = "/tmp/cero-upload-cert.pem";
+    let tmp_key = "/tmp/cero-upload-key.pem";
+    fs::write(tmp_cert, format!("{cert}\n")).map_err(|e| e.to_string())?;
+    fs::write(tmp_key, format!("{key}\n")).map_err(|e| e.to_string())?;
+    let verify = Command::new("openssl")
+        .args(["x509", "-in", tmp_cert, "-noout"])
+        .output()
+        .map_err(|e| format!("openssl failed: {e}"))?;
+    if !verify.status.success() {
+        let _ = fs::remove_file(tmp_cert);
+        let _ = fs::remove_file(tmp_key);
+        return Err(format!("Invalid X.509 certificate: {}", String::from_utf8_lossy(&verify.stderr).trim()));
+    }
+    let _ = fs::create_dir_all("/etc/cero-ve/tls");
+    fs::write(TLS_CERT_PATH, format!("{cert}\n")).map_err(|e| e.to_string())?;
+    fs::write(TLS_KEY_PATH, format!("{key}\n")).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(TLS_KEY_PATH, fs::Permissions::from_mode(0o600));
+    }
+    let _ = fs::remove_file(tmp_cert);
+    let _ = fs::remove_file(tmp_key);
+    let _ = Command::new("systemctl").args(["try-restart", "cero-proxy"]).status();
+    Ok(get_tls_cert_info())
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AptRepoEntry {
+    pub file: String,
+    pub index: usize,
+    pub enabled: bool,
+    pub kind: String,
+    pub uri: String,
+    pub suites: String,
+    pub components: String,
+    pub raw: String,
+}
+
+fn apt_repo_files() -> Vec<String> {
+    let mut files = Vec::new();
+    if Path::new("/etc/apt/sources.list").exists() {
+        files.push("/etc/apt/sources.list".into());
+    }
+    if let Ok(entries) = fs::read_dir("/etc/apt/sources.list.d") {
+        let mut d_files: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                if p.extension().and_then(|s| s.to_str()) == Some("list") {
+                    Some(p.to_string_lossy().to_string())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        d_files.sort();
+        files.extend(d_files);
+    }
+    files
+}
+
+pub fn list_apt_repos() -> Vec<AptRepoEntry> {
+    let mut out = Vec::new();
+    for file in apt_repo_files() {
+        let Ok(raw) = fs::read_to_string(&file) else { continue };
+        for (idx, line) in raw.lines().enumerate() {
+            let t = line.trim();
+            if t.is_empty() {
+                continue;
+            }
+            let (enabled, body) = if let Some(rest) = t.strip_prefix('#') {
+                let r = rest.trim();
+                if r.starts_with("deb ") || r.starts_with("deb-src ") || r.starts_with("deb [") {
+                    (false, r)
+                } else {
+                    continue;
+                }
+            } else if t.starts_with("deb ") || t.starts_with("deb-src ") || t.starts_with("deb [") {
+                (true, t)
+            } else {
+                continue;
+            };
+            let parts: Vec<&str> = body.split_whitespace().collect();
+            let kind = parts.first().copied().unwrap_or("deb").to_string();
+            let uri_idx = if parts.get(1).map(|p| p.starts_with('[')).unwrap_or(false) {
+                parts.iter().position(|p| p.ends_with(']')).map(|i| i + 1).unwrap_or(2)
+            } else {
+                1
+            };
+            let uri = parts.get(uri_idx).copied().unwrap_or("").to_string();
+            let suites = parts.get(uri_idx + 1).copied().unwrap_or("").to_string();
+            let components = if parts.len() > uri_idx + 2 {
+                parts[uri_idx + 2..].join(" ")
+            } else {
+                String::new()
+            };
+            out.push(AptRepoEntry {
+                file: file.clone(),
+                index: idx,
+                enabled,
+                kind,
+                uri,
+                suites,
+                components,
+                raw: line.to_string(),
+            });
+        }
+    }
+    out
+}
+
+pub fn toggle_apt_repo(file: &str, index: usize, enabled: bool) -> Result<Vec<AptRepoEntry>, String> {
+    let valid = apt_repo_files();
+    if !valid.iter().any(|f| f == file) {
+        return Err("Unauthorized APT repository file path".into());
+    }
+    let raw = fs::read_to_string(file).map_err(|e| e.to_string())?;
+    let mut lines: Vec<String> = raw.lines().map(String::from).collect();
+    if index >= lines.len() {
+        return Err("Invalid repository line index".into());
+    }
+    let cur = lines[index].trim().to_string();
+    lines[index] = if enabled {
+        cur.trim_start_matches('#').trim().to_string()
+    } else if cur.starts_with('#') {
+        cur
+    } else {
+        format!("# {cur}")
+    };
+    fs::write(file, format!("{}\n", lines.join("\n"))).map_err(|e| e.to_string())?;
+    Ok(list_apt_repos())
+}
+
+pub fn add_apt_repo(line: &str, filename: Option<&str>) -> Result<Vec<AptRepoEntry>, String> {
+    let clean = line.trim();
+    if (!clean.starts_with("deb ") && !clean.starts_with("deb-src "))
+        || clean.contains('\n')
+        || clean.contains(';')
+        || clean.contains('&')
+        || clean.contains('|')
+    {
+        return Err("Repository line must start with 'deb ' or 'deb-src ' and contain no shell characters".into());
+    }
+    let fname = filename
+        .and_then(|s| crate::kvm::sanitize_tag(s).ok())
+        .unwrap_or_else(|| "cero-custom".into());
+    let path = format!("/etc/apt/sources.list.d/{fname}.list");
+    let mut existing = fs::read_to_string(&path).unwrap_or_default();
+    if !existing.is_empty() && !existing.ends_with('\n') {
+        existing.push('\n');
+    }
+    existing.push_str(clean);
+    existing.push('\n');
+    let _ = fs::create_dir_all("/etc/apt/sources.list.d");
+    fs::write(path, existing).map_err(|e| e.to_string())?;
+    Ok(list_apt_repos())
 }

@@ -12,6 +12,24 @@ pub struct NetInterfaceView {
     pub state: String,
     pub mac: String,
     pub ipv4: Vec<String>,
+    pub ipv6: Vec<String>,
+    pub gateway: String,
+    pub ports: String,
+    pub autostart: bool,
+    pub vlan_aware: bool,
+    pub mtu: Option<u32>,
+    pub comment: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateInterfaceRequest {
+    pub cidr: Option<String>,
+    pub gateway: Option<String>,
+    pub ports: Option<String>,
+    pub vlan_aware: Option<bool>,
+    pub autostart: Option<bool>,
+    pub mtu: Option<u32>,
+    pub comment: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -40,6 +58,62 @@ pub struct CreateVlanRequest {
     pub gateway: Option<String>,
 }
 
+#[derive(Default)]
+struct IfaceConfigMeta {
+    autostart: bool,
+    gateway: String,
+    ports: String,
+    vlan_aware: bool,
+    mtu: Option<u32>,
+    comment: String,
+}
+
+fn parse_interfaces_meta() -> std::collections::HashMap<String, IfaceConfigMeta> {
+    let mut map: std::collections::HashMap<String, IfaceConfigMeta> = std::collections::HashMap::new();
+    let raw = read_staged_or_active();
+    let mut current: Option<String> = None;
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if let Some(name) = t.strip_prefix("auto ").map(str::trim) {
+            for iface in name.split_whitespace() {
+                map.entry(iface.to_string()).or_default().autostart = true;
+            }
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("iface ") {
+            if let Some(iface) = rest.split_whitespace().next() {
+                current = Some(iface.to_string());
+                map.entry(iface.to_string()).or_default();
+            }
+            continue;
+        }
+        if t.starts_with("source") || t.starts_with("mapping ") || t.starts_with("allow-") {
+            current = None;
+            continue;
+        }
+        if let Some(ref cur) = current {
+            let meta = map.entry(cur.clone()).or_default();
+            if let Some(v) = t.strip_prefix("gateway ") {
+                meta.gateway = v.trim().to_string();
+            } else if let Some(v) = t.strip_prefix("bridge-ports ").or_else(|| t.strip_prefix("bond-slaves ")) {
+                meta.ports = v.trim().to_string();
+            } else if let Some(v) = t.strip_prefix("bridge-vlan-aware ") {
+                meta.vlan_aware = v.trim() == "yes";
+            } else if let Some(v) = t.strip_prefix("mtu ") {
+                meta.mtu = v.trim().parse::<u32>().ok();
+            } else if let Some(v) = t.strip_prefix("#") {
+                if meta.comment.is_empty() {
+                    meta.comment = v.trim().to_string();
+                }
+            }
+        }
+    }
+    map
+}
+
 pub fn list_interfaces() -> Vec<NetInterfaceView> {
     let Ok(out) = Command::new("ip").args(["-j", "addr"]).output() else {
         return Vec::new();
@@ -47,6 +121,7 @@ pub fn list_interfaces() -> Vec<NetInterfaceView> {
     let Ok(raw) = serde_json::from_slice::<Vec<serde_json::Value>>(&out.stdout) else {
         return Vec::new();
     };
+    let cfg_meta = parse_interfaces_meta();
     let mut list = Vec::new();
     for item in raw {
         let name = item.get("ifname").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -55,26 +130,49 @@ pub fn list_interfaces() -> Vec<NetInterfaceView> {
         }
         let state = item.get("operstate").and_then(|v| v.as_str()).unwrap_or("UNKNOWN").to_string();
         let mac = item.get("address").and_then(|v| v.as_str()).unwrap_or("-").to_string();
+        let live_mtu = item.get("mtu").and_then(|v| v.as_u64()).map(|v| v as u32);
         let kind = if Path::new(&format!("/sys/class/net/{name}/bridge")).is_dir() {
             "bridge"
+        } else if Path::new(&format!("/sys/class/net/{name}/bonding")).is_dir() {
+            "bond"
+        } else if name.contains('.') {
+            "vlan"
         } else {
             "nic"
         }
         .to_string();
         let mut ipv4 = Vec::new();
+        let mut ipv6 = Vec::new();
         if let Some(addrs) = item.get("addr_info").and_then(|v| v.as_array()) {
             for a in addrs {
-                if a.get("family").and_then(|v| v.as_str()) == Some("inet") {
-                    if let (Some(local), Some(prefix)) = (
-                        a.get("local").and_then(|v| v.as_str()),
-                        a.get("prefixlen").and_then(|v| v.as_u64()),
-                    ) {
+                let fam = a.get("family").and_then(|v| v.as_str());
+                if let (Some(local), Some(prefix)) = (
+                    a.get("local").and_then(|v| v.as_str()),
+                    a.get("prefixlen").and_then(|v| v.as_u64()),
+                ) {
+                    if fam == Some("inet") {
                         ipv4.push(format!("{local}/{prefix}"));
+                    } else if fam == Some("inet6") && !local.starts_with("fe80:") {
+                        ipv6.push(format!("{local}/{prefix}"));
                     }
                 }
             }
         }
-        list.push(NetInterfaceView { name, kind, state, mac, ipv4 });
+        let meta = cfg_meta.get(&name);
+        list.push(NetInterfaceView {
+            name,
+            kind,
+            state,
+            mac,
+            ipv4,
+            ipv6,
+            gateway: meta.map(|m| m.gateway.clone()).unwrap_or_default(),
+            ports: meta.map(|m| m.ports.clone()).unwrap_or_default(),
+            autostart: meta.map(|m| m.autostart).unwrap_or(false),
+            vlan_aware: meta.map(|m| m.vlan_aware).unwrap_or(false),
+            mtu: meta.and_then(|m| m.mtu).or(live_mtu),
+            comment: meta.map(|m| m.comment.clone()).unwrap_or_default(),
+        });
     }
     list
 }
@@ -210,6 +308,98 @@ pub fn add_vlan(req: CreateVlanRequest) -> Result<(), String> {
         stanza.push_str(&format!("    vlan-raw-device {raw}\n"));
     }
     fs::write(NET_STAGED, format!("{existing}{stanza}")).map_err(|e| e.to_string())
+}
+
+pub fn update_interface(name: &str, req: UpdateInterfaceRequest) -> Result<(), String> {
+    let clean = name.trim();
+    if clean.is_empty() || clean == "lo" || !clean.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')) {
+        return Err("Invalid interface name".into());
+    }
+    let valid_token = |s: &str| {
+        s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '/' | '-' | '_' | ' '))
+    };
+    let existing = read_staged_or_active();
+    let mut kept_lines = Vec::new();
+    let mut old_block = Vec::new();
+    let mut in_target = false;
+    for line in existing.lines() {
+        let t = line.trim();
+        if t == format!("auto {clean}") {
+            continue;
+        }
+        if t.starts_with(&format!("iface {clean} ")) {
+            in_target = true;
+            old_block.push(line.to_string());
+            continue;
+        }
+        if in_target && (t.starts_with("auto ") || t.starts_with("iface ") || t.starts_with("source") || t.is_empty()) {
+            in_target = false;
+        }
+        if in_target {
+            old_block.push(line.to_string());
+        } else {
+            kept_lines.push(line.to_string());
+        }
+    }
+
+    let is_bridge = clean.starts_with("vmbr") || clean.starts_with("br") || old_block.iter().any(|l| l.contains("bridge-ports"));
+    let is_bond = clean.starts_with("bond") || old_block.iter().any(|l| l.contains("bond-slaves"));
+    let mut new_stanza = String::new();
+    if req.autostart.unwrap_or(true) {
+        new_stanza.push_str(&format!("\nauto {clean}\n"));
+    } else {
+        new_stanza.push('\n');
+    }
+
+    let cidr = req.cidr.as_deref().map(str::trim).unwrap_or("");
+    if !cidr.is_empty() {
+        if !valid_token(cidr) {
+            return Err("Invalid CIDR address".into());
+        }
+        new_stanza.push_str(&format!("iface {clean} inet static\n    address {cidr}\n"));
+        if let Some(gw) = req.gateway.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if !valid_token(gw) {
+                return Err("Invalid gateway address".into());
+            }
+            new_stanza.push_str(&format!("    gateway {gw}\n"));
+        }
+    } else {
+        new_stanza.push_str(&format!("iface {clean} inet manual\n"));
+    }
+
+    if let Some(mtu) = req.mtu.filter(|m| *m >= 576 && *m <= 65536) {
+        new_stanza.push_str(&format!("    mtu {mtu}\n"));
+    }
+    if is_bridge {
+        let ports = req
+            .ports
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("none");
+        if !valid_token(ports) {
+            return Err("Invalid bridge ports value".into());
+        }
+        new_stanza.push_str(&format!("    bridge-ports {ports}\n    bridge-stp off\n    bridge-fd 0\n"));
+        if req.vlan_aware.unwrap_or(false) {
+            new_stanza.push_str("    bridge-vlan-aware yes\n    bridge-vids 2-4094\n");
+        }
+    } else if is_bond {
+        for l in &old_block {
+            let t = l.trim();
+            if t.starts_with("bond-") {
+                new_stanza.push_str(&format!("    {t}\n"));
+            }
+        }
+    }
+    if let Some(cmt) = req.comment.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.contains('\n')) {
+        new_stanza.push_str(&format!("    # {cmt}\n"));
+    }
+
+    let mut result = kept_lines.join("\n");
+    result.push_str(&new_stanza);
+    fs::write(NET_STAGED, result).map_err(|e| format!("Failed writing {NET_STAGED}: {e}"))
 }
 
 pub fn delete_interface(name: &str) -> Result<(), String> {

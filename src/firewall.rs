@@ -112,9 +112,88 @@ pub fn add_rule(req: AddFirewallRuleRequest) -> Result<Vec<FirewallRule>, String
     Ok(rules)
 }
 
+#[derive(Debug, Deserialize)]
+pub struct UpdateFirewallRuleRequest {
+    pub scope: Option<String>,
+    pub target_ip: Option<String>,
+    pub iface: Option<String>,
+    pub security_group: Option<String>,
+    pub direction: Option<String>,
+    pub action: Option<String>,
+    pub protocol: Option<String>,
+    pub port: Option<String>,
+    pub comment: Option<String>,
+    pub enabled: Option<bool>,
+}
+
 pub fn delete_rule(id: u32) -> Result<Vec<FirewallRule>, String> {
     let mut rules = list_rules();
     rules.retain(|r| r.id != id);
+    let json = serde_json::to_string_pretty(&rules).map_err(|e| e.to_string())?;
+    fs::write(fw_path(), json).map_err(|e| e.to_string())?;
+    Ok(rules)
+}
+
+pub fn update_rule(id: u32, req: UpdateFirewallRuleRequest) -> Result<Vec<FirewallRule>, String> {
+    ensure_dirs()?;
+    let mut rules = list_rules();
+    let rule = rules
+        .iter_mut()
+        .find(|r| r.id == id)
+        .ok_or_else(|| format!("Firewall rule {id} not found"))?;
+    if let Some(en) = req.enabled {
+        rule.enabled = en;
+    }
+    if let Some(ref cm) = req.comment {
+        rule.comment = cm.trim().to_string();
+    }
+    if let Some(ref d) = req.direction {
+        match d.to_lowercase().as_str() {
+            "in" | "out" => rule.direction = d.to_uppercase(),
+            _ => return Err("Direction must be IN or OUT".into()),
+        }
+    }
+    if let Some(ref a) = req.action {
+        match a.to_uppercase().as_str() {
+            "ACCEPT" | "DROP" | "REJECT" => rule.action = a.to_uppercase(),
+            _ => return Err("Action must be ACCEPT, DROP, or REJECT".into()),
+        }
+    }
+    if let Some(ref p) = req.protocol {
+        match p.to_lowercase().as_str() {
+            "tcp" | "udp" | "icmp" | "icmpv6" => rule.protocol = p.to_lowercase(),
+            _ => return Err("Protocol must be tcp, udp, icmp, or icmpv6".into()),
+        }
+    }
+    if let Some(ref pt) = req.port {
+        rule.port = pt.trim().to_string();
+    }
+    if let Some(ref sc) = req.scope {
+        let s = sc.trim();
+        if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_')) {
+            rule.scope = s.to_string();
+        }
+    }
+    if let Some(ref ip) = req.target_ip {
+        let t = ip.trim();
+        if t.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '/' | '-' | '_' | '+')) {
+            rule.target_ip = t.to_string();
+        }
+    }
+    if let Some(ref ifc) = req.iface {
+        rule.iface = if ifc.trim().is_empty() {
+            String::new()
+        } else {
+            crate::kvm::sanitize_tag(ifc)?
+        };
+    }
+    if let Some(ref sg) = req.security_group {
+        rule.security_group = if sg.trim().is_empty() {
+            String::new()
+        } else {
+            crate::kvm::sanitize_tag(sg)?
+        };
+    }
     let json = serde_json::to_string_pretty(&rules).map_err(|e| e.to_string())?;
     fs::write(fw_path(), json).map_err(|e| e.to_string())?;
     Ok(rules)
@@ -182,27 +261,45 @@ pub fn render_nftables_ruleset_v2(
     ipsets: &[FwIpSet],
     opts: &FwOptions,
 ) -> String {
+    render_nftables_ruleset_v3(rules, aliases, groups, ipsets, opts, &std::collections::BTreeMap::new())
+}
+
+pub fn render_nftables_ruleset_v3(
+    rules: &[FirewallRule],
+    aliases: &[FwAlias],
+    groups: &[FwSecurityGroup],
+    ipsets: &[FwIpSet],
+    opts: &FwOptions,
+    guest_opts: &std::collections::BTreeMap<String, GuestFwOptions>,
+) -> String {
     if !opts.enabled {
         return "table inet cero_fw\ndelete table inet cero_fw\n".into();
     }
 
+    let scope_iface_pattern = |scope: &str| -> Option<String> {
+        if let Some(vmid) = scope.strip_prefix("vm:") {
+            if !vmid.is_empty() && vmid.chars().all(|c| c.is_ascii_digit()) {
+                return Some(format!("tap{vmid}i*"));
+            }
+        } else if let Some(ct_ref) = scope.strip_prefix("ct:") {
+            if !ct_ref.is_empty() && ct_ref.chars().all(|c| c.is_ascii_digit()) {
+                return Some(format!("veth{ct_ref}i*"));
+            } else if let Ok(cfg) = fs::read_to_string(format!("/var/lib/lxc/{ct_ref}/config")) {
+                if let Some(cid) = cfg.lines().find_map(|l| l.trim().strip_prefix("# cero-ctid:").map(|s| s.trim().to_string())) {
+                    if cid.chars().all(|c| c.is_ascii_digit()) {
+                        return Some(format!("veth{cid}i*"));
+                    }
+                }
+            }
+        }
+        None
+    };
+
     let expand_rule = |r: &FirewallRule| -> FirewallRule {
         let mut cloned = r.clone();
         if cloned.iface.is_empty() {
-            if let Some(vmid) = cloned.scope.strip_prefix("vm:") {
-                if !vmid.is_empty() && vmid.chars().all(|c| c.is_ascii_digit()) {
-                    cloned.iface = format!("tap{vmid}i0");
-                }
-            } else if let Some(ct_ref) = cloned.scope.strip_prefix("ct:") {
-                if !ct_ref.is_empty() && ct_ref.chars().all(|c| c.is_ascii_digit()) {
-                    cloned.iface = format!("veth{ct_ref}i0");
-                } else if let Ok(cfg) = fs::read_to_string(format!("/var/lib/lxc/{ct_ref}/config")) {
-                    if let Some(cid) = cfg.lines().find_map(|l| l.trim().strip_prefix("# cero-ctid:").map(|s| s.trim().to_string())) {
-                        if cid.chars().all(|c| c.is_ascii_digit()) {
-                            cloned.iface = format!("veth{cid}i0");
-                        }
-                    }
-                }
+            if let Some(pat) = scope_iface_pattern(&cloned.scope) {
+                cloned.iface = pat;
             }
         }
         if !cloned.security_group.is_empty() {
@@ -217,7 +314,8 @@ pub fn render_nftables_ruleset_v2(
     let policy_in_base = if opts.policy_in == "DROP" { "drop" } else { "accept" };
     let policy_out_base = if opts.policy_out == "DROP" { "drop" } else { "accept" };
 
-    let mut guest_chains: std::collections::BTreeMap<(String, String), Vec<String>> = std::collections::BTreeMap::new();
+    // Key: (if_match_pattern, chain_iface_id, dir_tag)
+    let mut guest_chains: std::collections::BTreeMap<(String, String, String), Vec<String>> = std::collections::BTreeMap::new();
 
     let mut out = format!(
         "table inet cero_fw\ndelete table inet cero_fw\ntable inet cero_fw {{\n  chain input {{\n    type filter hook input priority 0; policy {policy_in_base};\n    iif \"lo\" accept\n    ct state established,related accept\n    tcp dport {{ 22, 8006 }} accept\n"
@@ -233,12 +331,18 @@ pub fn render_nftables_ruleset_v2(
     }
     out.push_str("  }\n  chain forward {\n    type filter hook forward priority 0; policy accept;\n    ct state established,related accept\n");
     for raw in rules.iter().filter(|r| r.enabled && r.scope != "datacenter") {
+        if let Some(gopt) = guest_opts.get(&raw.scope) {
+            if !gopt.enabled {
+                continue;
+            }
+        }
         let r = expand_rule(raw);
-        let dir_kw = if r.direction == "IN" { "daddr" } else { "saddr" };
-        let clean_if: String = r.iface.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
-        if !clean_if.is_empty() {
+        let dir_kw = if r.direction == "IN" { "saddr" } else { "daddr" };
+        let match_if: String = r.iface.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '*')).collect();
+        let chain_if = match_if.replace('*', "all");
+        if !match_if.is_empty() {
             let dir_tag = if r.direction == "IN" { "in" } else { "out" };
-            let entry = guest_chains.entry((clean_if, dir_tag.to_string())).or_default();
+            let entry = guest_chains.entry((match_if, chain_if, dir_tag.to_string())).or_default();
             for addr_p in expand_addr_prefixes(&r.target_ip, dir_kw, aliases, ipsets) {
                 entry.push(format_nft_rule(&r, &addr_p));
             }
@@ -248,9 +352,31 @@ pub fn render_nftables_ruleset_v2(
             }
         }
     }
-    for (iface, dir_tag) in guest_chains.keys() {
+    for (scope, gopt) in guest_opts {
+        if !gopt.enabled {
+            continue;
+        }
+        if let Some(match_if) = scope_iface_pattern(scope) {
+            let chain_if = match_if.replace('*', "all");
+            if gopt.policy_in != "ACCEPT" {
+                let entry = guest_chains.entry((match_if.clone(), chain_if.clone(), "in".into())).or_default();
+                if gopt.dhcp {
+                    entry.push("    udp dport 68 accept\n".into());
+                }
+                entry.push(if gopt.policy_in == "REJECT" { "    reject\n".into() } else { "    drop\n".into() });
+            }
+            if gopt.policy_out != "ACCEPT" {
+                let entry = guest_chains.entry((match_if, chain_if, "out".into())).or_default();
+                if gopt.dhcp {
+                    entry.push("    udp dport 67 accept\n".into());
+                }
+                entry.push(if gopt.policy_out == "REJECT" { "    reject\n".into() } else { "    drop\n".into() });
+            }
+        }
+    }
+    for (match_if, chain_if, dir_tag) in guest_chains.keys() {
         let hook_if = if dir_tag == "in" { "oifname" } else { "iifname" };
-        out.push_str(&format!("    {hook_if} \"{iface}\" jump guest_{iface}_{dir_tag}\n"));
+        out.push_str(&format!("    {hook_if} \"{match_if}\" jump guest_{chain_if}_{dir_tag}\n"));
     }
     out.push_str(&format!(
         "  }}\n  chain output {{\n    type filter hook output priority 0; policy {policy_out_base};\n"
@@ -268,8 +394,8 @@ pub fn render_nftables_ruleset_v2(
         out.push_str("    reject\n");
     }
     out.push_str("  }\n");
-    for ((iface, dir_tag), chain_rules) in guest_chains {
-        out.push_str(&format!("  chain guest_{iface}_{dir_tag} {{\n"));
+    for ((_match_if, chain_if, dir_tag), chain_rules) in guest_chains {
+        out.push_str(&format!("  chain guest_{chain_if}_{dir_tag} {{\n"));
         for line in chain_rules {
             out.push_str(&line);
         }
@@ -303,7 +429,8 @@ pub fn apply_nftables() -> Result<(), String> {
     let groups = list_security_groups();
     let ipsets = list_ipsets();
     let opts = get_fw_options();
-    let nft_text = render_nftables_ruleset_v2(&rules, &aliases, &groups, &ipsets, &opts);
+    let gopts = list_all_guest_fw_options();
+    let nft_text = render_nftables_ruleset_v3(&rules, &aliases, &groups, &ipsets, &opts, &gopts);
     let nft_file = "/etc/cero-ve/firewall.nft";
     let _ = fs::create_dir_all("/etc/cero-ve");
     fs::write(nft_file, nft_text).map_err(|e| e.to_string())?;
@@ -432,6 +559,75 @@ pub fn save_fw_options(mut opts: FwOptions) -> Result<FwOptions, String> {
     fs::write(
         fw_options_path(),
         serde_json::to_string_pretty(&opts).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(opts)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GuestFwOptions {
+    #[serde(default = "default_fw_true")]
+    pub enabled: bool,
+    #[serde(default = "default_fw_accept")]
+    pub policy_in: String,
+    #[serde(default = "default_fw_accept")]
+    pub policy_out: String,
+    #[serde(default = "default_fw_true")]
+    pub dhcp: bool,
+    #[serde(default = "default_fw_true")]
+    pub macfilter: bool,
+}
+
+impl Default for GuestFwOptions {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            policy_in: "ACCEPT".into(),
+            policy_out: "ACCEPT".into(),
+            dhcp: true,
+            macfilter: true,
+        }
+    }
+}
+
+fn guest_fw_options_path() -> PathBuf {
+    Path::new(DATA_ROOT).join("fw-guest-options.json")
+}
+
+pub fn list_all_guest_fw_options() -> std::collections::BTreeMap<String, GuestFwOptions> {
+    fs::read_to_string(guest_fw_options_path())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn get_guest_fw_options(scope: &str) -> GuestFwOptions {
+    list_all_guest_fw_options()
+        .get(scope)
+        .cloned()
+        .unwrap_or_default()
+}
+
+pub fn save_guest_fw_options(scope: &str, mut opts: GuestFwOptions) -> Result<GuestFwOptions, String> {
+    ensure_dirs()?;
+    if !scope.starts_with("vm:") && !scope.starts_with("ct:") {
+        return Err("Guest firewall scope must start with vm: or ct:".into());
+    }
+    let norm = |p: &str| -> Result<String, String> {
+        match p.trim().to_uppercase().as_str() {
+            "DROP" => Ok("DROP".to_string()),
+            "REJECT" => Ok("REJECT".to_string()),
+            "ACCEPT" => Ok("ACCEPT".to_string()),
+            _ => Err("Firewall policy must be ACCEPT, DROP, or REJECT".to_string()),
+        }
+    };
+    opts.policy_in = norm(&opts.policy_in)?;
+    opts.policy_out = norm(&opts.policy_out)?;
+    let mut map = list_all_guest_fw_options();
+    map.insert(scope.to_string(), opts.clone());
+    fs::write(
+        guest_fw_options_path(),
+        serde_json::to_string_pretty(&map).map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())?;
     Ok(opts)
@@ -581,7 +777,7 @@ mod tests {
         assert!(txt.contains("tcp dport { 8080 } drop"));
         assert!(txt.contains("oifname \"veth100i0\" jump guest_veth100i0_in"));
         assert!(txt.contains("chain guest_veth100i0_in"));
-        assert!(txt.contains("ip daddr 10.0.2.0/24 tcp dport { 80,443 } accept"));
+        assert!(txt.contains("ip saddr 10.0.2.0/24 tcp dport { 80,443 } accept"));
     }
 
     #[test]
@@ -632,8 +828,8 @@ mod tests {
         assert!(txt.contains("tcp dport { 22, 8006 } accept"));
         assert!(txt.contains("ip saddr { 192.168.100.0/24 } tcp dport { 443 } accept"));
         assert!(txt.contains("ip6 saddr { fd00::/64 } tcp dport { 443 } accept"));
-        assert!(txt.contains("oifname \"tap105i0\" jump guest_tap105i0_in"));
-        assert!(txt.contains("chain guest_tap105i0_in"));
+        assert!(txt.contains("oifname \"tap105i*\" jump guest_tap105iall_in"));
+        assert!(txt.contains("chain guest_tap105iall_in"));
         assert!(txt.contains("tcp dport { 3306 } drop"));
     }
 }

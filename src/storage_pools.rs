@@ -7,6 +7,10 @@ use crate::kvm::{sanitize_tag, DATA_ROOT};
 
 const POOLS_FILE: &str = "/etc/cero-ve/storage.json";
 
+fn default_pool_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoragePool {
     pub id: String,
@@ -14,10 +18,18 @@ pub struct StoragePool {
     pub target: String,
     pub mountpoint: String,
     pub content: String,
+    #[serde(default = "default_pool_true")]
+    pub enabled: bool,
     #[serde(default)]
     pub used_bytes: u64,
     #[serde(default)]
     pub total_bytes: u64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdatePoolRequest {
+    pub content: Option<String>,
+    pub enabled: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -90,16 +102,34 @@ pub fn list_pools() -> Vec<StoragePool> {
         target: DATA_ROOT.into(),
         mountpoint: DATA_ROOT.into(),
         content: "images, isos, backups, templates".into(),
+        enabled: true,
         used_bytes: 0,
         total_bytes: 0,
     }];
     out.extend(load_custom_pools());
     for p in &mut out {
-        let (u, t) = mount_usage(&p.mountpoint);
-        p.used_bytes = u;
-        p.total_bytes = t;
+        if p.enabled {
+            let (u, t) = mount_usage(&p.mountpoint);
+            p.used_bytes = u;
+            p.total_bytes = t;
+        }
     }
     out
+}
+
+fn persist_fstab_pool(id: &str, fstab_line: &str) {
+    let raw = fs::read_to_string("/etc/fstab").unwrap_or_default();
+    let tag = format!("# cero-pool:{id}");
+    let mut lines: Vec<&str> = raw.lines().filter(|l| !l.contains(&tag)).collect();
+    lines.push(fstab_line);
+    let _ = fs::write("/etc/fstab", format!("{}\n", lines.join("\n")));
+}
+
+fn remove_fstab_pool(id: &str) {
+    let Ok(raw) = fs::read_to_string("/etc/fstab") else { return };
+    let tag = format!("# cero-pool:{id}");
+    let lines: Vec<&str> = raw.lines().filter(|l| !l.contains(&tag)).collect();
+    let _ = fs::write("/etc/fstab", format!("{}\n", lines.join("\n")));
 }
 
 pub fn add_pool(req: AddPoolRequest) -> Result<StoragePool, String> {
@@ -135,6 +165,7 @@ pub fn add_pool(req: AddPoolRequest) -> Result<StoragePool, String> {
             if !out.status.success() {
                 return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
             }
+            persist_fstab_pool(&id, &format!("{target} {mp} nfs defaults,_netdev 0 0 # cero-pool:{id}"));
             mp
         }
         "cifs" => {
@@ -154,6 +185,7 @@ pub fn add_pool(req: AddPoolRequest) -> Result<StoragePool, String> {
             if !out.status.success() {
                 return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
             }
+            persist_fstab_pool(&id, &format!("{target} {mp} cifs {opts},_netdev 0 0 # cero-pool:{id}"));
             mp
         }
         "zfs" => format!("/{target}"),
@@ -170,12 +202,36 @@ pub fn add_pool(req: AddPoolRequest) -> Result<StoragePool, String> {
             .content
             .filter(|c| !c.trim().is_empty())
             .unwrap_or_else(|| "images, backups".into()),
+        enabled: true,
         used_bytes: 0,
         total_bytes: 0,
     };
     list.push(pool.clone());
     save_custom_pools(&list)?;
     Ok(pool)
+}
+
+pub fn update_pool(id: &str, req: UpdatePoolRequest) -> Result<StoragePool, String> {
+    let clean = sanitize_tag(id)?;
+    if clean == "local" {
+        return Err("Built-in 'local' pool cannot be modified here".into());
+    }
+    let mut list = load_custom_pools();
+    let pool = list
+        .iter_mut()
+        .find(|p| p.id == clean)
+        .ok_or_else(|| format!("Storage pool '{clean}' not found"))?;
+    if let Some(ref c) = req.content {
+        if !c.trim().is_empty() {
+            pool.content = c.trim().to_string();
+        }
+    }
+    if let Some(en) = req.enabled {
+        pool.enabled = en;
+    }
+    let out = pool.clone();
+    save_custom_pools(&list)?;
+    Ok(out)
 }
 
 pub fn delete_pool(id: &str) -> Result<(), String> {
@@ -186,6 +242,7 @@ pub fn delete_pool(id: &str) -> Result<(), String> {
     if let Some(pool) = list.iter().find(|p| p.id == id) {
         if (pool.kind == "nfs" || pool.kind == "cifs") && Path::new(&pool.mountpoint).exists() {
             let _ = Command::new("umount").arg(&pool.mountpoint).status();
+            remove_fstab_pool(id);
         }
     }
     list.retain(|p| p.id != id);
