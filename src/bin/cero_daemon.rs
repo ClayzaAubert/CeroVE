@@ -1435,7 +1435,7 @@ async fn api_list_fw(State(state): State<AppState>, headers: HeaderMap) -> impl 
 
 async fn api_add_fw(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<AddFirewallRuleRequest>) -> impl IntoResponse {
     let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
-    let sc = req.scope.as_deref().unwrap_or("datacenter");
+    let sc = req.scope.as_deref().unwrap_or("datacenter").to_string();
     if let Some(id) = sc.strip_prefix("vm:") {
         if !can_access_object(&info, &format!("/vms/{id}"), true) {
             return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /vms/{id}") }))).into_response();
@@ -1448,7 +1448,7 @@ async fn api_add_fw(State(state): State<AppState>, headers: HeaderMap, Json(req)
         return (StatusCode::FORBIDDEN, Json(json!({ "error": "PVEAdmin or Administrator role required" }))).into_response();
     }
     match add_rule(req) {
-        Ok(rules) => { state.tasks.record_instant("firewall-add", sc, &Ok(())).await; (StatusCode::CREATED, Json(json!({ "data": rules }))).into_response() }
+        Ok(rules) => { state.tasks.record_instant("firewall-add", &sc, &Ok(())).await; (StatusCode::CREATED, Json(json!({ "data": rules }))).into_response() }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
 }

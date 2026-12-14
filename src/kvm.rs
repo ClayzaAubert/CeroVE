@@ -2012,10 +2012,6 @@ pub fn create_snapshot(id: u32, name: &str) -> Result<(), String> {
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
-    if cfg.hibernated {
-        cfg.hibernated = false;
-        let _ = fs::write(vm_config_path(id), serde_json::to_string_pretty(&cfg).unwrap_or_default());
-    }
     Ok(())
 }
 
@@ -2039,9 +2035,11 @@ pub fn rollback_snapshot(id: u32, name: &str) -> Result<(), String> {
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
-    if cfg.hibernated {
-        cfg.hibernated = false;
-        let _ = fs::write(vm_config_path(id), serde_json::to_string_pretty(&cfg).unwrap_or_default());
+    if let Ok(mut cfg) = get_vm_config(id) {
+        if cfg.hibernated {
+            cfg.hibernated = false;
+            let _ = fs::write(vm_config_path(id), serde_json::to_string_pretty(&cfg).unwrap_or_default());
+        }
     }
     Ok(())
 }
@@ -2065,10 +2063,6 @@ pub fn delete_snapshot(id: u32, name: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-    }
-    if cfg.hibernated {
-        cfg.hibernated = false;
-        let _ = fs::write(vm_config_path(id), serde_json::to_string_pretty(&cfg).unwrap_or_default());
     }
     Ok(())
 }
