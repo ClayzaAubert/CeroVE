@@ -272,6 +272,56 @@ pub fn apply_ct_static_net_to_rootfs(
             let _ = fs::write(&ifaces_path, replaced);
         }
     }
+    // 3. Netplan (/etc/netplan on Ubuntu Noble/Jammy LXC templates): override template dhcp4 yaml
+    let netplan_dir = rootfs_dir.join("etc/netplan");
+    if netplan_dir.exists() {
+        if let Ok(entries) = fs::read_dir(&netplan_dir) {
+            for e in entries.flatten() {
+                if e.path().extension().and_then(|s| s.to_str()) == Some("yaml") {
+                    let _ = fs::remove_file(e.path());
+                }
+            }
+        }
+        let mut yaml = String::from(
+            "network:\n  version: 2\n  ethernets:\n    eth0:\n      dhcp4: false\n      dhcp6: false\n      addresses:\n",
+        );
+        if let Some(v4) = ip_cidr.filter(|s| s.contains('/')) {
+            yaml.push_str(&format!("        - {v4}\n"));
+        }
+        if let Some(v6) = ip6_cidr.filter(|s| s.contains('/')) {
+            yaml.push_str(&format!("        - {v6}\n"));
+        }
+        let has_gw4 = gw.map(|s| !s.is_empty()).unwrap_or(false);
+        let has_gw6 = gw6.map(|s| !s.is_empty()).unwrap_or(false);
+        if has_gw4 || has_gw6 {
+            yaml.push_str("      routes:\n");
+            if let Some(g4) = gw.filter(|s| !s.is_empty()) {
+                yaml.push_str(&format!("        - to: default\n          via: {g4}\n"));
+            }
+            if let Some(g6) = gw6.filter(|s| !s.is_empty()) {
+                yaml.push_str(&format!("        - to: \"::/0\"\n          via: {g6}\n"));
+            }
+        }
+        if let Some(d) = dns.filter(|s| !s.is_empty()) {
+            let servers: Vec<&str> = d
+                .split(|c: char| c == ',' || c.is_whitespace())
+                .filter(|x| !x.is_empty())
+                .collect();
+            if !servers.is_empty() {
+                yaml.push_str(&format!(
+                    "      nameservers:\n        addresses: [{}]\n",
+                    servers.join(", ")
+                ));
+            }
+        }
+        let np_file = netplan_dir.join("10-lxc.yaml");
+        let _ = fs::write(&np_file, yaml);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&np_file, fs::Permissions::from_mode(0o600));
+        }
+    }
 }
 
 fn read_ct_config_meta(name: &str) -> (Option<u32>, u32, u64, u64, String, String, bool, bool, bool, Vec<String>, Vec<String>, Vec<String>, u32, String) {
@@ -547,23 +597,40 @@ fn read_ct_dns(_name: &str, rootfs_path: &str) -> String {
 pub fn create_container(req: CreateContainerRequest) -> Result<(), String> {
     let name = sanitize_tag(&req.name)?;
     let dist = sanitize_tag(&req.dist)?;
-    let release = sanitize_tag(&req.release)?;
+    let release = req.release.trim().to_string();
+    if release.is_empty()
+        || release.contains("..")
+        || !release
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
+    {
+        return Err("Invalid release name".into());
+    }
     let arch = sanitize_tag(req.arch.as_deref().unwrap_or("amd64"))?;
 
     let out = Command::new("lxc-create")
         .args([
-            "-n", &name,
-            "-t", "download",
+            "-n",
+            &name,
+            "-t",
+            "download",
             "--",
-            "-d", &dist,
-            "-r", &release,
-            "-a", &arch,
+            "-d",
+            &dist,
+            "-r",
+            &release,
+            "-a",
+            &arch,
+            "--no-validate",
         ])
         .output()
         .map_err(|e| format!("lxc-create failed: {e}"))?;
 
     if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let msg = if stderr.is_empty() { stdout } else { stderr };
+        return Err(msg);
     }
 
     // Proxmox-style hard-quota sparse ext4 .raw loop image (enforces disk_gb on any pool: local, RAID/NAS, NFS)
@@ -579,8 +646,36 @@ pub fn create_container(req: CreateContainerRequest) -> Result<(), String> {
     let _ = fs::create_dir_all(&tmp_mnt);
 
     // Apply DNS, static network config (disabling template DHCP), & root password before packing into loop image
+    let effective_dns = req
+        .dns
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains('\n'))
+        .map(String::from)
+        .or_else(|| {
+            fs::read_to_string("/etc/resolv.conf").ok().and_then(|raw| {
+                let ns: Vec<&str> = raw
+                    .lines()
+                    .filter_map(|l| l.trim().strip_prefix("nameserver "))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.starts_with("127."))
+                    .collect();
+                if ns.is_empty() {
+                    None
+                } else {
+                    Some(ns.join(", "))
+                }
+            })
+        });
     if let Some(dns) = req.dns.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.contains('\n')) {
-        let _ = fs::write(format!("{orig_rootfs}/etc/resolv.conf"), format!("nameserver {dns}\n"));
+        let content: String = dns
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|x| !x.is_empty())
+            .map(|x| format!("nameserver {x}\n"))
+            .collect();
+        if !content.is_empty() {
+            let _ = fs::write(format!("{orig_rootfs}/etc/resolv.conf"), content);
+        }
     }
     apply_ct_static_net_to_rootfs(
         Path::new(&orig_rootfs),
@@ -588,7 +683,7 @@ pub fn create_container(req: CreateContainerRequest) -> Result<(), String> {
         req.gateway.as_deref().map(str::trim),
         req.ipv6_cidr.as_deref().map(str::trim),
         req.ipv6_gateway.as_deref().map(str::trim),
-        req.dns.as_deref().map(str::trim),
+        effective_dns.as_deref(),
     );
     if let Some(pw) = req.password.as_deref().filter(|p| !p.is_empty() && !p.contains('\n')) {
         let _ = Command::new("chroot")
@@ -635,34 +730,39 @@ pub fn create_container(req: CreateContainerRequest) -> Result<(), String> {
 
     // Apply Proxmox-style CT resource, network, autostart, and DNS settings to LXC config
     let cfg_path = format!("/var/lib/lxc/{name}/config");
-    if let Ok(mut cfg) = fs::read_to_string(&cfg_path) {
-        if rootfs_path != orig_rootfs {
-            let mut lines: Vec<String> = cfg
-                .lines()
-                .map(|l| {
-                    if l.trim().starts_with("lxc.rootfs.path") {
-                        format!("lxc.rootfs.path = {rootfs_spec}")
-                    } else {
-                        l.to_string()
-                    }
-                })
-                .collect();
-            if !lines.iter().any(|l| l.trim().starts_with("lxc.rootfs.path")) {
-                lines.push(format!("lxc.rootfs.path = {rootfs_spec}"));
-            }
-            cfg = format!("{}\n", lines.join("\n"));
+    if let Ok(raw_cfg) = fs::read_to_string(&cfg_path) {
+        // Strip inherited lxc.net.0.* defaults (e.g. Debian 13 default `lxc.net.0.type = empty`) so veth bridge config is clean
+        let mut lines: Vec<String> = raw_cfg
+            .lines()
+            .filter(|l| !l.trim().starts_with("lxc.net.0."))
+            .map(|l| {
+                if rootfs_path != orig_rootfs && l.trim().starts_with("lxc.rootfs.path") {
+                    format!("lxc.rootfs.path = {rootfs_spec}")
+                } else {
+                    l.to_string()
+                }
+            })
+            .collect();
+        if rootfs_path != orig_rootfs && !lines.iter().any(|l| l.trim().starts_with("lxc.rootfs.path")) {
+            lines.push(format!("lxc.rootfs.path = {rootfs_spec}"));
         }
+        let mut cfg = format!("{}\n", lines.join("\n"));
+        let bridge = req
+            .bridge
+            .as_deref()
+            .and_then(|b| sanitize_tag(b).ok())
+            .unwrap_or_else(|| "vmbr0".into());
+        cfg.push_str(&format!(
+            "\nlxc.net.0.type = veth\nlxc.net.0.name = eth0\nlxc.net.0.flags = up\nlxc.net.0.link = {bridge}\n"
+        ));
         if let Some(mem) = req.memory_mb {
-            cfg.push_str(&format!("\nlxc.cgroup2.memory.max = {}M\n", mem.max(128)));
+            cfg.push_str(&format!("lxc.cgroup2.memory.max = {}M\n", mem.max(128)));
         }
         if let Some(swap) = req.swap_mb {
             cfg.push_str(&format!("lxc.cgroup2.memory.swap.max = {}M\n", swap));
         }
         if let Some(cores) = req.cores {
             cfg.push_str(&format!("lxc.cgroup2.cpu.max = {}00000 100000\n", cores.clamp(1, 64)));
-        }
-        if let Some(br) = req.bridge.as_deref().and_then(|b| sanitize_tag(b).ok()) {
-            cfg.push_str(&format!("lxc.net.0.link = {br}\n"));
         }
         if let Some(ip) = req.ip_cidr.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.contains('\n')) {
             cfg.push_str(&format!("lxc.net.0.ipv4.address = {ip}\n"));
@@ -1618,5 +1718,27 @@ mod tests {
         assert_eq!(compute_ct_target_gb(20, 5, 10, false, false).unwrap(), 30);
         assert_eq!(compute_ct_target_gb(0, 5, 20, true, true).unwrap(), 20);
         assert_eq!(compute_ct_target_gb(0, 5, 10, false, true).unwrap(), 15);
+    }
+
+    #[test]
+    fn injects_netplan_static_ip_for_ubuntu_ct() {
+        let dir = std::env::temp_dir().join("cero_ct_netplan_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("etc/netplan")).unwrap();
+        fs::write(dir.join("etc/netplan/10-lxc.yaml"), "network:\n  version: 2\n  ethernets:\n    eth0:\n      dhcp4: true\n").unwrap();
+        apply_ct_static_net_to_rootfs(
+            &dir,
+            Some("192.168.100.100/24"),
+            Some("192.168.100.55"),
+            None,
+            None,
+            Some("1.1.1.1, 8.8.8.8"),
+        );
+        let out = fs::read_to_string(dir.join("etc/netplan/10-lxc.yaml")).unwrap();
+        assert!(out.contains("dhcp4: false"));
+        assert!(out.contains("- 192.168.100.100/24"));
+        assert!(out.contains("via: 192.168.100.55"));
+        assert!(out.contains("addresses: [1.1.1.1, 8.8.8.8]"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1043,11 +1043,19 @@ async fn api_list_cts(State(state): State<AppState>, headers: HeaderMap) -> impl
 async fn api_create_ct(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<CreateContainerRequest>) -> impl IntoResponse {
     if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
     let name = req.name.clone();
-    let res = create_container(req);
-    state.tasks.record_instant("ct-create", &name, &res).await;
+    let tid = state.tasks.start("ct-create", &name).await;
+    let res = tokio::task::spawn_blocking(move || create_container(req))
+        .await
+        .unwrap_or_else(|e| Err(format!("ct-create task panicked: {e}")));
     match res {
-        Ok(()) => (StatusCode::CREATED, Json(json!({ "ok": true }))).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+        Ok(()) => {
+            state.tasks.finish(&tid, true, format!("Created LXC container '{name}'")).await;
+            (StatusCode::CREATED, Json(json!({ "ok": true }))).into_response()
+        }
+        Err(e) => {
+            state.tasks.finish(&tid, false, e.clone()).await;
+            (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response()
+        }
     }
 }
 

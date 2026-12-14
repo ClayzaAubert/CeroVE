@@ -78,7 +78,7 @@ const state = {
   permSubTab: "users",
   fwSubTab: "rules",
   activeTaskId: "",
-  version: "1.2.0",
+  version: "1.2.1",
   historyRange: "hour",
   lxcTemplates: [],
   localTemplates: [],
@@ -2429,7 +2429,11 @@ function bindEvents() {
 
   $("#create-ct-form").addEventListener("submit", async (e) => {
     e.preventDefault();
+    const finishBtn = $("#ctwiz-finish-btn");
+    if (finishBtn?.disabled) return;
     const fd = new FormData(e.target);
+    $("#ct-error").hidden = true;
+    if (finishBtn) { finishBtn.disabled = true; finishBtn.textContent = "Creating..."; }
     try {
       const name = String(fd.get("name"));
       const ctidRaw = String(fd.get("ctid") || "").trim();
@@ -2480,6 +2484,9 @@ function bindEvents() {
       flash(`Created CT ${name}`);
       await refreshAll();
     } catch (err) { $("#ct-error").textContent = err.message; $("#ct-error").hidden = false; }
+    finally {
+      if (finishBtn) { finishBtn.disabled = false; finishBtn.textContent = "Finish"; }
+    }
   });
 
   document.addEventListener("click", async (e) => {

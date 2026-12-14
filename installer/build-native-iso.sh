@@ -88,8 +88,8 @@ export LC_ALL=C.UTF-8
 export LANG=C.UTF-8
 apt-get update
 apt-get install -y --no-install-recommends \
-  linux-image-amd64 initramfs-tools zstd busybox e2fsprogs \
-  ca-certificates curl jq openssh-server sudo iproute2 ifupdown2 isc-dhcp-client bridge-utils \
+  linux-image-amd64 initramfs-tools zstd xz-utils bzip2 busybox e2fsprogs \
+  ca-certificates curl wget gnupg rsync jq openssh-server sudo iproute2 ifupdown2 isc-dhcp-client bridge-utils \
   grub-common grub2-common grub-pc-bin grub-efi-amd64-bin \
   qemu-system-x86 qemu-utils novnc ovmf swtpm swtpm-tools lxc lxcfs uidmap nftables genisoimage openssl pciutils nfs-common cifs-utils \
   smartmontools hdparm mdadm btrfs-progs xfsprogs ntfs-3g samba lzop
