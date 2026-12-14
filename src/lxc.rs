@@ -800,9 +800,97 @@ pub fn resize_ct_disk(name: &str, add_gb: u64) -> Result<String, String> {
     let clean = sanitize_tag(name)?;
     let add = add_gb.clamp(1, 2048);
     let (_, _, _, _, _, _, _, _, _, _, _, _, _, rootfs_path) = read_ct_config_meta(&clean);
-    if !rootfs_path.ends_with(".raw") || !Path::new(&rootfs_path).exists() {
-        return Err("CT uses directory rootfs (unbounded); resize applies to .raw loop disk images".into());
+
+    // If CT currently uses directory rootfs (e.g. older restore), convert to a resizable .raw loop image when stopped
+    if !rootfs_path.ends_with(".raw") {
+        if !Path::new(&rootfs_path).exists() {
+            return Err(format!("Container rootfs not found at {rootfs_path}"));
+        }
+        let running = Command::new("lxc-info")
+            .args(["-n", &clean, "-sH"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().eq_ignore_ascii_case("RUNNING"))
+            .unwrap_or(false);
+        if running {
+            return Err(format!(
+                "CT '{clean}' uses directory rootfs. Stop CT first to convert & resize it into a .raw disk image."
+            ));
+        }
+        let used_bytes = cached_dir_usage_bytes(&rootfs_path).unwrap_or(0);
+        let used_gb = used_bytes.div_ceil(1024 * 1024 * 1024).max(1);
+        let target_gb = (used_gb + add).clamp(2, 4096);
+        let images_dir = Path::new(DATA_ROOT).join("images");
+        let _ = fs::create_dir_all(&images_dir);
+        let raw_img = images_dir.join(format!("ct-{clean}.raw"));
+        let raw_str = raw_img.to_string_lossy().to_string();
+        let tmp_mnt = format!("/tmp/cero-ct-conv-{clean}");
+        let _ = fs::create_dir_all(&tmp_mnt);
+
+        let trunc = Command::new("truncate")
+            .args(["-s", &format!("{target_gb}G"), &raw_str])
+            .output()
+            .map_err(|e| format!("truncate failed: {e}"))?;
+        if !trunc.status.success() {
+            let _ = fs::remove_dir(&tmp_mnt);
+            return Err(String::from_utf8_lossy(&trunc.stderr).trim().to_string());
+        }
+        let mkfs = Command::new("mkfs.ext4")
+            .args(["-q", "-F", "-m", "1", &raw_str])
+            .output()
+            .map_err(|e| format!("mkfs.ext4 failed: {e}"))?;
+        if !mkfs.status.success() {
+            let _ = fs::remove_file(&raw_img);
+            let _ = fs::remove_dir(&tmp_mnt);
+            return Err(String::from_utf8_lossy(&mkfs.stderr).trim().to_string());
+        }
+        let mnt = Command::new("mount")
+            .args(["-o", "loop", &raw_str, &tmp_mnt])
+            .output()
+            .map_err(|e| format!("mount loop failed: {e}"))?;
+        if !mnt.status.success() {
+            let _ = fs::remove_file(&raw_img);
+            let _ = fs::remove_dir(&tmp_mnt);
+            return Err(String::from_utf8_lossy(&mnt.stderr).trim().to_string());
+        }
+        let cp = Command::new("cp")
+            .args(["-a", &format!("{rootfs_path}/."), &tmp_mnt])
+            .output()
+            .map_err(|e| format!("cp rootfs failed: {e}"))?;
+        let _ = Command::new("umount").arg(&tmp_mnt).status();
+        let _ = fs::remove_dir(&tmp_mnt);
+        if !cp.status.success() {
+            let _ = fs::remove_file(&raw_img);
+            return Err(String::from_utf8_lossy(&cp.stderr).trim().to_string());
+        }
+
+        let cfg_path = format!("/var/lib/lxc/{clean}/config");
+        if let Ok(cfg) = fs::read_to_string(&cfg_path) {
+            let mut lines: Vec<String> = cfg
+                .lines()
+                .map(|l| {
+                    if l.trim().starts_with("lxc.rootfs.path") {
+                        format!("lxc.rootfs.path = loop:{raw_str}")
+                    } else {
+                        l.to_string()
+                    }
+                })
+                .collect();
+            if !lines.iter().any(|l| l.trim().starts_with("lxc.rootfs.path")) {
+                lines.push(format!("lxc.rootfs.path = loop:{raw_str}"));
+            }
+            fs::write(&cfg_path, format!("{}\n", lines.join("\n"))).map_err(|e| e.to_string())?;
+        }
+        let _ = fs::remove_dir_all(&rootfs_path);
+        return Ok(format!(
+            "Converted CT '{clean}' to resizable {target_gb} GiB .raw disk ({used_gb} GiB used + {add} GiB)"
+        ));
     }
+
+    if !Path::new(&rootfs_path).exists() {
+        return Err(format!("CT loop disk image not found at {rootfs_path}"));
+    }
+
+    // Grow .raw sparse image; if attached to a live loop device, grow online with losetup -c + resize2fs
     let out = Command::new("truncate")
         .args(["-s", &format!("+{add}G"), &rootfs_path])
         .output()
@@ -810,7 +898,32 @@ pub fn resize_ct_disk(name: &str, add_gb: u64) -> Result<String, String> {
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
-    let _ = Command::new("e2fsck").args(["-f", "-y", &rootfs_path]).output();
+
+    let active_loop = Command::new("losetup")
+        .args(["-j", &rootfs_path, "-O", "NAME", "--noheadings"])
+        .output()
+        .ok()
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .next()
+                .map(|s| s.trim().to_string())
+                .filter(|s| s.starts_with("/dev/loop"))
+        });
+
+    if let Some(loop_dev) = active_loop {
+        let _ = Command::new("losetup").args(["-c", &loop_dev]).status();
+        let r = Command::new("resize2fs")
+            .arg(&loop_dev)
+            .output()
+            .map_err(|e| format!("online resize2fs failed: {e}"))?;
+        if !r.status.success() {
+            return Err(String::from_utf8_lossy(&r.stderr).trim().to_string());
+        }
+        return Ok(format!("Resized running CT '{clean}' disk online by +{add} GiB"));
+    }
+
+    let _ = Command::new("e2fsck").args(["-f", "-p", &rootfs_path]).output();
     let r = Command::new("resize2fs")
         .arg(&rootfs_path)
         .output()

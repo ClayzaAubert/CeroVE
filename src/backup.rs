@@ -421,7 +421,54 @@ pub async fn restore_backup_opts(
     if ct_dir.exists() {
         return Err(format!("Container '{ct_name}' already exists; destroy it first or specify a new Target Name"));
     }
-    fs::create_dir_all(&rootfs_dir).map_err(|e| format!("mkdir rootfs failed: {e}"))?;
+    fs::create_dir_all(&ct_dir).map_err(|e| format!("mkdir ct dir failed: {e}"))?;
+
+    // Peek Proxmox pct.conf early (usually first tar member) so we can extract directly into a sized .raw disk
+    let peek_pct = peek_vzdump_pct_conf(&archive_path).await;
+    let pct_size_gb = peek_pct.as_deref().and_then(parse_pct_rootfs_gb);
+
+    let images_dir = crate::storage_pools::pool_root(opts.target_storage.as_deref()).join("images");
+    let _ = fs::create_dir_all(&images_dir);
+    let raw_img = images_dir.join(format!("ct-{ct_name}.raw"));
+    let raw_str = raw_img.to_string_lossy().to_string();
+    let tmp_mnt = PathBuf::from(format!("/tmp/cero-restore-mnt-{ct_name}-{}", now_secs()));
+
+    // Try extracting directly into a Proxmox-sized sparse ext4 .raw loop image (falls back cleanly to dir rootfs)
+    let mut used_raw = false;
+    let target_extract_dir = if let Some(sz_gb) = pct_size_gb {
+        let alloc_gb = sz_gb.clamp(1, 4096);
+        let _ = fs::create_dir_all(&tmp_mnt);
+        let ok_img = tokio::process::Command::new("truncate")
+            .args(["-s", &format!("{alloc_gb}G"), &raw_str])
+            .status()
+            .await
+            .map(|s| s.success())
+            .unwrap_or(false)
+            && tokio::process::Command::new("mkfs.ext4")
+                .args(["-q", "-F", "-m", "1", &raw_str])
+                .status()
+                .await
+                .map(|s| s.success())
+                .unwrap_or(false)
+            && tokio::process::Command::new("mount")
+                .args(["-o", "loop", &raw_str, &tmp_mnt.to_string_lossy()])
+                .status()
+                .await
+                .map(|s| s.success())
+                .unwrap_or(false);
+        if ok_img {
+            used_raw = true;
+            tmp_mnt.clone()
+        } else {
+            let _ = fs::remove_file(&raw_img);
+            let _ = fs::remove_dir(&tmp_mnt);
+            fs::create_dir_all(&rootfs_dir).map_err(|e| format!("mkdir rootfs failed: {e}"))?;
+            rootfs_dir.clone()
+        }
+    } else {
+        fs::create_dir_all(&rootfs_dir).map_err(|e| format!("mkdir rootfs failed: {e}"))?;
+        rootfs_dir.clone()
+    };
 
     let out = tokio::process::Command::new("tar")
         .args([
@@ -429,20 +476,55 @@ pub async fn restore_backup_opts(
             "-xaf",
             &archive_path.to_string_lossy(),
             "-C",
-            &rootfs_dir.to_string_lossy(),
+            &target_extract_dir.to_string_lossy(),
         ])
         .output()
         .await
         .map_err(|e| format!("tar vzdump restore failed: {e}"))?;
 
     if !out.status.success() {
+        if used_raw {
+            let _ = tokio::process::Command::new("umount").arg(&tmp_mnt).status().await;
+            let _ = fs::remove_dir(&tmp_mnt);
+            let _ = fs::remove_file(&raw_img);
+        }
         let _ = fs::remove_dir_all(&ct_dir);
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
 
-    let pct_conf_path = rootfs_dir.join("etc/vzdump/pct.conf");
-    let pct_raw = fs::read_to_string(&pct_conf_path).unwrap_or_default();
+    let pct_conf_path = target_extract_dir.join("etc/vzdump/pct.conf");
+    let pct_raw = fs::read_to_string(&pct_conf_path)
+        .ok()
+        .or(peek_pct)
+        .unwrap_or_default();
+    let _ = fs::remove_dir_all(target_extract_dir.join("etc/vzdump"));
+
+    // If pct.conf wasn't peeked earlier (e.g. located at end of archive), convert extracted dir to sized .raw now
+    if !used_raw {
+        if let Some(sz_gb) = parse_pct_rootfs_gb(&pct_raw) {
+            if let Ok(true) = pack_dir_into_raw(&rootfs_dir, &raw_img, sz_gb) {
+                used_raw = true;
+            }
+        }
+    } else {
+        let _ = tokio::process::Command::new("umount").arg(&tmp_mnt).status().await;
+        let _ = fs::remove_dir(&tmp_mnt);
+    }
+
     let mut cfg = build_lxc_config_from_pct(&ct_name, &pct_raw);
+    if used_raw {
+        let lines: Vec<String> = cfg
+            .lines()
+            .map(|l| {
+                if l.trim().starts_with("lxc.rootfs.path") {
+                    format!("lxc.rootfs.path = loop:{raw_str}")
+                } else {
+                    l.to_string()
+                }
+            })
+            .collect();
+        cfg = format!("{}\n", lines.join("\n"));
+    }
     if let Some(cid) = opts.target_id {
         cfg.push_str(&format!("# cero-ctid: {cid}\nlxc.net.0.veth.pair = veth{cid}i0\n"));
     }
@@ -456,9 +538,101 @@ pub async fn restore_backup_opts(
         cfg = format!("{}\n", lines.join("\n"));
     }
     fs::write(ct_dir.join("config"), cfg).map_err(|e| format!("write lxc config failed: {e}"))?;
-    let _ = fs::remove_dir_all(rootfs_dir.join("etc/vzdump"));
 
-    Ok(format!("Restored LXC container '{ct_name}' from {clean}"))
+    let disk_note = if used_raw {
+        format!(" (.raw {} GiB)", parse_pct_rootfs_gb(&pct_raw).unwrap_or(8))
+    } else {
+        String::new()
+    };
+    Ok(format!("Restored LXC container '{ct_name}'{disk_note} from {clean}"))
+}
+
+async fn peek_vzdump_pct_conf(archive_path: &Path) -> Option<String> {
+    for member in ["./etc/vzdump/pct.conf", "etc/vzdump/pct.conf"] {
+        let out = tokio::process::Command::new("tar")
+            .args([
+                "-xaf",
+                &archive_path.to_string_lossy(),
+                "--occurrence=1",
+                "-O",
+                member,
+            ])
+            .output()
+            .await
+            .ok()?;
+        if out.status.success() && !out.stdout.is_empty() {
+            return Some(String::from_utf8_lossy(&out.stdout).to_string());
+        }
+    }
+    None
+}
+
+fn pack_dir_into_raw(src_dir: &Path, raw_img: &Path, size_gb: u64) -> Result<bool, String> {
+    let raw_str = raw_img.to_string_lossy().to_string();
+    let tmp_mnt = format!("/tmp/cero-pack-mnt-{}", now_secs());
+    let _ = fs::create_dir_all(&tmp_mnt);
+    let alloc_gb = size_gb.clamp(1, 4096);
+    let ok = std::process::Command::new("truncate")
+        .args(["-s", &format!("{alloc_gb}G"), &raw_str])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+        && std::process::Command::new("mkfs.ext4")
+            .args(["-q", "-F", "-m", "1", &raw_str])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        && std::process::Command::new("mount")
+            .args(["-o", "loop", &raw_str, &tmp_mnt])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+    if !ok {
+        let _ = fs::remove_file(raw_img);
+        let _ = fs::remove_dir(&tmp_mnt);
+        return Ok(false);
+    }
+    let copied = std::process::Command::new("cp")
+        .args(["-a", &format!("{}/.", src_dir.display()), &tmp_mnt])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    let _ = std::process::Command::new("umount").arg(&tmp_mnt).status();
+    let _ = fs::remove_dir(&tmp_mnt);
+    if copied {
+        let _ = fs::remove_dir_all(src_dir);
+        Ok(true)
+    } else {
+        let _ = fs::remove_file(raw_img);
+        Ok(false)
+    }
+}
+
+pub fn parse_pct_rootfs_gb(pct_conf: &str) -> Option<u64> {
+    for line in pct_conf.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("rootfs:") {
+            for kv in rest.split(',') {
+                if let Some(sz) = kv.trim().strip_prefix("size=") {
+                    let s = sz.trim();
+                    if let Some(num) = s.strip_suffix('G').or_else(|| s.strip_suffix('g')) {
+                        if let Ok(v) = num.parse::<u64>() {
+                            return Some(v.max(1));
+                        }
+                    } else if let Some(num) = s.strip_suffix('T').or_else(|| s.strip_suffix('t')) {
+                        if let Ok(v) = num.parse::<u64>() {
+                            return Some(v.saturating_mul(1024).max(1));
+                        }
+                    } else if let Some(num) = s.strip_suffix('M').or_else(|| s.strip_suffix('m')) {
+                        if let Ok(v) = num.parse::<u64>() {
+                            return Some((v.div_ceil(1024)).max(1));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 pub fn derive_vzdump_ct_name(filename: &str) -> String {
@@ -1176,8 +1350,11 @@ mod tests {
         );
         let cfg = build_lxc_config_from_pct(
             "Hermes-Agent",
-            "arch: amd64\ncores: 4\nhostname: hermes\nmemory: 2048\nfeatures: nesting=1\nnet0: name=eth0,bridge=vmbr0,ip=192.168.100.12/24,gw=192.168.100.1\nonboot: 1\n",
+            "arch: amd64\ncores: 4\nhostname: hermes\nmemory: 2048\nrootfs: local-lvm:vm-100-disk-0,size=20G\nfeatures: nesting=1\nnet0: name=eth0,bridge=vmbr0,ip=192.168.100.12/24,gw=192.168.100.1\nonboot: 1\n",
         );
+        assert_eq!(parse_pct_rootfs_gb("rootfs: local-lvm:vm-100-disk-0,size=20G\n"), Some(20));
+        assert_eq!(parse_pct_rootfs_gb("rootfs: tank:subvol-101,size=4096M\n"), Some(4));
+        assert_eq!(parse_pct_rootfs_gb("rootfs: tank:subvol-101,size=1T\n"), Some(1024));
         assert!(cfg.contains("lxc.uts.name = hermes"));
         assert!(cfg.contains("lxc.cgroup2.memory.max = 2048M"));
         assert!(cfg.contains("lxc.cgroup2.cpu.max = 400000 100000"));

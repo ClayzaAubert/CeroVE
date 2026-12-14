@@ -71,7 +71,7 @@ const state = {
   permSubTab: "users",
   fwSubTab: "rules",
   activeTaskId: "",
-  version: "1.1.7",
+  version: "1.1.8",
   historyRange: "hour",
   lxcTemplates: [],
   localTemplates: [],
@@ -1462,7 +1462,7 @@ function renderMain() {
           <button type="submit" class="btn-primary">Attach</button>
         </form>` : ""}
         ${state.openDrawer === "ct-resize" ? `<form id="ct-resize-form" class="drawer-form field-row" style="align-items:end;">
-          <div class="field-group" style="margin:0;"><label>Add Size (+GiB to .raw disk)</label><input name="size_gb" type="number" min="1" value="8" /></div>
+          <div class="field-group" style="margin:0;"><label>${(ct?.rootfs_path || "").endsWith(".raw") ? "Add Size (+GiB, supports online resize)" : "Add Size (+GiB; stop CT to auto-convert dir -> .raw disk)"}</label><input name="size_gb" type="number" min="1" value="8" /></div>
           <button type="submit" class="btn-primary">Resize</button>
         </form>` : ""}
         <div class="table-wrap"><table><thead><tr><th>Resource</th><th>Value</th></tr></thead><tbody>
