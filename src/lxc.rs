@@ -978,15 +978,50 @@ pub fn has_lxc_apparmor_profile() -> bool {
         .unwrap_or(false)
 }
 
+pub fn compute_cpuset_range(ctid: u32, cores: u32, host_cores: u32) -> Option<String> {
+    if host_cores <= 1 || cores == 0 || cores >= host_cores {
+        return None;
+    }
+    let start = ctid % host_cores;
+    let mut cpus: Vec<u32> = (0..cores).map(|i| (start + i) % host_cores).collect();
+    cpus.sort_unstable();
+    cpus.dedup();
+    Some(cpus.into_iter().map(|c| c.to_string()).collect::<Vec<_>>().join(","))
+}
+
+fn cgroup2_has_cpuset() -> bool {
+    fs::read_to_string("/sys/fs/cgroup/cgroup.subtree_control")
+        .map(|s| s.split_whitespace().any(|c| c == "cpuset"))
+        .unwrap_or(false)
+}
+
 pub fn container_action(name: &str, action: &str) -> Result<(), String> {
     let clean = sanitize_tag(name)?;
+    let mut applied_cpuset = false;
     if action == "start" {
-        // Auto-remap missing bridge (e.g. br0 from migrated vzdump) to host vmbr0/lxcbr0
+        // Ensure lxcfs is active so /proc/meminfo, /proc/cpuinfo, /proc/stat & /sys cpu reflect CT quotas (1:1 Proxmox)
+        if Path::new("/usr/bin/lxcfs").exists() && !Path::new("/var/lib/lxcfs/proc/meminfo").exists() {
+            let _ = Command::new("systemctl").args(["start", "lxcfs.service"]).status();
+        }
+        // Auto-remap missing bridge (e.g. br0 from migrated vzdump) to host vmbr0/lxcbr0 and sync cpuset.cpus
         let cfg_path = format!("/var/lib/lxc/{clean}/config");
+        let (ctid_opt, cores, _, _, _, _, _, _, _, _, _, _, _, _) = read_ct_config_meta(&clean);
+        let host_cores = std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(1);
+        let desired_cpuset = if cgroup2_has_cpuset() {
+            compute_cpuset_range(ctid_opt.unwrap_or(100), cores, host_cores)
+        } else {
+            None
+        };
         if let Ok(cfg) = fs::read_to_string(&cfg_path) {
             let mut changed = false;
             let mut out_lines = Vec::new();
+            let mut had_cpuset = false;
             for line in cfg.lines() {
+                if line.trim().starts_with("lxc.cgroup2.cpuset.cpus") {
+                    had_cpuset = true;
+                    changed = true;
+                    continue;
+                }
                 if let Some(rest) = line.trim().strip_prefix("lxc.net.0.link") {
                     if let Some((_, br)) = rest.split_once('=') {
                         let br = br.trim();
@@ -1006,6 +1041,13 @@ pub fn container_action(name: &str, action: &str) -> Result<(), String> {
             }
             if !has_lxc_apparmor_profile() && !cfg.contains("lxc.apparmor.profile") {
                 out_lines.push("lxc.apparmor.profile = unconfined".to_string());
+                changed = true;
+            }
+            if let Some(ref cpuset) = desired_cpuset {
+                out_lines.push(format!("lxc.cgroup2.cpuset.cpus = {cpuset}"));
+                applied_cpuset = true;
+                changed = true;
+            } else if had_cpuset {
                 changed = true;
             }
             if changed {
@@ -1029,10 +1071,25 @@ pub fn container_action(name: &str, action: &str) -> Result<(), String> {
         None
     };
 
-    let out = Command::new(bin)
+    let mut out = Command::new(bin)
         .args(&args)
         .output()
         .map_err(|e| format!("{bin} failed: {e}"))?;
+    if !out.status.success() && applied_cpuset {
+        // Fallback: if host cgroup slice rejects cpuset delegation, strip cpuset.cpus and retry start with lxcfs + cpu.max
+        let cfg_path = format!("/var/lib/lxc/{clean}/config");
+        if let Ok(cfg) = fs::read_to_string(&cfg_path) {
+            let cleaned: Vec<&str> = cfg
+                .lines()
+                .filter(|l| !l.trim().starts_with("lxc.cgroup2.cpuset.cpus"))
+                .collect();
+            let _ = fs::write(&cfg_path, format!("{}\n", cleaned.join("\n")));
+        }
+        out = Command::new(bin)
+            .args(&args)
+            .output()
+            .map_err(|e| format!("{bin} failed: {e}"))?;
+    }
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
@@ -1254,5 +1311,14 @@ mod tests {
         assert_eq!(cts[0].state, "running");
         assert!(cts[0].autostart);
         assert_eq!(cts[1].state, "stopped");
+    }
+
+    #[test]
+    fn computes_balanced_cpuset_ranges() {
+        assert_eq!(compute_cpuset_range(100, 1, 4), Some("0".into()));
+        assert_eq!(compute_cpuset_range(101, 1, 4), Some("1".into()));
+        assert_eq!(compute_cpuset_range(101, 2, 4), Some("1,2".into()));
+        assert_eq!(compute_cpuset_range(103, 2, 4), Some("0,3".into()));
+        assert_eq!(compute_cpuset_range(100, 4, 4), None);
     }
 }
