@@ -22,6 +22,133 @@ pub struct CloudInitConfig {
     pub gateway: String,
     #[serde(default)]
     pub dns: String,
+    #[serde(default)]
+    pub ipv6_cidr: String,
+    #[serde(default)]
+    pub ipv6_gateway: String,
+    #[serde(default)]
+    pub searchdomain: String,
+    #[serde(default)]
+    pub custom_user_data: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ExtraDiskMeta {
+    #[serde(default)]
+    pub storage: String,
+    #[serde(default)]
+    pub bus: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedNicSpec {
+    pub bridge: String,
+    pub model: String,
+    pub vlan: Option<u16>,
+    pub mac: Option<String>,
+    pub rate_mbps: u32,
+}
+
+pub fn parse_nic_spec(raw: &str, default_model: &str) -> Option<ParsedNicSpec> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let def_model = if matches!(default_model, "virtio" | "e1000" | "vmxnet3" | "rtl8139") {
+        default_model.to_string()
+    } else {
+        "virtio".to_string()
+    };
+    if !trimmed.contains('=') {
+        let br = sanitize_tag(trimmed).ok()?;
+        return Some(ParsedNicSpec {
+            bridge: br,
+            model: def_model,
+            vlan: None,
+            mac: None,
+            rate_mbps: 0,
+        });
+    }
+    let mut bridge = String::new();
+    let mut model = def_model;
+    let mut vlan = None;
+    let mut mac = None;
+    let mut rate_mbps = 0u32;
+    for part in trimmed.split(';') {
+        for kv in part.split('|') {
+            let kv = kv.trim();
+            if let Some((k, v)) = kv.split_once('=') {
+                let k = k.trim();
+                let v = v.trim();
+                match k {
+                    "bridge" => {
+                        if let Ok(b) = sanitize_tag(v) {
+                            bridge = b;
+                        }
+                    }
+                    "model" => {
+                        if matches!(v, "virtio" | "e1000" | "vmxnet3" | "rtl8139") {
+                            model = v.to_string();
+                        }
+                    }
+                    "tag" | "vlan" => {
+                        if let Ok(vid) = v.parse::<u16>() {
+                            if (1..=4094).contains(&vid) {
+                                vlan = Some(vid);
+                            }
+                        }
+                    }
+                    "mac" | "hwaddr" => {
+                        let m = v.to_uppercase();
+                        if m.len() == 17 && m.chars().all(|c| c.is_ascii_hexdigit() || c == ':') {
+                            mac = Some(m);
+                        }
+                    }
+                    "rate" => {
+                        rate_mbps = v.parse::<u32>().unwrap_or(0).min(100_000);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if bridge.is_empty() {
+        return None;
+    }
+    Some(ParsedNicSpec { bridge, model, vlan, mac, rate_mbps })
+}
+
+pub fn sanitize_nic_spec_str(raw: &str, default_model: &str) -> Option<String> {
+    let spec = parse_nic_spec(raw, default_model)?;
+    if spec.vlan.is_none() && spec.mac.is_none() && spec.rate_mbps == 0 && spec.model == default_model && !raw.contains('=') {
+        return Some(spec.bridge);
+    }
+    let mut parts = vec![format!("bridge={}", spec.bridge), format!("model={}", spec.model)];
+    if let Some(v) = spec.vlan {
+        parts.push(format!("tag={v}"));
+    }
+    if let Some(m) = spec.mac {
+        parts.push(format!("mac={m}"));
+    }
+    if spec.rate_mbps > 0 {
+        parts.push(format!("rate={}", spec.rate_mbps));
+    }
+    Some(parts.join(";"))
+}
+
+pub fn extra_disk_storage_and_bus(cfg: &VmConfig, zero_idx: usize) -> (String, String) {
+    let meta = cfg.extra_disk_meta.get(zero_idx);
+    let st = meta
+        .map(|m| m.storage.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&cfg.storage)
+        .to_string();
+    let bus = meta
+        .map(|m| m.bus.trim())
+        .filter(|s| matches!(*s, "scsi" | "virtio" | "sata"))
+        .unwrap_or("virtio")
+        .to_string();
+    (st, bus)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,6 +221,14 @@ pub struct VmConfig {
     pub tags: Vec<String>,
     #[serde(default)]
     pub pending: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub os_type: String,
+    #[serde(default)]
+    pub secure_boot: bool,
+    #[serde(default)]
+    pub protection: bool,
+    #[serde(default)]
+    pub extra_disk_meta: Vec<ExtraDiskMeta>,
 }
 
 fn default_nic_model() -> String {
@@ -151,6 +286,7 @@ pub struct VmView {
     pub mem_used_bytes: u64,
     pub cpu_usage_usec: u64,
     pub disk_io_bytes: u64,
+    pub net_bytes: u64,
     pub disk_used_bytes: u64,
     pub uptime_secs: u64,
     pub guest_ips: Vec<String>,
@@ -182,6 +318,9 @@ pub struct CreateVmRequest {
     pub startup_order: Option<u32>,
     pub startup_delay: Option<u32>,
     pub tags: Option<Vec<String>>,
+    pub os_type: Option<String>,
+    pub secure_boot: Option<bool>,
+    pub protection: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -214,6 +353,9 @@ pub struct UpdateVmRequest {
     pub startup_delay: Option<u32>,
     pub tags: Option<Vec<String>>,
     pub clear_pending: Option<bool>,
+    pub os_type: Option<String>,
+    pub secure_boot: Option<bool>,
+    pub protection: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -750,6 +892,23 @@ fn read_proc_guest_stats(pid: u32) -> (u64, u64, u64, u64) {
     (mem_bytes, cpu_usec, io_bytes, uptime)
 }
 
+pub fn read_vm_tap_net_bytes(id: u32) -> u64 {
+    let mut total = 0u64;
+    for idx in 0..8 {
+        let base = format!("/sys/class/net/tap{id}i{idx}/statistics");
+        let rx = fs::read_to_string(format!("{base}/rx_bytes"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        let tx = fs::read_to_string(format!("{base}/tx_bytes"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        total = total.saturating_add(rx).saturating_add(tx);
+    }
+    total
+}
+
 pub fn list_vms() -> Result<Vec<VmView>, String> {
     let _ = ensure_dirs();
     let mut out = Vec::new();
@@ -764,6 +923,7 @@ pub fn list_vms() -> Result<Vec<VmView>, String> {
                 let status = if pid.is_some() { "running" } else { "stopped" }.to_string();
                 let (mem_used_bytes, cpu_usage_usec, disk_io_bytes, uptime_secs) =
                     pid.map(read_proc_guest_stats).unwrap_or((0, 0, 0, 0));
+                let net_bytes = if pid.is_some() { read_vm_tap_net_bytes(cfg.id) } else { 0 };
                 let disk_used_bytes = fs::metadata(vm_disk_path_for(cfg.id, &cfg.storage))
                     .map(|m| m.len())
                     .unwrap_or(0);
@@ -779,6 +939,7 @@ pub fn list_vms() -> Result<Vec<VmView>, String> {
                     mem_used_bytes,
                     cpu_usage_usec,
                     disk_io_bytes,
+                    net_bytes,
                     disk_used_bytes,
                     uptime_secs,
                     guest_ips,
@@ -790,15 +951,22 @@ pub fn list_vms() -> Result<Vec<VmView>, String> {
     Ok(out)
 }
 
+pub fn parse_vm_id_filename(name: &str) -> Option<u32> {
+    if name.ends_with(".snaps.json") {
+        return None;
+    }
+    let stem = name.strip_suffix(".json")?;
+    let id_str = stem.strip_prefix("vm-").unwrap_or(stem);
+    id_str.parse::<u32>().ok()
+}
+
 pub fn local_vm_ids() -> std::collections::HashSet<u32> {
     let mut ids = std::collections::HashSet::new();
     if let Ok(entries) = fs::read_dir(vms_dir()) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
-            if let Some(rest) = name.strip_prefix("vm-").and_then(|s| s.strip_suffix(".json")) {
-                if let Ok(id) = rest.parse::<u32>() {
-                    ids.insert(id);
-                }
+            if let Some(id) = parse_vm_id_filename(&name) {
+                ids.insert(id);
             }
         }
     }
@@ -929,6 +1097,10 @@ pub fn create_vm(req: CreateVmRequest) -> Result<VmView, String> {
         startup_delay: req.startup_delay.unwrap_or(0),
         tags: req.tags.unwrap_or_default(),
         pending: std::collections::BTreeMap::new(),
+        os_type: req.os_type.unwrap_or_else(|| "linux".into()),
+        secure_boot: req.secure_boot.unwrap_or(false),
+        protection: req.protection.unwrap_or(false),
+        extra_disk_meta: Vec::new(),
     };
 
     let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
@@ -941,6 +1113,7 @@ pub fn create_vm(req: CreateVmRequest) -> Result<VmView, String> {
         mem_used_bytes: 0,
         cpu_usage_usec: 0,
         disk_io_bytes: 0,
+        net_bytes: 0,
         disk_used_bytes: 0,
         uptime_secs: 0,
         guest_ips: Vec::new(),
@@ -980,9 +1153,10 @@ pub fn update_vm(id: u32, req: UpdateVmRequest) -> Result<VmConfig, String> {
         cfg.onboot = onboot;
     }
     if let Some(nics) = req.extra_nics {
+        let def_m = cfg.nic_model.clone();
         cfg.extra_nics = nics
             .into_iter()
-            .filter_map(|n| sanitize_tag(&n).ok())
+            .filter_map(|n| sanitize_nic_spec_str(&n, &def_m))
             .collect();
     }
     if let Some(pcis) = req.pci_devices {
@@ -1067,6 +1241,17 @@ pub fn update_vm(id: u32, req: UpdateVmRequest) -> Result<VmConfig, String> {
             .filter_map(|t| sanitize_tag(&t).ok())
             .take(12)
             .collect();
+    }
+    if let Some(os) = req.os_type {
+        if matches!(os.as_str(), "linux" | "windows" | "other") {
+            cfg.os_type = os;
+        }
+    }
+    if let Some(sb) = req.secure_boot {
+        cfg.secure_boot = sb;
+    }
+    if let Some(pr) = req.protection {
+        cfg.protection = pr;
     }
     if req.clear_pending.unwrap_or(false) {
         cfg.pending.clear();
@@ -1176,22 +1361,44 @@ pub fn start_vm_with_incoming(id: u32, incoming_port: Option<u16>) -> Result<(),
     }
 
     if Path::new("/dev/kvm").exists() {
-        cmd.args(["-enable-kvm", "-cpu", &cfg.cpu_type]);
+        let cpu_flag = if cfg.os_type == "windows" {
+            format!("{},hv_relaxed,hv_spinlocks=0x1fff,hv_vapic,hv_time", cfg.cpu_type)
+        } else {
+            cfg.cpu_type.clone()
+        };
+        cmd.args(["-enable-kvm", "-cpu", &cpu_flag]);
+    }
+
+    if cfg.os_type == "windows" {
+        cmd.args(["-rtc", "base=localtime,driftfix=slew"]);
     }
 
     if cfg.bios == "ovmf" && Path::new("/usr/share/OVMF/OVMF_CODE_4M.fd").exists() {
-        let vars_src = "/usr/share/OVMF/OVMF_VARS_4M.fd";
+        let (code_path, vars_src) = if cfg.secure_boot
+            && Path::new("/usr/share/OVMF/OVMF_VARS_4M.ms.fd").exists()
+        {
+            let ms_code = if Path::new("/usr/share/OVMF/OVMF_CODE_4M.ms.fd").exists() {
+                "/usr/share/OVMF/OVMF_CODE_4M.ms.fd"
+            } else if Path::new("/usr/share/OVMF/OVMF_CODE_4M.secboot.fd").exists() {
+                "/usr/share/OVMF/OVMF_CODE_4M.secboot.fd"
+            } else {
+                "/usr/share/OVMF/OVMF_CODE_4M.fd"
+            };
+            (ms_code, "/usr/share/OVMF/OVMF_VARS_4M.ms.fd")
+        } else {
+            ("/usr/share/OVMF/OVMF_CODE_4M.fd", "/usr/share/OVMF/OVMF_VARS_4M.fd")
+        };
         let vars_dst = Path::new(DATA_ROOT).join("vms").join(format!("vm-{id}-efivars.fd"));
         if Path::new(vars_src).exists() {
             if !vars_dst.exists() {
                 let _ = fs::copy(vars_src, &vars_dst);
             }
             cmd.args([
-                "-drive", "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd",
+                "-drive", &format!("if=pflash,format=raw,readonly=on,file={code_path}"),
                 "-drive", &format!("if=pflash,format=raw,file={}", vars_dst.display()),
             ]);
         } else {
-            cmd.args(["-bios", "/usr/share/OVMF/OVMF_CODE_4M.fd"]);
+            cmd.args(["-bios", code_path]);
         }
     }
 
@@ -1200,6 +1407,9 @@ pub fn start_vm_with_incoming(id: u32, incoming_port: Option<u16>) -> Result<(),
         "qxl" => { cmd.args(["-vga", "qxl"]); }
         "serial0" => { cmd.args(["-vga", "none"]); }
         _ => { cmd.args(["-vga", "std"]); }
+    }
+    if cfg.display != "serial0" {
+        cmd.args(["-usb", "-device", "usb-tablet"]);
     }
 
     if let Some(iso_path) = cfg.iso.as_deref().and_then(resolve_iso_path) {
@@ -1216,8 +1426,10 @@ pub fn start_vm_with_incoming(id: u32, incoming_port: Option<u16>) -> Result<(),
     if ci_iso.exists() {
         cmd.args([
             "-drive",
-            &format!("file={},media=cdrom,readonly=on,if=ide", ci_iso.display()),
+            &format!("file={},media=cdrom,readonly=on,id=cloudinit0,if=ide", ci_iso.display()),
         ]);
+    } else if cfg.cloudinit.is_some() {
+        cmd.args(["-drive", "media=cdrom,readonly=on,id=cloudinit0,if=ide"]);
     }
 
     let nic_dev = match cfg.nic_model.as_str() {
@@ -1252,33 +1464,80 @@ pub fn start_vm_with_incoming(id: u32, incoming_port: Option<u16>) -> Result<(),
         ]);
     }
 
+    let mut ext_scsi_added = cfg.disk_bus == "scsi";
     for (idx, _size) in cfg.extra_disks.iter().enumerate() {
-        let extra = vm_extra_disk_path_for(id, idx + 1, &cfg.storage);
-        let fallback = images_dir().join(format!("vm-{id}-disk-{}.qcow2", idx + 1));
-        let target_extra = if extra.exists() { extra } else { fallback };
+        let (st, bus) = extra_disk_storage_and_bus(&cfg, idx);
+        let d_idx = idx + 1;
+        let extra = vm_extra_disk_path_for(id, d_idx, &st);
+        let fallback_primary = vm_extra_disk_path_for(id, d_idx, &cfg.storage);
+        let fallback_local = images_dir().join(format!("vm-{id}-disk-{d_idx}.qcow2"));
+        let target_extra = if extra.exists() {
+            extra
+        } else if fallback_primary.exists() {
+            fallback_primary
+        } else {
+            fallback_local
+        };
         if target_extra.exists() {
-            cmd.args([
-                "-drive",
-                &format!("file={},format=qcow2,if=virtio", target_extra.display()),
-            ]);
+            if bus == "scsi" {
+                let scsi_bus = if cfg.disk_bus == "scsi" { "scsihw0.0" } else {
+                    if !ext_scsi_added {
+                        cmd.args(["-device", "virtio-scsi-pci,id=scsihw_ext"]);
+                        ext_scsi_added = true;
+                    }
+                    "scsihw_ext.0"
+                };
+                cmd.args([
+                    "-drive",
+                    &format!("file={},format=qcow2,if=none,id=drive-extra{d_idx}", target_extra.display()),
+                    "-device",
+                    &format!("scsi-hd,bus={scsi_bus},drive=drive-extra{d_idx},id=extra-scsi{d_idx}"),
+                ]);
+            } else if bus == "sata" {
+                cmd.args([
+                    "-drive",
+                    &format!("file={},format=qcow2,if=ide", target_extra.display()),
+                ]);
+            } else {
+                cmd.args([
+                    "-drive",
+                    &format!("file={},format=qcow2,if=virtio", target_extra.display()),
+                ]);
+            }
         }
     }
 
-    for (idx, br) in cfg.extra_nics.iter().enumerate() {
+    for (idx, raw_nic) in cfg.extra_nics.iter().enumerate() {
+        let Some(spec) = parse_nic_spec(raw_nic, &cfg.nic_model) else { continue };
         let net_id = format!("net{}", idx + 1);
         let tap_n = format!("tap{id}i{}", idx + 1);
-        let mac_n = default_mac_for_id(id, (idx + 1) as u8);
-        if setup_vm_tap(&tap_n, br, None) {
+        let mac_n = spec.mac.unwrap_or_else(|| default_mac_for_id(id, (idx + 1) as u8));
+        let dev_n = match spec.model.as_str() {
+            "e1000" => "e1000",
+            "vmxnet3" => "vmxnet3",
+            "rtl8139" => "rtl8139",
+            _ => "virtio-net-pci",
+        };
+        if setup_vm_tap(&tap_n, &spec.bridge, spec.vlan) {
+            if spec.rate_mbps > 0 {
+                let _ = Command::new("tc")
+                    .args([
+                        "qdisc", "replace", "dev", &tap_n, "root", "tbf",
+                        "rate", &format!("{}mbit", spec.rate_mbps.saturating_mul(8)),
+                        "burst", "64kbit", "latency", "50ms",
+                    ])
+                    .status();
+            }
             cmd.args([
                 "-netdev", &format!("tap,id={net_id},ifname={tap_n},script=no,downscript=no"),
-                "-device", &format!("{nic_dev},netdev={net_id},mac={mac_n}"),
+                "-device", &format!("{dev_n},netdev={net_id},mac={mac_n}"),
             ]);
         } else if Path::new("/usr/lib/qemu/qemu-bridge-helper").exists()
-            && Path::new(&format!("/sys/class/net/{br}")).exists()
+            && Path::new(&format!("/sys/class/net/{}", spec.bridge)).exists()
         {
             cmd.args([
-                "-netdev", &format!("bridge,id={net_id},br={br}"),
-                "-device", &format!("{nic_dev},netdev={net_id},mac={mac_n}"),
+                "-netdev", &format!("bridge,id={net_id},br={}", spec.bridge),
+                "-device", &format!("{dev_n},netdev={net_id},mac={mac_n}"),
             ]);
         }
     }
@@ -1374,6 +1633,11 @@ pub fn stop_vm(id: u32, force: bool) -> Result<(), String> {
 }
 
 pub fn delete_vm(id: u32) -> Result<(), String> {
+    if let Ok(cfg) = get_vm_config(id) {
+        if cfg.protection {
+            return Err(format!("VM {id} is protected — disable Protection in Options before removing"));
+        }
+    }
     let _ = stop_vm(id, true);
     cleanup_vm_taps(id);
     if let Ok(cfg) = get_vm_config(id) {
@@ -1382,6 +1646,8 @@ pub fn delete_vm(id: u32) -> Result<(), String> {
         }
         let _ = fs::remove_file(vm_disk_path_for(id, &cfg.storage));
         for idx in 1..=cfg.extra_disks.len() {
+            let (st, _) = extra_disk_storage_and_bus(&cfg, idx - 1);
+            let _ = fs::remove_file(vm_extra_disk_path_for(id, idx, &st));
             let _ = fs::remove_file(vm_extra_disk_path_for(id, idx, &cfg.storage));
         }
     }
@@ -1556,6 +1822,9 @@ pub fn sanitize_tag(raw: &str) -> Result<String, String> {
 pub fn render_cloudinit_user_data(ci: &CloudInitConfig) -> String {
     let user = if ci.user.trim().is_empty() { "ubuntu" } else { ci.user.trim() };
     let mut out = String::from("#cloud-config\nmanage_etc_hosts: true\nssh_pwauth: true\n");
+    if !ci.searchdomain.trim().is_empty() {
+        out.push_str(&format!("searchdomain: {}\n", ci.searchdomain.trim()));
+    }
     out.push_str(&format!("users:\n  - name: {user}\n    sudo: ALL=(ALL) NOPASSWD:ALL\n    shell: /bin/bash\n    lock_passwd: false\n"));
     if !ci.ssh_key.trim().is_empty() {
         out.push_str(&format!("    ssh_authorized_keys:\n      - {}\n", ci.ssh_key.trim()));
@@ -1563,6 +1832,11 @@ pub fn render_cloudinit_user_data(ci: &CloudInitConfig) -> String {
     if !ci.password.is_empty() {
         let safe_pw = ci.password.replace('\n', "");
         out.push_str(&format!("chpasswd:\n  expire: false\n  list: |\n    {user}:{safe_pw}\n"));
+    }
+    if !ci.custom_user_data.trim().is_empty() {
+        out.push('\n');
+        out.push_str(ci.custom_user_data.trim());
+        out.push('\n');
     }
     out
 }
@@ -1583,35 +1857,63 @@ pub fn generate_cloudinit_iso(id: u32, ci: CloudInitConfig) -> Result<String, St
         work.join("meta-data").to_string_lossy().to_string(),
     ];
 
-    if !ci.ip_cidr.trim().is_empty() {
+    let has_v4 = !ci.ip_cidr.trim().is_empty();
+    let has_v6 = !ci.ipv6_cidr.trim().is_empty();
+    let has_search = !ci.searchdomain.trim().is_empty();
+    if has_v4 || has_v6 || has_search || !ci.dns.trim().is_empty() {
         let mac0 = if cfg.mac_addr.is_empty() {
             default_mac_for_id(id, 0)
         } else {
             cfg.mac_addr.clone()
         };
-        // Match by MAC address so modern q35 guests (enp0s*/ens*) apply static IP reliably (1:1 Proxmox)
         let mut net = format!(
-            "version: 2\nethernets:\n  net0:\n    match:\n      macaddress: \"{}\"\n    dhcp4: false\n    addresses:\n      - {}\n",
+            "version: 2\nethernets:\n  net0:\n    match:\n      macaddress: \"{}\"\n    dhcp4: {}\n",
             mac0.to_lowercase(),
-            ci.ip_cidr.trim()
+            if has_v4 { "false" } else { "true" }
         );
-        if !ci.gateway.trim().is_empty() {
-            net.push_str(&format!(
-                "    routes:\n      - to: default\n        via: {}\n",
-                ci.gateway.trim()
-            ));
+        if has_v6 {
+            net.push_str("    dhcp6: false\n");
         }
-        if !ci.dns.trim().is_empty() {
-            let dns_list: Vec<String> = ci
-                .dns
-                .split(|c: char| c == ',' || c.is_whitespace())
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string())
-                .collect();
-            net.push_str(&format!(
-                "    nameservers:\n      addresses: [{}]\n",
-                dns_list.join(", ")
-            ));
+        if has_v4 || has_v6 {
+            net.push_str("    addresses:\n");
+            if has_v4 {
+                net.push_str(&format!("      - {}\n", ci.ip_cidr.trim()));
+            }
+            if has_v6 {
+                net.push_str(&format!("      - {}\n", ci.ipv6_cidr.trim()));
+            }
+        }
+        let has_gw4 = !ci.gateway.trim().is_empty();
+        let has_gw6 = !ci.ipv6_gateway.trim().is_empty();
+        if has_gw4 || has_gw6 {
+            net.push_str("    routes:\n");
+            if has_gw4 {
+                net.push_str(&format!("      - to: default\n        via: {}\n", ci.gateway.trim()));
+            }
+            if has_gw6 {
+                net.push_str(&format!("      - to: \"::/0\"\n        via: {}\n", ci.ipv6_gateway.trim()));
+            }
+        }
+        let dns_list: Vec<String> = ci
+            .dns
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .collect();
+        let search_list: Vec<String> = ci
+            .searchdomain
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .collect();
+        if !dns_list.is_empty() || !search_list.is_empty() {
+            net.push_str("    nameservers:\n");
+            if !search_list.is_empty() {
+                net.push_str(&format!("      search: [{}]\n", search_list.join(", ")));
+            }
+            if !dns_list.is_empty() {
+                net.push_str(&format!("      addresses: [{}]\n", dns_list.join(", ")));
+            }
         }
         let net_path = work.join("network-config");
         fs::write(&net_path, net).map_err(|e| e.to_string())?;
@@ -1724,6 +2026,8 @@ pub fn clone_vm_opts(
     cloned.vnc_port = 5900 + ((new_id % 900) as u16);
     cloned.mac_addr = default_mac_for_id(new_id, 0);
     cloned.extra_disks.clear();
+    cloned.extra_disk_meta.clear();
+    cloned.protection = false;
     let json = serde_json::to_string_pretty(&cloned).map_err(|e| e.to_string())?;
     fs::write(vm_config_path(new_id), json).map_err(|e| e.to_string())?;
     Ok(VmView {
@@ -1733,6 +2037,7 @@ pub fn clone_vm_opts(
         mem_used_bytes: 0,
         cpu_usage_usec: 0,
         disk_io_bytes: 0,
+        net_bytes: 0,
         disk_used_bytes: 0,
         uptime_secs: 0,
         guest_ips: Vec::new(),
@@ -1740,10 +2045,29 @@ pub fn clone_vm_opts(
 }
 
 pub fn add_vm_disk(id: u32, size_gb: u64) -> Result<VmConfig, String> {
+    add_vm_disk_opts(id, size_gb, None, None)
+}
+
+pub fn add_vm_disk_opts(
+    id: u32,
+    size_gb: u64,
+    storage: Option<&str>,
+    bus: Option<&str>,
+) -> Result<VmConfig, String> {
     ensure_dirs()?;
     let mut cfg = get_vm_config(id)?;
     let idx = cfg.extra_disks.len() + 1;
-    let disk = vm_extra_disk_path_for(id, idx, &cfg.storage);
+    let chosen_st = storage
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| sanitize_tag(s).ok())
+        .unwrap_or_else(|| cfg.storage.clone());
+    let chosen_bus = bus
+        .map(str::trim)
+        .filter(|b| matches!(*b, "scsi" | "virtio" | "sata"))
+        .unwrap_or(&cfg.disk_bus)
+        .to_string();
+    let disk = vm_extra_disk_path_for(id, idx, &chosen_st);
     if let Some(parent) = disk.parent() {
         let _ = fs::create_dir_all(parent);
     }
@@ -1760,7 +2084,17 @@ pub fn add_vm_disk(id: u32, size_gb: u64) -> Result<VmConfig, String> {
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
+    while cfg.extra_disk_meta.len() < cfg.extra_disks.len() {
+        cfg.extra_disk_meta.push(ExtraDiskMeta {
+            storage: cfg.storage.clone(),
+            bus: "virtio".into(),
+        });
+    }
     cfg.extra_disks.push(size_gb.max(1));
+    cfg.extra_disk_meta.push(ExtraDiskMeta {
+        storage: chosen_st,
+        bus: chosen_bus,
+    });
     let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
     fs::write(vm_config_path(id), json).map_err(|e| e.to_string())?;
     Ok(cfg)
@@ -1775,16 +2109,20 @@ pub fn remove_vm_extra_disk(id: u32, idx: usize) -> Result<VmConfig, String> {
         return Err(format!("Extra disk index {idx} not found on VM {id}"));
     }
     let total = cfg.extra_disks.len();
-    let rm_path = vm_extra_disk_path_for(id, idx + 1, &cfg.storage);
-    let _ = fs::remove_file(&rm_path);
+    let (rm_st, _) = extra_disk_storage_and_bus(&cfg, idx);
+    let _ = fs::remove_file(vm_extra_disk_path_for(id, idx + 1, &rm_st));
     for k in (idx + 1)..total {
-        let from = vm_extra_disk_path_for(id, k + 1, &cfg.storage);
-        let to = vm_extra_disk_path_for(id, k, &cfg.storage);
+        let (st_k, _) = extra_disk_storage_and_bus(&cfg, k);
+        let from = vm_extra_disk_path_for(id, k + 1, &st_k);
+        let to = vm_extra_disk_path_for(id, k, &st_k);
         if from.exists() {
             let _ = fs::rename(from, to);
         }
     }
     cfg.extra_disks.remove(idx);
+    if idx < cfg.extra_disk_meta.len() {
+        cfg.extra_disk_meta.remove(idx);
+    }
     let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
     fs::write(vm_config_path(id), json).map_err(|e| e.to_string())?;
     Ok(cfg)
@@ -1828,9 +2166,22 @@ pub async fn change_vm_cdrom(id: u32, iso: Option<String>) -> Result<String, Str
 }
 
 pub fn resize_vm_disk(id: u32, add_gb: u64) -> Result<VmConfig, String> {
+    resize_vm_disk_idx(id, add_gb, 0)
+}
+
+pub fn resize_vm_disk_idx(id: u32, add_gb: u64, disk_idx: usize) -> Result<VmConfig, String> {
     let add = add_gb.clamp(1, 10240);
     let mut cfg = get_vm_config(id)?;
-    let disk = vm_disk_path_for(id, &cfg.storage);
+    let disk = if disk_idx == 0 {
+        vm_disk_path_for(id, &cfg.storage)
+    } else {
+        let z = disk_idx - 1;
+        if z >= cfg.extra_disks.len() {
+            return Err(format!("Extra disk index {disk_idx} not found on VM {id}"));
+        }
+        let (st, _) = extra_disk_storage_and_bus(&cfg, z);
+        vm_extra_disk_path_for(id, disk_idx, &st)
+    };
     if !disk.exists() {
         return Err(format!("Disk for VM {id} not found"));
     }
@@ -1841,7 +2192,11 @@ pub fn resize_vm_disk(id: u32, add_gb: u64) -> Result<VmConfig, String> {
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
-    cfg.disk_gb = cfg.disk_gb.saturating_add(add);
+    if disk_idx == 0 {
+        cfg.disk_gb = cfg.disk_gb.saturating_add(add);
+    } else {
+        cfg.extra_disks[disk_idx - 1] = cfg.extra_disks[disk_idx - 1].saturating_add(add);
+    }
     let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
     fs::write(vm_config_path(id), json).map_err(|e| e.to_string())?;
     Ok(cfg)
@@ -1935,11 +2290,31 @@ mod tests {
             user: "admin".into(),
             password: "secret".into(),
             ssh_key: "ssh-ed25519 AAAA test@host".into(),
+            custom_user_data: "packages:\n  - curl".into(),
             ..Default::default()
         };
         let yaml = render_cloudinit_user_data(&ci);
         assert!(yaml.contains("name: admin"));
         assert!(yaml.contains("admin:secret"));
         assert!(yaml.contains("ssh-ed25519 AAAA"));
+        assert!(yaml.contains("packages:\n  - curl"));
+    }
+
+    #[test]
+    fn parses_vm_id_filenames_and_nic_specs() {
+        assert_eq!(parse_vm_id_filename("100.json"), Some(100));
+        assert_eq!(parse_vm_id_filename("vm-101.json"), Some(101));
+        assert_eq!(parse_vm_id_filename("100.snaps.json"), None);
+
+        let plain = parse_nic_spec("vmbr1", "virtio").unwrap();
+        assert_eq!(plain.bridge, "vmbr1");
+        assert_eq!(plain.model, "virtio");
+        assert_eq!(plain.vlan, None);
+
+        let full = parse_nic_spec("bridge=vmbr1;model=e1000;tag=20;rate=50", "virtio").unwrap();
+        assert_eq!(full.bridge, "vmbr1");
+        assert_eq!(full.model, "e1000");
+        assert_eq!(full.vlan, Some(20));
+        assert_eq!(full.rate_mbps, 50);
     }
 }

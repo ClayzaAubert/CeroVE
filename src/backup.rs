@@ -68,6 +68,8 @@ pub struct BackupEntry {
     pub name: String,
     pub size_bytes: u64,
     pub modified_at: u64,
+    pub protected: bool,
+    pub notes: String,
 }
 
 pub fn backups_dir() -> PathBuf {
@@ -82,31 +84,86 @@ pub fn list_backups() -> Result<Vec<BackupEntry>, String> {
     list_backups_in(None)
 }
 
-pub fn list_backups_in(storage: Option<&str>) -> Result<Vec<BackupEntry>, String> {
-    let dir = backups_dir_for(storage);
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+pub fn list_backups_in_dir(dir: &Path) -> Result<Vec<BackupEntry>, String> {
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let mut out = Vec::new();
-    let entries = fs::read_dir(&dir).map_err(|e| e.to_string())?;
+    let entries = fs::read_dir(dir).map_err(|e| e.to_string())?;
     for entry in entries.flatten() {
         if let Ok(meta) = entry.metadata() {
             if meta.is_file() {
                 let name = entry.file_name().to_string_lossy().to_string();
+                if name.ends_with(".protected") || name.ends_with(".notes") {
+                    continue;
+                }
                 let modified_at = meta
                     .modified()
                     .ok()
                     .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
+                let protected = dir.join(format!("{name}.protected")).exists();
+                let notes = fs::read_to_string(dir.join(format!("{name}.notes")))
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
                 out.push(BackupEntry {
                     name,
                     size_bytes: meta.len(),
                     modified_at,
+                    protected,
+                    notes,
                 });
             }
         }
     }
     out.sort_by(|a, b| b.modified_at.cmp(&a.modified_at));
     Ok(out)
+}
+
+pub fn list_backups_in(storage: Option<&str>) -> Result<Vec<BackupEntry>, String> {
+    list_backups_in_dir(&backups_dir_for(storage))
+}
+
+pub fn set_backup_protection_in_dir(
+    dir: &Path,
+    name: &str,
+    protected: Option<bool>,
+    notes: Option<String>,
+) -> Result<BackupEntry, String> {
+    let clean = sanitize_filename(name)?;
+    if !dir.join(&clean).is_file() {
+        return Err(format!("Backup '{clean}' not found"));
+    }
+    if let Some(p) = protected {
+        let ppath = dir.join(format!("{clean}.protected"));
+        if p {
+            let _ = fs::write(ppath, "1\n");
+        } else {
+            let _ = fs::remove_file(ppath);
+        }
+    }
+    if let Some(n) = notes {
+        let npath = dir.join(format!("{clean}.notes"));
+        let trimmed = n.trim();
+        if trimmed.is_empty() {
+            let _ = fs::remove_file(npath);
+        } else {
+            let _ = fs::write(npath, format!("{trimmed}\n"));
+        }
+    }
+    list_backups_in_dir(dir)?
+        .into_iter()
+        .find(|e| e.name == clean)
+        .ok_or_else(|| format!("Backup '{clean}' not found"))
+}
+
+pub fn set_backup_protection_in(
+    storage: Option<&str>,
+    name: &str,
+    protected: Option<bool>,
+    notes: Option<String>,
+) -> Result<BackupEntry, String> {
+    set_backup_protection_in_dir(&backups_dir_for(storage), name, protected, notes)
 }
 
 pub async fn create_vm_backup(id: u32) -> Result<String, String> {
@@ -234,22 +291,54 @@ pub async fn create_vm_backup_opts(
         }
     }
 
+    let mut tar_members = vec![
+        format!("vms/{id}.json"),
+        format!("images/vm-{id}.qcow2"),
+    ];
+    let efivars_src = Path::new(DATA_ROOT).join("vms").join(format!("vm-{id}-efivars.fd"));
+    if efivars_src.is_file() {
+        let efivars_dst = stage.join(format!("vms/vm-{id}-efivars.fd"));
+        if fs::copy(&efivars_src, &efivars_dst).is_ok() {
+            tar_members.push(format!("vms/vm-{id}-efivars.fd"));
+        }
+    }
+    for (z_idx, _) in vm_cfg.extra_disks.iter().enumerate() {
+        let d_idx = z_idx + 1;
+        let (st, _) = crate::kvm::extra_disk_storage_and_bus(&vm_cfg, z_idx);
+        let src_extra = crate::kvm::vm_extra_disk_path_for(id, d_idx, &st);
+        let staged_extra = stage.join(format!("images/vm-{id}-disk-{d_idx}.qcow2"));
+        if src_extra.exists() {
+            let conv = tokio::process::Command::new("qemu-img")
+                .args([
+                    "convert", "-O", "qcow2",
+                    &src_extra.to_string_lossy(),
+                    &staged_extra.to_string_lossy(),
+                ])
+                .output()
+                .await;
+            if !conv.map(|o| o.status.success()).unwrap_or(false) {
+                let _ = fs::copy(&src_extra, &staged_extra);
+            }
+            if staged_extra.exists() {
+                tar_members.push(format!("images/vm-{id}-disk-{d_idx}.qcow2"));
+            }
+        }
+    }
+
     if was_running && mode == "suspend" {
         let _ = crate::kvm::qmp_simple_action(id, "resume").await;
     } else if was_running && mode == "stop" {
         let _ = crate::kvm::start_vm(id);
     }
 
+    let archive_s = archive_path.to_string_lossy().to_string();
+    let stage_s = stage.to_string_lossy().to_string();
+    let mut tar_args: Vec<&str> = vec![flag, "-cf", archive_s.as_str(), "-C", stage_s.as_str()];
+    for m in &tar_members {
+        tar_args.push(m.as_str());
+    }
     let out = tokio::process::Command::new("tar")
-        .args([
-            flag,
-            "-cf",
-            &archive_path.to_string_lossy(),
-            "-C",
-            &stage.to_string_lossy(),
-            &format!("vms/{id}.json"),
-            &format!("images/vm-{id}.qcow2"),
-        ])
+        .args(&tar_args)
         .output()
         .await
         .map_err(|e| format!("tar backup failed: {e}"))?;
@@ -288,11 +377,42 @@ pub async fn create_ct_backup_in(
     let mut bridge = "vmbr0".to_string();
     let mut ip4 = String::new();
     let mut gw4 = String::new();
+    let mut ip6 = String::new();
+    let mut gw6 = String::new();
+    let mut hwaddr = String::new();
     let mut arch = "amd64".to_string();
     let mut onboot = false;
     let mut nesting = false;
+    let mut unpriv = false;
+    let mut protection = false;
+    let mut ctid_opt: Option<u32> = None;
+    let mut tags = String::new();
+    let mut vlan = String::new();
+    let mut rate = String::new();
+    let mut raw_mps: Vec<(String, String)> = Vec::new();
     for l in lxc_cfg.lines() {
-        if let Some((k, v)) = l.trim().split_once('=') {
+        let t = l.trim();
+        if t == "# cero-protection: 1" {
+            protection = true;
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("# cero-ctid:") {
+            ctid_opt = rest.trim().parse::<u32>().ok();
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("# cero-tags:") {
+            tags = rest.trim().to_string();
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("# cero-vlan:") {
+            vlan = rest.trim().to_string();
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("# cero-rate:") {
+            rate = rest.trim().to_string();
+            continue;
+        }
+        if let Some((k, v)) = t.split_once('=') {
             let k = k.trim();
             let v = v.trim();
             match k {
@@ -309,9 +429,19 @@ pub async fn create_ct_backup_in(
                 "lxc.net.0.link" => bridge = v.to_string(),
                 "lxc.net.0.ipv4.address" => ip4 = v.to_string(),
                 "lxc.net.0.ipv4.gateway" => gw4 = v.to_string(),
+                "lxc.net.0.ipv6.address" => ip6 = v.to_string(),
+                "lxc.net.0.ipv6.gateway" => gw6 = v.to_string(),
+                "lxc.net.0.hwaddr" => hwaddr = v.to_string(),
                 "lxc.arch" => arch = v.to_string(),
                 "lxc.start.auto" => onboot = v == "1",
                 "lxc.apparmor.allow_nesting" => nesting = v == "1",
+                "lxc.idmap" => unpriv = true,
+                "lxc.mount.entry" => {
+                    let cols: Vec<&str> = v.split_whitespace().collect();
+                    if cols.len() >= 2 && cols[0].starts_with('/') && cols[0].ends_with(".raw") {
+                        raw_mps.push((cols[0].to_string(), cols[1].trim_start_matches('/').to_string()));
+                    }
+                }
                 _ => {}
             }
         }
@@ -331,15 +461,38 @@ pub async fn create_ct_backup_in(
     } else {
         net0.push_str(",ip=dhcp");
     }
-    let pct_conf = format!(
-        "arch: {arch}\ncores: {cores}\nhostname: {clean}\nmemory: {mem_mb}\nswap: {swap_mb}\nonboot: {}\nrootfs: local:ct-{clean}.raw,size={disk_gb}G\nnet0: {net0}\n{}",
+    if !ip6.is_empty() {
+        net0.push_str(&format!(",ip6={ip6}"));
+        if !gw6.is_empty() {
+            net0.push_str(&format!(",gw6={gw6}"));
+        }
+    }
+    if !hwaddr.is_empty() {
+        net0.push_str(&format!(",hwaddr={hwaddr}"));
+    }
+    if !vlan.is_empty() {
+        net0.push_str(&format!(",tag={vlan}"));
+    }
+    if !rate.is_empty() {
+        net0.push_str(&format!(",rate={rate}"));
+    }
+    let mut pct_conf = format!(
+        "arch: {arch}\ncores: {cores}\nhostname: {clean}\nmemory: {mem_mb}\nswap: {swap_mb}\nonboot: {}\nrootfs: local:ct-{clean}.raw,size={disk_gb}G\nnet0: {net0}\n{}{}{}{}{}",
         if onboot { 1 } else { 0 },
-        if nesting { "features: nesting=1\n" } else { "" }
+        if nesting { "features: nesting=1\n" } else { "" },
+        if unpriv { "unprivileged: 1\n" } else { "" },
+        if protection { "protection: 1\n" } else { "" },
+        if !tags.is_empty() { format!("tags: {tags}\n") } else { String::new() },
+        if let Some(cid) = ctid_opt { format!("# cero-ctid: {cid}\n") } else { String::new() }
     );
+    for (i, (mp_src, mp_rel)) in raw_mps.iter().enumerate() {
+        let mgb = fs::metadata(mp_src).map(|m| (m.len() / (1024 * 1024 * 1024)).max(1)).unwrap_or(8);
+        pct_conf.push_str(&format!("mp{i}: local:ct-{clean}-mp{i}.raw,mp=/{mp_rel},size={mgb}G\n"));
+    }
 
     let ts = now_secs();
     let (flag, ext) = if compression == "gzip" { ("-z", "tar.gz") } else { ("--zstd", "tar.zst") };
-    // Proxmox-compatible vzdump-lxc archive format (includes .raw disk contents + etc/vzdump/pct.conf)
+    // Proxmox-compatible vzdump-lxc archive format (includes .raw disk contents + mpN + etc/vzdump/pct.conf)
     let archive_name = format!("vzdump-lxc-{clean}-{ts}.{ext}");
     let archive_path = bdir.join(&archive_name);
 
@@ -348,6 +501,8 @@ pub async fn create_ct_backup_in(
     let _ = fs::write(meta_stage.join("etc/vzdump/pct.conf"), pct_conf);
 
     let mut tmp_mnt: Option<PathBuf> = None;
+    let mut running_ct = false;
+    let mut mounted_mps: Vec<PathBuf> = Vec::new();
     let src_root = if rootfs_path.ends_with(".raw") {
         // Check if CT is running (tar /proc/<pid>/root) or stopped (mount -o loop,ro)
         let pid_opt = tokio::process::Command::new("lxc-info")
@@ -358,6 +513,7 @@ pub async fn create_ct_backup_in(
             .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u32>().ok())
             .filter(|p| *p > 1 && Path::new(&format!("/proc/{p}/root")).exists());
         if let Some(pid) = pid_opt {
+            running_ct = true;
             PathBuf::from(format!("/proc/{pid}/root"))
         } else {
             let mnt = PathBuf::from(format!("/tmp/cero-ctbak-mnt-{clean}-{ts}"));
@@ -373,6 +529,20 @@ pub async fn create_ct_backup_in(
                 let _ = fs::remove_dir(&mnt);
                 return Err(format!("Failed mounting {rootfs_path} read-only for CT backup"));
             }
+            for (mp_src, mp_rel) in &raw_mps {
+                let mp_mnt = mnt.join(mp_rel);
+                if mp_mnt.is_dir() && Path::new(mp_src).is_file() {
+                    if tokio::process::Command::new("mount")
+                        .args(["-o", "loop,ro", mp_src.as_str(), &mp_mnt.to_string_lossy()])
+                        .status()
+                        .await
+                        .map(|s| s.success())
+                        .unwrap_or(false)
+                    {
+                        mounted_mps.push(mp_mnt);
+                    }
+                }
+            }
             tmp_mnt = Some(mnt.clone());
             mnt
         }
@@ -383,24 +553,26 @@ pub async fn create_ct_backup_in(
     let archive_str = archive_path.to_string_lossy().to_string();
     let meta_str = meta_stage.to_string_lossy().to_string();
     let root_str = src_root.to_string_lossy().to_string();
+    let mut t_args: Vec<&str> = vec!["--numeric-owner"];
+    if running_ct {
+        t_args.extend(["--exclude=./proc/*", "--exclude=./sys/*", "--exclude=./dev/*", "--exclude=./run/*"]);
+    } else if mounted_mps.is_empty() {
+        t_args.push("--one-file-system");
+    }
+    t_args.extend([
+        flag, "-cf", archive_str.as_str(),
+        "-C", meta_str.as_str(), "./etc/vzdump/pct.conf",
+        "-C", root_str.as_str(), ".",
+    ]);
     let out = tokio::process::Command::new("tar")
-        .args([
-            "--numeric-owner",
-            "--one-file-system",
-            flag,
-            "-cf",
-            archive_str.as_str(),
-            "-C",
-            meta_str.as_str(),
-            "./etc/vzdump/pct.conf",
-            "-C",
-            root_str.as_str(),
-            ".",
-        ])
+        .args(&t_args)
         .output()
         .await
         .map_err(|e| format!("tar ct backup failed: {e}"))?;
 
+    for mp in mounted_mps.into_iter().rev() {
+        let _ = tokio::process::Command::new("umount").arg(&mp).status().await;
+    }
     if let Some(mnt) = tmp_mnt {
         let _ = tokio::process::Command::new("umount").arg(&mnt).status().await;
         let _ = fs::remove_dir(&mnt);
@@ -499,15 +671,97 @@ pub async fn restore_backup_opts(
 
     let zflag = if clean.ends_with(".gz") { "-z" } else { "--zstd" };
     if clean.starts_with("cero-backup-vm-") {
+        let ts = now_secs();
+        let stage = PathBuf::from(format!("/tmp/cero-vmrest-{ts}"));
+        fs::create_dir_all(&stage).map_err(|e| format!("mkdir stage failed: {e}"))?;
         let out = tokio::process::Command::new("tar")
-            .args([zflag, "-xf", &archive_path.to_string_lossy(), "-C", DATA_ROOT])
+            .args([zflag, "-xf", &archive_path.to_string_lossy(), "-C", &stage.to_string_lossy()])
             .output()
             .await
             .map_err(|e| format!("tar restore failed: {e}"))?;
         if !out.status.success() {
+            let _ = fs::remove_dir_all(&stage);
             return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
         }
-        return Ok(format!("Restored VM backup {clean}"));
+        let mut cfg_opt: Option<crate::kvm::VmConfig> = None;
+        if let Ok(entries) = fs::read_dir(stage.join("vms")) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.extension().and_then(|s| s.to_str()) == Some("json") {
+                    if let Ok(raw) = fs::read_to_string(&p) {
+                        if let Ok(c) = serde_json::from_str::<crate::kvm::VmConfig>(&raw) {
+                            cfg_opt = Some(c);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let Some(mut cfg) = cfg_opt else {
+            let _ = fs::remove_dir_all(&stage);
+            return Err(format!("No VM config found in {clean}"));
+        };
+        let orig_id = cfg.id;
+        let new_id = if let Some(tid) = opts.target_id {
+            if tid != orig_id {
+                if let Some(owner) = crate::kvm::guest_id_in_use(tid) {
+                    let _ = fs::remove_dir_all(&stage);
+                    return Err(format!("Target VM ID {tid} is already used by {owner}"));
+                }
+            }
+            tid
+        } else {
+            orig_id
+        };
+        if let Some(n) = opts.target_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            cfg.name = n.to_string();
+        }
+        if let Some(br) = opts.bridge.as_deref().and_then(|b| crate::kvm::sanitize_tag(b).ok()) {
+            cfg.bridge = br;
+        }
+        let dst_storage = opts
+            .target_storage
+            .as_deref()
+            .and_then(|s| crate::kvm::sanitize_tag(s).ok())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| if cfg.storage.is_empty() { "local".into() } else { cfg.storage.clone() });
+        cfg.id = new_id;
+        cfg.storage = dst_storage.clone();
+        cfg.vnc_port = 5900 + ((new_id % 900) as u16);
+
+        let src_primary = stage.join(format!("images/vm-{orig_id}.qcow2"));
+        let dst_primary = vm_disk_path_for(new_id, &dst_storage);
+        if let Some(par) = dst_primary.parent() {
+            let _ = fs::create_dir_all(par);
+        }
+        if src_primary.exists() && fs::rename(&src_primary, &dst_primary).is_err() {
+            fs::copy(&src_primary, &dst_primary).map_err(|e| format!("copy primary disk failed: {e}"))?;
+        }
+        for (z_idx, _) in cfg.extra_disks.iter().enumerate() {
+            let d_idx = z_idx + 1;
+            let src_ext = stage.join(format!("images/vm-{orig_id}-disk-{d_idx}.qcow2"));
+            if src_ext.exists() {
+                let dst_ext = crate::kvm::vm_extra_disk_path_for(new_id, d_idx, &dst_storage);
+                if let Some(par) = dst_ext.parent() {
+                    let _ = fs::create_dir_all(par);
+                }
+                if fs::rename(&src_ext, &dst_ext).is_err() {
+                    let _ = fs::copy(&src_ext, &dst_ext);
+                }
+            }
+            if let Some(m) = cfg.extra_disk_meta.get_mut(z_idx) {
+                m.storage = dst_storage.clone();
+            }
+        }
+        let src_efi = stage.join(format!("vms/vm-{orig_id}-efivars.fd"));
+        if src_efi.is_file() {
+            let dst_efi = Path::new(DATA_ROOT).join("vms").join(format!("vm-{new_id}-efivars.fd"));
+            let _ = fs::copy(&src_efi, &dst_efi);
+        }
+        let _ = fs::remove_dir_all(&stage);
+        fs::write(vm_config_path(new_id), serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+        return Ok(format!("Restored VM {new_id} ('{}') from {clean}", cfg.name));
     }
 
     if clean.starts_with("cero-backup-ct-") {
@@ -617,6 +871,37 @@ pub async fn restore_backup_opts(
         .unwrap_or_default();
     let _ = fs::remove_dir_all(target_extract_dir.join("etc/vzdump"));
 
+    // Extract pct.conf mp0..mp7 directories into separate allocated .raw loop volumes before packing rootfs
+    let mut restored_mp_lines: Vec<String> = Vec::new();
+    for line in pct_raw.lines() {
+        let t = line.trim();
+        for idx in 0..8usize {
+            let key = format!("mp{idx}:");
+            if let Some(rest) = t.strip_prefix(&key) {
+                let mut mp_rel = String::new();
+                let mut mp_gb = 8u64;
+                for kv in rest.split(',') {
+                    let kv = kv.trim();
+                    if let Some(m) = kv.strip_prefix("mp=") {
+                        mp_rel = m.trim().trim_start_matches('/').to_string();
+                    } else if let Some(sz) = kv.strip_prefix("size=") {
+                        if let Some(n) = sz.trim().strip_suffix('G').and_then(|s| s.parse::<u64>().ok()) {
+                            mp_gb = n.clamp(1, 4096);
+                        }
+                    }
+                }
+                if !mp_rel.is_empty() && !mp_rel.contains("..") {
+                    let mp_src_dir = target_extract_dir.join(&mp_rel);
+                    let mp_raw = images_dir.join(format!("ct-{ct_name}-mp{idx}.raw"));
+                    if mp_src_dir.is_dir() && matches!(pack_dir_into_raw(&mp_src_dir, &mp_raw, mp_gb), Ok(true)) {
+                        let _ = fs::create_dir_all(&mp_src_dir);
+                        restored_mp_lines.push(format!("lxc.mount.entry = {} {mp_rel} ext4 loop,create=dir 0 0", mp_raw.display()));
+                    }
+                }
+            }
+        }
+    }
+
     // Always pack directory rootfs into an isolated .raw ext4 loop disk so df -h and quota match CT disk size
     if !used_raw {
         let requested_gb = opts
@@ -677,7 +962,17 @@ pub async fn restore_backup_opts(
         cfg = format!("{}\n", lines.join("\n"));
     }
     if let Some(cid) = opts.target_id {
-        cfg.push_str(&format!("# cero-ctid: {cid}\nlxc.net.0.veth.pair = veth{cid}i0\n"));
+        let mut lines: Vec<String> = cfg
+            .lines()
+            .filter(|l| !l.trim().starts_with("# cero-ctid:") && !l.trim().starts_with("lxc.net.0.veth.pair"))
+            .map(String::from)
+            .collect();
+        lines.push(format!("# cero-ctid: {cid}"));
+        lines.push(format!("lxc.net.0.veth.pair = veth{cid}i0"));
+        cfg = format!("{}\n", lines.join("\n"));
+    }
+    for ml in &restored_mp_lines {
+        cfg.push_str(&format!("{ml}\n"));
     }
     if let Some(br) = opts.bridge.as_deref().and_then(|b| crate::kvm::sanitize_tag(b).ok()) {
         let mut lines: Vec<String> = cfg
@@ -827,12 +1122,24 @@ pub fn build_lxc_config_from_pct(ct_name: &str, pct_conf: &str) -> String {
     let mut net_name = "eth0".to_string();
     let mut ipv4_cidr: Option<String> = None;
     let mut ipv4_gw: Option<String> = None;
+    let mut ipv6_cidr: Option<String> = None;
+    let mut ipv6_gw: Option<String> = None;
     let mut hwaddr: Option<String> = None;
+    let mut vlan_tag: Option<u16> = None;
+    let mut rate_mbps: Option<u32> = None;
     let mut nesting = false;
+    let mut unprivileged = false;
+    let mut protection = false;
     let mut onboot = false;
+    let mut ctid_hint: Option<u32> = None;
+    let mut tags_hint = String::new();
 
     for line in pct_conf.lines() {
         let line = line.trim();
+        if let Some(rest) = line.strip_prefix("# cero-ctid:") {
+            ctid_hint = rest.trim().parse::<u32>().ok();
+            continue;
+        }
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
@@ -866,6 +1173,9 @@ pub fn build_lxc_config_from_pct(ct_name: &str, pct_conf: &str) -> String {
                     }
                 }
                 "onboot" => onboot = v == "1",
+                "unprivileged" => unprivileged = v == "1",
+                "protection" => protection = v == "1",
+                "tags" => tags_hint = v.replace(';', ","),
                 "features" => {
                     if v.contains("nesting=1") {
                         nesting = true;
@@ -892,11 +1202,25 @@ pub fn build_lxc_config_from_pct(ct_name: &str, pct_conf: &str) -> String {
                             if !gw.is_empty() && gw.chars().all(|c| c.is_ascii_digit() || c == '.') {
                                 ipv4_gw = Some(gw.to_string());
                             }
+                        } else if let Some(ip6) = kv.strip_prefix("ip6=") {
+                            let ip6 = ip6.trim();
+                            if ip6.contains('/') {
+                                ipv6_cidr = Some(ip6.to_string());
+                            }
+                        } else if let Some(gw6) = kv.strip_prefix("gw6=") {
+                            let gw6 = gw6.trim();
+                            if !gw6.is_empty() && gw6 != "auto" {
+                                ipv6_gw = Some(gw6.to_string());
+                            }
                         } else if let Some(mac) = kv.strip_prefix("hwaddr=") {
                             let mac = mac.trim();
                             if mac.len() == 17 && mac.chars().all(|c| c.is_ascii_hexdigit() || c == ':') {
                                 hwaddr = Some(mac.to_string());
                             }
+                        } else if let Some(tg) = kv.strip_prefix("tag=") {
+                            vlan_tag = tg.trim().parse::<u16>().ok().filter(|n| (1..=4094).contains(n));
+                        } else if let Some(rt) = kv.strip_prefix("rate=") {
+                            rate_mbps = rt.trim().parse::<u32>().ok().filter(|r| *r > 0);
                         }
                     }
                 }
@@ -933,14 +1257,38 @@ pub fn build_lxc_config_from_pct(ct_name: &str, pct_conf: &str) -> String {
     if let Some(gw) = ipv4_gw {
         cfg.push_str(&format!("lxc.net.0.ipv4.gateway = {gw}\n"));
     }
+    if let Some(ip6) = ipv6_cidr {
+        cfg.push_str(&format!("lxc.net.0.ipv6.address = {ip6}\n"));
+    }
+    if let Some(gw6) = ipv6_gw {
+        cfg.push_str(&format!("lxc.net.0.ipv6.gateway = {gw6}\n"));
+    }
     if let Some(mac) = hwaddr {
         cfg.push_str(&format!("lxc.net.0.hwaddr = {mac}\n"));
+    }
+    if let Some(v) = vlan_tag {
+        cfg.push_str(&format!("# cero-vlan: {v}\n"));
+    }
+    if let Some(r) = rate_mbps {
+        cfg.push_str(&format!("# cero-rate: {r}\n"));
     }
     if let Some(sw) = swap_mb {
         cfg.push_str(&format!("lxc.cgroup2.memory.swap.max = {sw}M\n"));
     }
     if onboot {
         cfg.push_str("lxc.start.auto = 1\n");
+    }
+    if unprivileged {
+        cfg.push_str("lxc.idmap = u 0 100000 65536\nlxc.idmap = g 0 100000 65536\n");
+    }
+    if protection {
+        cfg.push_str("# cero-protection: 1\n");
+    }
+    if !tags_hint.is_empty() {
+        cfg.push_str(&format!("# cero-tags: {tags_hint}\n"));
+    }
+    if let Some(cid) = ctid_hint {
+        cfg.push_str(&format!("# cero-ctid: {cid}\nlxc.net.0.veth.pair = veth{cid}i0\n"));
     }
     if nesting {
         cfg.push_str("lxc.apparmor.allow_nesting = 1\n");
@@ -955,9 +1303,17 @@ pub fn delete_backup(name: &str) -> Result<(), String> {
     delete_backup_in(None, name)
 }
 
-pub fn delete_backup_in(storage: Option<&str>, name: &str) -> Result<(), String> {
+pub fn delete_backup_in_dir(dir: &Path, name: &str) -> Result<(), String> {
     let clean = sanitize_filename(name)?;
-    fs::remove_file(backups_dir_for(storage).join(clean)).map_err(|e| e.to_string())
+    if dir.join(format!("{clean}.protected")).exists() {
+        return Err(format!("Backup '{clean}' is protected — unlock it before deleting"));
+    }
+    let _ = fs::remove_file(dir.join(format!("{clean}.notes")));
+    fs::remove_file(dir.join(clean)).map_err(|e| e.to_string())
+}
+
+pub fn delete_backup_in(storage: Option<&str>, name: &str) -> Result<(), String> {
+    delete_backup_in_dir(&backups_dir_for(storage), name)
 }
 
 fn now_secs() -> u64 {
@@ -1047,8 +1403,12 @@ pub async fn run_due_schedules() {
             for ct in ct_targets {
                 let _ = create_ct_backup_in(&ct, st, &sched.compression).await;
                 if let Ok(all) = list_backups_in(st) {
-                    let prefix = format!("cero-backup-ct-{ct}-");
-                    let matching: Vec<_> = all.into_iter().filter(|b| b.name.starts_with(&prefix)).collect();
+                    let p_vzdump = format!("vzdump-lxc-{ct}-");
+                    let p_cero = format!("cero-backup-ct-{ct}-");
+                    let matching: Vec<_> = all
+                        .into_iter()
+                        .filter(|b| !b.protected && (b.name.starts_with(&p_vzdump) || b.name.starts_with(&p_cero)))
+                        .collect();
                     for old in matching.into_iter().skip(keep) {
                         let _ = delete_backup_in(st, &old.name);
                     }
@@ -1068,7 +1428,10 @@ pub async fn run_due_schedules() {
                 let _ = create_vm_backup_in(vmid, st, &sched.compression).await;
                 if let Ok(all) = list_backups_in(st) {
                     let prefix = format!("cero-backup-vm-{vmid}-");
-                    let matching: Vec<_> = all.into_iter().filter(|b| b.name.starts_with(&prefix)).collect();
+                    let matching: Vec<_> = all
+                        .into_iter()
+                        .filter(|b| !b.protected && b.name.starts_with(&prefix))
+                        .collect();
                     for old in matching.into_iter().skip(keep) {
                         let _ = delete_backup_in(st, &old.name);
                     }
@@ -1373,6 +1736,10 @@ fn parse_vma_qemu_conf(vmid: u32, filename: &str, conf: &str, disk_bytes: u64) -
         startup_delay: 0,
         tags: Vec::new(),
         pending: std::collections::BTreeMap::new(),
+        os_type: "linux".into(),
+        secure_boot: false,
+        protection: false,
+        extra_disk_meta: Vec::new(),
     }
 }
 
@@ -1613,6 +1980,34 @@ mod tests {
         assert!(sz >= 4096);
         let disk_head = fs::read(&raw).unwrap();
         assert_eq!(&disk_head[0..4], b"CERO");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preserves_pct_protection_tags_and_enforces_backup_lock() {
+        let cfg = build_lxc_config_from_pct(
+            "app1",
+            "arch: amd64\ncores: 2\nmemory: 1024\nunprivileged: 1\nprotection: 1\ntags: prod;web\n# cero-ctid: 105\nnet0: name=eth0,bridge=vmbr0,ip=10.0.0.5/24,ip6=fd00::5/64,tag=20,rate=50\n",
+        );
+        assert!(cfg.contains("lxc.idmap = u 0 100000 65536"));
+        assert!(cfg.contains("# cero-protection: 1"));
+        assert!(cfg.contains("# cero-tags: prod,web"));
+        assert!(cfg.contains("# cero-ctid: 105"));
+        assert!(cfg.contains("lxc.net.0.ipv6.address = fd00::5/64"));
+        assert!(cfg.contains("# cero-vlan: 20"));
+        assert!(cfg.contains("# cero-rate: 50"));
+
+        let dir = std::env::temp_dir().join("cero_bak_protect_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("test-bak.tar.zst"), b"dummy").unwrap();
+        let locked = set_backup_protection_in_dir(&dir, "test-bak.tar.zst", Some(true), Some("keep gold".into())).unwrap();
+        assert!(locked.protected);
+        assert_eq!(locked.notes, "keep gold");
+        assert!(delete_backup_in_dir(&dir, "test-bak.tar.zst").is_err());
+        let unlocked = set_backup_protection_in_dir(&dir, "test-bak.tar.zst", Some(false), None).unwrap();
+        assert!(!unlocked.protected);
+        assert!(delete_backup_in_dir(&dir, "test-bak.tar.zst").is_ok());
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -31,8 +31,8 @@ use cero_core::backup::{
     add_schedule, backups_dir_for, create_ct_backup_in, create_vm_backup_opts, delete_backup_in,
     delete_schedule, encrypt_backup_in, extract_backup_file, get_remote_backup_config,
     list_backup_files, list_backups_in, list_schedules, restore_backup_opts,
-    save_remote_backup_config, sync_backup_to_remote, AddScheduleRequest, RemoteBackupConfig,
-    RestoreOptions,
+    save_remote_backup_config, set_backup_protection_in, sync_backup_to_remote,
+    AddScheduleRequest, RemoteBackupConfig, RestoreOptions,
 };
 use cero_core::cluster::{
     add_cluster_node, create_cluster, delete_ha_affinity, delete_ha_group, delete_ha_resource,
@@ -53,21 +53,23 @@ use cero_core::firewall::{
     list_security_groups, read_firewall_log, save_fw_options, AddFirewallRuleRequest, FwOptions,
 };
 use cero_core::kvm::{
-    add_vm_disk, change_vm_cdrom, clone_vm_opts, convert_to_template, create_snapshot, create_vm,
-    delete_mapping, delete_snapshot, delete_vm, ensure_dirs, generate_cloudinit_iso, get_vm_config,
-    import_vm_disk, list_mappings, list_pci_devices, list_snapshots, list_usb_devices, list_vms,
-    move_vm_disk, qmp_hotplug_disk, qmp_hotplug_memory, qmp_hotplug_nic, qmp_hotplug_vcpu,
-    qmp_live_rollback, qmp_live_snapshot, qmp_monitor_command, qmp_shutdown, qmp_simple_action,
-    record_snapshot_meta, remove_vm_extra_disk, resize_vm_disk, rollback_snapshot, sanitize_tag,
-    start_vm, stop_vm, update_vm, upsert_mapping, vm_serial_path, CloudInitConfig,
-    CreateVmRequest, ResourceMapping, UpdateVmRequest,
+    add_vm_disk_opts, change_vm_cdrom, clone_vm_opts, convert_to_template, create_snapshot,
+    create_vm, delete_mapping, delete_snapshot, delete_vm, ensure_dirs, generate_cloudinit_iso,
+    get_vm_config, import_vm_disk, list_mappings, list_pci_devices, list_snapshots,
+    list_usb_devices, list_vms, move_vm_disk, qmp_hotplug_disk, qmp_hotplug_memory,
+    qmp_hotplug_nic, qmp_hotplug_vcpu, qmp_live_rollback, qmp_live_snapshot, qmp_monitor_command,
+    qmp_shutdown, qmp_simple_action, record_snapshot_meta, remove_vm_extra_disk,
+    resize_vm_disk_idx, rollback_snapshot, sanitize_tag, start_vm, stop_vm, update_vm,
+    upsert_mapping, vm_serial_path, CloudInitConfig, CreateVmRequest, ResourceMapping,
+    UpdateVmRequest,
 };
 use cero_core::lxc::{
-    clone_container, container_action, convert_ct_to_template, create_container,
-    create_ct_snapshot_named, delete_ct_snapshot, delete_lxc_template_in, download_lxc_template_in,
-    download_lxc_template_url_in, list_containers, list_ct_snapshots, list_local_lxc_templates_in,
-    list_lxc_templates, move_ct_volume, resize_ct_disk_opts, rollback_ct_snapshot,
-    templates_cache_dir_for, update_container, CreateContainerRequest, UpdateContainerRequest,
+    clone_container_opts, container_action, convert_ct_to_template, create_container,
+    create_ct_snapshot_named, delete_ct_snapshot, delete_lxc_template_in,
+    download_lxc_template_in, download_lxc_template_url_in, list_containers, list_ct_snapshots,
+    list_local_lxc_templates_in, list_lxc_templates, move_ct_volume, read_ct_extended_meta,
+    resize_ct_disk_opts, rollback_ct_snapshot, templates_cache_dir_for, update_container,
+    CreateContainerRequest, UpdateContainerRequest,
 };
 use cero_core::network::{
     add_bond, add_bridge, add_vlan, apply_network, delete_interface, get_network_pending_diff,
@@ -130,8 +132,29 @@ struct CloneVmRequest {
 }
 
 #[derive(Deserialize)]
+struct CloneCtRequest {
+    name: String,
+    target_id: Option<u32>,
+    target_storage: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct AddDiskRequest {
     size_gb: u64,
+    storage: Option<String>,
+    bus: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ResizeVmDiskRequest {
+    size_gb: u64,
+    disk_idx: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct BackupProtectRequest {
+    protected: Option<bool>,
+    notes: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -504,6 +527,7 @@ async fn main() {
         .route("/api/v1/backups/upload", post(api_upload_backup).layer(DefaultBodyLimit::disable()))
         .route("/api/v1/backups/{name}", delete(api_delete_backup))
         .route("/api/v1/backups/{name}/restore", post(api_restore_backup))
+        .route("/api/v1/backups/{name}/protect", post(api_protect_backup))
         .route("/api/v1/backups/{name}/encrypt", post(api_encrypt_backup))
         .route("/api/v1/backups/{name}/sync", post(api_sync_backup))
         .route("/api/v1/backups/{name}/files", get(api_list_backup_files))
@@ -670,7 +694,10 @@ async fn ws_vnc_proxy(
     Path(id): Path<u32>,
     ws: WebSocketUpgrade,
 ) -> impl IntoResponse {
-    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    let info = match require_auth(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    if !can_access_object(&info, &format!("/vms/{id}"), false) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /vms/{id}") }))).into_response();
+    }
     let cfg = match get_vm_config(id) {
         Ok(c) => c,
         Err(e) => return (StatusCode::NOT_FOUND, Json(json!({ "error": e }))).into_response(),
@@ -716,11 +743,46 @@ async fn ws_shell(
     Query(q): Query<ShellQuery>,
     ws: WebSocketUpgrade,
 ) -> impl IntoResponse {
-    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    let info = match require_auth(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
     let target = q.target.unwrap_or_else(|| "host".into());
+    if let Some(ct) = target.strip_prefix("lxc:") {
+        if !can_access_object(&info, &format!("/cts/{ct}"), true) {
+            return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /cts/{ct}") }))).into_response();
+        }
+    } else if let Some(vid) = target.strip_prefix("serial:") {
+        if !can_access_object(&info, &format!("/vms/{vid}"), true) {
+            return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /vms/{vid}") }))).into_response();
+        }
+    } else if !info.is_admin() {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "Administrator role required for host shell" }))).into_response();
+    }
     let cols = q.cols.unwrap_or(100).clamp(40, 240);
     let rows = q.rows.unwrap_or(28).clamp(12, 100);
     ws.on_upgrade(move |socket| handle_shell_socket(socket, target, cols, rows)).into_response()
+}
+
+fn resize_pty_tree(root_pid: u32, cols: u16, rows: u16) {
+    let mut queue = std::collections::VecDeque::from([root_pid]);
+    let mut seen = std::collections::HashSet::new();
+    let cols_s = cols.to_string();
+    let rows_s = rows.to_string();
+    while let Some(pid) = queue.pop_front() {
+        if !seen.insert(pid) || seen.len() > 24 {
+            continue;
+        }
+        if let Ok(link) = fs::read_link(format!("/proc/{pid}/fd/0")) {
+            if link.to_string_lossy().contains("pts/") {
+                let _ = std::process::Command::new("stty")
+                    .args(["-F", &format!("/proc/{pid}/fd/0"), "cols", &cols_s, "rows", &rows_s])
+                    .status();
+            }
+        }
+        if let Ok(kids) = fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")) {
+            for k in kids.split_whitespace().filter_map(|s| s.parse::<u32>().ok()) {
+                queue.push_back(k);
+            }
+        }
+    }
 }
 
 async fn handle_shell_socket(ws: WebSocket, target: String, cols: u16, rows: u16) {
@@ -757,10 +819,17 @@ async fn handle_shell_socket(ws: WebSocket, target: String, cols: u16, rows: u16
 
     let shell_cmd = if let Some(ct) = target.strip_prefix("lxc:") {
         let Ok(clean) = sanitize_tag(ct) else { return };
-        // Allocate an in-container PTY via script so /bin/login displays the TTY login prompt immediately
-        format!(
-            "stty cols {cols} rows {rows} 2>/dev/null; exec lxc-attach -n {clean} -- /bin/sh -c 'export TERM=xterm-256color; if [ -x /usr/bin/script ] && [ -x /bin/login ]; then exec /usr/bin/script -qfc /bin/login /dev/null; elif [ -x /bin/bash ]; then exec /bin/bash -l; else exec /bin/sh -l; fi'"
-        )
+        let (_, _, _, cmode, _) = read_ct_extended_meta(&clean);
+        if cmode == "shell" {
+            format!(
+                "stty cols {cols} rows {rows} 2>/dev/null; exec lxc-attach -n {clean} -- /bin/sh -c 'export TERM=xterm-256color; if [ -x /bin/bash ]; then exec /bin/bash -l; else exec /bin/sh -l; fi'"
+            )
+        } else {
+            // Allocate an in-container PTY via script so /bin/login displays the TTY login prompt immediately
+            format!(
+                "stty cols {cols} rows {rows} 2>/dev/null; exec lxc-attach -n {clean} -- /bin/sh -c 'export TERM=xterm-256color; if [ -x /usr/bin/script ] && [ -x /bin/login ]; then exec /usr/bin/script -qfc /bin/login /dev/null; elif [ -x /bin/bash ]; then exec /bin/bash -l; else exec /bin/sh -l; fi'"
+            )
+        }
     } else {
         format!("stty cols {cols} rows {rows} 2>/dev/null; exec /bin/bash -l")
     };
@@ -773,6 +842,7 @@ async fn handle_shell_socket(ws: WebSocket, target: String, cols: u16, rows: u16
         .env("COLUMNS", cols.to_string())
         .env("LINES", rows.to_string());
     let Ok(mut child) = cmd.spawn() else { return };
+    let child_pid = child.id();
     let Some(mut stdin) = child.stdin.take() else { return };
     let Some(mut stdout) = child.stdout.take() else { return };
     let Some(mut stderr) = child.stderr.take() else { return };
@@ -796,7 +866,18 @@ async fn handle_shell_socket(ws: WebSocket, target: String, cols: u16, rows: u16
     let in_task = tokio::spawn(async move {
         while let Some(Ok(msg)) = ws_rx.next().await {
             match msg {
-                Message::Text(txt) => { if stdin.write_all(txt.as_bytes()).await.is_err() { break; } let _ = stdin.flush().await; }
+                Message::Text(txt) => {
+                    if let Some(dim) = txt.strip_prefix("\x1bcero-resize:") {
+                        if let (Some((cs, rs)), Some(pid)) = (dim.trim().split_once('x'), child_pid) {
+                            if let (Ok(c), Ok(r)) = (cs.parse::<u16>(), rs.parse::<u16>()) {
+                                resize_pty_tree(pid, c.clamp(40, 300), r.clamp(10, 120));
+                            }
+                        }
+                        continue;
+                    }
+                    if stdin.write_all(txt.as_bytes()).await.is_err() { break; }
+                    let _ = stdin.flush().await;
+                }
                 Message::Close(_) => break,
                 _ => {}
             }
@@ -815,7 +896,7 @@ async fn api_list_vms(State(state): State<AppState>, headers: HeaderMap) -> impl
 }
 
 async fn api_create_vm(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<CreateVmRequest>) -> impl IntoResponse {
-    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
     let name = req.name.clone();
     match create_vm(req) {
         Ok(vm) => { state.tasks.record_instant("vm-create", &format!("vm-{} ({name})", vm.config.id), &Ok(())).await; (StatusCode::CREATED, Json(json!({ "data": vm }))).into_response() }
@@ -946,7 +1027,10 @@ async fn api_rollback_snap(State(state): State<AppState>, headers: HeaderMap, Pa
 }
 
 async fn api_delete_snap(State(state): State<AppState>, headers: HeaderMap, Path((id, name)): Path<(u32, String)>) -> impl IntoResponse {
-    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    if !can_access_object(&info, &format!("/vms/{id}"), true) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /vms/{id}") }))).into_response();
+    }
     let res = delete_snapshot(id, &name);
     state.tasks.record_instant("snapshot-delete", &format!("vm-{id}@{name}"), &res).await;
     match res {
@@ -1040,9 +1124,23 @@ async fn api_restore_backup(
 }
 
 async fn api_delete_backup(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<StorageQuery>, Path(name): Path<String>) -> impl IntoResponse {
-    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
     match delete_backup_in(q.storage.as_deref(), &name) {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_protect_backup(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<StorageQuery>,
+    Path(name): Path<String>,
+    Json(req): Json<BackupProtectRequest>,
+) -> impl IntoResponse {
+    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    match set_backup_protection_in(q.storage.as_deref(), &name, req.protected, req.notes) {
+        Ok(entry) => Json(json!({ "ok": true, "data": entry })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
 }
@@ -1056,7 +1154,7 @@ async fn api_list_cts(State(state): State<AppState>, headers: HeaderMap) -> impl
 }
 
 async fn api_create_ct(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<CreateContainerRequest>) -> impl IntoResponse {
-    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
     let name = req.name.clone();
     let tid = state.tasks.start("ct-create", &name).await;
     let res = tokio::task::spawn_blocking(move || create_container(req))
@@ -1137,12 +1235,18 @@ async fn api_move_ct_volume(
     }
 }
 
-async fn api_clone_ct(State(state): State<AppState>, headers: HeaderMap, Path(name): Path<String>, Json(req): Json<CloneVmRequest>) -> impl IntoResponse {
+async fn api_clone_ct(State(state): State<AppState>, headers: HeaderMap, Path(name): Path<String>, Json(req): Json<CloneCtRequest>) -> impl IntoResponse {
     let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
     if !can_access_object(&info, &format!("/cts/{name}"), true) {
         return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /cts/{name}") }))).into_response();
     }
-    let res = clone_container(&name, &req.name);
+    let src_c = name.clone();
+    let dst_c = req.name.clone();
+    let tid = req.target_id;
+    let tst = req.target_storage.clone();
+    let res = tokio::task::spawn_blocking(move || clone_container_opts(&src_c, &dst_c, tid, tst.as_deref()))
+        .await
+        .unwrap_or_else(|e| Err(format!("ct-clone task panicked: {e}")));
     state.tasks.record_instant("ct-clone", &format!("{name}->{}", req.name), &res.as_ref().map(|_| ()).map_err(|e| e.clone())).await;
     match res {
         Ok(msg) => (StatusCode::CREATED, Json(json!({ "ok": true, "message": msg }))).into_response(),
@@ -1185,7 +1289,7 @@ async fn api_list_isos(State(state): State<AppState>, headers: HeaderMap, Query(
 }
 
 async fn api_download_iso(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<StorageQuery>, Json(req): Json<DownloadIsoRequest>) -> impl IntoResponse {
-    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
     let fname = req.filename.clone();
     let tid = state.tasks.start("iso-download", &fname).await;
     match download_iso_in(q.storage.as_deref(), req).await {
@@ -1195,7 +1299,7 @@ async fn api_download_iso(State(state): State<AppState>, headers: HeaderMap, Que
 }
 
 async fn api_upload_iso(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<StorageQuery>, mut multipart: Multipart) -> impl IntoResponse {
-    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
     let dir = isos_dir_for(q.storage.as_deref());
     let _ = fs::create_dir_all(&dir);
     while let Ok(Some(mut field)) = multipart.next_field().await {
@@ -1222,7 +1326,7 @@ async fn api_upload_iso(State(state): State<AppState>, headers: HeaderMap, Query
 }
 
 async fn api_delete_iso(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<StorageQuery>, Path(name): Path<String>) -> impl IntoResponse {
-    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
     let res = delete_iso_in(q.storage.as_deref(), &name);
     state.tasks.record_instant("iso-delete", &name, &res).await;
     match res {
@@ -1237,7 +1341,7 @@ async fn api_get_cluster(State(state): State<AppState>, headers: HeaderMap) -> i
 }
 
 async fn api_create_cluster(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<CreateClusterRequest>) -> impl IntoResponse {
-    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
     match create_cluster(req) {
         Ok(c) => { state.tasks.record_instant("cluster-create", &c.cluster_name, &Ok(())).await; (StatusCode::CREATED, Json(json!({ "data": c }))).into_response() }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
@@ -1245,7 +1349,7 @@ async fn api_create_cluster(State(state): State<AppState>, headers: HeaderMap, J
 }
 
 async fn api_join_cluster(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<JoinNodeRequest>) -> impl IntoResponse {
-    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
     let n = req.name.clone();
     match add_cluster_node(req) {
         Ok(c) => { state.tasks.record_instant("cluster-join", &n, &Ok(())).await; Json(json!({ "data": c })).into_response() }
@@ -1254,7 +1358,7 @@ async fn api_join_cluster(State(state): State<AppState>, headers: HeaderMap, Jso
 }
 
 async fn api_remove_cluster_node(State(state): State<AppState>, headers: HeaderMap, Path(name): Path<String>) -> impl IntoResponse {
-    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
     match remove_cluster_node(&name) {
         Ok(c) => { state.tasks.record_instant("cluster-remove", &name, &Ok(())).await; Json(json!({ "data": c })).into_response() }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
@@ -1267,7 +1371,7 @@ async fn api_list_ha(State(state): State<AppState>, headers: HeaderMap) -> impl 
 }
 
 async fn api_upsert_ha(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<UpsertHaRequest>) -> impl IntoResponse {
-    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
     let vmid = req.vmid;
     match upsert_ha_resource(req) {
         Ok(list) => { state.tasks.record_instant("ha-policy", &format!("vm-{vmid}"), &Ok(())).await; Json(json!({ "data": list })).into_response() }
@@ -1276,7 +1380,7 @@ async fn api_upsert_ha(State(state): State<AppState>, headers: HeaderMap, Json(r
 }
 
 async fn api_delete_ha(State(state): State<AppState>, headers: HeaderMap, Path(vmid): Path<u32>) -> impl IntoResponse {
-    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
     match delete_ha_resource(vmid) {
         Ok(list) => Json(json!({ "data": list })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
@@ -1289,7 +1393,7 @@ async fn api_list_fw(State(state): State<AppState>, headers: HeaderMap) -> impl 
 }
 
 async fn api_add_fw(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<AddFirewallRuleRequest>) -> impl IntoResponse {
-    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
     match add_rule(req) {
         Ok(rules) => { state.tasks.record_instant("firewall-add", "datacenter", &Ok(())).await; (StatusCode::CREATED, Json(json!({ "data": rules }))).into_response() }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
@@ -1297,7 +1401,7 @@ async fn api_add_fw(State(state): State<AppState>, headers: HeaderMap, Json(req)
 }
 
 async fn api_delete_fw(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<u32>) -> impl IntoResponse {
-    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
     match delete_rule(id) {
         Ok(rules) => Json(json!({ "data": rules })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
@@ -1305,7 +1409,7 @@ async fn api_delete_fw(State(state): State<AppState>, headers: HeaderMap, Path(i
 }
 
 async fn api_apply_fw(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
-    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
     let res = apply_nftables();
     state.tasks.record_instant("firewall-apply", "nftables", &res).await;
     match res {
@@ -1338,7 +1442,7 @@ async fn api_revert_network(State(state): State<AppState>, headers: HeaderMap) -
 }
 
 async fn api_add_bridge(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<CreateBridgeRequest>) -> impl IntoResponse {
-    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
     let name = req.name.clone();
     let res = add_bridge(req);
     state.tasks.record_instant("network-bridge", &name, &res).await;
@@ -1364,14 +1468,23 @@ async fn api_vm_cloudinit(
     Path(id): Path<u32>,
     Json(req): Json<CloudInitConfig>,
 ) -> impl IntoResponse {
-    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    if !can_access_object(&info, &format!("/vms/{id}"), true) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /vms/{id}") }))).into_response();
+    }
     let res = generate_cloudinit_iso(id, req);
+    let mut live_reloaded = false;
+    if let Ok(ref path) = res {
+        if qmp_monitor_command(id, &format!("change cloudinit0 \"{path}\"")).await.is_ok() {
+            live_reloaded = true;
+        }
+    }
     state
         .tasks
         .record_instant("vm-cloudinit", &format!("vm/{id}"), &res.as_ref().map(|_| ()).map_err(|e| e.clone()))
         .await;
     match res {
-        Ok(path) => Json(json!({ "ok": true, "iso": path })).into_response(),
+        Ok(path) => Json(json!({ "ok": true, "iso": path, "live_reloaded": live_reloaded })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
 }
@@ -1553,7 +1666,7 @@ async fn api_add_vm_disk(
     Json(req): Json<AddDiskRequest>,
 ) -> impl IntoResponse {
     if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
-    let res = add_vm_disk(id, req.size_gb);
+    let res = add_vm_disk_opts(id, req.size_gb, req.storage.as_deref(), req.bus.as_deref());
     state
         .tasks
         .record_instant("vm-add-disk", &format!("vm/{id}"), &res.as_ref().map(|_| ()).map_err(|e| e.clone()))
@@ -2083,10 +2196,10 @@ async fn api_resize_vm_disk(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<u32>,
-    Json(req): Json<AddDiskRequest>,
+    Json(req): Json<ResizeVmDiskRequest>,
 ) -> impl IntoResponse {
     if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
-    let res = resize_vm_disk(id, req.size_gb);
+    let res = resize_vm_disk_idx(id, req.size_gb, req.disk_idx.unwrap_or(0));
     state
         .tasks
         .record_instant("vm-disk-resize", &format!("vm/{id} +{}G", req.size_gb), &res.as_ref().map(|_| ()).map_err(|e| e.clone()))

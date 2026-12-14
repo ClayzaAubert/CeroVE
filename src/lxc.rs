@@ -60,6 +60,11 @@ pub struct ContainerView {
     pub vlan: Option<u16>,
     pub rate_mbps: u32,
     pub mac_addr: String,
+    pub protection: bool,
+    pub features_keyctl: bool,
+    pub features_fuse: bool,
+    pub console_mode: String,
+    pub extra_nics: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -93,6 +98,8 @@ pub struct CreateContainerRequest {
     pub nesting: Option<bool>,
     pub tags: Option<Vec<String>>,
     pub startup_order: Option<u32>,
+    #[serde(default)]
+    pub ssh_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -100,6 +107,15 @@ pub struct AddCtVolumeMp {
     pub storage: String,
     pub size_gb: u64,
     pub mp_path: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AddCtNicReq {
+    pub bridge: String,
+    pub ip_cidr: Option<String>,
+    pub gateway: Option<String>,
+    pub vlan: Option<u16>,
+    pub mac_addr: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -124,8 +140,13 @@ pub struct UpdateContainerRequest {
     pub add_volume_mp: Option<AddCtVolumeMp>,
     pub add_device: Option<String>,
     pub extra_nic: Option<String>,
+    #[serde(default)]
+    pub add_nic: Option<AddCtNicReq>,
+    pub remove_nic_idx: Option<usize>,
     pub features_keyctl: Option<bool>,
     pub features_fuse: Option<bool>,
+    pub console_mode: Option<String>,
+    pub protection: Option<bool>,
     pub io_mbps: Option<u64>,
     pub tags: Option<Vec<String>>,
     pub startup_order: Option<u32>,
@@ -217,16 +238,18 @@ fn build_container_view(
             cand
         }
     };
-    let (disk_gb, disk_used_bytes, disk_total_bytes) = read_ct_disk_usage(&rootfs_path);
+    let pid = pid_opt.or_else(|| find_ct_pid(&name));
+    let (disk_gb, disk_used_bytes, disk_total_bytes) = read_ct_disk_usage_for(&rootfs_path, pid);
     let memory_used_bytes = read_ct_cgroup_u64(&name, "memory.current");
     let swap_used_bytes = read_ct_cgroup_u64(&name, "memory.swap.current");
     let cpu_usage_usec = read_ct_cpu_usec(&name);
     let disk_io_bytes = read_ct_io_bytes(&name);
-    let pid = pid_opt.or_else(|| find_ct_pid(&name));
     let uptime_secs = pid.map(proc_uptime_secs).unwrap_or(0);
     let net_bytes = pid.map(read_proc_net_bytes).unwrap_or(0);
     let dns = read_ct_dns(&name, &rootfs_path);
     let (vlan, rate_mbps, mac_addr) = read_ct_net_extras(&name);
+    let (protection, features_keyctl, features_fuse, console_mode, extra_nics) =
+        read_ct_extended_meta(&name);
     ContainerView {
         ctid,
         name,
@@ -260,6 +283,11 @@ fn build_container_view(
         vlan,
         rate_mbps,
         mac_addr,
+        protection,
+        features_keyctl,
+        features_fuse,
+        console_mode,
+        extra_nics,
     }
 }
 
@@ -362,6 +390,79 @@ fn read_ct_net_extras(name: &str) -> (Option<u16>, u32, String) {
         }
     }
     (vlan, rate, mac)
+}
+
+pub fn parse_ct_extended_meta_from_str(cfg: &str) -> (bool, bool, bool, String, Vec<String>) {
+    let mut protection = false;
+    let mut keyctl = false;
+    let mut fuse = false;
+    let mut console_mode = "tty".to_string();
+    let mut net_map: std::collections::BTreeMap<usize, (String, String, String, String, String, String)> =
+        std::collections::BTreeMap::new();
+    for line in cfg.lines() {
+        let t = line.trim();
+        if t == "# cero-protection: 1" {
+            protection = true;
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("# cero-console:") {
+            let m = rest.trim();
+            if matches!(m, "tty" | "shell") {
+                console_mode = m.to_string();
+            }
+            continue;
+        }
+        for idx in 1..=7usize {
+            let prefix = format!("# cero-net{idx}-vlan:");
+            if let Some(rest) = t.strip_prefix(&prefix) {
+                let ent = net_map.entry(idx).or_insert_with(|| {
+                    (format!("eth{idx}"), "vmbr0".into(), String::new(), String::new(), String::new(), String::new())
+                });
+                ent.4 = rest.trim().to_string();
+            }
+        }
+        if let Some((k, v)) = t.split_once('=') {
+            let k = k.trim();
+            let v = v.trim();
+            if k == "lxc.seccomp.profile" && v.is_empty() {
+                keyctl = true;
+            } else if k == "lxc.mount.entry" && v.starts_with("/dev/fuse") {
+                fuse = true;
+            } else if let Some(rest) = k.strip_prefix("lxc.net.") {
+                if let Some((idx_s, field)) = rest.split_once('.') {
+                    if let Ok(idx) = idx_s.parse::<usize>() {
+                        if (1..=7).contains(&idx) {
+                            let ent = net_map.entry(idx).or_insert_with(|| {
+                                (format!("eth{idx}"), "vmbr0".into(), String::new(), String::new(), String::new(), String::new())
+                            });
+                            match field {
+                                "name" if !v.is_empty() => ent.0 = v.to_string(),
+                                "link" if !v.is_empty() => ent.1 = v.to_string(),
+                                "ipv4.address" => ent.2 = v.to_string(),
+                                "ipv4.gateway" => ent.3 = v.to_string(),
+                                "hwaddr" => ent.5 = v.to_string(),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let extra_nics = net_map
+        .into_iter()
+        .map(|(idx, (iface, br, ip4, gw4, vlan, mac))| {
+            format!("net{idx}|{iface}|{br}|{ip4}|{gw4}|{vlan}|{mac}")
+        })
+        .collect();
+    (protection, keyctl, fuse, console_mode, extra_nics)
+}
+
+pub fn read_ct_extended_meta(name: &str) -> (bool, bool, bool, String, Vec<String>) {
+    let Ok(cfg) = fs::read_to_string(format!("/var/lib/lxc/{name}/config")) else {
+        return (false, false, false, "tty".into(), Vec::new());
+    };
+    parse_ct_extended_meta_from_str(&cfg)
 }
 
 pub fn apply_ct_static_net_to_rootfs(
@@ -593,6 +694,59 @@ fn cached_dir_usage_bytes(path: &str) -> Option<u64> {
         guard.insert(path.to_string(), (Instant::now(), bytes));
     }
     Some(bytes)
+}
+
+fn cached_proc_root_used_bytes(pid: u32) -> Option<u64> {
+    static CACHE: OnceLock<Mutex<HashMap<u32, (Instant, u64)>>> = OnceLock::new();
+    let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = map.lock() {
+        if let Some((ts, used)) = guard.get(&pid) {
+            if ts.elapsed() < Duration::from_secs(15) {
+                return Some(*used);
+            }
+        }
+    }
+    let root_p = format!("/proc/{pid}/root");
+    let out = Command::new("df")
+        .args(["-B1", "--output=used", &root_p])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let used = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .nth(1)?
+        .trim()
+        .parse::<u64>()
+        .ok()?;
+    if let Ok(mut guard) = map.lock() {
+        guard.insert(pid, (Instant::now(), used));
+    }
+    Some(used)
+}
+
+fn read_ct_disk_usage_for(rootfs_path: &str, pid: Option<u32>) -> (u64, u64, u64) {
+    if rootfs_path.ends_with(".raw") {
+        if let Ok(meta) = fs::metadata(rootfs_path) {
+            let total_bytes = meta.len();
+            let total_gb = (total_bytes / (1024 * 1024 * 1024)).max(1);
+            if let Some(p) = pid {
+                if let Some(live_used) = cached_proc_root_used_bytes(p) {
+                    return (total_gb, live_used.min(total_bytes), total_bytes);
+                }
+            }
+            #[cfg(unix)]
+            let used = {
+                use std::os::unix::fs::MetadataExt;
+                meta.blocks().saturating_mul(512)
+            };
+            #[cfg(not(unix))]
+            let used = total_bytes;
+            return (total_gb, used, total_bytes);
+        }
+    }
+    read_ct_disk_usage(rootfs_path)
 }
 
 fn read_ct_disk_usage(rootfs_path: &str) -> (u64, u64, u64) {
@@ -909,6 +1063,27 @@ pub fn create_container(req: CreateContainerRequest) -> Result<(), String> {
             .args([&orig_rootfs, "/bin/sh", "-c", &format!("echo 'root:{pw}' | chpasswd")])
             .status();
     }
+    if let Some(ssh_k) = req.ssh_key.as_deref().map(str::trim).filter(|k| !k.is_empty() && !k.contains('\n')) {
+        let ssh_dir = Path::new(&orig_rootfs).join("root/.ssh");
+        if fs::create_dir_all(&ssh_dir).is_ok() {
+            let auth_keys = ssh_dir.join("authorized_keys");
+            let mut existing = fs::read_to_string(&auth_keys).unwrap_or_default();
+            if !existing.lines().any(|l| l.trim() == ssh_k) {
+                if !existing.is_empty() && !existing.ends_with('\n') {
+                    existing.push('\n');
+                }
+                existing.push_str(ssh_k);
+                existing.push('\n');
+                let _ = fs::write(&auth_keys, existing);
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&ssh_dir, fs::Permissions::from_mode(0o700));
+                let _ = fs::set_permissions(&auth_keys, fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
     // Shift rootfs UID/GIDs by +100000 when creating an unprivileged container
     if req.unprivileged.unwrap_or(false) {
         shift_dir_uids(Path::new(&orig_rootfs), 100_000);
@@ -1186,18 +1361,79 @@ pub fn update_container(name: &str, req: UpdateContainerRequest) -> Result<(), S
             lines.push(format!("lxc.mount.entry = {dev} {rel} none bind,optional,create=file"));
         }
     }
+    if let Some(ref nic) = req.add_nic {
+        let br_n = sanitize_tag(&nic.bridge)?;
+        if let Some(ip4) = nic.ip_cidr.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            validate_ip_cidr(ip4, false)?;
+        }
+        if let Some(gw4) = nic.gateway.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            validate_ip_addr(gw4, false)?;
+        }
+        let mut idx = 1usize;
+        while idx <= 7 && lines.iter().any(|l| l.trim().starts_with(&format!("lxc.net.{idx}.type"))) {
+            idx += 1;
+        }
+        if idx > 7 {
+            return Err("Maximum 7 extra NICs (net1..net7) reached".into());
+        }
+        let cur_ctid = lines
+            .iter()
+            .find_map(|l| l.trim().strip_prefix("# cero-ctid:").and_then(|s| s.trim().parse::<u32>().ok()))
+            .unwrap_or(100);
+        lines.push(format!("lxc.net.{idx}.type = veth"));
+        lines.push(format!("lxc.net.{idx}.name = eth{idx}"));
+        lines.push(format!("lxc.net.{idx}.link = {br_n}"));
+        lines.push(format!("lxc.net.{idx}.flags = up"));
+        lines.push(format!("lxc.net.{idx}.veth.pair = veth{cur_ctid}i{idx}"));
+        if let Some(ip4) = nic.ip_cidr.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            lines.push(format!("lxc.net.{idx}.ipv4.address = {ip4}"));
+        }
+        if let Some(gw4) = nic.gateway.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            lines.push(format!("lxc.net.{idx}.ipv4.gateway = {gw4}"));
+        }
+        if let Some(mac) = nic.mac_addr.as_deref().map(str::trim).filter(|m| m.len() == 17 && m.chars().all(|c| c.is_ascii_hexdigit() || c == ':')) {
+            lines.push(format!("lxc.net.{idx}.hwaddr = {mac}"));
+        }
+        if let Some(v) = nic.vlan.filter(|v| (1..=4094).contains(v)) {
+            lines.push(format!("# cero-net{idx}-vlan: {v}"));
+        }
+    }
+    if let Some(rm_nic) = req.remove_nic_idx.filter(|i| (1..=7).contains(i)) {
+        let pfx = format!("lxc.net.{rm_nic}.");
+        let vpfx = format!("# cero-net{rm_nic}-vlan:");
+        lines.retain(|l| !l.trim().starts_with(&pfx) && !l.trim().starts_with(&vpfx));
+    }
     if let Some(br2) = req.extra_nic.as_deref().and_then(|b| sanitize_tag(b).ok()) {
         let idx = lines.iter().filter(|l| l.trim().starts_with("lxc.net.") && l.contains(".type")).count().max(1);
         lines.push(format!("lxc.net.{idx}.type = veth"));
+        lines.push(format!("lxc.net.{idx}.name = eth{idx}"));
         lines.push(format!("lxc.net.{idx}.link = {br2}"));
         lines.push(format!("lxc.net.{idx}.flags = up"));
     }
-    if req.features_keyctl.unwrap_or(false) && !lines.iter().any(|l| l.contains("keyctl")) {
-        lines.push("lxc.seccomp.profile =".into());
+    if let Some(kctl) = req.features_keyctl {
+        lines.retain(|l| !l.trim().starts_with("lxc.seccomp.profile"));
+        if kctl {
+            lines.push("lxc.seccomp.profile =".into());
+        }
     }
-    if req.features_fuse.unwrap_or(false) && !lines.iter().any(|l| l.contains("/dev/fuse")) {
-        lines.push("lxc.cgroup2.devices.allow = c 10:229 rwm".into());
-        lines.push("lxc.mount.entry = /dev/fuse dev/fuse none bind,optional,create=file".into());
+    if let Some(fuse_en) = req.features_fuse {
+        lines.retain(|l| !l.contains("/dev/fuse") && !l.contains("c 10:229"));
+        if fuse_en {
+            lines.push("lxc.cgroup2.devices.allow = c 10:229 rwm".into());
+            lines.push("lxc.mount.entry = /dev/fuse dev/fuse none bind,optional,create=file".into());
+        }
+    }
+    if let Some(ref cm) = req.console_mode {
+        if matches!(cm.as_str(), "tty" | "shell") {
+            lines.retain(|l| !l.trim().starts_with("# cero-console:"));
+            lines.push(format!("# cero-console: {cm}"));
+        }
+    }
+    if let Some(prot) = req.protection {
+        lines.retain(|l| l.trim() != "# cero-protection: 1");
+        if prot {
+            lines.push("# cero-protection: 1".into());
+        }
     }
     if let Some(mbps) = req.io_mbps {
         lines.retain(|l| !l.trim().starts_with("lxc.cgroup2.io.max"));
@@ -1703,18 +1939,35 @@ pub fn resize_ct_disk_opts(name: &str, size_gb: u64, mode: &str) -> Result<Strin
 }
 
 pub fn clone_container(src: &str, dst: &str) -> Result<String, String> {
+    clone_container_opts(src, dst, None, None)
+}
+
+pub fn clone_container_opts(
+    src: &str,
+    dst: &str,
+    target_id: Option<u32>,
+    target_storage: Option<&str>,
+) -> Result<String, String> {
     let s = sanitize_tag(src)?;
     let d = sanitize_tag(dst)?;
     let dst_dir = format!("/var/lib/lxc/{d}");
     if Path::new(&dst_dir).exists() {
         return Err(format!("Container '{d}' already exists"));
     }
+    let new_id = if let Some(cid) = target_id {
+        if let Some(owner) = crate::kvm::guest_id_in_use(cid) {
+            return Err(format!("Guest ID {cid} is already used by {owner}"));
+        }
+        cid
+    } else {
+        crate::kvm::next_vm_id(&crate::kvm::list_vms().unwrap_or_default())
+    };
     let (_, _, _, _, _, _, _, _, _, _, _, _, _, src_rootfs) = read_ct_config_meta(&s);
     if src_rootfs.ends_with(".raw") && Path::new(&src_rootfs).exists() {
         if find_ct_pid(&s).is_some() {
             return Err(format!("Stop CT '{s}' first before cloning its .raw disk"));
         }
-        let images_dir = Path::new(DATA_ROOT).join("images");
+        let images_dir = crate::storage_pools::pool_root(target_storage).join("images");
         fs::create_dir_all(&images_dir).map_err(|e| e.to_string())?;
         let dst_raw = images_dir.join(format!("ct-{d}.raw"));
         let dst_raw_str = dst_raw.to_string_lossy().to_string();
@@ -1726,12 +1979,12 @@ pub fn clone_container(src: &str, dst: &str) -> Result<String, String> {
         }
         fs::create_dir_all(&dst_dir).map_err(|e| format!("mkdir dst ct failed: {e}"))?;
         let raw_cfg = fs::read_to_string(format!("/var/lib/lxc/{s}/config")).unwrap_or_default();
-        let new_id = crate::kvm::next_vm_id(&crate::kvm::list_vms().unwrap_or_default());
         let mut lines: Vec<String> = raw_cfg
             .lines()
             .filter(|l| {
                 let t = l.trim();
                 t != "# cero-template"
+                    && t != "# cero-protection: 1"
                     && !t.starts_with("# cero-ctid:")
                     && !t.starts_with("lxc.net.0.veth.pair")
                     && !t.starts_with("lxc.net.0.hwaddr")
@@ -1759,12 +2012,12 @@ pub fn clone_container(src: &str, dst: &str) -> Result<String, String> {
     // Strip template marker & assign unique CTID on clone
     let cfg_path = format!("{dst_dir}/config");
     if let Ok(cfg) = fs::read_to_string(&cfg_path) {
-        let new_id = crate::kvm::next_vm_id(&crate::kvm::list_vms().unwrap_or_default());
         let mut cleaned: Vec<String> = cfg
             .lines()
             .filter(|l| {
                 let t = l.trim();
                 t != "# cero-template"
+                    && t != "# cero-protection: 1"
                     && !t.starts_with("# cero-ctid:")
                     && !t.starts_with("lxc.net.0.veth.pair")
                     && !t.starts_with("lxc.net.0.hwaddr")
@@ -1775,7 +2028,7 @@ pub fn clone_container(src: &str, dst: &str) -> Result<String, String> {
         cleaned.push(format!("lxc.net.0.veth.pair = veth{new_id}i0"));
         let _ = fs::write(&cfg_path, format!("{}\n", cleaned.join("\n")));
     }
-    Ok(format!("Cloned CT '{s}' to '{d}'"))
+    Ok(format!("Cloned CT '{s}' to '{d}' (ID {new_id})"))
 }
 
 pub fn move_ct_volume(name: &str, target_storage: &str) -> Result<String, String> {
@@ -1900,6 +2153,9 @@ fn cgroup2_has_cpuset() -> bool {
 
 pub fn container_action(name: &str, action: &str) -> Result<(), String> {
     let clean = sanitize_tag(name)?;
+    if action == "destroy" && read_ct_extended_meta(&clean).0 {
+        return Err(format!("CT '{clean}' is protected — disable Protection in Options before removing"));
+    }
     let mut applied_cpuset = false;
     if action == "start" {
         // Ensure lxcfs is active so /proc/meminfo, /proc/cpuinfo, /proc/stat & /sys cpu reflect CT quotas (1:1 Proxmox)
@@ -2031,6 +2287,27 @@ pub fn container_action(name: &str, action: &str) -> Result<(), String> {
                         "burst", "64kbit", "latency", "50ms",
                     ])
                     .status();
+            }
+        }
+        let (_, _, _, _, extra_nics) = read_ct_extended_meta(&clean);
+        let ctid = ctid_opt.unwrap_or(100);
+        for spec in extra_nics {
+            let cols: Vec<&str> = spec.split('|').collect();
+            if cols.len() >= 6 {
+                let idx_s = cols[0].trim_start_matches("net");
+                let br = cols[2];
+                if let (Ok(idx), Ok(vid)) = (idx_s.parse::<usize>(), cols[5].parse::<u16>()) {
+                    let vn = format!("veth{ctid}i{idx}");
+                    if (1..=4094).contains(&vid) && Path::new(&format!("/sys/class/net/{vn}")).exists() {
+                        let _ = Command::new("ip")
+                            .args(["link", "set", "dev", br, "type", "bridge", "vlan_filtering", "1"])
+                            .status();
+                        let _ = Command::new("bridge").args(["vlan", "del", "dev", &vn, "vid", "1"]).status();
+                        let _ = Command::new("bridge")
+                            .args(["vlan", "add", "dev", &vn, "vid", &vid.to_string(), "pvid", "untagged"])
+                            .status();
+                    }
+                }
             }
         }
     }
@@ -2420,5 +2697,26 @@ mod tests {
         assert_eq!(validate_ip_cidr("fd00::100/64", true).unwrap(), "fd00::100/64");
         assert!(validate_ip_cidr("fd00::100/129", true).is_err());
         assert_eq!(validate_ip_addr("fd00::1", true).unwrap(), "fd00::1");
+    }
+
+    #[test]
+    fn parses_ct_extended_meta_features_and_extra_nics() {
+        let cfg = "\
+# cero-protection: 1
+# cero-console: shell
+lxc.seccomp.profile =
+lxc.mount.entry = /dev/fuse dev/fuse none bind,optional,create=file
+lxc.net.1.type = veth
+lxc.net.1.name = eth1
+lxc.net.1.link = vmbr1
+lxc.net.1.ipv4.address = 10.10.0.5/24
+# cero-net1-vlan: 30
+";
+        let (prot, keyctl, fuse, console_mode, nics) = parse_ct_extended_meta_from_str(cfg);
+        assert!(prot);
+        assert!(keyctl);
+        assert!(fuse);
+        assert_eq!(console_mode, "shell");
+        assert_eq!(nics, vec!["net1|eth1|vmbr1|10.10.0.5/24||30|"]);
     }
 }

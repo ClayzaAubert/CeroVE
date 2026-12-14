@@ -64,7 +64,7 @@
           <div class="brand">
             <img src="/assets/logo.png" alt="CeroSphere" width="28" height="22" class="brand-logo" />
             <span class="brand-name"><strong>cero</strong><span>ve</span></span>
-            <span class="version-tag">v1.2.4</span>
+            <span class="version-tag">v1.2.5</span>
           </div>
           <div class="pve-search">
             <input type="search" id="tree-search" placeholder="Search VM, CT, ID, tag, or node..." autocomplete="off" />
@@ -187,6 +187,7 @@
           <div class="field-row" style="margin-top:8px;">
             <label class="check-row"><input type="checkbox" name="agent" value="1" checked /> QEMU Guest Agent (IP &amp; fs-freeze)</label>
             <label class="check-row"><input type="checkbox" name="tpm2" value="1" /> Add TPM 2.0 (Windows 11)</label>
+            <label class="check-row"><input type="checkbox" name="secure_boot" value="1" /> Pre-Enroll Keys (UEFI Secure Boot)</label>
           </div>
         </div>
         <div class="wiz-panel" data-wiz-panel="3" hidden>
@@ -259,6 +260,7 @@
             <div class="field-group"><label for="ct-order">Start Order</label><input id="ct-order" name="startup_order" type="number" min="0" value="0" /></div>
             <div class="field-group"><label for="ct-tags">Tags (comma)</label><input id="ct-tags" name="tags" placeholder="prod,docker" /></div>
           </div>
+          <div class="field-group" style="margin-top:4px;"><label for="ct-ssh-key">SSH Public Key (optional)</label><input id="ct-ssh-key" name="ssh_key" placeholder="ssh-ed25519 AAAA..." /></div>
           <div class="field-row" style="margin-top:6px;">
             <label class="check-row"><input type="checkbox" name="onboot" value="1" /> Start at boot</label>
             <label class="check-row"><input type="checkbox" name="unprivileged" value="1" /> Unprivileged container</label>
