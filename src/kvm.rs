@@ -463,6 +463,185 @@ pub async fn qmp_hotplug_vcpu(id: u32, cores: u32) -> Result<String, String> {
     Ok(format!("Updated VM {id} vCPUs to {target}"))
 }
 
+pub fn vm_extra_disk_path_for(id: u32, idx: usize, storage_id: &str) -> PathBuf {
+    let fname = format!("vm-{id}-disk-{idx}.qcow2");
+    if storage_id.is_empty() || storage_id == "local" {
+        return images_dir().join(fname);
+    }
+    crate::storage_pools::pool_root(Some(storage_id)).join("images").join(fname)
+}
+
+pub fn resolve_iso_path(iso_name: &str) -> Option<PathBuf> {
+    let local = isos_dir().join(iso_name);
+    if local.exists() {
+        return Some(local);
+    }
+    for pool in crate::storage_pools::list_pools() {
+        let cand = PathBuf::from(&pool.mountpoint).join("isos").join(iso_name);
+        if cand.exists() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn setup_vm_tap(tap: &str, bridge: &str, vlan: Option<u16>) -> bool {
+    if !Path::new(&format!("/sys/class/net/{bridge}")).exists() {
+        return false;
+    }
+    let _ = Command::new("ip").args(["link", "del", tap]).status();
+    let created = Command::new("ip")
+        .args(["tuntap", "add", "dev", tap, "mode", "tap"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !created {
+        return false;
+    }
+    let attached = Command::new("ip")
+        .args(["link", "set", tap, "master", bridge, "up"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !attached {
+        let _ = Command::new("ip").args(["link", "del", tap]).status();
+        return false;
+    }
+    if let Some(vid) = vlan.filter(|v| *v >= 1 && *v <= 4094) {
+        let _ = Command::new("ip")
+            .args(["link", "set", "dev", bridge, "type", "bridge", "vlan_filtering", "1"])
+            .status();
+        let _ = Command::new("bridge")
+            .args(["vlan", "del", "dev", tap, "vid", "1"])
+            .status();
+        let _ = Command::new("bridge")
+            .args(["vlan", "add", "dev", tap, "vid", &vid.to_string(), "pvid", "untagged"])
+            .status();
+    }
+    true
+}
+
+fn cleanup_vm_taps(id: u32) {
+    for idx in 0..8 {
+        let tap = format!("tap{id}i{idx}");
+        if Path::new(&format!("/sys/class/net/{tap}")).exists() {
+            let _ = Command::new("ip").args(["link", "del", &tap]).status();
+        }
+    }
+}
+
+pub async fn qmp_hotplug_disk(id: u32, size_gb: u64) -> Result<String, String> {
+    let cfg = add_vm_disk(id, size_gb)?;
+    let idx = cfg.extra_disks.len();
+    if read_running_pid(id).is_some() {
+        let disk = vm_extra_disk_path_for(id, idx, &cfg.storage);
+        let drv = format!("drive-extra{idx}");
+        let dev = format!("virtio-extra{idx}");
+        let _ = qmp_monitor_command(
+            id,
+            &format!("drive_add 0 id={drv},file={},format=qcow2,if=none", disk.display()),
+        )
+        .await?;
+        let _ = qmp_monitor_command(
+            id,
+            &format!("device_add virtio-blk-pci,drive={drv},id={dev}"),
+        )
+        .await?;
+        return Ok(format!("Hotplugged +{size_gb} GiB disk ({dev}) into running VM {id}"));
+    }
+    Ok(format!("Attached +{size_gb} GiB disk to VM {id}"))
+}
+
+pub async fn qmp_hotplug_nic(id: u32, bridge: &str, vlan: Option<u16>) -> Result<String, String> {
+    let br = sanitize_tag(bridge)?;
+    let mut cfg = get_vm_config(id)?;
+    let idx = cfg.extra_nics.len() + 1;
+    cfg.extra_nics.push(br.clone());
+    fs::write(vm_config_path(id), serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    if read_running_pid(id).is_some() {
+        let tap = format!("tap{id}i{idx}");
+        let mac = default_mac_for_id(id, idx as u8);
+        let nic_dev = match cfg.nic_model.as_str() {
+            "e1000" => "e1000",
+            "vmxnet3" => "vmxnet3",
+            "rtl8139" => "rtl8139",
+            _ => "virtio-net-pci",
+        };
+        if setup_vm_tap(&tap, &br, vlan) {
+            let _ = qmp_monitor_command(
+                id,
+                &format!("netdev_add tap,id=net{idx},ifname={tap},script=no,downscript=no"),
+            )
+            .await?;
+            let _ = qmp_monitor_command(
+                id,
+                &format!("device_add {nic_dev},netdev=net{idx},id=nic{idx},mac={mac}"),
+            )
+            .await?;
+            return Ok(format!("Hotplugged NIC net{idx} ({tap} -> {br}) into running VM {id}"));
+        }
+    }
+    Ok(format!("Added NIC net{idx} ({br}) to VM {id}"))
+}
+
+pub async fn qmp_live_snapshot(id: u32, tag: &str) -> Result<String, String> {
+    let clean = sanitize_tag(tag)?;
+    qmp_monitor_command(id, &format!("savevm {clean}")).await
+}
+
+pub async fn qmp_live_rollback(id: u32, tag: &str) -> Result<String, String> {
+    let clean = sanitize_tag(tag)?;
+    qmp_monitor_command(id, &format!("loadvm {clean}")).await
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResourceMapping {
+    pub id: String,
+    pub kind: String,      // "pci" | "usb"
+    pub device_id: String, // BDF "0000:01:00.0" or USB "046d:c52b"
+    #[serde(default)]
+    pub node: String,
+    #[serde(default)]
+    pub comment: String,
+}
+
+const MAPPINGS_FILE: &str = "/etc/cero-ve/mappings.json";
+
+pub fn list_mappings() -> Vec<ResourceMapping> {
+    fs::read_to_string(MAPPINGS_FILE)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn upsert_mapping(mut m: ResourceMapping) -> Result<Vec<ResourceMapping>, String> {
+    m.id = sanitize_tag(&m.id)?;
+    if !matches!(m.kind.as_str(), "pci" | "usb") {
+        return Err("Mapping kind must be 'pci' or 'usb'".into());
+    }
+    if m.device_id.trim().is_empty() {
+        return Err("Device ID (BDF or vid:pid) is required".into());
+    }
+    let _ = fs::create_dir_all("/etc/cero-ve");
+    let mut list = list_mappings();
+    list.retain(|x| x.id != m.id);
+    list.push(m);
+    fs::write(MAPPINGS_FILE, serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    Ok(list)
+}
+
+pub fn delete_mapping(id: &str) -> Result<Vec<ResourceMapping>, String> {
+    let clean = sanitize_tag(id)?;
+    let mut list = list_mappings();
+    list.retain(|x| x.id != clean);
+    let _ = fs::create_dir_all("/etc/cero-ve");
+    fs::write(MAPPINGS_FILE, serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    Ok(list)
+}
+
 pub fn move_vm_disk(id: u32, target_storage: &str) -> Result<String, String> {
     if read_running_pid(id).is_some() {
         return Err("Stop VM before moving disk between storage pools".into());
@@ -941,7 +1120,15 @@ pub fn start_vm_with_incoming(id: u32, incoming_port: Option<u16>) -> Result<(),
             ]);
         }
         _ => {
-            cmd.args(["-drive", &format!("{drive_opts},if=virtio,id=drive-virtio0")]);
+            let blk_dev = if cfg.iothread {
+                "virtio-blk-pci,drive=drive-virtio0,id=virtio0,iothread=iothread0"
+            } else {
+                "virtio-blk-pci,drive=drive-virtio0,id=virtio0"
+            };
+            cmd.args([
+                "-drive", &format!("{drive_opts},if=none,id=drive-virtio0"),
+                "-device", blk_dev,
+            ]);
         }
     }
     if let Some(port) = incoming_port {
@@ -976,8 +1163,7 @@ pub fn start_vm_with_incoming(id: u32, incoming_port: Option<u16>) -> Result<(),
     }
 
     if let Some(iso_name) = &cfg.iso {
-        let iso_path = isos_dir().join(iso_name);
-        if iso_path.exists() {
+        if let Some(iso_path) = resolve_iso_path(iso_name) {
             cmd.args(["-cdrom", &iso_path.to_string_lossy()]);
         }
     }
@@ -998,7 +1184,13 @@ pub fn start_vm_with_incoming(id: u32, incoming_port: Option<u16>) -> Result<(),
         _ => "virtio-net-pci",
     };
     let mac0 = if cfg.mac_addr.is_empty() { default_mac_for_id(id, 0) } else { cfg.mac_addr.clone() };
-    if Path::new("/usr/lib/qemu/qemu-bridge-helper").exists()
+    let tap0 = format!("tap{id}i0");
+    if setup_vm_tap(&tap0, &cfg.bridge, cfg.vlan) {
+        cmd.args([
+            "-netdev", &format!("tap,id=net0,ifname={tap0},script=no,downscript=no"),
+            "-device", &format!("{nic_dev},netdev=net0,mac={mac0}"),
+        ]);
+    } else if Path::new("/usr/lib/qemu/qemu-bridge-helper").exists()
         && Path::new(&format!("/sys/class/net/{}", cfg.bridge)).exists()
     {
         let _ = fs::create_dir_all("/etc/qemu");
@@ -1018,19 +1210,27 @@ pub fn start_vm_with_incoming(id: u32, incoming_port: Option<u16>) -> Result<(),
     }
 
     for (idx, _size) in cfg.extra_disks.iter().enumerate() {
-        let extra = images_dir().join(format!("vm-{id}-disk-{}.qcow2", idx + 1));
-        if extra.exists() {
+        let extra = vm_extra_disk_path_for(id, idx + 1, &cfg.storage);
+        let fallback = images_dir().join(format!("vm-{id}-disk-{}.qcow2", idx + 1));
+        let target_extra = if extra.exists() { extra } else { fallback };
+        if target_extra.exists() {
             cmd.args([
                 "-drive",
-                &format!("file={},format=qcow2,if=virtio", extra.display()),
+                &format!("file={},format=qcow2,if=virtio", target_extra.display()),
             ]);
         }
     }
 
     for (idx, br) in cfg.extra_nics.iter().enumerate() {
         let net_id = format!("net{}", idx + 1);
+        let tap_n = format!("tap{id}i{}", idx + 1);
         let mac_n = default_mac_for_id(id, (idx + 1) as u8);
-        if Path::new("/usr/lib/qemu/qemu-bridge-helper").exists()
+        if setup_vm_tap(&tap_n, br, None) {
+            cmd.args([
+                "-netdev", &format!("tap,id={net_id},ifname={tap_n},script=no,downscript=no"),
+                "-device", &format!("{nic_dev},netdev={net_id},mac={mac_n}"),
+            ]);
+        } else if Path::new("/usr/lib/qemu/qemu-bridge-helper").exists()
             && Path::new(&format!("/sys/class/net/{br}")).exists()
         {
             cmd.args([
@@ -1118,23 +1318,29 @@ pub async fn qmp_shutdown(id: u32) -> Result<(), String> {
 
 pub fn stop_vm(id: u32, force: bool) -> Result<(), String> {
     let Some(pid) = read_running_pid(id) else {
+        cleanup_vm_taps(id);
         return Ok(());
     };
     let sig = if force { "-9" } else { "-15" };
     let _ = Command::new("kill").args([sig, &pid.to_string()]).status();
     if force {
         let _ = fs::remove_file(vm_pid_path(id));
+        cleanup_vm_taps(id);
     }
     Ok(())
 }
 
 pub fn delete_vm(id: u32) -> Result<(), String> {
     let _ = stop_vm(id, true);
+    cleanup_vm_taps(id);
     if let Ok(cfg) = get_vm_config(id) {
         if !cfg.volume_uri.is_empty() {
             crate::storage_pools::destroy_block_volume(&cfg.volume_uri);
         }
         let _ = fs::remove_file(vm_disk_path_for(id, &cfg.storage));
+        for idx in 1..=cfg.extra_disks.len() {
+            let _ = fs::remove_file(vm_extra_disk_path_for(id, idx, &cfg.storage));
+        }
     }
     let _ = fs::remove_file(vm_config_path(id));
     let _ = fs::remove_file(vm_disk_path(id));
@@ -1335,17 +1541,33 @@ pub fn generate_cloudinit_iso(id: u32, ci: CloudInitConfig) -> Result<String, St
     ];
 
     if !ci.ip_cidr.trim().is_empty() {
+        let mac0 = if cfg.mac_addr.is_empty() {
+            default_mac_for_id(id, 0)
+        } else {
+            cfg.mac_addr.clone()
+        };
+        // Match by MAC address so modern q35 guests (enp0s*/ens*) apply static IP reliably (1:1 Proxmox)
         let mut net = format!(
-            "version: 2\nethernets:\n  eth0:\n    addresses:\n      - {}\n",
+            "version: 2\nethernets:\n  net0:\n    match:\n      macaddress: \"{}\"\n    dhcp4: false\n    addresses:\n      - {}\n",
+            mac0.to_lowercase(),
             ci.ip_cidr.trim()
         );
         if !ci.gateway.trim().is_empty() {
-            net.push_str(&format!("    gateway4: {}\n", ci.gateway.trim()));
+            net.push_str(&format!(
+                "    routes:\n      - to: default\n        via: {}\n",
+                ci.gateway.trim()
+            ));
         }
         if !ci.dns.trim().is_empty() {
+            let dns_list: Vec<String> = ci
+                .dns
+                .split(|c: char| c == ',' || c.is_whitespace())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .collect();
             net.push_str(&format!(
                 "    nameservers:\n      addresses: [{}]\n",
-                ci.dns.trim()
+                dns_list.join(", ")
             ));
         }
         let net_path = work.join("network-config");
@@ -1393,6 +1615,15 @@ pub fn convert_to_template(id: u32) -> Result<VmConfig, String> {
 }
 
 pub fn clone_vm(source_id: u32, new_name: &str, target_id: Option<u32>) -> Result<VmView, String> {
+    clone_vm_opts(source_id, new_name, target_id, false)
+}
+
+pub fn clone_vm_opts(
+    source_id: u32,
+    new_name: &str,
+    target_id: Option<u32>,
+    linked: bool,
+) -> Result<VmView, String> {
     ensure_dirs()?;
     let src = get_vm_config(source_id)?;
     let existing = list_vms()?;
@@ -1400,21 +1631,40 @@ pub fn clone_vm(source_id: u32, new_name: &str, target_id: Option<u32>) -> Resul
     if vm_config_path(new_id).exists() {
         return Err(format!("VM ID {new_id} already exists"));
     }
-    let src_disk = vm_disk_path(source_id);
-    let dst_disk = vm_disk_path(new_id);
+    let src_disk = vm_disk_path_for(source_id, &src.storage);
+    let dst_disk = vm_disk_path_for(new_id, &src.storage);
     if !src_disk.exists() {
         return Err(format!("Source disk for VM {source_id} not found"));
     }
-    let out = Command::new("qemu-img")
-        .args([
-            "convert",
-            "-O",
-            "qcow2",
-            &src_disk.to_string_lossy(),
-            &dst_disk.to_string_lossy(),
-        ])
-        .output()
-        .map_err(|e| format!("qemu-img convert failed: {e}"))?;
+    if let Some(parent) = dst_disk.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let out = if linked {
+        Command::new("qemu-img")
+            .args([
+                "create",
+                "-f",
+                "qcow2",
+                "-F",
+                "qcow2",
+                "-b",
+                &src_disk.to_string_lossy(),
+                &dst_disk.to_string_lossy(),
+            ])
+            .output()
+            .map_err(|e| format!("qemu-img linked clone failed: {e}"))?
+    } else {
+        Command::new("qemu-img")
+            .args([
+                "convert",
+                "-O",
+                "qcow2",
+                &src_disk.to_string_lossy(),
+                &dst_disk.to_string_lossy(),
+            ])
+            .output()
+            .map_err(|e| format!("qemu-img convert failed: {e}"))?
+    };
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
@@ -1427,6 +1677,7 @@ pub fn clone_vm(source_id: u32, new_name: &str, target_id: Option<u32>) -> Resul
     };
     cloned.is_template = false;
     cloned.vnc_port = 5900 + ((new_id % 900) as u16);
+    cloned.mac_addr = default_mac_for_id(new_id, 0);
     cloned.extra_disks.clear();
     let json = serde_json::to_string_pretty(&cloned).map_err(|e| e.to_string())?;
     fs::write(vm_config_path(new_id), json).map_err(|e| e.to_string())?;
@@ -1447,7 +1698,10 @@ pub fn add_vm_disk(id: u32, size_gb: u64) -> Result<VmConfig, String> {
     ensure_dirs()?;
     let mut cfg = get_vm_config(id)?;
     let idx = cfg.extra_disks.len() + 1;
-    let disk = images_dir().join(format!("vm-{id}-disk-{idx}.qcow2"));
+    let disk = vm_extra_disk_path_for(id, idx, &cfg.storage);
+    if let Some(parent) = disk.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
     let out = Command::new("qemu-img")
         .args([
             "create",
@@ -1495,7 +1749,10 @@ pub fn import_vm_disk(id: u32, source_path: &str) -> Result<VmConfig, String> {
     }
     let mut cfg = get_vm_config(id)?;
     let idx = cfg.extra_disks.len() + 1;
-    let dst = images_dir().join(format!("vm-{id}-disk-{idx}.qcow2"));
+    let dst = vm_extra_disk_path_for(id, idx, &cfg.storage);
+    if let Some(parent) = dst.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
     let out = Command::new("qemu-img")
         .args(["convert", "-O", "qcow2", src, &dst.to_string_lossy()])
         .output()

@@ -276,26 +276,133 @@ pub async fn create_ct_backup_in(
     let bdir = backups_dir_for(target_storage);
     fs::create_dir_all(&bdir).map_err(|e| e.to_string())?;
     let ct_dir = format!("/var/lib/lxc/{clean}");
-    if !Path::new(&ct_dir).exists() {
+    let cfg_path = format!("{ct_dir}/config");
+    if !Path::new(&cfg_path).exists() {
         return Err(format!("Container {clean} not found"));
     }
+    let lxc_cfg = fs::read_to_string(&cfg_path).unwrap_or_default();
+    let mut rootfs_path = format!("{ct_dir}/rootfs");
+    let mut mem_mb = 512u64;
+    let mut swap_mb = 0u64;
+    let mut cores = 1u32;
+    let mut bridge = "vmbr0".to_string();
+    let mut ip4 = String::new();
+    let mut gw4 = String::new();
+    let mut arch = "amd64".to_string();
+    let mut onboot = false;
+    let mut nesting = false;
+    for l in lxc_cfg.lines() {
+        if let Some((k, v)) = l.trim().split_once('=') {
+            let k = k.trim();
+            let v = v.trim();
+            match k {
+                "lxc.rootfs.path" => {
+                    rootfs_path = v.strip_prefix("dir:").or_else(|| v.strip_prefix("loop:")).unwrap_or(v).to_string();
+                }
+                "lxc.cgroup2.memory.max" => mem_mb = v.trim_end_matches('M').parse().unwrap_or(512),
+                "lxc.cgroup2.memory.swap.max" => swap_mb = v.trim_end_matches('M').parse().unwrap_or(0),
+                "lxc.cgroup2.cpu.max" => {
+                    if let Some(q) = v.split_whitespace().next().and_then(|s| s.parse::<u32>().ok()) {
+                        cores = (q / 100_000).max(1);
+                    }
+                }
+                "lxc.net.0.link" => bridge = v.to_string(),
+                "lxc.net.0.ipv4.address" => ip4 = v.to_string(),
+                "lxc.net.0.ipv4.gateway" => gw4 = v.to_string(),
+                "lxc.arch" => arch = v.to_string(),
+                "lxc.start.auto" => onboot = v == "1",
+                "lxc.apparmor.allow_nesting" => nesting = v == "1",
+                _ => {}
+            }
+        }
+    }
+
+    let disk_gb = if rootfs_path.ends_with(".raw") {
+        fs::metadata(&rootfs_path).map(|m| (m.len() / (1024 * 1024 * 1024)).max(1)).unwrap_or(8)
+    } else {
+        8
+    };
+    let mut net0 = format!("name=eth0,bridge={bridge}");
+    if !ip4.is_empty() {
+        net0.push_str(&format!(",ip={ip4}"));
+        if !gw4.is_empty() {
+            net0.push_str(&format!(",gw={gw4}"));
+        }
+    } else {
+        net0.push_str(",ip=dhcp");
+    }
+    let pct_conf = format!(
+        "arch: {arch}\ncores: {cores}\nhostname: {clean}\nmemory: {mem_mb}\nswap: {swap_mb}\nonboot: {}\nrootfs: local:ct-{clean}.raw,size={disk_gb}G\nnet0: {net0}\n{}",
+        if onboot { 1 } else { 0 },
+        if nesting { "features: nesting=1\n" } else { "" }
+    );
+
     let ts = now_secs();
     let (flag, ext) = if compression == "gzip" { ("-z", "tar.gz") } else { ("--zstd", "tar.zst") };
-    let archive_name = format!("cero-backup-ct-{clean}-{ts}.{ext}");
+    // Proxmox-compatible vzdump-lxc archive format (includes .raw disk contents + etc/vzdump/pct.conf)
+    let archive_name = format!("vzdump-lxc-{clean}-{ts}.{ext}");
     let archive_path = bdir.join(&archive_name);
+
+    let meta_stage = PathBuf::from(format!("/tmp/cero-ctbak-meta-{clean}-{ts}"));
+    let _ = fs::create_dir_all(meta_stage.join("etc/vzdump"));
+    let _ = fs::write(meta_stage.join("etc/vzdump/pct.conf"), pct_conf);
+
+    let mut tmp_mnt: Option<PathBuf> = None;
+    let src_root = if rootfs_path.ends_with(".raw") {
+        // Check if CT is running (tar /proc/<pid>/root) or stopped (mount -o loop,ro)
+        let pid_opt = tokio::process::Command::new("lxc-info")
+            .args(["-n", &clean, "-pH"])
+            .output()
+            .await
+            .ok()
+            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u32>().ok())
+            .filter(|p| *p > 1 && Path::new(&format!("/proc/{p}/root")).exists());
+        if let Some(pid) = pid_opt {
+            PathBuf::from(format!("/proc/{pid}/root"))
+        } else {
+            let mnt = PathBuf::from(format!("/tmp/cero-ctbak-mnt-{clean}-{ts}"));
+            let _ = fs::create_dir_all(&mnt);
+            let st = tokio::process::Command::new("mount")
+                .args(["-o", "loop,ro", &rootfs_path, &mnt.to_string_lossy()])
+                .status()
+                .await
+                .map_err(|e| format!("mount raw for backup failed: {e}"))?;
+            if !st.success() {
+                let _ = fs::remove_dir_all(&meta_stage);
+                let _ = fs::remove_dir(&mnt);
+                return Err(format!("Failed mounting {rootfs_path} read-only for CT backup"));
+            }
+            tmp_mnt = Some(mnt.clone());
+            mnt
+        }
+    } else {
+        PathBuf::from(&rootfs_path)
+    };
 
     let out = tokio::process::Command::new("tar")
         .args([
+            "--numeric-owner",
+            "--one-file-system",
             flag,
             "-cf",
             &archive_path.to_string_lossy(),
             "-C",
-            "/var/lib/lxc",
-            &clean,
+            &meta_stage.to_string_lossy(),
+            "./etc/vzdump/pct.conf",
+            "-C",
+            &src_root.to_string_lossy(),
+            ".",
         ])
         .output()
         .await
         .map_err(|e| format!("tar ct backup failed: {e}"))?;
+
+    if let Some(mnt) = tmp_mnt {
+        let _ = tokio::process::Command::new("umount").arg(&mnt).status().await;
+        let _ = fs::remove_dir(&mnt);
+    }
+    let _ = fs::remove_dir_all(&meta_stage);
+
     if !out.status.success() {
         let _ = fs::remove_file(&archive_path);
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
@@ -361,7 +468,7 @@ pub async fn restore_backup_opts(
         return res;
     }
 
-    if clean.ends_with(".vma") || clean.ends_with(".vma.zst") || clean.ends_with(".vma.gz") {
+    if clean.ends_with(".vma") || clean.ends_with(".vma.zst") || clean.ends_with(".vma.gz") || clean.ends_with(".vma.lzo") {
         let msg = restore_proxmox_vma(&archive_path, &clean, opts.target_id).await?;
         // Apply post-restore overrides if requested
         let target_vm = if let Some(tid) = opts.target_id {
@@ -925,7 +1032,7 @@ pub async fn run_due_schedules() {
     }
 }
 
-/// Pure-Rust Proxmox VMA (.vma / .vma.zst / .vma.gz) extractor & VM restorer.
+/// Pure-Rust Proxmox VMA (.vma / .vma.zst / .vma.gz / .vma.lzo) multi-disk extractor & VM restorer.
 pub async fn restore_proxmox_vma(
     archive_path: &Path,
     filename: &str,
@@ -959,31 +1066,54 @@ pub async fn restore_proxmox_vma(
             return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
         }
         p
+    } else if filename.ends_with(".lzo") {
+        let p = work.join("image.vma");
+        let out = tokio::process::Command::new("sh")
+            .args(["-c", &format!("lzop -dc '{}' > '{}'", archive_path.display(), p.display())])
+            .output()
+            .await
+            .map_err(|e| format!("lzop decompress failed: {e}"))?;
+        if !out.status.success() {
+            let _ = fs::remove_dir_all(&work);
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        p
     } else {
         archive_path.to_path_buf()
     };
 
-    let raw_disk = work.join("disk0.raw");
-    let (qemu_conf, disk_bytes) = extract_vma_file(&vma_file, &raw_disk)?;
+    let (qemu_conf, disks) = extract_vma_disks(&vma_file, &work)?;
+    let primary_bytes = disks.first().map(|(_, sz)| *sz).unwrap_or(1024 * 1024 * 1024);
     let vmid = target_id.filter(|id| *id >= 100 && get_vm_config(*id).is_err()).unwrap_or_else(next_available_vmid);
-    let cfg = parse_vma_qemu_conf(vmid, filename, &qemu_conf, disk_bytes);
-    let qcow2 = vm_disk_path_for(vmid, &cfg.storage);
-    if let Some(parent) = qcow2.parent() {
-        let _ = fs::create_dir_all(parent);
+    let mut cfg = parse_vma_qemu_conf(vmid, filename, &qemu_conf, primary_bytes);
+
+    for (idx, (raw_path, sz_bytes)) in disks.iter().enumerate() {
+        let dst_qcow2 = if idx == 0 {
+            vm_disk_path_for(vmid, &cfg.storage)
+        } else {
+            crate::kvm::vm_extra_disk_path_for(vmid, idx, &cfg.storage)
+        };
+        if let Some(parent) = dst_qcow2.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let conv = tokio::process::Command::new("qemu-img")
+            .args(["convert", "-f", "raw", "-O", "qcow2", &raw_path.to_string_lossy(), &dst_qcow2.to_string_lossy()])
+            .output()
+            .await
+            .map_err(|e| format!("qemu-img convert failed: {e}"))?;
+        if !conv.status.success() {
+            let _ = fs::remove_file(&dst_qcow2);
+            let _ = fs::remove_dir_all(&work);
+            return Err(String::from_utf8_lossy(&conv.stderr).trim().to_string());
+        }
+        if idx > 0 {
+            cfg.extra_disks.push((*sz_bytes / (1024 * 1024 * 1024)).max(1));
+        }
     }
-    let conv = tokio::process::Command::new("qemu-img")
-        .args(["convert", "-f", "raw", "-O", "qcow2", &raw_disk.to_string_lossy(), &qcow2.to_string_lossy()])
-        .output()
-        .await
-        .map_err(|e| format!("qemu-img convert failed: {e}"))?;
     let _ = fs::remove_dir_all(&work);
-    if !conv.status.success() {
-        let _ = fs::remove_file(&qcow2);
-        return Err(String::from_utf8_lossy(&conv.stderr).trim().to_string());
-    }
     fs::write(vm_config_path(vmid), serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
-    Ok(format!("Restored Proxmox VMA VM {vmid} ('{}') from {filename}", cfg.name))
+    Ok(format!("Restored Proxmox VMA VM {vmid} ('{}', {} disk(s)) from {filename}", cfg.name, disks.len()))
 }
 
 fn next_available_vmid() -> u32 {
@@ -992,7 +1122,8 @@ fn next_available_vmid() -> u32 {
     max.saturating_add(1).max(100)
 }
 
-pub fn extract_vma_file(vma_path: &Path, raw_disk_out: &Path) -> Result<(String, u64), String> {
+pub fn extract_vma_disks(vma_path: &Path, out_dir: &Path) -> Result<(String, Vec<(PathBuf, u64)>), String> {
+    use std::collections::BTreeMap;
     use std::io::{Read, Seek, SeekFrom, Write};
     let mut f = fs::File::open(vma_path).map_err(|e| format!("open vma failed: {e}"))?;
     let mut head = [0u8; 64];
@@ -1040,18 +1171,27 @@ pub fn extract_vma_file(vma_path: &Path, raw_disk_out: &Path) -> Result<(String,
         }
     }
 
-    // Primary disk dev_id = 1 size is at dev_info[1] (offset 2112 + 32)
-    let d1 = 2112 + 32;
-    let mut disk_size = u64::from_be_bytes([
-        full_head[d1 + 8], full_head[d1 + 9], full_head[d1 + 10], full_head[d1 + 11],
-        full_head[d1 + 12], full_head[d1 + 13], full_head[d1 + 14], full_head[d1 + 15],
-    ]);
-    let mut out = fs::File::create(raw_disk_out).map_err(|e| e.to_string())?;
-    if disk_size > 0 {
-        let _ = out.set_len(disk_size);
+    // Discover up to 8 disks (dev_id = 1..=8) from VMA dev_info table (offset 2112 + dev_id * 32)
+    let mut files: BTreeMap<u8, (PathBuf, fs::File, u64)> = BTreeMap::new();
+    for dev_id in 1u8..=8 {
+        let d = 2112 + (dev_id as usize) * 32;
+        if d + 16 > full_head.len() {
+            break;
+        }
+        let sz = u64::from_be_bytes([
+            full_head[d + 8], full_head[d + 9], full_head[d + 10], full_head[d + 11],
+            full_head[d + 12], full_head[d + 13], full_head[d + 14], full_head[d + 15],
+        ]);
+        if sz > 0 || dev_id == 1 {
+            let p = out_dir.join(format!("disk-{dev_id}.raw"));
+            let out = fs::File::create(&p).map_err(|e| e.to_string())?;
+            if sz > 0 {
+                let _ = out.set_len(sz);
+            }
+            files.insert(dev_id, (p, out, sz));
+        }
     }
 
-    // Stream VMAE extents (4096-byte extent header + 4096-byte blocks for each set mask bit)
     let mut ext_hdr = [0u8; 4096];
     let mut blk = [0u8; 4096];
     while f.read_exact(&mut ext_hdr).is_ok() {
@@ -1075,11 +1215,11 @@ pub fn extract_vma_file(vma_path: &Path, raw_disk_out: &Path) -> Result<(String,
                     }
                     f.read_exact(&mut blk).map_err(|_| "VMA extent truncated".to_string())?;
                     blocks_read += 1;
-                    if dev_id == 1 {
+                    if let Some((_, out, sz)) = files.get_mut(&dev_id) {
                         let byte_off = cluster_num * 65536 + bit * 4096;
                         out.seek(SeekFrom::Start(byte_off)).map_err(|e| e.to_string())?;
                         out.write_all(&blk).map_err(|e| e.to_string())?;
-                        disk_size = disk_size.max(byte_off + 4096);
+                        *sz = (*sz).max(byte_off + 4096);
                     }
                 }
             }
@@ -1089,7 +1229,22 @@ pub fn extract_vma_file(vma_path: &Path, raw_disk_out: &Path) -> Result<(String,
             blocks_read += 1;
         }
     }
-    Ok((qemu_conf, disk_size.max(1024 * 1024 * 1024)))
+    let result: Vec<(PathBuf, u64)> = files
+        .into_values()
+        .map(|(p, _, sz)| (p, sz.max(1024 * 1024 * 1024)))
+        .collect();
+    Ok((qemu_conf, result))
+}
+
+pub fn extract_vma_file(vma_path: &Path, raw_disk_out: &Path) -> Result<(String, u64), String> {
+    let dir = raw_disk_out.parent().unwrap_or_else(|| Path::new("/tmp"));
+    let (conf, disks) = extract_vma_disks(vma_path, dir)?;
+    if let Some((first_path, sz)) = disks.first() {
+        let _ = fs::rename(first_path, raw_disk_out);
+        Ok((conf, *sz))
+    } else {
+        Err("No disks found in VMA archive".into())
+    }
 }
 
 fn parse_vma_qemu_conf(vmid: u32, filename: &str, conf: &str, disk_bytes: u64) -> crate::kvm::VmConfig {

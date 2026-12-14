@@ -56,6 +56,9 @@ pub struct ContainerView {
     pub disk_gb: u64,
     pub disk_used_bytes: u64,
     pub disk_total_bytes: u64,
+    pub vlan: Option<u16>,
+    pub rate_mbps: u32,
+    pub mac_addr: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -73,6 +76,11 @@ pub struct CreateContainerRequest {
     pub bridge: Option<String>,
     pub ip_cidr: Option<String>,
     pub gateway: Option<String>,
+    pub ipv6_cidr: Option<String>,
+    pub ipv6_gateway: Option<String>,
+    pub vlan: Option<u16>,
+    pub mac_addr: Option<String>,
+    pub rate_mbps: Option<u32>,
     pub dns: Option<String>,
     pub password: Option<String>,
     pub onboot: Option<bool>,
@@ -91,6 +99,11 @@ pub struct UpdateContainerRequest {
     pub bridge: Option<String>,
     pub ip_cidr: Option<String>,
     pub gateway: Option<String>,
+    pub ipv6_cidr: Option<String>,
+    pub ipv6_gateway: Option<String>,
+    pub vlan: Option<u16>,
+    pub mac_addr: Option<String>,
+    pub rate_mbps: Option<u32>,
     pub dns: Option<String>,
     pub onboot: Option<bool>,
     pub nesting: Option<bool>,
@@ -148,6 +161,7 @@ pub fn parse_lxc_ls(output: &str) -> Vec<ContainerView> {
             let uptime_secs = pid.map(proc_uptime_secs).unwrap_or(0);
             let net_bytes = pid.map(read_proc_net_bytes).unwrap_or(0);
             let dns = read_ct_dns(&name, &rootfs_path);
+            let (vlan, rate_mbps, mac_addr) = read_ct_net_extras(&name);
             list.push(ContainerView {
                 ctid,
                 name,
@@ -178,11 +192,86 @@ pub fn parse_lxc_ls(output: &str) -> Vec<ContainerView> {
                 disk_gb,
                 disk_used_bytes,
                 disk_total_bytes,
+                vlan,
+                rate_mbps,
+                mac_addr,
             });
         }
     }
     list.sort_by_key(|c| c.ctid);
     list
+}
+
+fn read_ct_net_extras(name: &str) -> (Option<u16>, u32, String) {
+    let mut vlan = None;
+    let mut rate = 0u32;
+    let mut mac = String::new();
+    if let Ok(cfg) = fs::read_to_string(format!("/var/lib/lxc/{name}/config")) {
+        for line in cfg.lines() {
+            let t = line.trim();
+            if let Some(rest) = t.strip_prefix("# cero-vlan:") {
+                if let Ok(v) = rest.trim().parse::<u16>() {
+                    if (1..=4094).contains(&v) {
+                        vlan = Some(v);
+                    }
+                }
+            } else if let Some(rest) = t.strip_prefix("# cero-rate:") {
+                rate = rest.trim().parse::<u32>().unwrap_or(0);
+            } else if let Some((k, v)) = t.split_once('=') {
+                if k.trim() == "lxc.net.0.hwaddr" {
+                    mac = v.trim().to_string();
+                }
+            }
+        }
+    }
+    (vlan, rate, mac)
+}
+
+pub fn apply_ct_static_net_to_rootfs(
+    rootfs_dir: &Path,
+    ip_cidr: Option<&str>,
+    gw: Option<&str>,
+    ip6_cidr: Option<&str>,
+    gw6: Option<&str>,
+    dns: Option<&str>,
+) {
+    let has_v4 = ip_cidr.map(|s| s.contains('/')).unwrap_or(false);
+    let has_v6 = ip6_cidr.map(|s| s.contains('/')).unwrap_or(false);
+    if !has_v4 && !has_v6 {
+        return;
+    }
+    // 1. systemd-networkd (Debian/Ubuntu/Rocky/Arch templates): disable template DHCP=yes and write static eth0.network
+    let sd_dir = rootfs_dir.join("etc/systemd/network");
+    if sd_dir.exists() {
+        let mut net = String::from("[Match]\nName=eth0\n\n[Network]\nDHCP=no\n");
+        if let Some(v4) = ip_cidr.filter(|s| s.contains('/')) {
+            net.push_str(&format!("Address={v4}\n"));
+        }
+        if let Some(g4) = gw.filter(|s| !s.is_empty()) {
+            net.push_str(&format!("Gateway={g4}\n"));
+        }
+        if let Some(v6) = ip6_cidr.filter(|s| s.contains('/')) {
+            net.push_str(&format!("Address={v6}\n"));
+        }
+        if let Some(g6) = gw6.filter(|s| !s.is_empty()) {
+            net.push_str(&format!("Gateway={g6}\n"));
+        }
+        if let Some(d) = dns.filter(|s| !s.is_empty()) {
+            for s in d.split(|c: char| c == ',' || c.is_whitespace()).filter(|x| !x.is_empty()) {
+                net.push_str(&format!("DNS={s}\n"));
+            }
+        }
+        let _ = fs::remove_file(sd_dir.join("eth0.network"));
+        let _ = fs::write(sd_dir.join("10-cero-eth0.network"), net);
+    }
+    // 2. ifupdown (/etc/network/interfaces on Debian/Alpine): prevent dhclient from clobbering static IP
+    let ifaces_path = rootfs_dir.join("etc/network/interfaces");
+    if let Ok(raw) = fs::read_to_string(&ifaces_path) {
+        if raw.contains("iface eth0 inet dhcp") {
+            let replaced = raw.replace("iface eth0 inet dhcp", "iface eth0 inet manual");
+            let _ = fs::write(&ifaces_path, replaced);
+        }
+    }
 }
 
 fn read_ct_config_meta(name: &str) -> (Option<u32>, u32, u64, u64, String, String, bool, bool, bool, Vec<String>, Vec<String>, Vec<String>, u32, String) {
@@ -489,10 +578,18 @@ pub fn create_container(req: CreateContainerRequest) -> Result<(), String> {
     let tmp_mnt = format!("/tmp/cero-ct-mnt-{name}");
     let _ = fs::create_dir_all(&tmp_mnt);
 
-    // Apply DNS & root password before packing into loop image
+    // Apply DNS, static network config (disabling template DHCP), & root password before packing into loop image
     if let Some(dns) = req.dns.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.contains('\n')) {
         let _ = fs::write(format!("{orig_rootfs}/etc/resolv.conf"), format!("nameserver {dns}\n"));
     }
+    apply_ct_static_net_to_rootfs(
+        Path::new(&orig_rootfs),
+        req.ip_cidr.as_deref().map(str::trim),
+        req.gateway.as_deref().map(str::trim),
+        req.ipv6_cidr.as_deref().map(str::trim),
+        req.ipv6_gateway.as_deref().map(str::trim),
+        req.dns.as_deref().map(str::trim),
+    );
     if let Some(pw) = req.password.as_deref().filter(|p| !p.is_empty() && !p.contains('\n')) {
         let _ = Command::new("chroot")
             .args([&orig_rootfs, "/bin/sh", "-c", &format!("echo 'root:{pw}' | chpasswd")])
@@ -575,6 +672,21 @@ pub fn create_container(req: CreateContainerRequest) -> Result<(), String> {
         }
         if let Some(gw) = req.gateway.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.contains('\n')) {
             cfg.push_str(&format!("lxc.net.0.ipv4.gateway = {gw}\n"));
+        }
+        if let Some(ip6) = req.ipv6_cidr.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.contains('\n')) {
+            cfg.push_str(&format!("lxc.net.0.ipv6.address = {ip6}\n"));
+        }
+        if let Some(gw6) = req.ipv6_gateway.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.contains('\n')) {
+            cfg.push_str(&format!("lxc.net.0.ipv6.gateway = {gw6}\n"));
+        }
+        if let Some(mac) = req.mac_addr.as_deref().map(str::trim).filter(|m| m.len() == 17 && m.chars().all(|c| c.is_ascii_hexdigit() || c == ':')) {
+            cfg.push_str(&format!("lxc.net.0.hwaddr = {mac}\n"));
+        }
+        if let Some(v) = req.vlan.filter(|v| (1..=4094).contains(v)) {
+            cfg.push_str(&format!("# cero-vlan: {v}\n"));
+        }
+        if let Some(r) = req.rate_mbps.filter(|r| *r > 0) {
+            cfg.push_str(&format!("# cero-rate: {}\n", r.min(100_000)));
         }
         if req.onboot.unwrap_or(false) {
             cfg.push_str("lxc.start.auto = 1\n");
@@ -681,6 +793,15 @@ pub fn update_container(name: &str, req: UpdateContainerRequest) -> Result<(), S
             updates.push(("lxc.net.0.ipv4.gateway", gw.to_string()));
         }
     }
+    if let Some(ip6) = req.ipv6_cidr.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.contains('\n')) {
+        updates.push(("lxc.net.0.ipv6.address", ip6.to_string()));
+    }
+    if let Some(gw6) = req.ipv6_gateway.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.contains('\n')) {
+        updates.push(("lxc.net.0.ipv6.gateway", gw6.to_string()));
+    }
+    if let Some(mac) = req.mac_addr.as_deref().map(str::trim).filter(|m| m.len() == 17 && m.chars().all(|c| c.is_ascii_hexdigit() || c == ':')) {
+        updates.push(("lxc.net.0.hwaddr", mac.to_string()));
+    }
     if let Some(onboot) = req.onboot {
         updates.push(("lxc.start.auto", if onboot { "1".into() } else { "0".into() }));
     }
@@ -760,6 +881,18 @@ pub fn update_container(name: &str, req: UpdateContainerRequest) -> Result<(), S
         lines.retain(|l| !l.trim().starts_with("# cero-order:"));
         lines.push(format!("# cero-order: {ord}"));
     }
+    if let Some(v) = req.vlan {
+        lines.retain(|l| !l.trim().starts_with("# cero-vlan:"));
+        if (1..=4094).contains(&v) {
+            lines.push(format!("# cero-vlan: {v}"));
+        }
+    }
+    if let Some(r) = req.rate_mbps {
+        lines.retain(|l| !l.trim().starts_with("# cero-rate:"));
+        if r > 0 {
+            lines.push(format!("# cero-rate: {}", r.min(100_000)));
+        }
+    }
     if let Some(tags) = &req.tags {
         lines.retain(|l| !l.trim().starts_with("# cero-tags:"));
         let clean_tags: Vec<String> = tags.iter().filter_map(|t| sanitize_tag(t).ok()).collect();
@@ -781,15 +914,25 @@ pub fn update_container(name: &str, req: UpdateContainerRequest) -> Result<(), S
     }
     fs::write(&cfg_path, format!("{}\n", lines.join("\n"))).map_err(|e| e.to_string())?;
 
+    let (_, _, _, _, _, _, _, _, _, _, _, _, _, rootfs_path) = read_ct_config_meta(&clean);
+    if !rootfs_path.ends_with(".raw") && Path::new(&rootfs_path).exists() {
+        apply_ct_static_net_to_rootfs(
+            Path::new(&rootfs_path),
+            req.ip_cidr.as_deref().map(str::trim),
+            req.gateway.as_deref().map(str::trim),
+            req.ipv6_cidr.as_deref().map(str::trim),
+            req.ipv6_gateway.as_deref().map(str::trim),
+            req.dns.as_deref().map(str::trim),
+        );
+    }
     if let Some(dns) = req.dns.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.contains('\n')) {
-        let (_, _, _, _, _, _, _, _, _, _, _, _, _, rootfs_path) = read_ct_config_meta(&clean);
         let content = dns
             .split(|c: char| c == ',' || c.is_whitespace())
             .filter(|s| !s.is_empty())
             .map(|s| format!("nameserver {s}"))
             .collect::<Vec<_>>()
             .join("\n");
-        if !content.is_empty() {
+        if !content.is_empty() && !rootfs_path.ends_with(".raw") {
             let _ = fs::write(format!("{rootfs_path}/etc/resolv.conf"), format!("{content}\n"));
         }
     }
@@ -1092,6 +1235,31 @@ pub fn container_action(name: &str, action: &str) -> Result<(), String> {
     }
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    if action == "start" {
+        let (ctid_opt, _, _, _, bridge, _, _, _, _, _, _, _, _, _) = read_ct_config_meta(&clean);
+        let (vlan, rate_mbps, _) = read_ct_net_extras(&clean);
+        let veth = format!("veth{}i0", ctid_opt.unwrap_or(100));
+        if Path::new(&format!("/sys/class/net/{veth}")).exists() {
+            if let Some(vid) = vlan {
+                let _ = Command::new("ip")
+                    .args(["link", "set", "dev", &bridge, "type", "bridge", "vlan_filtering", "1"])
+                    .status();
+                let _ = Command::new("bridge").args(["vlan", "del", "dev", &veth, "vid", "1"]).status();
+                let _ = Command::new("bridge")
+                    .args(["vlan", "add", "dev", &veth, "vid", &vid.to_string(), "pvid", "untagged"])
+                    .status();
+            }
+            if rate_mbps > 0 {
+                let _ = Command::new("tc")
+                    .args([
+                        "qdisc", "replace", "dev", &veth, "root", "tbf",
+                        "rate", &format!("{}mbit", rate_mbps.saturating_mul(8)),
+                        "burst", "64kbit", "latency", "50ms",
+                    ])
+                    .status();
+            }
+        }
     }
     if let Some(img) = loop_img {
         let _ = fs::remove_file(img);

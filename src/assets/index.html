@@ -64,7 +64,7 @@
           <div class="brand">
             <img src="/assets/logo.png" alt="CeroSphere" width="28" height="22" class="brand-logo" />
             <span class="brand-name"><strong>cero</strong><span>ve</span></span>
-            <span class="version-tag">v1.1.8</span>
+            <span class="version-tag">v1.1.9</span>
           </div>
           <div class="pve-search">
             <input type="search" id="tree-search" placeholder="Search VM, CT, ID, tag, or node..." autocomplete="off" />
@@ -290,8 +290,21 @@
         <div class="wiz-panel" data-ctwiz-panel="5" hidden>
           <div class="field-row">
             <div class="field-group"><label for="ct-bridge">Bridge</label><select id="ct-bridge" name="bridge"></select></div>
-            <div class="field-group"><label for="ct-ip">IPv4 / CIDR (blank = DHCP)</label><input id="ct-ip" name="ip_cidr" placeholder="e.g. 192.168.1.60/24" /></div>
-            <div class="field-group"><label for="ct-gw">Gateway (optional)</label><input id="ct-gw" name="gateway" placeholder="e.g. 192.168.1.1" /></div>
+            <div class="field-group"><label for="ct-vlan">VLAN Tag</label><input id="ct-vlan" name="vlan" type="number" min="1" max="4094" placeholder="no VLAN" /></div>
+            <div class="field-group"><label for="ct-mac">MAC Address</label><input id="ct-mac" name="mac_addr" placeholder="auto" /></div>
+            <div class="field-group"><label for="ct-rate">Rate Limit (MB/s)</label><input id="ct-rate" name="rate_mbps" type="number" min="0" placeholder="unlimited" /></div>
+          </div>
+          <div class="field-row" style="margin-top:6px;align-items:center;">
+            <label class="check-row"><input type="radio" name="ct_ip4_mode" value="dhcp" checked /> IPv4: DHCP</label>
+            <label class="check-row"><input type="radio" name="ct_ip4_mode" value="static" /> IPv4: Static</label>
+          </div>
+          <div class="field-row" id="ct-ip4-row" style="margin-top:6px;opacity:0.55;">
+            <div class="field-group"><label for="ct-ip">IPv4 / CIDR</label><input id="ct-ip" name="ip_cidr" disabled placeholder="e.g. 192.168.100.60/24" /></div>
+            <div class="field-group"><label for="ct-gw">Gateway (IPv4)</label><input id="ct-gw" name="gateway" disabled placeholder="e.g. 192.168.100.1" /></div>
+          </div>
+          <div class="field-row" style="margin-top:6px;">
+            <div class="field-group"><label for="ct-ip6">IPv6 / CIDR (optional)</label><input id="ct-ip6" name="ipv6_cidr" placeholder="e.g. fd00::60/64" /></div>
+            <div class="field-group"><label for="ct-gw6">Gateway (IPv6, optional)</label><input id="ct-gw6" name="ipv6_gateway" placeholder="e.g. fd00::1" /></div>
           </div>
         </div>
         <div class="wiz-panel" data-ctwiz-panel="6" hidden>

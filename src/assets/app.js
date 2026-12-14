@@ -55,6 +55,8 @@ const state = {
   rpools: [],
   fwAliases: [],
   fwGroups: [],
+  fwIpsets: [],
+  fwOptions: { enabled: true, policy_in: "ACCEPT", policy_out: "ACCEPT" },
   fwLog: [],
   monitorLog: "",
   clusterPeers: [],
@@ -66,12 +68,17 @@ const state = {
   backupFiles: [],
   backupFileArchive: "",
   haGroups: [],
+  haAffinity: [],
+  groups: [],
+  mappings: [],
+  sdnIpam: [],
+  ksm: null,
   netPendingDiff: "",
   selectedHwRow: "",
   permSubTab: "users",
   fwSubTab: "rules",
   activeTaskId: "",
-  version: "1.1.8",
+  version: "1.1.9",
   historyRange: "hour",
   lxcTemplates: [],
   localTemplates: [],
@@ -256,26 +263,34 @@ async function refreshAll(silent = false) {
     if (sc === "datacenter" && tb === "ha") {
       lazy.push(api("/ha").then((r) => { state.ha = r.data || []; }).catch(() => {}));
       lazy.push(api("/ha/groups").then((r) => { state.haGroups = r.data || []; }).catch(() => {}));
+      lazy.push(api("/ha/affinity").then((r) => { state.haAffinity = r.data || []; }).catch(() => {}));
     }
     if (sc === "datacenter" && tb === "firewall") {
       lazy.push(api("/firewall").then((r) => { state.firewall = r.data || []; }).catch(() => {}));
       lazy.push(api("/firewall/aliases").then((r) => { state.fwAliases = r.data || []; }).catch(() => {}));
       lazy.push(api("/firewall/groups").then((r) => { state.fwGroups = r.data || []; }).catch(() => {}));
+      lazy.push(api("/firewall/ipsets").then((r) => { state.fwIpsets = r.data || []; }).catch(() => {}));
+      lazy.push(api("/firewall/options").then((r) => { state.fwOptions = r.data || state.fwOptions; }).catch(() => {}));
       lazy.push(api("/firewall/log").then((r) => { state.fwLog = r.data || []; }).catch(() => {}));
     }
     if ((sc === "vm" || sc === "ct") && tb === "firewall") {
       lazy.push(api("/firewall").then((r) => { state.firewall = r.data || []; }).catch(() => {}));
       lazy.push(api("/firewall/groups").then((r) => { state.fwGroups = r.data || []; }).catch(() => {}));
       lazy.push(api("/firewall/aliases").then((r) => { state.fwAliases = r.data || []; }).catch(() => {}));
+      lazy.push(api("/firewall/ipsets").then((r) => { state.fwIpsets = r.data || []; }).catch(() => {}));
     }
     if (sc === "datacenter" && tb === "backup") {
       lazy.push(api("/schedules").then((r) => { state.schedules = r.data || []; }).catch(() => {}));
       lazy.push(api("/backups/remote-config").then((r) => { state.remoteBackup = r.data || {}; }).catch(() => {}));
     }
     if (sc === "datacenter" && tb === "replication") lazy.push(api("/replication").then((r) => { state.replications = r.data || []; }).catch(() => {}));
-    if (sc === "datacenter" && (tb === "summary" || tb === "sdn")) lazy.push(api("/sdn").then((r) => { state.sdn = r.data || []; }).catch(() => {}));
+    if (sc === "datacenter" && (tb === "summary" || tb === "sdn")) {
+      lazy.push(api("/sdn").then((r) => { state.sdn = r.data || []; }).catch(() => {}));
+      if (tb === "sdn") lazy.push(api("/sdn/ipam").then((r) => { state.sdnIpam = r.data || []; }).catch(() => {}));
+    }
     if (sc === "datacenter" && tb === "permissions") {
       lazy.push(api("/users").then((r) => { state.users = r.data || []; }).catch(() => {}));
+      lazy.push(api("/groups").then((r) => { state.groups = r.data || []; }).catch(() => {}));
       lazy.push(api("/tokens").then((r) => { state.tokens = r.data || []; }).catch(() => {}));
       lazy.push(api("/realms").then((r) => { state.realms = r.data || []; }).catch(() => {}));
       lazy.push(api("/acls").then((r) => { state.acls = r.data || []; }).catch(() => {}));
@@ -298,7 +313,11 @@ async function refreshAll(silent = false) {
     if (sc === "node" && tb === "network") lazy.push(api("/network").then((r) => { state.interfaces = r.data || []; state.netPendingDiff = r.pending_diff || ""; }).catch(() => {}));
     if (sc === "node" && tb === "syslog") lazy.push(api("/node/syslog").then((r) => { state.syslog = r.data || []; }).catch(() => {}));
     if (sc === "node" && tb === "updates") lazy.push(api("/node/updates").then((r) => { state.updates = r.data || []; state.upgrading = Boolean(r.upgrading); state.upgradeLog = r.log || []; }).catch(() => {}));
-    if (sc === "node" && tb === "pci") lazy.push(api("/node/pci").then((r) => { state.pciDevices = r.data || []; }).catch(() => {}));
+    if (sc === "node" && tb === "summary") lazy.push(api("/node/ksm").then((r) => { state.ksm = r.data || null; }).catch(() => {}));
+    if (sc === "node" && tb === "pci") {
+      lazy.push(api("/node/pci").then((r) => { state.pciDevices = r.data || []; }).catch(() => {}));
+      lazy.push(api("/mappings").then((r) => { state.mappings = r.data || []; }).catch(() => {}));
+    }
     if (sc === "node" && tb === "disks") {
       lazy.push(api("/disks/detailed").then((r) => { state.detailedDisks = r.data || []; }).catch(() => {}));
       lazy.push(api("/raid").then((r) => { state.raidArrays = r.data || []; }).catch(() => {}));
@@ -741,31 +760,63 @@ function renderMain() {
           </form>
           <div class="table-wrap"><table><thead><tr><th>Group</th><th>Nodes</th><th>Restricted</th><th>Action</th></tr></thead>
           <tbody>${(state.haGroups || []).map((g) => `<tr><td><strong>${esc(g.name)}</strong></td><td><code>${esc((g.nodes || []).join(","))}</code></td><td>${g.restricted ? "Yes" : "No"}</td><td><button type="button" class="btn-danger btn-xs" data-hagroup-del="${esc(g.name)}">Delete</button></td></tr>`).join("") || `<tr><td colspan="4">No HA groups defined.</td></tr>`}</tbody></table></div>
+        </section>
+        <section class="panel">
+          <div class="panel-head"><h2>PVE 9 HA Affinity Rules (CRS Load-Aware Failover)</h2></div>
+          <form id="ha-affinity-form" class="field-row" style="margin-bottom:10px;align-items:end;">
+            <div class="field-group" style="margin:0;"><label>Rule Name</label><input name="name" required placeholder="split-db" /></div>
+            <div class="field-group" style="margin:0;"><label>Affinity Kind</label><select name="kind"><option value="negative">Negative (Keep Apart)</option><option value="positive">Positive (Keep Together)</option></select></div>
+            <div class="field-group" style="margin:0;"><label>Resources (comma, min 2)</label><input name="resources" required placeholder="vm:100,ct:101" /></div>
+            <div class="field-group" style="margin:0;"><label>Comment</label><input name="comment" placeholder="HA DB pair" /></div>
+            <button type="submit" class="btn-secondary">Save Rule</button>
+          </form>
+          <div class="table-wrap"><table><thead><tr><th>Rule</th><th>Kind</th><th>Resources</th><th>Comment</th><th>Action</th></tr></thead>
+          <tbody>${(state.haAffinity || []).map((r) => `<tr><td><strong>${esc(r.name)}</strong></td><td><span class="tag-pill">${esc(r.kind)}</span></td><td><code>${esc((r.resources || []).join(", "))}</code></td><td>${esc(r.comment || "-")}</td><td><button type="button" class="btn-danger btn-xs" data-haaff-del="${esc(r.name)}">Delete</button></td></tr>`).join("") || `<tr><td colspan="5">No HA affinity rules defined.</td></tr>`}</tbody></table></div>
         </section>`;
     } else if (state.tab === "firewall") {
       const fsub = state.fwSubTab || "rules";
+      const fopt = state.fwOptions || { enabled: true, policy_in: "ACCEPT", policy_out: "ACCEPT" };
       html = `
         <div class="sub-tabs">
           <button type="button" class="sub-tab ${fsub === "rules" ? "active" : ""}" data-fw-sub="rules">Rules</button>
+          <button type="button" class="sub-tab ${fsub === "ipsets" ? "active" : ""}" data-fw-sub="ipsets">IPSet (${(state.fwIpsets || []).length})</button>
           <button type="button" class="sub-tab ${fsub === "groups" ? "active" : ""}" data-fw-sub="groups">Security Groups (${state.fwGroups.length})</button>
           <button type="button" class="sub-tab ${fsub === "aliases" ? "active" : ""}" data-fw-sub="aliases">Aliases (${state.fwAliases.length})</button>
+          <button type="button" class="sub-tab ${fsub === "options" ? "active" : ""}" data-fw-sub="options">Options</button>
           <button type="button" class="sub-tab ${fsub === "log" ? "active" : ""}" data-fw-sub="log">Firewall Log</button>
         </div>
         ${fsub === "rules" ? `<section class="panel">
-          <div class="panel-head"><h2>Datacenter Firewall Rules (Compiled nftables IPv4/IPv6 + Aliases + Groups)</h2><button type="button" class="btn-primary btn-sm" id="apply-fw-btn">Apply to nftables</button></div>
-          <p class="helper-text">Ports 22 (SSH) and 8006 (Cero VE UI) are protected. Source IP accepts Alias names or IPv4/IPv6 CIDR.</p>
+          <div class="panel-head"><h2>Datacenter Firewall Rules (Compiled nftables IPv4/IPv6 + IPSet + Aliases + Groups)</h2><button type="button" class="btn-primary btn-sm" id="apply-fw-btn">Apply to nftables</button></div>
+          <p class="helper-text">Ports 22 (SSH) and 8006 (Cero VE UI) are protected. Source IP accepts CIDR, Alias, or <code>+ipset_name</code>.</p>
           <form id="fw-form" class="field-row" style="margin-bottom:12px;align-items:end;">
             <div class="field-group" style="margin:0;"><label>Direction</label><select name="direction"><option value="IN">IN</option><option value="OUT">OUT</option></select></div>
             <div class="field-group" style="margin:0;"><label>Action</label><select name="action"><option value="ACCEPT">ACCEPT</option><option value="DROP">DROP</option><option value="REJECT">REJECT</option></select></div>
             <div class="field-group" style="margin:0;"><label>Security Group (opt.)</label><select name="security_group"><option value="">Manual Proto/Port</option>${state.fwGroups.map((g) => `<option value="${esc(g.name)}">${esc(g.name)} (${esc(g.protocol)}:${esc(g.ports)})</option>`).join("")}</select></div>
-            <div class="field-group" style="margin:0;"><label>Source IP / Alias</label><input name="target_ip" placeholder="any or lan_net or 2001:db8::/32" /></div>
+            <div class="field-group" style="margin:0;"><label>Source IP / Alias / +IPSet</label><input name="target_ip" placeholder="any, lan_net, or +mgmt" /></div>
             <div class="field-group" style="margin:0;"><label>Protocol</label><select name="protocol"><option value="tcp">TCP</option><option value="udp">UDP</option><option value="icmp">ICMP</option><option value="icmpv6">ICMPv6</option></select></div>
             <div class="field-group" style="margin:0;"><label>Port</label><input name="port" placeholder="80,443" /></div>
             <button type="submit" class="btn-primary">Add Rule</button>
           </form>
-          <div class="table-wrap"><table><thead><tr><th>#</th><th>Dir</th><th>Action</th><th>Source / Alias</th><th>Group / Proto</th><th>Port</th><th>Remove</th></tr></thead>
+          <div class="table-wrap"><table><thead><tr><th>#</th><th>Dir</th><th>Action</th><th>Source / Alias / IPSet</th><th>Group / Proto</th><th>Port</th><th>Remove</th></tr></thead>
           <tbody>${state.firewall.filter((r) => !r.scope || r.scope === "datacenter").map((r) => `<tr><td>${r.id}</td><td>${esc(r.direction)}</td><td><strong>${esc(r.action)}</strong></td><td><code>${esc(r.target_ip || "any")}</code></td><td>${r.security_group ? `<span class="tag-pill">${esc(r.security_group)}</span>` : esc(r.protocol)}</td><td>${esc(r.port)}</td><td><button type="button" class="btn-danger btn-xs" data-fw-del="${r.id}">Delete</button></td></tr>`).join("") || `<tr><td colspan="7">No firewall rules configured.</td></tr>`}</tbody></table></div>
         </section>` : ""}
+        ${fsub === "ipsets" ? `<section class="panel"><div class="panel-head"><h2>Firewall IPSets (Reference in rules as <code>+name</code>)</h2></div>
+          <form id="fw-ipset-form" class="field-row" style="margin-bottom:10px;align-items:end;">
+            <div class="field-group" style="margin:0;"><label>IPSet Name</label><input name="name" required placeholder="mgmt" /></div>
+            <div class="field-group" style="margin:0;flex:1;"><label>CIDRs / IPs (comma, IPv4 &amp; IPv6)</label><input name="cidrs" required placeholder="192.168.100.0/24, 10.0.0.5, fd00::/64" /></div>
+            <div class="field-group" style="margin:0;"><label>Comment</label><input name="comment" placeholder="Admin networks" /></div>
+            <button type="submit" class="btn-primary">Save IPSet</button>
+          </form>
+          <div class="table-wrap"><table><thead><tr><th>IPSet</th><th>CIDRs / IPs</th><th>Comment</th><th>Action</th></tr></thead>
+          <tbody>${(state.fwIpsets || []).map((s) => `<tr><td><code>+${esc(s.name)}</code></td><td><code>${esc((s.cidrs || []).join(", "))}</code></td><td>${esc(s.comment || "-")}</td><td><button type="button" class="btn-danger btn-xs" data-fwipset-del="${esc(s.name)}">Delete</button></td></tr>`).join("") || `<tr><td colspan="4">No IPSets defined.</td></tr>`}</tbody></table></div></section>` : ""}
+        ${fsub === "options" ? `<section class="panel"><div class="panel-head"><h2>Datacenter Firewall Options</h2><button type="button" class="btn-primary btn-sm" id="apply-fw-btn">Apply to nftables</button></div>
+          <p class="helper-text">When Input Policy is DROP/REJECT, ports 22 (SSH) and 8006 (Web UI) stay allowed to prevent management lockout.</p>
+          <form id="fw-options-form" class="field-row" style="align-items:end;">
+            <label class="check-row" style="margin-bottom:8px;"><input type="checkbox" name="enabled" value="1" ${fopt.enabled !== false ? "checked" : ""} /> Firewall Enabled</label>
+            <div class="field-group" style="margin:0;"><label>Input Policy</label><select name="policy_in"><option value="ACCEPT" ${fopt.policy_in === "ACCEPT" ? "selected" : ""}>ACCEPT</option><option value="DROP" ${fopt.policy_in === "DROP" ? "selected" : ""}>DROP</option><option value="REJECT" ${fopt.policy_in === "REJECT" ? "selected" : ""}>REJECT</option></select></div>
+            <div class="field-group" style="margin:0;"><label>Output Policy</label><select name="policy_out"><option value="ACCEPT" ${fopt.policy_out === "ACCEPT" ? "selected" : ""}>ACCEPT</option><option value="DROP" ${fopt.policy_out === "DROP" ? "selected" : ""}>DROP</option><option value="REJECT" ${fopt.policy_out === "REJECT" ? "selected" : ""}>REJECT</option></select></div>
+            <button type="submit" class="btn-primary">Save Options</button>
+          </form></section>` : ""}
         ${fsub === "aliases" ? `<section class="panel"><div class="panel-head"><h2>Firewall Aliases (IP / CIDR / IPv6)</h2></div>
           <form id="fw-alias-form" class="field-row" style="margin-bottom:10px;align-items:end;">
             <div class="field-group" style="margin:0;"><label>Alias Name</label><input name="name" required placeholder="lan_net" /></div>
@@ -831,31 +882,49 @@ function renderMain() {
     } else if (state.tab === "sdn") {
       html = `
         <section class="panel">
-          <div class="panel-head"><h2>SDN Zones &amp; VNets (Persistent across Reboot — VXLAN / Simple NAT+DHCP / VLAN)</h2><button type="button" class="btn-primary btn-sm" id="apply-sdn-btn">Apply SDN</button></div>
+          <div class="panel-head"><h2>SDN Zones &amp; VNets (Persistent across Reboot — VXLAN / Simple NAT+DHCP / VLAN / QinQ)</h2><button type="button" class="btn-primary btn-sm" id="apply-sdn-btn">Apply SDN</button></div>
           <form id="sdn-form" class="field-row" style="margin-bottom:12px;align-items:end;">
             <div class="field-group" style="margin:0;"><label>VNet Name</label><input name="name" required placeholder="vnet100" /></div>
-            <div class="field-group" style="margin:0;"><label>Zone Type</label><select name="zone_kind"><option value="vxlan">VXLAN Overlay</option><option value="simple">Simple (Isolated NAT + DHCP)</option><option value="vlan">802.1Q VLAN</option></select></div>
-            <div class="field-group" style="margin:0;"><label>VNI / VLAN Tag</label><input name="vni" type="number" min="1" max="16777215" value="100" /></div>
+            <div class="field-group" style="margin:0;"><label>Zone Type</label><select name="zone_kind"><option value="vxlan">VXLAN Overlay</option><option value="simple">Simple (Isolated NAT + DHCP)</option><option value="vlan">802.1Q VLAN</option><option value="qinq">QinQ (802.1ad + 802.1Q)</option></select></div>
+            <div class="field-group" style="margin:0;"><label>VNI / C-VLAN</label><input name="vni" type="number" min="1" max="16777215" value="100" /></div>
+            <div class="field-group" style="margin:0;"><label>S-VLAN (QinQ)</label><input name="s_vlan" type="number" min="0" max="4094" placeholder="opt." /></div>
             <div class="field-group" style="margin:0;"><label>Peers / Parent Bridge</label><input name="peers" placeholder="192.168.1.51 or vmbr0" /></div>
             <div class="field-group" style="margin:0;"><label>Subnet Gateway CIDR</label><input name="cidr" placeholder="10.99.0.1/24" /></div>
             <div class="field-group" style="margin:0;"><label>DHCP Range (Simple)</label><input name="dhcp_range" placeholder="10.99.0.50,10.99.0.200" /></div>
             <label class="check-row" style="margin-bottom:8px;"><input type="checkbox" name="snat" value="1" checked /> SNAT</label>
             <button type="submit" class="btn-primary">Add VNet</button>
           </form>
-          <div class="table-wrap"><table><thead><tr><th>VNet</th><th>Zone Type</th><th>VNI/Tag</th><th>Peers/Dev</th><th>CIDR / DHCP</th><th>Action</th></tr></thead>
-          <tbody>${state.sdn.map((v) => `<tr><td><strong>${esc(v.name)}</strong></td><td><code>${esc(v.zone_kind || v.zone)}</code></td><td><code>${v.vni}</code></td><td><code>${esc(v.peers || "-")}</code></td><td><code>${esc(v.cidr || "-")}${v.dhcp_range ? ` (DHCP ${esc(v.dhcp_range)})` : ""}${v.snat ? " [SNAT]" : ""}</code></td><td><button type="button" class="btn-danger btn-xs" data-sdn-del="${esc(v.name)}">Delete</button></td></tr>`).join("") || `<tr><td colspan="6">No SDN VNets configured.</td></tr>`}</tbody></table></div>
+          <div class="table-wrap"><table><thead><tr><th>VNet</th><th>Zone Type</th><th>VNI / Tag</th><th>Peers / Dev</th><th>CIDR / DHCP</th><th>Action</th></tr></thead>
+          <tbody>${state.sdn.map((v) => `<tr><td><strong>${esc(v.name)}</strong></td><td><code>${esc(v.zone_kind || v.zone)}</code></td><td><code>${v.zone_kind === "qinq" ? `S:${v.s_vlan}/C:${v.vni}` : v.vni}</code></td><td><code>${esc(v.peers || "-")}</code></td><td><code>${esc(v.cidr || "-")}${v.dhcp_range ? ` (DHCP ${esc(v.dhcp_range)})` : ""}${v.snat ? " [SNAT]" : ""}</code></td><td><button type="button" class="btn-danger btn-xs" data-sdn-del="${esc(v.name)}">Delete</button></td></tr>`).join("") || `<tr><td colspan="6">No SDN VNets configured.</td></tr>`}</tbody></table></div>
+        </section>
+        <section class="panel">
+          <div class="panel-head"><h2>SDN IPAM (Live DHCP Leases &amp; Guest IP Allocations)</h2></div>
+          <div class="table-wrap"><table><thead><tr><th>VNet / Bridge</th><th>IP Address</th><th>MAC Address</th><th>Guest</th><th>Source</th></tr></thead>
+          <tbody>${(state.sdnIpam || []).map((ip) => `<tr><td><code>${esc(ip.vnet)}</code></td><td><strong><code>${esc(ip.ip)}</code></strong></td><td><code>${esc(ip.mac || "-")}</code></td><td>${esc(ip.guest)}</td><td><span class="tag-pill">${esc(ip.source)}</span></td></tr>`).join("") || `<tr><td colspan="5">No IPAM allocations recorded.</td></tr>`}</tbody></table></div>
         </section>`;
     } else if (state.tab === "permissions") {
       const psub = state.permSubTab || "users";
       html = `
         <div class="sub-tabs">
           <button type="button" class="sub-tab ${psub === "users" ? "active" : ""}" data-perm-sub="users">Users (${state.users.length})</button>
+          <button type="button" class="sub-tab ${psub === "groups" ? "active" : ""}" data-perm-sub="groups">Groups (${(state.groups || []).length})</button>
           <button type="button" class="sub-tab ${psub === "tokens" ? "active" : ""}" data-perm-sub="tokens">API Tokens (${state.tokens.length})</button>
           <button type="button" class="sub-tab ${psub === "realms" ? "active" : ""}" data-perm-sub="realms">Realms (${state.realms.length + 1})</button>
           <button type="button" class="sub-tab ${psub === "acls" ? "active" : ""}" data-perm-sub="acls">Permissions / ACLs (${state.acls.length})</button>
           <button type="button" class="sub-tab ${psub === "pools" ? "active" : ""}" data-perm-sub="pools">Pools (${state.rpools.length})</button>
           <button type="button" class="sub-tab ${psub === "audit" ? "active" : ""}" data-perm-sub="audit">2FA &amp; Audit</button>
         </div>
+        ${psub === "groups" ? `<section class="panel">
+          <div class="panel-head"><h2>User Groups (Use <code>@groupname</code> in Object ACLs)</h2></div>
+          <form id="group-form" class="field-row" style="margin-bottom:12px;align-items:end;">
+            <div class="field-group" style="margin:0;"><label>Group Name</label><input name="name" required placeholder="devops" /></div>
+            <div class="field-group" style="margin:0;flex:1;"><label>Member Usernames (comma)</label><input name="members" required placeholder="ops,alice" /></div>
+            <div class="field-group" style="margin:0;"><label>Comment</label><input name="comment" placeholder="Operations team" /></div>
+            <button type="submit" class="btn-primary">Save Group</button>
+          </form>
+          <div class="table-wrap"><table><thead><tr><th>Group</th><th>Members</th><th>Comment</th><th>Action</th></tr></thead>
+          <tbody>${(state.groups || []).map((g) => `<tr><td><strong>@${esc(g.name)}</strong></td><td><code>${esc((g.members || []).join(", ") || "-")}</code></td><td>${esc(g.comment || "-")}</td><td><button type="button" class="btn-danger btn-xs" data-group-del="${esc(g.name)}">Remove</button></td></tr>`).join("") || `<tr><td colspan="4">No user groups created.</td></tr>`}</tbody></table></div>
+        </section>` : ""}
         ${psub === "users" ? `<section class="panel">
           <div class="panel-head"><h2>Users (RBAC + Argon2id + 2FA TOTP)</h2></div>
           ${state.lastTotpSecret ? `<div class="notice" style="margin-bottom:10px;">Save 2FA TOTP Base32 Secret now (Authenticator App): <code>${esc(state.lastTotpSecret)}</code></div>` : ""}
@@ -897,7 +966,7 @@ function renderMain() {
           <div class="panel-head"><h2>Object-Level ACLs (Path Permissions)</h2></div>
           <form id="acl-form" class="field-row" style="margin-bottom:12px;align-items:end;">
             <div class="field-group" style="margin:0;"><label>Object Path</label><input name="path" required placeholder="/vms/100 or /cts/web or /storage/naspool" /></div>
-            <div class="field-group" style="margin:0;"><label>User</label><input name="user" required placeholder="ops" /></div>
+            <div class="field-group" style="margin:0;"><label>User or @Group</label><input name="user" required placeholder="ops or @devops" /></div>
             <div class="field-group" style="margin:0;"><label>Role</label><select name="role"><option value="PVEVMUser">PVEVMUser</option><option value="PVEAdmin">PVEAdmin</option><option value="PVEAuditor">PVEAuditor</option><option value="Administrator">Administrator</option></select></div>
             <button type="submit" class="btn-primary">Add ACL</button>
           </form>
@@ -927,17 +996,34 @@ function renderMain() {
         </section>` : ""}`;
     } else if (state.tab === "acme") {
       const a = state.acme || {};
-      html = `<section class="panel"><div class="panel-head"><h2>ACME / Let's Encrypt Automatic TLS</h2><button type="button" class="btn-primary btn-sm" id="acme-renew-btn">Order / Renew Certificate</button></div>
+      html = `<section class="panel"><div class="panel-head"><h2>ACME / Let's Encrypt Automatic TLS (HTTP-01 &amp; DNS-01 Wildcard)</h2><button type="button" class="btn-primary btn-sm" id="acme-renew-btn">Order / Renew Certificate</button></div>
         <form id="acme-form" class="field-row" style="align-items:end;">
-          <div class="field-group" style="margin:0;"><label>Domain (FQDN)</label><input name="domain" value="${esc(a.domain || "")}" placeholder="pve.example.com" required /></div>
+          <div class="field-group" style="margin:0;"><label>Domain (FQDN / *.domain)</label><input name="domain" value="${esc(a.domain || "")}" placeholder="pve.example.com" required /></div>
           <div class="field-group" style="margin:0;"><label>Email</label><input name="email" type="email" value="${esc(a.email || "")}" placeholder="admin@example.com" required /></div>
+          <div class="field-group" style="margin:0;"><label>Challenge</label><select name="challenge_type"><option value="http-01" ${(a.challenge_type || "http-01") === "http-01" ? "selected" : ""}>HTTP-01 (Standalone)</option><option value="dns-01" ${a.challenge_type === "dns-01" ? "selected" : ""}>DNS-01 (Wildcard / LAN)</option></select></div>
+          <div class="field-group" style="margin:0;"><label>DNS Provider (DNS-01)</label><select name="dns_provider"><option value="">None</option><option value="cloudflare" ${a.dns_provider === "cloudflare" ? "selected" : ""}>Cloudflare</option><option value="digitalocean" ${a.dns_provider === "digitalocean" ? "selected" : ""}>DigitalOcean</option><option value="route53" ${a.dns_provider === "route53" ? "selected" : ""}>AWS Route53</option><option value="rfc2136" ${a.dns_provider === "rfc2136" ? "selected" : ""}>RFC2136 (BIND/TSIG)</option></select></div>
+          <div class="field-group" style="margin:0;"><label>DNS API Token / Creds</label><input name="dns_api_token" type="password" value="${esc(a.dns_api_token || "")}" placeholder="Optional for HTTP-01" /></div>
           <button type="submit" class="btn-secondary">Save ACME Account</button>
         </form></section>`;
     } else if (state.tab === "notifications") {
       const n = state.notifications || {};
-      html = `<section class="panel"><div class="panel-head"><h2>Notifications (Webhook / Alerting)</h2></div>
+      html = `<section class="panel"><div class="panel-head"><h2>Notifications (Webhook / Gotify / SMTP Email)</h2><button type="button" class="btn-secondary btn-sm" id="notif-test-btn">Send Test Alert</button></div>
         <form id="notif-form">
-          <div class="field-group"><label>Webhook URL (Slack / Discord / Gotify / ntfy)</label><input name="webhook_url" type="url" value="${esc(n.webhook_url || "")}" placeholder="https://hooks.example.com/cero" /></div>
+          <div class="field-group"><label>Webhook URL (Slack / Discord / ntfy / Generic JSON)</label><input name="webhook_url" type="url" value="${esc(n.webhook_url || "")}" placeholder="https://hooks.example.com/cero" /></div>
+          <div class="field-row">
+            <div class="field-group"><label>Gotify Server URL</label><input name="gotify_url" type="url" value="${esc(n.gotify_url || "")}" placeholder="https://gotify.example.com" /></div>
+            <div class="field-group"><label>Gotify App Token</label><input name="gotify_token" type="password" value="${esc(n.gotify_token || "")}" placeholder="Gotify token" /></div>
+          </div>
+          <div class="field-row">
+            <div class="field-group"><label>SMTP Host</label><input name="smtp_host" value="${esc(n.smtp_host || "")}" placeholder="smtp.gmail.com" /></div>
+            <div class="field-group"><label>SMTP Port</label><input name="smtp_port" type="number" min="1" max="65535" value="${n.smtp_port || 587}" /></div>
+            <div class="field-group"><label>SMTP User</label><input name="smtp_user" value="${esc(n.smtp_user || "")}" placeholder="alerts@example.com" /></div>
+            <div class="field-group"><label>SMTP Password</label><input name="smtp_pass" type="password" value="${esc(n.smtp_pass || "")}" /></div>
+          </div>
+          <div class="field-row">
+            <div class="field-group"><label>Mail From</label><input name="smtp_from" value="${esc(n.smtp_from || "")}" placeholder="cerove@example.com" /></div>
+            <div class="field-group"><label>Mail To (Recipient)</label><input name="smtp_to" value="${esc(n.smtp_to || "")}" placeholder="admin@example.com" /></div>
+          </div>
           <label class="check-row"><input type="checkbox" name="notify_on_backup" value="1" ${n.notify_on_backup !== false ? "checked" : ""} /> Notify on scheduled backup events</label><br/>
           <label class="check-row" style="margin-bottom:12px;"><input type="checkbox" name="notify_on_ha" value="1" ${n.notify_on_ha !== false ? "checked" : ""} /> Notify on HA auto-recovery events</label><br/>
           <button type="submit" class="btn-primary">Save Notification Settings</button>
@@ -1018,6 +1104,7 @@ function renderMain() {
               <tr><td>Virtualization</td><td>${t?.kvm_available ? "KVM Hardware Assisted" : "QEMU TCG Software"}</td></tr>
               <tr><td>Linux Bridges</td><td><code>${esc((t?.bridges || ["vmbr0"]).join(", "))}</code></td></tr>
               <tr><td>Active Daemons</td><td><code>cero-proxy, cero-daemon, cero-statd, cero-ha</code></td></tr>
+              <tr><td>KSM Sharing</td><td>${state.ksm?.available ? `${state.ksm.run ? `<strong>Active</strong> (saved ${formatBytes(state.ksm.saved_bytes)})` : "Disabled"} <button type="button" class="btn-secondary btn-xs" id="toggle-ksm-btn" style="margin-left:6px;">${state.ksm.run ? "Disable KSM" : "Enable KSM"}</button>` : "Unavailable"}</td></tr>
             </tbody></table>
           </div>
         </section>
@@ -1116,7 +1203,17 @@ function renderMain() {
     } else if (state.tab === "pci") {
       html = `<section class="panel"><div class="panel-head"><h2>Host PCIe / GPU Devices (VFIO Passthrough)</h2></div>
         <div class="table-wrap"><table><thead><tr><th>BDF Address</th><th>Device</th></tr></thead>
-        <tbody>${state.pciDevices.map((d) => `<tr><td><code>${esc(d.bdf)}</code></td><td>${esc(d.description)}</td></tr>`).join("") || `<tr><td colspan="2">No PCI devices reported (lspci).</td></tr>`}</tbody></table></div></section>`;
+        <tbody>${state.pciDevices.map((d) => `<tr><td><code>${esc(d.bdf)}</code></td><td>${esc(d.description)}</td></tr>`).join("") || `<tr><td colspan="2">No PCI devices reported (lspci).</td></tr>`}</tbody></table></div></section>
+        <section class="panel"><div class="panel-head"><h2>PVE 9 Hardware Resource Mappings (PCI / USB)</h2></div>
+        <form id="mapping-form" class="field-row" style="margin-bottom:10px;align-items:end;">
+          <div class="field-group" style="margin:0;"><label>Mapping ID</label><input name="id" required placeholder="gpu-rtx" /></div>
+          <div class="field-group" style="margin:0;"><label>Kind</label><select name="kind"><option value="pci">PCI / GPU</option><option value="usb">USB Device</option></select></div>
+          <div class="field-group" style="margin:0;"><label>Device ID (BDF or vid:pid)</label><input name="device_id" required placeholder="0000:01:00.0 or 046d:c52b" /></div>
+          <div class="field-group" style="margin:0;"><label>Comment</label><input name="comment" placeholder="GPU passthrough" /></div>
+          <button type="submit" class="btn-primary">Save Mapping</button>
+        </form>
+        <div class="table-wrap"><table><thead><tr><th>ID</th><th>Kind</th><th>Device</th><th>Node</th><th>Comment</th><th>Action</th></tr></thead>
+        <tbody>${(state.mappings || []).map((m) => `<tr><td><strong>${esc(m.id)}</strong></td><td><code>${esc(m.kind)}</code></td><td><code>${esc(m.device_id)}</code></td><td><code>${esc(m.node || host)}</code></td><td>${esc(m.comment || "-")}</td><td><button type="button" class="btn-danger btn-xs" data-mapping-del="${esc(m.id)}">Delete</button></td></tr>`).join("") || `<tr><td colspan="6">No resource mappings defined.</td></tr>`}</tbody></table></div></section>`;
     } else if (state.tab === "smb") {
       const s = state.smb || { installed: false, active: false, shares: [], users: [] };
       const hostIp = window.location.hostname || "cerove";
@@ -1324,8 +1421,11 @@ function renderMain() {
             <button type="submit" class="btn-primary">Apply</button>
           </form>` : ""}
           ${state.openDrawer === "vm-hotplug" ? `<form id="vm-hotplug-form" class="drawer-form field-row" style="align-items:end;">
-            <div class="field-group" style="margin:0;"><label>Live RAM Target (MiB via Balloon)</label><input name="memory_mb" type="number" min="256" step="256" value="${vm.memory_mb}" /></div>
-            <div class="field-group" style="margin:0;"><label>Live vCPU Cores (Up-scale)</label><input name="cores" type="number" min="${vm.cores}" max="128" value="${vm.cores}" /></div>
+            <div class="field-group" style="margin:0;"><label>Live RAM (MiB Balloon)</label><input name="memory_mb" type="number" min="256" step="256" value="${vm.memory_mb}" /></div>
+            <div class="field-group" style="margin:0;"><label>Live vCPU Cores</label><input name="cores" type="number" min="${vm.cores}" max="128" value="${vm.cores}" /></div>
+            <div class="field-group" style="margin:0;"><label>Hotplug Disk (+GiB, opt.)</label><input name="disk_gb" type="number" min="1" placeholder="leave blank" /></div>
+            <div class="field-group" style="margin:0;"><label>Hotplug NIC Bridge (opt.)</label><select name="nic_bridge"><option value="">None</option>${bridges.map((b) => `<option value="${esc(b)}">${esc(b)}</option>`).join("")}</select></div>
+            <div class="field-group" style="margin:0;"><label>NIC VLAN (opt.)</label><input name="nic_vlan" type="number" min="1" max="4094" placeholder="none" /></div>
             <button type="submit" class="btn-primary">Apply Live (No Reboot)</button>
           </form>` : ""}
           ${state.openDrawer === "vm-move" ? `<form id="move-disk-form" class="drawer-form field-row" style="align-items:end;">
@@ -1381,11 +1481,13 @@ function renderMain() {
           </tbody></table></div></section>`;
       } else if (state.tab === "firewall") {
         const fwScope = `vm:${vm.id}`;
+        const tapIf = `tap${vm.id}i0`;
         const vmRules = state.firewall.filter((r) => r.scope === fwScope);
-        html = `<section class="panel"><div class="panel-head"><h2>VM ${vm.id} Firewall (nftables forward chain)</h2><button type="button" class="btn-primary btn-sm" id="apply-fw-btn">Apply nftables</button></div>
+        html = `<section class="panel"><div class="panel-head"><h2>VM ${vm.id} Firewall (nftables forward chain · ${esc(tapIf)})</h2><button type="button" class="btn-primary btn-sm" id="apply-fw-btn">Apply nftables</button></div>
           <form id="fw-form" class="field-row" style="margin-bottom:12px;align-items:end;">
             <input type="hidden" name="scope" value="${fwScope}" />
-            <div class="field-group" style="margin:0;"><label>VM IP / Alias</label><input name="target_ip" value="${esc((vm.guest_ips || [])[0] || "")}" placeholder="10.0.2.50 or alias" /></div>
+            <input type="hidden" name="iface" value="${esc(tapIf)}" />
+            <div class="field-group" style="margin:0;"><label>VM IP / Alias / +IPSet</label><input name="target_ip" value="${esc((vm.guest_ips || [])[0] || "")}" placeholder="10.0.2.50, alias, or +ipset" /></div>
             <div class="field-group" style="margin:0;"><label>Security Group</label><select name="security_group"><option value="">Manual Proto/Port</option>${state.fwGroups.map((g) => `<option value="${esc(g.name)}">${esc(g.name)}</option>`).join("")}</select></div>
             <div class="field-group" style="margin:0;"><label>Dir</label><select name="direction"><option value="IN">IN</option><option value="OUT">OUT</option></select></div>
             <div class="field-group" style="margin:0;"><label>Action</label><select name="action"><option value="ACCEPT">ACCEPT</option><option value="DROP">DROP</option><option value="REJECT">REJECT</option></select></div>
@@ -1478,12 +1580,17 @@ function renderMain() {
       html = `<section class="panel"><div class="panel-head"><h2>Container Network</h2><button type="button" class="btn-secondary btn-sm" data-toggle-drawer="ct-net">Edit</button></div>
         ${state.openDrawer === "ct-net" ? `<form id="ct-edit-form" class="drawer-form field-row" style="align-items:end;">
           <div class="field-group" style="margin:0;"><label>Bridge</label><select name="bridge">${bridges.map((b) => `<option value="${esc(b)}" ${(ct?.bridge || "vmbr0") === b ? "selected" : ""}>${esc(b)}</option>`).join("")}</select></div>
-          <div class="field-group" style="margin:0;"><label>IPv4 / CIDR</label><input name="ip_cidr" placeholder="192.168.1.50/24 (blank = DHCP)" /></div>
-          <div class="field-group" style="margin:0;"><label>Gateway</label><input name="gateway" placeholder="192.168.1.1" /></div>
+          <div class="field-group" style="margin:0;"><label>IPv4 / CIDR (blank = DHCP)</label><input name="ip_cidr" value="${esc(ct?.ipv4 && ct.ipv4 !== "-" ? ct.ipv4 : "")}" placeholder="192.168.100.50/24" /></div>
+          <div class="field-group" style="margin:0;"><label>Gateway (IPv4)</label><input name="gateway" placeholder="192.168.100.1" /></div>
+          <div class="field-group" style="margin:0;"><label>IPv6 / CIDR (opt.)</label><input name="ipv6_cidr" value="${esc(ct?.ipv6 && ct.ipv6 !== "-" ? ct.ipv6 : "")}" placeholder="fd00::50/64" /></div>
+          <div class="field-group" style="margin:0;"><label>Gateway (IPv6)</label><input name="ipv6_gateway" placeholder="fd00::1" /></div>
+          <div class="field-group" style="margin:0;"><label>VLAN Tag</label><input name="vlan" type="number" min="0" max="4094" value="${ct?.vlan || ""}" placeholder="none" /></div>
+          <div class="field-group" style="margin:0;"><label>MAC Address</label><input name="mac_addr" value="${esc(ct?.mac_addr || "")}" placeholder="auto" /></div>
+          <div class="field-group" style="margin:0;"><label>Rate Limit (MB/s)</label><input name="rate_mbps" type="number" min="0" value="${ct?.rate_mbps || 0}" /></div>
           <button type="submit" class="btn-primary">Save</button>
         </form>` : ""}
-        <div class="table-wrap"><table><thead><tr><th>ID</th><th>Name</th><th>Bridge</th><th>IPv4</th><th>Type</th><th>State</th></tr></thead><tbody>
-          <tr><td><code>net0</code></td><td><code>eth0</code></td><td><code>${esc(ct?.bridge || "vmbr0")}</code></td><td><code>${esc(ct?.ipv4 || "DHCP / -")}</code></td><td><code>veth</code></td><td><span class="status-tag status-${ct?.state === "running" ? "running" : "stopped"}">${ct?.state === "running" ? "up" : "down"}</span></td></tr>
+        <div class="table-wrap"><table><thead><tr><th>ID</th><th>Name</th><th>Bridge / VLAN</th><th>MAC</th><th>IPv4 / IPv6</th><th>Rate</th><th>State</th></tr></thead><tbody>
+          <tr><td><code>net0</code></td><td><code>eth0</code></td><td><code>${esc(ct?.bridge || "vmbr0")}${ct?.vlan ? ` (VLAN ${ct.vlan})` : ""}</code></td><td><code>${esc(ct?.mac_addr || "auto")}</code></td><td><code>${esc(ct?.ipv4 || "DHCP")}${ct?.ipv6 && ct.ipv6 !== "-" ? ` · ${esc(ct.ipv6)}` : ""}</code></td><td><code>${ct?.rate_mbps ? `${ct.rate_mbps} MB/s` : "unlimited"}</code></td><td><span class="status-tag status-${ct?.state === "running" ? "running" : "stopped"}">${ct?.state === "running" ? "up" : "down"}</span></td></tr>
         </tbody></table></div></section>`;
     } else if (state.tab === "dns") {
       html = `<section class="panel"><div class="panel-head"><h2>DNS Settings</h2><button type="button" class="btn-secondary btn-sm" data-toggle-drawer="ct-dns">Edit</button></div>
@@ -1799,23 +1906,32 @@ async function connectShell(target) {
   };
 }
 
+async function loadRfbClass() {
+  try {
+    const localMod = await import("/novnc/core/rfb.js");
+    if (localMod?.default) return localMod.default;
+  } catch {}
+  const cdnMod = await import("https://cdn.jsdelivr.net/npm/@novnc/novnc@1.5.0/core/rfb.js");
+  return cdnMod.default;
+}
+
 async function connectInlineVnc(vmId) {
   const screen = $("#inline-vnc-screen");
   const status = $("#inline-vnc-status");
   if (!screen) return;
   if (inlineRfb) { try { inlineRfb.disconnect(); } catch {} inlineRfb = null; }
   screen.innerHTML = "";
-  if (status) status.textContent = "Connecting to inline noVNC...";
+  if (status) status.textContent = "Connecting to noVNC...";
   try {
-    const mod = await import("https://cdn.jsdelivr.net/npm/@novnc/novnc@1.5.0/lib/rfb.js");
-    const RFB = mod.default;
+    const RFB = await loadRfbClass();
     const proto = window.location.protocol === "https:" ? "wss" : "ws";
     inlineRfb = new RFB(screen, `${proto}://${window.location.host}/api/v1/vms/${vmId}/vnc`);
     inlineRfb.scaleViewport = true;
+    inlineRfb.resizeSession = true;
     inlineRfb.addEventListener("connect", () => { if (status) status.textContent = `Connected inline to VM ${vmId}`; });
     inlineRfb.addEventListener("disconnect", () => { if (status) status.textContent = "Disconnected."; });
   } catch (err) {
-    if (status) status.textContent = `noVNC unavailable (${err.message}).`;
+    if (status) status.textContent = `noVNC unavailable (${err.message}). Install Debian 'novnc' package for offline console.`;
   }
 }
 
@@ -1868,15 +1984,15 @@ async function openVncConsole(vmId, vmName) {
   status.textContent = "Connecting to WebSocket VNC...";
   modal.showModal();
   try {
-    const mod = await import("https://cdn.jsdelivr.net/npm/@novnc/novnc@1.5.0/lib/rfb.js");
-    const RFB = mod.default;
+    const RFB = await loadRfbClass();
     const proto = window.location.protocol === "https:" ? "wss" : "ws";
     activeRfb = new RFB(screen, `${proto}://${window.location.host}/api/v1/vms/${vmId}/vnc`);
     activeRfb.scaleViewport = true;
+    activeRfb.resizeSession = true;
     activeRfb.addEventListener("connect", () => { status.textContent = `Connected to VM ${vmId}`; });
     activeRfb.addEventListener("disconnect", () => { status.textContent = "Disconnected."; });
   } catch (err) {
-    status.textContent = `noVNC unavailable (${err.message}).`;
+    status.textContent = `noVNC unavailable (${err.message}). Install Debian 'novnc' package for offline console.`;
   }
 }
 
@@ -2107,6 +2223,10 @@ function bindEvents() {
       .map((tpl) => `<option value="${esc(tpl.dist)}|${esc(tpl.release)}">${esc(tpl.id)} [${tpl.cached ? "Local Cache" : "Auto-Download"}]</option>`)
       .join("");
     $("#ct-error").hidden = true;
+    const isStatic4 = $("#create-ct-form")?.querySelector('input[name="ct_ip4_mode"]:checked')?.value === "static";
+    if ($("#ct-ip4-row")) $("#ct-ip4-row").style.opacity = isStatic4 ? "1" : "0.55";
+    if ($("#ct-ip")) $("#ct-ip").disabled = !isStatic4;
+    if ($("#ct-gw")) $("#ct-gw").disabled = !isStatic4;
     setCtWizStep(0);
     $("#ct-modal").showModal();
   });
@@ -2130,7 +2250,7 @@ function bindEvents() {
         ["Root Disk", `${fd.get("disk_storage") || "local"} (${fd.get("disk_gb") || 8} GiB)`],
         ["CPU", `${fd.get("cores")} core(s)`],
         ["Memory / Swap", `${fd.get("memory_mb")} MiB / ${fd.get("swap_mb")} MiB`],
-        ["Network", `${fd.get("bridge")} (${fd.get("ip_cidr") || "DHCP"})`],
+        ["Network", `${fd.get("bridge")}${fd.get("vlan") ? ` (VLAN ${fd.get("vlan")})` : ""} · ${fd.get("ct_ip4_mode") === "static" && fd.get("ip_cidr") ? `${fd.get("ip_cidr")} gw ${fd.get("gateway") || "-"}` : "DHCP"}${fd.get("ipv6_cidr") ? ` · IPv6 ${fd.get("ipv6_cidr")}` : ""}${fd.get("rate_mbps") ? ` · ${fd.get("rate_mbps")} MB/s` : ""}`],
         ["DNS", fd.get("dns") || "Host default"],
         ["Start at Boot", `${fd.get("onboot") === "1" ? "Yes" : "No"} (order ${fd.get("startup_order") || 0})`],
       ];
@@ -2181,6 +2301,15 @@ function bindEvents() {
   });
 
   document.addEventListener("change", (e) => {
+    if (e.target.name === "ct_ip4_mode") {
+      const isStatic = e.target.value === "static";
+      const row = $("#ct-ip4-row");
+      const ipIn = $("#ct-ip");
+      const gwIn = $("#ct-gw");
+      if (row) row.style.opacity = isStatic ? "1" : "0.55";
+      if (ipIn) { ipIn.disabled = !isStatic; if (!isStatic) ipIn.value = ""; }
+      if (gwIn) { gwIn.disabled = !isStatic; if (!isStatic) gwIn.value = ""; }
+    }
     if (e.target.name === "os_media") {
       const noMedia = e.target.value === "none";
       const row = $("#vm-iso-row");
@@ -2305,6 +2434,9 @@ function bindEvents() {
       const tags = String(fd.get("tags") || "").split(",").map((s) => s.trim()).filter(Boolean);
       const rpoolId = String(fd.get("resource_pool") || "").trim();
       const [dist, release] = String(fd.get("template") || "debian|trixie").split("|");
+      const vlanRaw = String(fd.get("vlan") || "").trim();
+      const rateRaw = String(fd.get("rate_mbps") || "").trim();
+      const isStatic4 = fd.get("ct_ip4_mode") === "static";
       await api("/containers", "POST", {
         ctid: ctidRaw ? Number(ctidRaw) : null,
         name,
@@ -2316,8 +2448,13 @@ function bindEvents() {
         memory_mb: Number(fd.get("memory_mb") || 512),
         swap_mb: Number(fd.get("swap_mb") || 512),
         bridge: String(fd.get("bridge") || "vmbr0"),
-        ip_cidr: String(fd.get("ip_cidr") || "") || null,
-        gateway: String(fd.get("gateway") || "") || null,
+        ip_cidr: isStatic4 ? (String(fd.get("ip_cidr") || "").trim() || null) : null,
+        gateway: isStatic4 ? (String(fd.get("gateway") || "").trim() || null) : null,
+        ipv6_cidr: String(fd.get("ipv6_cidr") || "").trim() || null,
+        ipv6_gateway: String(fd.get("ipv6_gateway") || "").trim() || null,
+        vlan: vlanRaw ? Number(vlanRaw) : null,
+        mac_addr: String(fd.get("mac_addr") || "").trim() || null,
+        rate_mbps: rateRaw ? Number(rateRaw) : null,
         dns: String(fd.get("dns") || "") || null,
         password: String(fd.get("password") || "") || null,
         onboot: fd.get("onboot") === "1",
@@ -2852,7 +2989,8 @@ function bindEvents() {
     if (vmClone) {
       const name = prompt("New cloned VM name:", `vm-${vmClone.dataset.vmClone}-clone`);
       if (!name) return;
-      try { await api(`/vms/${vmClone.dataset.vmClone}/clone`, "POST", { name }); flash(`Cloned VM ${vmClone.dataset.vmClone}.`); await refreshAll(); }
+      const linked = confirm("Create instant CoW Linked Clone? Click OK for Linked Clone, Cancel for Full Clone.");
+      try { await api(`/vms/${vmClone.dataset.vmClone}/clone`, "POST", { name, linked }); flash(`${linked ? "Linked-cloned" : "Full-cloned"} VM ${vmClone.dataset.vmClone}.`); await refreshAll(); }
       catch (err) { state.error = err.message; renderMain(); }
       return;
     }
@@ -2910,6 +3048,53 @@ function bindEvents() {
     if (fwGroupDel) {
       try { await api(`/firewall/groups/${encodeURIComponent(fwGroupDel.dataset.fwgroupDel)}`, "DELETE"); await refreshAll(); }
       catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+
+    const fwIpsetDel = e.target.closest("[data-fwipset-del]");
+    if (fwIpsetDel) {
+      try { await api(`/firewall/ipsets/${encodeURIComponent(fwIpsetDel.dataset.fwipsetDel)}`, "DELETE"); await refreshAll(); }
+      catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+
+    const haAffDel = e.target.closest("[data-haaff-del]");
+    if (haAffDel) {
+      try { await api(`/ha/affinity/${encodeURIComponent(haAffDel.dataset.haaffDel)}`, "DELETE"); await refreshAll(); }
+      catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+
+    const grpDel = e.target.closest("[data-group-del]");
+    if (grpDel) {
+      try { await api(`/groups/${encodeURIComponent(grpDel.dataset.groupDel)}`, "DELETE"); await refreshAll(); }
+      catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+
+    const mapDel = e.target.closest("[data-mapping-del]");
+    if (mapDel) {
+      try { await api(`/mappings/${encodeURIComponent(mapDel.dataset.mappingDel)}`, "DELETE"); await refreshAll(); }
+      catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+
+    if (e.target.id === "toggle-ksm-btn") {
+      try {
+        const next = !(state.ksm?.run);
+        await api("/node/ksm", "POST", { enabled: next });
+        flash(`KSM memory deduplication ${next ? "enabled" : "disabled"}.`);
+        await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+
+    if (e.target.id === "notif-test-btn") {
+      flash("Sending test alert...");
+      try {
+        const r = await api("/notifications/test", "POST", {});
+        flash(`Test alert delivered via: ${(r.delivered || []).join(", ")}`);
+      } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
 
@@ -3080,6 +3265,77 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
+    if (e.target.id === "ha-affinity-form") {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      const resources = String(fd.get("resources") || "").split(",").map((s) => s.trim()).filter(Boolean);
+      try {
+        await api("/ha/affinity", "POST", {
+          name: String(fd.get("name") || ""),
+          kind: String(fd.get("kind") || "negative"),
+          resources,
+          comment: String(fd.get("comment") || ""),
+        });
+        e.target.reset(); flash("HA affinity rule saved."); await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+    if (e.target.id === "fw-ipset-form") {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      const cidrs = String(fd.get("cidrs") || "").split(",").map((s) => s.trim()).filter(Boolean);
+      try {
+        await api("/firewall/ipsets", "POST", {
+          name: String(fd.get("name") || ""),
+          cidrs,
+          comment: String(fd.get("comment") || ""),
+        });
+        e.target.reset(); flash("Firewall IPSet saved."); await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+    if (e.target.id === "fw-options-form") {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      try {
+        await api("/firewall/options", "PUT", {
+          enabled: fd.get("enabled") === "1",
+          policy_in: String(fd.get("policy_in") || "ACCEPT"),
+          policy_out: String(fd.get("policy_out") || "ACCEPT"),
+        });
+        flash("Firewall options saved. Click 'Apply to nftables' to enforce."); await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+    if (e.target.id === "group-form") {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      const members = String(fd.get("members") || "").split(",").map((s) => s.trim()).filter(Boolean);
+      try {
+        await api("/groups", "POST", {
+          name: String(fd.get("name") || ""),
+          members,
+          comment: String(fd.get("comment") || ""),
+        });
+        e.target.reset(); flash("User group saved."); await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+    if (e.target.id === "mapping-form") {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      try {
+        await api("/mappings", "POST", {
+          id: String(fd.get("id") || ""),
+          kind: String(fd.get("kind") || "pci"),
+          device_id: String(fd.get("device_id") || ""),
+          node: state.telemetry?.hostname || "cerove",
+          comment: String(fd.get("comment") || ""),
+        });
+        e.target.reset(); flash("Hardware resource mapping saved."); await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
     if (e.target.id === "add-bridge-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
@@ -3247,6 +3503,14 @@ function bindEvents() {
       try {
         await api("/notifications", "PUT", {
           webhook_url: String(fd.get("webhook_url") || ""),
+          gotify_url: String(fd.get("gotify_url") || ""),
+          gotify_token: String(fd.get("gotify_token") || ""),
+          smtp_host: String(fd.get("smtp_host") || ""),
+          smtp_port: Number(fd.get("smtp_port") || 587),
+          smtp_user: String(fd.get("smtp_user") || ""),
+          smtp_pass: String(fd.get("smtp_pass") || ""),
+          smtp_from: String(fd.get("smtp_from") || ""),
+          smtp_to: String(fd.get("smtp_to") || ""),
           notify_on_backup: fd.get("notify_on_backup") === "1",
           notify_on_ha: fd.get("notify_on_ha") === "1",
         });
@@ -3331,6 +3595,9 @@ function bindEvents() {
           domain: String(fd.get("domain")),
           email: String(fd.get("email")),
           enabled: true,
+          challenge_type: String(fd.get("challenge_type") || "http-01"),
+          dns_provider: String(fd.get("dns_provider") || ""),
+          dns_api_token: String(fd.get("dns_api_token") || ""),
         });
         flash("ACME configuration saved."); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
@@ -3424,11 +3691,13 @@ function bindEvents() {
     if (e.target.id === "sdn-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
+      const svlanRaw = String(fd.get("s_vlan") || "").trim();
       try {
         await api("/sdn", "POST", {
           name: String(fd.get("name")),
           zone_kind: String(fd.get("zone_kind") || "vxlan"),
           vni: Number(fd.get("vni") || 100),
+          s_vlan: svlanRaw ? Number(svlanRaw) : 0,
           peers: String(fd.get("peers") || ""),
           cidr: String(fd.get("cidr") || ""),
           dhcp_range: String(fd.get("dhcp_range") || ""),
@@ -3506,10 +3775,16 @@ function bindEvents() {
     if (e.target.id === "vm-hotplug-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
+      const diskRaw = String(fd.get("disk_gb") || "").trim();
+      const nicBr = String(fd.get("nic_bridge") || "").trim();
+      const nicVlan = String(fd.get("nic_vlan") || "").trim();
       try {
         const r = await api(`/vms/${state.scopeId}/hotplug`, "POST", {
           memory_mb: Number(fd.get("memory_mb")),
           cores: Number(fd.get("cores")),
+          disk_gb: diskRaw ? Number(diskRaw) : null,
+          nic_bridge: nicBr || null,
+          nic_vlan: nicVlan ? Number(nicVlan) : null,
         });
         state.openDrawer = "";
         flash(r.message || "Live hotplug applied.");
@@ -3605,6 +3880,14 @@ function bindEvents() {
       if (fd.has("bridge")) body.bridge = String(fd.get("bridge"));
       if (fd.has("ip_cidr")) body.ip_cidr = String(fd.get("ip_cidr"));
       if (fd.has("gateway")) body.gateway = String(fd.get("gateway"));
+      if (fd.has("ipv6_cidr")) body.ipv6_cidr = String(fd.get("ipv6_cidr"));
+      if (fd.has("ipv6_gateway")) body.ipv6_gateway = String(fd.get("ipv6_gateway"));
+      if (fd.has("vlan")) {
+        const vr = String(fd.get("vlan") || "").trim();
+        body.vlan = vr ? Number(vr) : 0;
+      }
+      if (fd.has("mac_addr")) body.mac_addr = String(fd.get("mac_addr"));
+      if (fd.has("rate_mbps")) body.rate_mbps = Number(fd.get("rate_mbps") || 0);
       if (fd.has("dns")) body.dns = String(fd.get("dns"));
       if (fd.has("onboot")) body.onboot = fd.get("onboot") === "1";
       if (fd.has("nesting")) body.nesting = fd.get("nesting") === "1";

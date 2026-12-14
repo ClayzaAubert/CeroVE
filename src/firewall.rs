@@ -80,7 +80,7 @@ pub fn add_rule(req: AddFirewallRuleRequest) -> Result<Vec<FirewallRule>, String
         .map(str::trim)
         .filter(|s| {
             s.chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '/' | '-' | '_'))
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '/' | '-' | '_' | '+'))
         })
         .unwrap_or("")
         .to_string();
@@ -121,7 +121,7 @@ pub fn delete_rule(id: u32) -> Result<Vec<FirewallRule>, String> {
 }
 
 pub fn render_nftables_ruleset(rules: &[FirewallRule]) -> String {
-    render_nftables_ruleset_full(rules, &[], &[])
+    render_nftables_ruleset_v2(rules, &[], &[], &[], &FwOptions::default())
 }
 
 pub fn render_nftables_ruleset_full(
@@ -129,11 +129,70 @@ pub fn render_nftables_ruleset_full(
     aliases: &[FwAlias],
     groups: &[FwSecurityGroup],
 ) -> String {
+    render_nftables_ruleset_v2(rules, aliases, groups, &[], &FwOptions::default())
+}
+
+fn expand_addr_prefixes(
+    target_ip: &str,
+    dir_kw: &str,
+    aliases: &[FwAlias],
+    ipsets: &[FwIpSet],
+) -> Vec<String> {
+    if target_ip.is_empty() {
+        return vec![String::new()];
+    }
+    if let Some(set_name) = target_ip.strip_prefix('+') {
+        let Some(set) = ipsets.iter().find(|s| s.name == set_name) else {
+            return Vec::new();
+        };
+        let v4: Vec<&str> = set
+            .cidrs
+            .iter()
+            .map(String::as_str)
+            .filter(|c| !c.contains(':'))
+            .collect();
+        let v6: Vec<&str> = set
+            .cidrs
+            .iter()
+            .map(String::as_str)
+            .filter(|c| c.contains(':'))
+            .collect();
+        let mut out = Vec::new();
+        if !v4.is_empty() {
+            out.push(format!("ip {dir_kw} {{ {} }} ", v4.join(", ")));
+        }
+        if !v6.is_empty() {
+            out.push(format!("ip6 {dir_kw} {{ {} }} ", v6.join(", ")));
+        }
+        return out;
+    }
+    let resolved = aliases
+        .iter()
+        .find(|a| a.name == target_ip)
+        .map(|a| a.cidr.as_str())
+        .unwrap_or(target_ip);
+    let fam = if resolved.contains(':') { "ip6" } else { "ip" };
+    vec![format!("{fam} {dir_kw} {resolved} ")]
+}
+
+pub fn render_nftables_ruleset_v2(
+    rules: &[FirewallRule],
+    aliases: &[FwAlias],
+    groups: &[FwSecurityGroup],
+    ipsets: &[FwIpSet],
+    opts: &FwOptions,
+) -> String {
+    if !opts.enabled {
+        return "table inet cero_fw\ndelete table inet cero_fw\n".into();
+    }
+
     let expand_rule = |r: &FirewallRule| -> FirewallRule {
         let mut cloned = r.clone();
-        if !cloned.target_ip.is_empty() {
-            if let Some(al) = aliases.iter().find(|a| a.name == cloned.target_ip) {
-                cloned.target_ip = al.cidr.clone();
+        if cloned.iface.is_empty() {
+            if let Some(vmid) = cloned.scope.strip_prefix("vm:") {
+                if !vmid.is_empty() && vmid.chars().all(|c| c.is_ascii_digit()) {
+                    cloned.iface = format!("tap{vmid}i0");
+                }
             }
         }
         if !cloned.security_group.is_empty() {
@@ -145,45 +204,52 @@ pub fn render_nftables_ruleset_full(
         cloned
     };
 
-    let build_prefix = |r: &FirewallRule| -> String {
-        let mut p = String::new();
-        if !r.iface.is_empty() {
-            if r.direction == "IN" {
-                p.push_str(&format!("oifname \"{}\" ", r.iface));
-            } else {
-                p.push_str(&format!("iifname \"{}\" ", r.iface));
-            }
-        }
-        if !r.target_ip.is_empty() {
-            let fam = if r.target_ip.contains(':') { "ip6" } else { "ip" };
-            let dir_kw = if r.direction == "IN" { "daddr" } else { "saddr" };
-            p.push_str(&format!("{fam} {dir_kw} {} ", r.target_ip));
-        }
-        p
-    };
+    let policy_in_base = if opts.policy_in == "DROP" { "drop" } else { "accept" };
+    let policy_out_base = if opts.policy_out == "DROP" { "drop" } else { "accept" };
 
-    let mut out = String::from(
-        "table inet cero_fw\ndelete table inet cero_fw\ntable inet cero_fw {\n  chain input {\n    type filter hook input priority 0; policy accept;\n    iif \"lo\" accept\n    ct state established,related accept\n    tcp dport { 22, 8006 } accept\n",
+    let mut out = format!(
+        "table inet cero_fw\ndelete table inet cero_fw\ntable inet cero_fw {{\n  chain input {{\n    type filter hook input priority 0; policy {policy_in_base};\n    iif \"lo\" accept\n    ct state established,related accept\n    tcp dport {{ 22, 8006 }} accept\n"
     );
     for raw in rules.iter().filter(|r| r.enabled && r.scope == "datacenter" && r.direction == "IN") {
         let r = expand_rule(raw);
-        let p = if !r.target_ip.is_empty() {
-            let fam = if r.target_ip.contains(':') { "ip6" } else { "ip" };
-            format!("{fam} saddr {} ", r.target_ip)
-        } else {
-            String::new()
-        };
-        out.push_str(&format_nft_rule(&r, &p));
+        for addr_p in expand_addr_prefixes(&r.target_ip, "saddr", aliases, ipsets) {
+            out.push_str(&format_nft_rule(&r, &addr_p));
+        }
+    }
+    if opts.policy_in == "REJECT" {
+        out.push_str("    reject\n");
     }
     out.push_str("  }\n  chain forward {\n    type filter hook forward priority 0; policy accept;\n    ct state established,related accept\n");
     for raw in rules.iter().filter(|r| r.enabled && r.scope != "datacenter") {
         let r = expand_rule(raw);
-        out.push_str(&format_nft_rule(&r, &build_prefix(&r)));
+        let iface_p = if !r.iface.is_empty() {
+            if r.direction == "IN" {
+                format!("oifname \"{}\" ", r.iface)
+            } else {
+                format!("iifname \"{}\" ", r.iface)
+            }
+        } else {
+            String::new()
+        };
+        let dir_kw = if r.direction == "IN" { "daddr" } else { "saddr" };
+        for addr_p in expand_addr_prefixes(&r.target_ip, dir_kw, aliases, ipsets) {
+            out.push_str(&format_nft_rule(&r, &format!("{iface_p}{addr_p}")));
+        }
     }
-    out.push_str("  }\n  chain output {\n    type filter hook output priority 0; policy accept;\n");
+    out.push_str(&format!(
+        "  }}\n  chain output {{\n    type filter hook output priority 0; policy {policy_out_base};\n"
+    ));
+    if opts.policy_out != "ACCEPT" {
+        out.push_str("    oif \"lo\" accept\n    ct state established,related accept\n    tcp sport { 22, 8006 } accept\n");
+    }
     for raw in rules.iter().filter(|r| r.enabled && r.scope == "datacenter" && r.direction == "OUT") {
         let r = expand_rule(raw);
-        out.push_str(&format_nft_rule(&r, ""));
+        for addr_p in expand_addr_prefixes(&r.target_ip, "daddr", aliases, ipsets) {
+            out.push_str(&format_nft_rule(&r, &addr_p));
+        }
+    }
+    if opts.policy_out == "REJECT" {
+        out.push_str("    reject\n");
     }
     out.push_str("  }\n}\n");
     out
@@ -211,7 +277,9 @@ pub fn apply_nftables() -> Result<(), String> {
     let rules = list_rules();
     let aliases = list_aliases();
     let groups = list_security_groups();
-    let nft_text = render_nftables_ruleset_full(&rules, &aliases, &groups);
+    let ipsets = list_ipsets();
+    let opts = get_fw_options();
+    let nft_text = render_nftables_ruleset_v2(&rules, &aliases, &groups, &ipsets, &opts);
     let nft_file = "/etc/cero-ve/firewall.nft";
     let _ = fs::create_dir_all("/etc/cero-ve");
     fs::write(nft_file, nft_text).map_err(|e| e.to_string())?;
@@ -223,6 +291,124 @@ pub fn apply_nftables() -> Result<(), String> {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
     Ok(())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FwIpSet {
+    pub name: String,
+    pub cidrs: Vec<String>,
+    pub comment: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FwOptions {
+    #[serde(default = "default_fw_true")]
+    pub enabled: bool,
+    #[serde(default = "default_fw_accept")]
+    pub policy_in: String,
+    #[serde(default = "default_fw_accept")]
+    pub policy_out: String,
+}
+
+fn default_fw_true() -> bool {
+    true
+}
+fn default_fw_accept() -> String {
+    "ACCEPT".into()
+}
+
+impl Default for FwOptions {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            policy_in: "ACCEPT".into(),
+            policy_out: "ACCEPT".into(),
+        }
+    }
+}
+
+fn ipsets_path() -> PathBuf {
+    Path::new(DATA_ROOT).join("fw-ipsets.json")
+}
+
+fn fw_options_path() -> PathBuf {
+    Path::new(DATA_ROOT).join("fw-options.json")
+}
+
+pub fn list_ipsets() -> Vec<FwIpSet> {
+    fs::read_to_string(ipsets_path())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn add_ipset(name: &str, cidrs: &[String], comment: &str) -> Result<Vec<FwIpSet>, String> {
+    ensure_dirs()?;
+    let n = crate::kvm::sanitize_tag(name)?;
+    let clean: Vec<String> = cidrs
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            if s.chars().all(|ch| ch.is_ascii_hexdigit() || matches!(ch, '.' | ':' | '/')) {
+                Ok(s.to_string())
+            } else {
+                Err(format!("Invalid CIDR/IP in IPSet: {s}"))
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if clean.is_empty() {
+        return Err("IPSet requires at least one valid CIDR or IP".into());
+    }
+    let mut list = list_ipsets();
+    list.retain(|s| s.name != n);
+    list.push(FwIpSet {
+        name: n,
+        cidrs: clean,
+        comment: comment.trim().into(),
+    });
+    fs::write(
+        ipsets_path(),
+        serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(list)
+}
+
+pub fn delete_ipset(name: &str) -> Result<Vec<FwIpSet>, String> {
+    let mut list = list_ipsets();
+    list.retain(|s| s.name != name);
+    fs::write(
+        ipsets_path(),
+        serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(list)
+}
+
+pub fn get_fw_options() -> FwOptions {
+    fs::read_to_string(fw_options_path())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_fw_options(mut opts: FwOptions) -> Result<FwOptions, String> {
+    ensure_dirs()?;
+    let norm = |p: &str| match p.trim().to_uppercase().as_str() {
+        "DROP" => Ok("DROP".to_string()),
+        "REJECT" => Ok("REJECT".to_string()),
+        "ACCEPT" => Ok("ACCEPT".to_string()),
+        _ => Err("Firewall policy must be ACCEPT, DROP, or REJECT".into()),
+    };
+    opts.policy_in = norm(&opts.policy_in)?;
+    opts.policy_out = norm(&opts.policy_out)?;
+    fs::write(
+        fw_options_path(),
+        serde_json::to_string_pretty(&opts).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(opts)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -368,5 +554,56 @@ mod tests {
         assert!(txt.contains("tcp dport { 22, 8006 } accept"));
         assert!(txt.contains("tcp dport { 8080 } drop"));
         assert!(txt.contains("oifname \"veth100i0\" ip daddr 10.0.2.0/24 tcp dport { 80,443 } accept"));
+    }
+
+    #[test]
+    fn nftables_expands_ipsets_and_vm_tap_policy() {
+        let txt = render_nftables_ruleset_v2(
+            &[
+                FirewallRule {
+                    id: 1,
+                    scope: "datacenter".into(),
+                    target_ip: "+mgmt".into(),
+                    iface: "".into(),
+                    security_group: "".into(),
+                    direction: "IN".into(),
+                    action: "ACCEPT".into(),
+                    protocol: "tcp".into(),
+                    port: "443".into(),
+                    comment: "mgmt".into(),
+                    enabled: true,
+                },
+                FirewallRule {
+                    id: 2,
+                    scope: "vm:105".into(),
+                    target_ip: "".into(),
+                    iface: "".into(),
+                    security_group: "".into(),
+                    direction: "IN".into(),
+                    action: "DROP".into(),
+                    protocol: "tcp".into(),
+                    port: "3306".into(),
+                    comment: "block-mysql".into(),
+                    enabled: true,
+                },
+            ],
+            &[],
+            &[],
+            &[FwIpSet {
+                name: "mgmt".into(),
+                cidrs: vec!["192.168.100.0/24".into(), "fd00::/64".into()],
+                comment: "admin".into(),
+            }],
+            &FwOptions {
+                enabled: true,
+                policy_in: "DROP".into(),
+                policy_out: "ACCEPT".into(),
+            },
+        );
+        assert!(txt.contains("policy drop;"));
+        assert!(txt.contains("tcp dport { 22, 8006 } accept"));
+        assert!(txt.contains("ip saddr { 192.168.100.0/24 } tcp dport { 443 } accept"));
+        assert!(txt.contains("ip6 saddr { fd00::/64 } tcp dport { 443 } accept"));
+        assert!(txt.contains("oifname \"tap105i0\" tcp dport { 3306 } drop"));
     }
 }

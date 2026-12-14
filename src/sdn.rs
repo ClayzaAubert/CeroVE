@@ -13,8 +13,10 @@ pub struct SdnVnet {
     pub name: String,
     pub zone: String,
     #[serde(default = "default_vxlan_kind")]
-    pub zone_kind: String, // "vxlan" | "simple" | "vlan"
+    pub zone_kind: String, // "vxlan" | "simple" | "vlan" | "qinq"
     pub vni: u32,
+    #[serde(default)]
+    pub s_vlan: u16,
     pub peers: String,
     #[serde(default)]
     pub cidr: String,
@@ -34,10 +36,20 @@ pub struct AddVnetRequest {
     pub zone: Option<String>,
     pub zone_kind: Option<String>,
     pub vni: Option<u32>,
+    pub s_vlan: Option<u16>,
     pub peers: Option<String>,
     pub cidr: Option<String>,
     pub dhcp_range: Option<String>,
     pub snat: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SdnIpamEntry {
+    pub vnet: String,
+    pub ip: String,
+    pub mac: String,
+    pub guest: String,
+    pub source: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -79,14 +91,19 @@ pub fn add_vnet(req: AddVnetRequest) -> Result<SdnVnet, String> {
     let zone_kind = match req.zone_kind.as_deref().unwrap_or("vxlan") {
         "simple" => "simple".into(),
         "vlan" => "vlan".into(),
+        "qinq" => "qinq".into(),
         _ => "vxlan".into(),
     };
     let vni = req.vni.unwrap_or(100);
+    let s_vlan = req.s_vlan.unwrap_or(0);
     if zone_kind == "vxlan" && (vni == 0 || vni > 16_777_215) {
         return Err("VXLAN VNI must be between 1 and 16777215".into());
     }
-    if zone_kind == "vlan" && (vni == 0 || vni > 4094) {
+    if (zone_kind == "vlan" || zone_kind == "qinq") && (vni == 0 || vni > 4094) {
         return Err("VLAN Tag must be between 1 and 4094".into());
+    }
+    if zone_kind == "qinq" && (s_vlan == 0 || s_vlan > 4094) {
+        return Err("QinQ outer S-VLAN must be between 1 and 4094".into());
     }
     let mut list = list_vnets();
     if list.iter().any(|v| v.name == name) {
@@ -100,6 +117,7 @@ pub fn add_vnet(req: AddVnetRequest) -> Result<SdnVnet, String> {
             .unwrap_or_else(|| format!("{zone_kind}-zone")),
         zone_kind,
         vni,
+        s_vlan,
         peers: req.peers.unwrap_or_default().trim().to_string(),
         cidr: req.cidr.unwrap_or_default().trim().to_string(),
         dhcp_range: req.dhcp_range.unwrap_or_default().trim().to_string(),
@@ -118,6 +136,12 @@ pub fn delete_vnet(name: &str) -> Result<(), String> {
         let _ = Command::new("ip")
             .args(["link", "del", &format!("vxlan{}", v.vni)])
             .status();
+        if v.zone_kind == "qinq" && v.s_vlan > 0 {
+            let raw = if v.peers.is_empty() { "vmbr0" } else { v.peers.as_str() };
+            let _ = Command::new("ip")
+                .args(["link", "del", &format!("{raw}.s{}.{}", v.s_vlan, v.vni)])
+                .status();
+        }
     }
     list.retain(|x| x.name != clean);
     save_vnets(&list)
@@ -165,6 +189,46 @@ pub fn apply_sdn() -> Result<(), String> {
                 let _ = Command::new("ip").args(["link", "set", &sub, "master", &v.name]).status();
                 let _ = Command::new("ip").args(["link", "set", &sub, "up"]).status();
             }
+            "qinq" => {
+                let raw = if v.peers.is_empty() { "vmbr0" } else { v.peers.as_str() };
+                let outer = format!("{raw}.s{}", v.s_vlan);
+                let inner = format!("{raw}.s{}.{}", v.s_vlan, v.vni);
+                let _ = Command::new("ip")
+                    .args([
+                        "link",
+                        "add",
+                        "link",
+                        raw,
+                        "name",
+                        &outer,
+                        "type",
+                        "vlan",
+                        "protocol",
+                        "802.1ad",
+                        "id",
+                        &v.s_vlan.to_string(),
+                    ])
+                    .status();
+                let _ = Command::new("ip").args(["link", "set", &outer, "up"]).status();
+                let _ = Command::new("ip")
+                    .args([
+                        "link",
+                        "add",
+                        "link",
+                        &outer,
+                        "name",
+                        &inner,
+                        "type",
+                        "vlan",
+                        "protocol",
+                        "802.1q",
+                        "id",
+                        &v.vni.to_string(),
+                    ])
+                    .status();
+                let _ = Command::new("ip").args(["link", "set", &inner, "master", &v.name]).status();
+                let _ = Command::new("ip").args(["link", "set", &inner, "up"]).status();
+            }
             _ => {
                 let vx = format!("vxlan{}", v.vni);
                 let _ = Command::new("ip")
@@ -181,6 +245,78 @@ pub fn apply_sdn() -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+pub fn list_sdn_ipam() -> Vec<SdnIpamEntry> {
+    let mut out = Vec::new();
+    let vnets = list_vnets();
+    let match_vnet_by_ip = |ip: &str| -> String {
+        let prefix: String = ip.split('.').take(3).collect::<Vec<_>>().join(".");
+        if !prefix.is_empty() {
+            if let Some(v) = vnets.iter().find(|v| v.cidr.starts_with(&prefix)) {
+                return v.name.clone();
+            }
+        }
+        "sdn-dhcp".into()
+    };
+
+    for lease_file in ["/var/lib/misc/dnsmasq.leases", "/var/lib/dnsmasq/dnsmasq.leases"] {
+        if let Ok(raw) = fs::read_to_string(lease_file) {
+            for line in raw.lines() {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                if cols.len() >= 4 {
+                    out.push(SdnIpamEntry {
+                        vnet: match_vnet_by_ip(cols[2]),
+                        ip: cols[2].to_string(),
+                        mac: cols[1].to_uppercase(),
+                        guest: cols[3].to_string(),
+                        source: "dhcp-lease".into(),
+                    });
+                }
+            }
+        }
+    }
+
+    for vm in crate::kvm::list_vms().unwrap_or_default() {
+        let ip = vm
+            .guest_ips
+            .first()
+            .cloned()
+            .or_else(|| vm.config.cloudinit.as_ref().map(|c| c.ip_cidr.clone()))
+            .unwrap_or_default();
+        if !ip.is_empty() || !vm.config.mac_addr.is_empty() {
+            out.push(SdnIpamEntry {
+                vnet: vm.config.bridge.clone(),
+                ip: if ip.is_empty() { "dhcp".into() } else { ip },
+                mac: if vm.config.mac_addr.is_empty() {
+                    crate::kvm::default_mac_for_id(vm.config.id, 0)
+                } else {
+                    vm.config.mac_addr.clone()
+                },
+                guest: format!("VM {} ({})", vm.config.id, vm.config.name),
+                source: "vm-config".into(),
+            });
+        }
+    }
+
+    for ct in crate::lxc::list_containers().unwrap_or_default() {
+        let ip = if !ct.ipv4.is_empty() {
+            ct.ipv4.clone()
+        } else if !ct.ipv6.is_empty() {
+            ct.ipv6.clone()
+        } else {
+            "dhcp".into()
+        };
+        out.push(SdnIpamEntry {
+            vnet: ct.bridge.clone(),
+            ip,
+            mac: ct.mac_addr.clone(),
+            guest: format!("CT {} ({})", ct.ctid, ct.name),
+            source: "ct-config".into(),
+        });
+    }
+
+    out
 }
 
 fn now_secs() -> u64 {

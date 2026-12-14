@@ -14,10 +14,23 @@ const ALLOWED_SERVICES: &[&str] = &[
     "cero-daemon",
     "cero-statd",
     "cero-ha",
+    "lxcfs",
     "ssh",
     "nftables",
     "networking",
 ];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KsmStatus {
+    pub available: bool,
+    pub run: bool,
+    pub pages_shared: u64,
+    pub pages_sharing: u64,
+    pub pages_unshared: u64,
+    pub pages_to_scan: u64,
+    pub sleep_millisecs: u64,
+    pub saved_bytes: u64,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ServiceStatus {
@@ -27,13 +40,37 @@ pub struct ServiceStatus {
     pub description: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+fn default_smtp_port() -> u16 {
+    587
+}
+
+fn default_notify_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NotificationConfig {
     #[serde(default)]
     pub webhook_url: String,
     #[serde(default)]
-    pub notify_on_backup: bool,
+    pub gotify_url: String,
     #[serde(default)]
+    pub gotify_token: String,
+    #[serde(default)]
+    pub smtp_host: String,
+    #[serde(default = "default_smtp_port")]
+    pub smtp_port: u16,
+    #[serde(default)]
+    pub smtp_user: String,
+    #[serde(default)]
+    pub smtp_pass: String,
+    #[serde(default)]
+    pub smtp_from: String,
+    #[serde(default)]
+    pub smtp_to: String,
+    #[serde(default = "default_notify_true")]
+    pub notify_on_backup: bool,
+    #[serde(default = "default_notify_true")]
     pub notify_on_ha: bool,
 }
 
@@ -56,6 +93,7 @@ pub fn list_services() -> Vec<ServiceStatus> {
                 "cero-daemon" => "Cero VE Core Hypervisor Daemon (127.0.0.1:85)",
                 "cero-statd" => "Cero VE Telemetry Collector",
                 "cero-ha" => "Cero VE HA Watchdog & Scheduler",
+                "lxcfs" => "LXC Resource Virtualization (/proc & /sys)",
                 "ssh" => "OpenSSH Server",
                 "nftables" => "Netfilter Firewall",
                 _ => "Debian Network Interfaces",
@@ -269,14 +307,62 @@ pub fn node_power_action(action: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub fn get_ksm_status() -> KsmStatus {
+    let base = std::path::Path::new("/sys/kernel/mm/ksm");
+    let read_u64 = |f: &str| -> u64 {
+        fs::read_to_string(base.join(f))
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0)
+    };
+    let available = base.join("run").exists();
+    let run = read_u64("run") == 1;
+    let pages_shared = read_u64("pages_shared");
+    let pages_sharing = read_u64("pages_sharing");
+    let pages_unshared = read_u64("pages_unshared");
+    let pages_to_scan = read_u64("pages_to_scan");
+    let sleep_millisecs = read_u64("sleep_millisecs");
+    KsmStatus {
+        available,
+        run,
+        pages_shared,
+        pages_sharing,
+        pages_unshared,
+        pages_to_scan,
+        sleep_millisecs,
+        saved_bytes: pages_sharing.saturating_mul(4096),
+    }
+}
+
+pub fn set_ksm(
+    enabled: bool,
+    pages_to_scan: Option<u64>,
+    sleep_millisecs: Option<u64>,
+) -> Result<KsmStatus, String> {
+    let base = std::path::Path::new("/sys/kernel/mm/ksm");
+    if !base.join("run").exists() {
+        return Err("Kernel KSM (/sys/kernel/mm/ksm/run) not available on this host".into());
+    }
+    fs::write(base.join("run"), if enabled { "1\n" } else { "0\n" })
+        .map_err(|e| format!("Failed updating KSM run state: {e}"))?;
+    if let Some(pts) = pages_to_scan {
+        let _ = fs::write(base.join("pages_to_scan"), format!("{}\n", pts.clamp(10, 10000)));
+    }
+    if let Some(ms) = sleep_millisecs {
+        let _ = fs::write(base.join("sleep_millisecs"), format!("{}\n", ms.clamp(10, 5000)));
+    }
+    Ok(get_ksm_status())
+}
+
 pub fn get_notification_config() -> NotificationConfig {
     fs::read_to_string(NOTIFY_FILE)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or(NotificationConfig {
-            webhook_url: String::new(),
+        .unwrap_or_else(|| NotificationConfig {
+            smtp_port: 587,
             notify_on_backup: true,
             notify_on_ha: true,
+            ..NotificationConfig::default()
         })
 }
 
@@ -287,10 +373,98 @@ pub fn save_notification_config(cfg: NotificationConfig) -> Result<NotificationC
     {
         return Err("Webhook URL must start with http:// or https://".into());
     }
+    if !cfg.gotify_url.is_empty()
+        && !cfg.gotify_url.starts_with("http://")
+        && !cfg.gotify_url.starts_with("https://")
+    {
+        return Err("Gotify URL must start with http:// or https://".into());
+    }
     let _ = fs::create_dir_all("/etc/cero-ve");
     let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
     fs::write(NOTIFY_FILE, json).map_err(|e| e.to_string())?;
     Ok(cfg)
+}
+
+pub async fn dispatch_notification(title: &str, message: &str) -> Result<Vec<String>, String> {
+    let cfg = get_notification_config();
+    let mut delivered = Vec::new();
+    let mut errors = Vec::new();
+
+    if !cfg.webhook_url.trim().is_empty() {
+        let body = serde_json::json!({
+            "title": title,
+            "text": format!("{title}: {message}"),
+            "content": format!("**{title}**\n{message}")
+        })
+        .to_string();
+        let out = tokio::process::Command::new("curl")
+            .args(["-sf", "--max-time", "6", "-X", "POST", "-H", "Content-Type: application/json", "-d", &body, cfg.webhook_url.trim()])
+            .output()
+            .await;
+        match out {
+            Ok(o) if o.status.success() => delivered.push("webhook".into()),
+            Ok(o) => errors.push(format!("webhook: {}", String::from_utf8_lossy(&o.stderr).trim())),
+            Err(e) => errors.push(format!("webhook: {e}")),
+        }
+    }
+
+    if !cfg.gotify_url.trim().is_empty() && !cfg.gotify_token.trim().is_empty() {
+        let url = format!("{}/message?token={}", cfg.gotify_url.trim().trim_end_matches('/'), cfg.gotify_token.trim());
+        let body = serde_json::json!({ "title": title, "message": message, "priority": 5 }).to_string();
+        let out = tokio::process::Command::new("curl")
+            .args(["-sf", "--max-time", "6", "-X", "POST", "-H", "Content-Type: application/json", "-d", &body, &url])
+            .output()
+            .await;
+        match out {
+            Ok(o) if o.status.success() => delivered.push("gotify".into()),
+            Ok(o) => errors.push(format!("gotify: {}", String::from_utf8_lossy(&o.stderr).trim())),
+            Err(e) => errors.push(format!("gotify: {e}")),
+        }
+    }
+
+    if !cfg.smtp_host.trim().is_empty() && !cfg.smtp_to.trim().is_empty() {
+        let port = if cfg.smtp_port == 0 { 587 } else { cfg.smtp_port };
+        let scheme = if port == 465 { "smtps" } else { "smtp" };
+        let from = if cfg.smtp_from.trim().is_empty() { "cerove@localhost" } else { cfg.smtp_from.trim() };
+        let mail_path = "/tmp/cero-notify-mail.eml";
+        let eml = format!("From: {from}\r\nTo: {}\r\nSubject: [Cero VE] {title}\r\n\r\n{message}\r\n", cfg.smtp_to.trim());
+        let _ = fs::write(mail_path, eml);
+        let mut cmd = tokio::process::Command::new("curl");
+        cmd.args([
+            "-sf",
+            "--max-time",
+            "8",
+            "--url",
+            &format!("{scheme}://{}:{port}", cfg.smtp_host.trim()),
+            "--mail-from",
+            from,
+            "--mail-rcpt",
+            cfg.smtp_to.trim(),
+            "--upload-file",
+            mail_path,
+        ]);
+        if port == 587 {
+            cmd.arg("--ssl-reqd");
+        }
+        if !cfg.smtp_user.trim().is_empty() {
+            cmd.args(["--user", &format!("{}:{}", cfg.smtp_user.trim(), cfg.smtp_pass)]);
+        }
+        let out = cmd.output().await;
+        let _ = fs::remove_file(mail_path);
+        match out {
+            Ok(o) if o.status.success() => delivered.push("smtp".into()),
+            Ok(o) => errors.push(format!("smtp: {}", String::from_utf8_lossy(&o.stderr).trim())),
+            Err(e) => errors.push(format!("smtp: {e}")),
+        }
+    }
+
+    if delivered.is_empty() {
+        if errors.is_empty() {
+            return Err("No notification target configured (set Webhook, Gotify, or SMTP first)".into());
+        }
+        return Err(errors.join("; "));
+    }
+    Ok(delivered)
 }
 
 pub fn render_prometheus_metrics() -> String {

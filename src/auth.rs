@@ -17,6 +17,7 @@ const AUTH_FILE: &str = "/etc/cero-ve/admin.conf";
 const USERS_FILE: &str = "/etc/cero-ve/users.json";
 const TOKENS_FILE: &str = "/etc/cero-ve/tokens.json";
 const ACL_FILE: &str = "/etc/cero-ve/acl.json";
+const GROUPS_FILE: &str = "/etc/cero-ve/groups.json";
 const RPOOLS_FILE: &str = "/etc/cero-ve/resource-pools.json";
 const SECURITY_FILE: &str = "/etc/cero-ve/security.json";
 const AUDIT_LOG_FILE: &str = "/var/log/cero-ve/audit.jsonl";
@@ -191,12 +192,75 @@ pub fn list_acls() -> Vec<AclEntry> {
         .unwrap_or_default()
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserGroup {
+    pub name: String,
+    #[serde(default)]
+    pub members: Vec<String>,
+    #[serde(default)]
+    pub comment: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpsertGroupRequest {
+    pub name: String,
+    pub members: Vec<String>,
+    pub comment: Option<String>,
+}
+
+pub fn list_groups() -> Vec<UserGroup> {
+    fs::read_to_string(GROUPS_FILE)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn upsert_group(req: UpsertGroupRequest) -> Result<Vec<UserGroup>, String> {
+    let name = sanitize_tag(&req.name)?;
+    let members: Vec<String> = req
+        .members
+        .into_iter()
+        .filter_map(|m| sanitize_tag(&m).ok())
+        .collect();
+    let mut list = list_groups();
+    list.retain(|g| g.name != name);
+    list.push(UserGroup {
+        name,
+        members,
+        comment: req.comment.unwrap_or_default(),
+    });
+    let _ = fs::create_dir_all("/etc/cero-ve");
+    fs::write(
+        GROUPS_FILE,
+        serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(list)
+}
+
+pub fn delete_group(name: &str) -> Result<Vec<UserGroup>, String> {
+    let mut list = list_groups();
+    list.retain(|g| g.name != name);
+    let _ = fs::create_dir_all("/etc/cero-ve");
+    fs::write(
+        GROUPS_FILE,
+        serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(list)
+}
+
 pub fn add_acl(req: AddAclRequest) -> Result<Vec<AclEntry>, String> {
     let path = req.path.trim().to_string();
     if !path.starts_with('/') || path.len() > 120 || path.contains("..") {
         return Err("ACL path must start with / (e.g. /vms/100, /cts/web, /storage/local)".into());
     }
-    let user = sanitize_tag(&req.user)?;
+    let raw_user = req.user.trim();
+    let user = if let Some(grp) = raw_user.strip_prefix('@') {
+        format!("@{}", sanitize_tag(grp)?)
+    } else {
+        sanitize_tag(raw_user)?
+    };
     let role = match req.role.trim() {
         "Administrator" | "PVEAdmin" | "PVEVMUser" | "PVEAuditor" => req.role.trim().to_string(),
         _ => return Err("Role must be Administrator, PVEAdmin, PVEVMUser, or PVEAuditor".into()),
@@ -223,9 +287,14 @@ pub fn can_access_object(info: &SessionInfo, object_path: &str, write: bool) -> 
     if info.is_admin() {
         return true;
     }
+    let member_groups: Vec<String> = list_groups()
+        .into_iter()
+        .filter(|g| g.members.iter().any(|m| m == &info.username))
+        .map(|g| format!("@{}", g.name))
+        .collect();
     let user_acls: Vec<AclEntry> = list_acls()
         .into_iter()
-        .filter(|a| a.user == info.username)
+        .filter(|a| a.user == info.username || member_groups.contains(&a.user))
         .collect();
     if user_acls.is_empty() {
         return if write { info.can_write() } else { true };

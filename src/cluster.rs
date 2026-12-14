@@ -63,6 +63,35 @@ pub struct UpsertHaGroupRequest {
     pub comment: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HaAffinityRule {
+    pub name: String,
+    #[serde(default = "default_affinity_kind")]
+    pub kind: String, // "positive" | "negative"
+    #[serde(default)]
+    pub resources: Vec<String>, // e.g. ["vm:100", "ct:101"]
+    #[serde(default)]
+    pub comment: String,
+}
+
+fn default_affinity_kind() -> String {
+    "negative".into()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpsertHaAffinityRequest {
+    pub name: String,
+    pub kind: String,
+    pub resources: Vec<String>,
+    pub comment: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HaWatchdogConfig {
+    #[serde(default)]
+    pub softdog_enabled: bool,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct CreateClusterRequest {
     pub cluster_name: String,
@@ -205,6 +234,72 @@ pub fn delete_ha_group(name: &str) -> Result<Vec<HaGroup>, String> {
     Ok(list)
 }
 
+fn ha_affinity_path() -> PathBuf {
+    Path::new(DATA_ROOT).join("ha-affinity.json")
+}
+
+pub fn list_ha_affinity() -> Vec<HaAffinityRule> {
+    fs::read_to_string(ha_affinity_path())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn upsert_ha_affinity(req: UpsertHaAffinityRequest) -> Result<Vec<HaAffinityRule>, String> {
+    ensure_dirs()?;
+    let name = sanitize_tag(&req.name)?;
+    let kind = match req.kind.trim().to_lowercase().as_str() {
+        "positive" => "positive".into(),
+        "negative" => "negative".into(),
+        _ => return Err("Affinity rule kind must be 'positive' or 'negative'".into()),
+    };
+    let resources: Vec<String> = req
+        .resources
+        .into_iter()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| {
+            !s.is_empty()
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_'))
+        })
+        .collect();
+    if resources.len() < 2 {
+        return Err("Affinity rule needs at least 2 resources (e.g. vm:100, ct:101)".into());
+    }
+    let mut list = list_ha_affinity();
+    list.retain(|r| r.name != name);
+    list.push(HaAffinityRule {
+        name,
+        kind,
+        resources,
+        comment: req.comment.unwrap_or_default(),
+    });
+    fs::write(
+        ha_affinity_path(),
+        serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(list)
+}
+
+pub fn delete_ha_affinity(name: &str) -> Result<Vec<HaAffinityRule>, String> {
+    let mut list = list_ha_affinity();
+    list.retain(|r| r.name != name);
+    fs::write(
+        ha_affinity_path(),
+        serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(list)
+}
+
+fn load_watchdog_cfg() -> HaWatchdogConfig {
+    fs::read_to_string("/etc/cero-ve/ha-watchdog.json")
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
 pub fn upsert_ha_resource(req: UpsertHaRequest) -> Result<Vec<HaResource>, String> {
     ensure_dirs()?;
     let mut list = list_ha_resources();
@@ -244,25 +339,42 @@ pub fn delete_ha_resource(vmid: u32) -> Result<Vec<HaResource>, String> {
     Ok(list)
 }
 
-/// Background HA watchdog: checks cluster quorum, pets /dev/watchdog (softdog),
-/// auto-restarts local HA VMs & LXC CTs, and performs cross-node failover for dead peers on shared storage.
+/// Background HA watchdog: checks cluster quorum, optionally pets /dev/watchdog (softdog),
+/// enforces HA Groups + PVE 9 Affinity Rules + CRS load-aware peer selection,
+/// auto-restarts local HA VMs & LXC CTs, and performs cross-node failover for dead peers.
 pub async fn run_ha_watchdog() {
+    use std::io::Write;
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
     let mut dead_streaks: std::collections::HashMap<String, u8> = std::collections::HashMap::new();
+    let mut wdt_fd: Option<fs::File> = None;
     loop {
         interval.tick().await;
+        if load_watchdog_cfg().softdog_enabled && Path::new("/dev/watchdog").exists() {
+            if wdt_fd.is_none() {
+                wdt_fd = fs::OpenOptions::new().write(true).open("/dev/watchdog").ok();
+            }
+            if let Some(ref mut f) = wdt_fd {
+                let _ = f.write_all(b"1");
+            }
+        }
         let ha_list = list_ha_resources();
         if ha_list.is_empty() {
             continue;
-        }
-        if Path::new("/dev/watchdog").exists() {
-            let _ = std::fs::OpenOptions::new().write(true).open("/dev/watchdog");
         }
         let local_host = fs::read_to_string("/etc/hostname")
             .map(|s| s.trim().to_string())
             .unwrap_or_else(|_| "cerove".into());
 
         let mut fenced_peers: Vec<String> = Vec::new();
+        let mut peer_loads: Vec<(String, f64)> = Vec::new();
+        let local_tel = crate::telemetry::collect_telemetry();
+        let local_mem_pct = if local_tel.mem_total_bytes > 0 {
+            (local_tel.mem_used_bytes as f64 / local_tel.mem_total_bytes as f64) * 100.0
+        } else {
+            0.0
+        };
+        let local_load_score = local_tel.cpu_usage_pct as f64 + local_mem_pct;
+
         if let Some(mut cl) = load_cluster() {
             if cl.nodes.len() > 1 {
                 if !crate::enterprise::quorum_status().quorate {
@@ -272,9 +384,31 @@ pub async fn run_ha_watchdog() {
                     if peer.name == local_host || peer.endpoint.contains("127.0.0.1") {
                         continue;
                     }
-                    let alive = peer_http_get(&peer.endpoint, "/api/v1/health", None, None).await.is_some();
+                    let alive_tel = peer_http_get(&peer.endpoint, "/api/v1/telemetry", None, None).await;
+                    let alive = alive_tel.is_some()
+                        || peer_http_get(&peer.endpoint, "/api/v1/health", None, None).await.is_some();
                     if alive {
                         dead_streaks.insert(peer.name.clone(), 0);
+                        let p_cpu = alive_tel
+                            .as_ref()
+                            .and_then(|v| v.get("data"))
+                            .and_then(|d| d.get("cpu_usage_pct"))
+                            .and_then(|x| x.as_f64())
+                            .unwrap_or(50.0);
+                        let p_mem_u = alive_tel
+                            .as_ref()
+                            .and_then(|v| v.get("data"))
+                            .and_then(|d| d.get("mem_used_bytes"))
+                            .and_then(|x| x.as_f64())
+                            .unwrap_or(0.0);
+                        let p_mem_t = alive_tel
+                            .as_ref()
+                            .and_then(|v| v.get("data"))
+                            .and_then(|d| d.get("mem_total_bytes"))
+                            .and_then(|x| x.as_f64())
+                            .unwrap_or(1.0);
+                        let score = p_cpu + (p_mem_u / p_mem_t.max(1.0)) * 100.0;
+                        peer_loads.push((peer.name.clone(), score));
                     } else {
                         let cnt = dead_streaks.entry(peer.name.clone()).or_insert(0);
                         *cnt = cnt.saturating_add(1);
@@ -300,8 +434,20 @@ pub async fn run_ha_watchdog() {
         }
 
         let groups = list_ha_groups();
+        let affinity_rules = list_ha_affinity();
         let vms = list_vms().unwrap_or_default();
         let cts = crate::lxc::list_containers().unwrap_or_default();
+        let running_keys: Vec<String> = vms
+            .iter()
+            .filter(|v| v.status == "running")
+            .map(|v| format!("vm:{}", v.config.id))
+            .chain(
+                cts.iter()
+                    .filter(|c| c.state == "running")
+                    .map(|c| format!("ct:{}", c.ctid)),
+            )
+            .collect();
+
         for ha in ha_list.iter().filter(|h| h.enabled && h.desired_state == "started") {
             let group_allows = if ha.group.is_empty() {
                 true
@@ -315,9 +461,38 @@ pub async fn run_ha_watchdog() {
             if !group_allows {
                 continue;
             }
-            let is_mine = ha.owner_node.is_empty() || ha.owner_node == local_host || fenced_peers.contains(&ha.owner_node);
+            let res_key = format!("{}:{}", ha.resource_type, ha.vmid);
+            let is_failover = !ha.owner_node.is_empty()
+                && ha.owner_node != local_host
+                && fenced_peers.contains(&ha.owner_node);
+            let is_mine = ha.owner_node.is_empty() || ha.owner_node == local_host || is_failover;
             if !is_mine {
                 continue;
+            }
+            if is_failover && !peer_loads.is_empty() {
+                // Enforce negative/positive affinity & CRS load score during failover
+                let neg_conflict = affinity_rules.iter().any(|r| {
+                    r.kind == "negative"
+                        && r.resources.contains(&res_key)
+                        && r.resources.iter().any(|other| other != &res_key && running_keys.contains(other))
+                });
+                let pos_bonus = affinity_rules.iter().any(|r| {
+                    r.kind == "positive"
+                        && r.resources.contains(&res_key)
+                        && r.resources.iter().any(|other| other != &res_key && running_keys.contains(other))
+                });
+                if neg_conflict {
+                    continue;
+                }
+                if !pos_bonus {
+                    let better_peer_exists = peer_loads.iter().any(|(pname, pscore)| {
+                        *pscore + 1.0 < local_load_score
+                            || ((*pscore - local_load_score).abs() <= 1.0 && pname < &local_host)
+                    });
+                    if better_peer_exists {
+                        continue;
+                    }
+                }
             }
             if ha.resource_type == "ct" {
                 let target_ct = if !ha.ct_name.is_empty() {
@@ -615,17 +790,30 @@ pub async fn sync_cluster_configs() -> Result<usize, String> {
     guest_ids.dedup();
     let _ = fs::write("/var/lib/cero-ve/cluster-guests.json", serde_json::to_string(&guest_ids).unwrap_or_default());
 
+    let prev_ver: u64 = fs::read_to_string("/etc/cero-ve/cluster.version")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    let _ = fs::create_dir_all("/etc/cero-ve");
+    let _ = fs::write("/etc/cero-ve/cluster.version", (prev_ver + 1).to_string());
+
     let sync_files = [
         ("/var/lib/cero-ve/cluster.json", "/var/lib/cero-ve/cluster.json"),
         ("/var/lib/cero-ve/cluster-guests.json", "/var/lib/cero-ve/cluster-guests.json"),
         ("/var/lib/cero-ve/ha.json", "/var/lib/cero-ve/ha.json"),
         ("/var/lib/cero-ve/ha-groups.json", "/var/lib/cero-ve/ha-groups.json"),
+        ("/var/lib/cero-ve/ha-affinity.json", "/var/lib/cero-ve/ha-affinity.json"),
         ("/var/lib/cero-ve/firewall.json", "/var/lib/cero-ve/firewall.json"),
         ("/var/lib/cero-ve/fw-aliases.json", "/var/lib/cero-ve/fw-aliases.json"),
         ("/var/lib/cero-ve/fw-groups.json", "/var/lib/cero-ve/fw-groups.json"),
+        ("/var/lib/cero-ve/fw-ipsets.json", "/var/lib/cero-ve/fw-ipsets.json"),
+        ("/var/lib/cero-ve/fw-options.json", "/var/lib/cero-ve/fw-options.json"),
         ("/etc/cero-ve/acl.json", "/etc/cero-ve/acl.json"),
+        ("/etc/cero-ve/groups.json", "/etc/cero-ve/groups.json"),
+        ("/etc/cero-ve/mappings.json", "/etc/cero-ve/mappings.json"),
         ("/etc/cero-ve/resource-pools.json", "/etc/cero-ve/resource-pools.json"),
         ("/etc/cero-ve/storage.json", "/etc/cero-ve/storage.json"),
+        ("/etc/cero-ve/cluster.version", "/etc/cero-ve/cluster.version"),
     ];
     let mut synced = 0usize;
     for node in state.nodes.iter().filter(|n| n.role != "primary") {

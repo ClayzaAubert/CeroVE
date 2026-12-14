@@ -29,11 +29,21 @@ pub struct AddRealmRequest {
     pub default_role: Option<String>,
 }
 
+fn default_acme_challenge() -> String {
+    "http-01".into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AcmeConfig {
     pub domain: String,
     pub email: String,
     pub enabled: bool,
+    #[serde(default = "default_acme_challenge")]
+    pub challenge_type: String, // "http-01" | "dns-01"
+    #[serde(default)]
+    pub dns_provider: String, // "cloudflare" | "digitalocean" | "route53" | "rfc2136"
+    #[serde(default)]
+    pub dns_api_token: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -364,15 +374,20 @@ pub fn get_acme_config() -> AcmeConfig {
         .unwrap_or_default()
 }
 
-pub fn save_acme_config(cfg: AcmeConfig) -> Result<AcmeConfig, String> {
+pub fn save_acme_config(mut cfg: AcmeConfig) -> Result<AcmeConfig, String> {
     let domain = cfg.domain.trim();
     if !domain.is_empty()
         && !domain
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '*'))
     {
         return Err("Invalid domain name".into());
     }
+    cfg.challenge_type = if cfg.challenge_type.trim() == "dns-01" {
+        "dns-01".into()
+    } else {
+        "http-01".into()
+    };
     let _ = fs::create_dir_all("/etc/cero-ve");
     let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
     fs::write(ACME_FILE, json).map_err(|e| e.to_string())?;
@@ -384,24 +399,53 @@ pub async fn renew_acme_cert() -> Result<String, String> {
     if cfg.domain.trim().is_empty() || cfg.email.trim().is_empty() {
         return Err("Configure ACME domain and email first".into());
     }
+    let mut args: Vec<String> = vec![
+        "certonly".into(),
+        "--non-interactive".into(),
+        "--agree-tos".into(),
+        "-m".into(),
+        cfg.email.trim().into(),
+        "-d".into(),
+        cfg.domain.trim().into(),
+    ];
+    if cfg.challenge_type == "dns-01" {
+        let cred_file = "/etc/cero-ve/acme-dns.ini";
+        match cfg.dns_provider.trim().to_lowercase().as_str() {
+            "cloudflare" => {
+                let _ = fs::write(cred_file, format!("dns_cloudflare_api_token = {}\n", cfg.dns_api_token.trim()));
+                let _ = Command::new("chmod").args(["600", cred_file]).status();
+                args.extend(["--dns-cloudflare".into(), "--dns-cloudflare-credentials".into(), cred_file.into()]);
+            }
+            "digitalocean" => {
+                let _ = fs::write(cred_file, format!("dns_digitalocean_token = {}\n", cfg.dns_api_token.trim()));
+                let _ = Command::new("chmod").args(["600", cred_file]).status();
+                args.extend(["--dns-digitalocean".into(), "--dns-digitalocean-credentials".into(), cred_file.into()]);
+            }
+            "route53" => {
+                args.push("--dns-route53".into());
+            }
+            "rfc2136" => {
+                let _ = fs::write(cred_file, format!("{}\n", cfg.dns_api_token.trim()));
+                let _ = Command::new("chmod").args(["600", cred_file]).status();
+                args.extend(["--dns-rfc2136".into(), "--dns-rfc2136-credentials".into(), cred_file.into()]);
+            }
+            other => {
+                return Err(format!("Unsupported DNS-01 provider '{other}' (use cloudflare, digitalocean, route53, or rfc2136)"));
+            }
+        }
+    } else {
+        args.push("--standalone".into());
+    }
     let out = tokio::process::Command::new("certbot")
-        .args([
-            "certonly",
-            "--standalone",
-            "--non-interactive",
-            "--agree-tos",
-            "-m",
-            cfg.email.trim(),
-            "-d",
-            cfg.domain.trim(),
-        ])
+        .args(&args)
         .output()
         .await
         .map_err(|e| format!("certbot not installed or failed: {e}"))?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
-    let live = format!("/etc/letsencrypt/live/{}", cfg.domain.trim());
+    let cert_dir = cfg.domain.trim().trim_start_matches("*.");
+    let live = format!("/etc/letsencrypt/live/{cert_dir}");
     let _ = fs::create_dir_all("/etc/cero-ve/tls");
     fs::copy(format!("{live}/fullchain.pem"), "/etc/cero-ve/tls/cert.pem")
         .map_err(|e| format!("copy cert failed: {e}"))?;
@@ -413,5 +457,5 @@ pub async fn renew_acme_cert() -> Result<String, String> {
     let _ = Command::new("systemctl")
         .args(["restart", "cero-proxy"])
         .status();
-    Ok(format!("ACME certificate renewed for {}", cfg.domain))
+    Ok(format!("ACME ({}) certificate renewed for {}", cfg.challenge_type, cfg.domain))
 }

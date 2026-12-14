@@ -20,11 +20,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use cero_core::auth::{
-    add_acl, can_access_object, create_token, create_user, delete_acl, delete_resource_pool,
-    delete_token, delete_user, extract_cookie_token, get_security_policy, list_acls,
-    list_audit_log, list_resource_pools, list_tokens, list_users, record_audit,
-    save_security_policy, upsert_resource_pool, AddAclRequest, AuthStore, CreateTokenRequest,
-    CreateUserRequest, SecurityPolicy, SessionInfo, UpsertResourcePoolRequest,
+    add_acl, can_access_object, create_token, create_user, delete_acl, delete_group,
+    delete_resource_pool, delete_token, delete_user, extract_cookie_token, get_security_policy,
+    list_acls, list_audit_log, list_groups, list_resource_pools, list_tokens, list_users,
+    record_audit, save_security_policy, upsert_group, upsert_resource_pool, AddAclRequest,
+    AuthStore, CreateTokenRequest, CreateUserRequest, SecurityPolicy, SessionInfo,
+    UpsertGroupRequest, UpsertResourcePoolRequest,
 };
 use cero_core::backup::{
     add_schedule, backups_dir_for, create_ct_backup_in, create_vm_backup_opts, delete_backup_in,
@@ -34,10 +35,11 @@ use cero_core::backup::{
     RestoreOptions,
 };
 use cero_core::cluster::{
-    add_cluster_node, create_cluster, delete_ha_group, delete_ha_resource, fetch_cluster_peers,
-    list_ha_groups, list_ha_resources, load_cluster, migrate_ct_to_peer, migrate_vm_to_peer,
-    proxy_peer_api, remove_cluster_node, sync_cluster_configs, upsert_ha_group,
-    upsert_ha_resource, CreateClusterRequest, JoinNodeRequest, UpsertHaGroupRequest,
+    add_cluster_node, create_cluster, delete_ha_affinity, delete_ha_group, delete_ha_resource,
+    fetch_cluster_peers, list_ha_affinity, list_ha_groups, list_ha_resources, load_cluster,
+    migrate_ct_to_peer, migrate_vm_to_peer, proxy_peer_api, remove_cluster_node,
+    sync_cluster_configs, upsert_ha_affinity, upsert_ha_group, upsert_ha_resource,
+    CreateClusterRequest, JoinNodeRequest, UpsertHaAffinityRequest, UpsertHaGroupRequest,
     UpsertHaRequest,
 };
 use cero_core::enterprise::{
@@ -46,17 +48,18 @@ use cero_core::enterprise::{
     quorum_status, renew_acme_cert, save_acme_config, AcmeConfig, AddRealmRequest,
 };
 use cero_core::firewall::{
-    add_alias, add_rule, add_security_group, apply_nftables, delete_alias, delete_rule,
-    delete_security_group, list_aliases, list_rules, list_security_groups, read_firewall_log,
-    AddFirewallRuleRequest,
+    add_alias, add_ipset, add_rule, add_security_group, apply_nftables, delete_alias, delete_ipset,
+    delete_rule, delete_security_group, get_fw_options, list_aliases, list_ipsets, list_rules,
+    list_security_groups, read_firewall_log, save_fw_options, AddFirewallRuleRequest, FwOptions,
 };
 use cero_core::kvm::{
-    add_vm_disk, clone_vm, convert_to_template, create_snapshot, create_vm, delete_snapshot,
-    delete_vm, ensure_dirs, generate_cloudinit_iso, get_vm_config, import_vm_disk,
-    list_pci_devices, list_snapshots, list_vms, move_vm_disk, qmp_hotplug_memory, qmp_hotplug_vcpu,
-    qmp_monitor_command, qmp_shutdown, qmp_simple_action, record_snapshot_meta, resize_vm_disk,
-    rollback_snapshot, sanitize_tag, start_vm, stop_vm, update_vm, vm_serial_path,
-    CloudInitConfig, CreateVmRequest, UpdateVmRequest,
+    add_vm_disk, clone_vm_opts, convert_to_template, create_snapshot, create_vm, delete_mapping,
+    delete_snapshot, delete_vm, ensure_dirs, generate_cloudinit_iso, get_vm_config,
+    import_vm_disk, list_mappings, list_pci_devices, list_snapshots, list_vms, move_vm_disk,
+    qmp_hotplug_disk, qmp_hotplug_memory, qmp_hotplug_nic, qmp_hotplug_vcpu, qmp_live_rollback,
+    qmp_live_snapshot, qmp_monitor_command, qmp_shutdown, qmp_simple_action, record_snapshot_meta,
+    resize_vm_disk, rollback_snapshot, sanitize_tag, start_vm, stop_vm, update_vm, upsert_mapping,
+    vm_serial_path, CloudInitConfig, CreateVmRequest, ResourceMapping, UpdateVmRequest,
 };
 use cero_core::lxc::{
     clone_container, container_action, convert_ct_to_template, create_container,
@@ -78,7 +81,7 @@ use cero_core::raid::{
 };
 use cero_core::sdn::{
     add_replication_job, add_vnet, apply_sdn, delete_replication_job, delete_vnet,
-    list_replication_jobs, list_vnets, AddReplicationRequest, AddVnetRequest,
+    list_replication_jobs, list_sdn_ipam, list_vnets, AddReplicationRequest, AddVnetRequest,
 };
 use cero_core::smb::{
     add_share, delete_share, delete_smb_user, install_samba, set_smb_user, smb_status,
@@ -94,11 +97,11 @@ use cero_core::storage_pools::{
     zfs_scrub, AddPoolRequest,
 };
 use cero_core::system::{
-    apt_upgrade_status, get_host_system_info, get_notification_config, list_apt_updates,
-    list_notes, list_services, node_power_action, read_syslog, refresh_apt_updates,
-    render_prometheus_metrics, save_note, save_notification_config, service_action,
-    set_host_timezone, update_host_dns, update_host_hosts, upgrade_apt_packages,
-    NotificationConfig,
+    apt_upgrade_status, dispatch_notification, get_host_system_info, get_ksm_status,
+    get_notification_config, list_apt_updates, list_notes, list_services, node_power_action,
+    read_syslog, refresh_apt_updates, render_prometheus_metrics, save_note,
+    save_notification_config, service_action, set_host_timezone, set_ksm, update_host_dns,
+    update_host_hosts, upgrade_apt_packages, NotificationConfig,
 };
 use cero_core::tasks::TaskStore;
 use cero_core::telemetry::{
@@ -122,6 +125,7 @@ struct LoginRequest {
 struct CloneVmRequest {
     name: String,
     target_id: Option<u32>,
+    linked: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -294,6 +298,29 @@ struct OidcCallbackQuery {
 struct HotplugRequest {
     memory_mb: Option<u64>,
     cores: Option<u32>,
+    disk_gb: Option<u64>,
+    nic_bridge: Option<String>,
+    nic_vlan: Option<u16>,
+}
+
+#[derive(Deserialize)]
+struct FwIpSetRequest {
+    name: String,
+    cidrs: Vec<String>,
+    comment: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct KsmUpdateRequest {
+    enabled: bool,
+    pages_to_scan: Option<u64>,
+    sleep_millisecs: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct TestNotifyRequest {
+    title: Option<String>,
+    message: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -324,6 +351,7 @@ async fn main() {
         .route("/assets/app.css", get(|| async { ([(header::CONTENT_TYPE, "text/css; charset=utf-8"), (header::CACHE_CONTROL, "no-store, no-cache, must-revalidate")], include_bytes!("../assets/app.css").as_slice()) }))
         .route("/assets/app.js", get(|| async { ([(header::CONTENT_TYPE, "application/javascript; charset=utf-8"), (header::CACHE_CONTROL, "no-store, no-cache, must-revalidate")], include_bytes!("../assets/app.js").as_slice()) }))
         .route("/assets/logo.png", get(|| async { ([(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "no-store, no-cache, must-revalidate")], include_bytes!("../assets/logo.png").as_slice()) }))
+        .route("/novnc/{*path}", get(serve_novnc_asset))
         .route("/metrics", get(api_prometheus_metrics))
         .route("/api/v1/health", get(api_health))
         .route("/api/v1/auth/login", post(api_login))
@@ -336,6 +364,9 @@ async fn main() {
         .route("/api/v1/node/telemetry", get(api_telemetry))
         .route("/api/v1/node/history", get(api_history))
         .route("/api/v1/node/pci", get(api_list_pci))
+        .route("/api/v1/node/ksm", get(api_get_ksm).post(api_set_ksm))
+        .route("/api/v1/mappings", get(api_list_mappings).post(api_upsert_mapping))
+        .route("/api/v1/mappings/{id}", delete(api_delete_mapping))
         .route("/api/v1/node/services", get(api_list_services))
         .route("/api/v1/node/services/{unit}/{action}", post(api_service_action))
         .route("/api/v1/node/system-info", get(api_host_system_info).post(api_update_host_sysinfo))
@@ -346,6 +377,7 @@ async fn main() {
         .route("/api/v1/node/updates/upgrade", post(api_upgrade_updates))
         .route("/api/v1/notes", get(api_list_notes).put(api_save_note))
         .route("/api/v1/notifications", get(api_get_notifications).put(api_save_notifications))
+        .route("/api/v1/notifications/test", post(api_test_notifications))
         .route("/api/v1/ceph/status", get(api_ceph_status))
         .route("/api/v1/ceph/install", post(api_ceph_install))
         .route("/api/v1/ceph/bootstrap", post(api_ceph_bootstrap))
@@ -378,9 +410,14 @@ async fn main() {
         .route("/api/v1/ha", get(api_list_ha).post(api_upsert_ha))
         .route("/api/v1/ha/groups", get(api_list_ha_groups).post(api_upsert_ha_group))
         .route("/api/v1/ha/groups/{name}", delete(api_delete_ha_group))
+        .route("/api/v1/ha/affinity", get(api_list_ha_affinity).post(api_upsert_ha_affinity))
+        .route("/api/v1/ha/affinity/{name}", delete(api_delete_ha_affinity))
         .route("/api/v1/ha/{vmid}", delete(api_delete_ha))
         .route("/api/v1/firewall", get(api_list_fw).post(api_add_fw))
         .route("/api/v1/firewall/apply", post(api_apply_fw))
+        .route("/api/v1/firewall/options", get(api_get_fw_options).put(api_save_fw_options))
+        .route("/api/v1/firewall/ipsets", get(api_list_fw_ipsets).post(api_add_fw_ipset))
+        .route("/api/v1/firewall/ipsets/{name}", delete(api_del_fw_ipset))
         .route("/api/v1/firewall/aliases", get(api_list_fw_aliases).post(api_add_fw_alias))
         .route("/api/v1/firewall/aliases/{name}", delete(api_del_fw_alias))
         .route("/api/v1/firewall/groups", get(api_list_fw_groups).post(api_add_fw_group))
@@ -388,6 +425,7 @@ async fn main() {
         .route("/api/v1/firewall/log", get(api_fw_log))
         .route("/api/v1/firewall/{id}", delete(api_delete_fw))
         .route("/api/v1/sdn", get(api_list_sdn).post(api_add_sdn))
+        .route("/api/v1/sdn/ipam", get(api_sdn_ipam))
         .route("/api/v1/sdn/apply", post(api_apply_sdn))
         .route("/api/v1/sdn/{name}", delete(api_delete_sdn))
         .route("/api/v1/replication", get(api_list_rep).post(api_add_rep))
@@ -396,6 +434,8 @@ async fn main() {
         .route("/api/v1/schedules/{id}", delete(api_delete_schedule))
         .route("/api/v1/users", get(api_list_users).post(api_create_user))
         .route("/api/v1/users/{username}", delete(api_delete_user))
+        .route("/api/v1/groups", get(api_list_groups).post(api_upsert_group))
+        .route("/api/v1/groups/{name}", delete(api_delete_group))
         .route("/api/v1/tokens", get(api_list_tokens).post(api_create_token))
         .route("/api/v1/tokens/{id}", delete(api_delete_token))
         .route("/api/v1/acls", get(api_list_acls).post(api_add_acl))
@@ -580,6 +620,29 @@ async fn api_list_tasks(State(state): State<AppState>, headers: HeaderMap) -> im
     Json(json!({ "data": state.tasks.list().await })).into_response()
 }
 
+async fn serve_novnc_asset(Path(path): Path<String>) -> impl IntoResponse {
+    let clean = path.trim_start_matches('/');
+    if clean.is_empty() || clean.contains("..") || clean.contains('\0') {
+        return (StatusCode::BAD_REQUEST, "Invalid noVNC asset path").into_response();
+    }
+    let full = std::path::Path::new("/usr/share/novnc").join(clean);
+    let Ok(bytes) = tokio::fs::read(&full).await else {
+        return (StatusCode::NOT_FOUND, "noVNC asset not found (apt install novnc)").into_response();
+    };
+    let mime = match full.extension().and_then(|s| s.to_str()).unwrap_or("") {
+        "js" | "mjs" => "application/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "html" => "text/html; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "woff2" => "font/woff2",
+        "ttf" => "font/ttf",
+        "json" => "application/json",
+        _ => "application/octet-stream",
+    };
+    ([(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, "public, max-age=3600")], bytes).into_response()
+}
+
 async fn ws_vnc_proxy(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -592,7 +655,16 @@ async fn ws_vnc_proxy(
         Err(e) => return (StatusCode::NOT_FOUND, Json(json!({ "error": e }))).into_response(),
     };
     let port = cfg.vnc_port;
-    ws.protocols(["binary"]).on_upgrade(move |socket| handle_vnc_socket(socket, port)).into_response()
+    let wants_binary = headers
+        .get("sec-websocket-protocol")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.split(',').any(|p| p.trim().eq_ignore_ascii_case("binary")))
+        .unwrap_or(false);
+    if wants_binary {
+        ws.protocols(["binary"]).on_upgrade(move |socket| handle_vnc_socket(socket, port)).into_response()
+    } else {
+        ws.on_upgrade(move |socket| handle_vnc_socket(socket, port)).into_response()
+    }
 }
 
 async fn handle_vnc_socket(ws: WebSocket, vnc_port: u16) {
@@ -815,7 +887,7 @@ async fn api_create_snap(State(state): State<AppState>, headers: HeaderMap, Path
     let res = match sanitize_tag(&req.name) {
         Ok(clean) => {
             let r = if inc_ram {
-                match qmp_monitor_command(id, &format!("savevm {clean}")).await {
+                match qmp_live_snapshot(id, &clean).await {
                     Ok(_) => Ok(()),
                     Err(_) => create_snapshot(id, &clean),
                 }
@@ -837,8 +909,14 @@ async fn api_create_snap(State(state): State<AppState>, headers: HeaderMap, Path
 }
 
 async fn api_rollback_snap(State(state): State<AppState>, headers: HeaderMap, Path((id, name)): Path<(u32, String)>) -> impl IntoResponse {
-    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
-    let res = rollback_snapshot(id, &name);
+    let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    if !can_access_object(&info, &format!("/vms/{id}"), true) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /vms/{id}") }))).into_response();
+    }
+    let res = match qmp_live_rollback(id, &name).await {
+        Ok(_) => Ok(()),
+        Err(_) => rollback_snapshot(id, &name),
+    };
     state.tasks.record_instant("snapshot-rollback", &format!("vm-{id}@{name}"), &res).await;
     match res {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
@@ -1374,7 +1452,7 @@ async fn api_clone_vm(
     Json(req): Json<CloneVmRequest>,
 ) -> impl IntoResponse {
     if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
-    let res = clone_vm(id, &req.name, req.target_id);
+    let res = clone_vm_opts(id, &req.name, req.target_id, req.linked.unwrap_or(false));
     state
         .tasks
         .record_instant("vm-clone", &format!("vm/{id}"), &res.as_ref().map(|_| ()).map_err(|e| e.clone()))
@@ -2615,8 +2693,160 @@ async fn api_vm_hotplug(State(state): State<AppState>, headers: HeaderMap, Path(
             Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
         }
     }
+    if let Some(gb) = req.disk_gb {
+        match qmp_hotplug_disk(id, gb).await {
+            Ok(m) => msgs.push(m),
+            Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+        }
+    }
+    if let Some(ref br) = req.nic_bridge {
+        if !br.trim().is_empty() {
+            match qmp_hotplug_nic(id, br, req.nic_vlan).await {
+                Ok(m) => msgs.push(m),
+                Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+            }
+        }
+    }
     let msg = if msgs.is_empty() { "No hotplug parameters provided".into() } else { msgs.join("; ") };
     state.tasks.record_instant("vm-hotplug", &format!("vm-{id}"), &Ok(())).await;
     record_audit(&info.username, "vm-hotplug", &format!("vm-{id}"), true, &msg);
     Json(json!({ "ok": true, "message": msg })).into_response()
+}
+
+// --- PVE 9 Parity Handlers (Mappings, IPSet/Options, SDN IPAM, HA Affinity, KSM, Groups, Notify Test) ---
+
+async fn api_list_mappings(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": list_mappings() })).into_response()
+}
+
+async fn api_upsert_mapping(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<ResourceMapping>) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let mid = req.id.clone();
+    match upsert_mapping(req) {
+        Ok(list) => {
+            record_audit(&info.username, "mapping-upsert", &mid, true, "");
+            (StatusCode::CREATED, Json(json!({ "data": list }))).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_delete_mapping(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match delete_mapping(&id) {
+        Ok(list) => Json(json!({ "data": list })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_get_ksm(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": get_ksm_status() })).into_response()
+}
+
+async fn api_set_ksm(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<KsmUpdateRequest>) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = set_ksm(req.enabled, req.pages_to_scan, req.sleep_millisecs);
+    record_audit(&info.username, "node-ksm", "ksm", res.is_ok(), &format!("enabled={}", req.enabled));
+    match res {
+        Ok(st) => Json(json!({ "ok": true, "data": st })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_test_notifications(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<TestNotifyRequest>>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    let req = body.map(|Json(b)| b);
+    let title = req.as_ref().and_then(|r| r.title.as_deref()).unwrap_or("Cero VE Test Alert");
+    let msg = req.as_ref().and_then(|r| r.message.as_deref()).unwrap_or("Notification delivery check from Cero VE.");
+    match dispatch_notification(title, msg).await {
+        Ok(targets) => Json(json!({ "ok": true, "delivered": targets })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_list_fw_ipsets(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": list_ipsets() })).into_response()
+}
+
+async fn api_add_fw_ipset(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<FwIpSetRequest>) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match add_ipset(&req.name, &req.cidrs, req.comment.as_deref().unwrap_or("")) {
+        Ok(list) => (StatusCode::CREATED, Json(json!({ "data": list }))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_del_fw_ipset(State(state): State<AppState>, headers: HeaderMap, Path(name): Path<String>) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match delete_ipset(&name) {
+        Ok(list) => Json(json!({ "data": list })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_get_fw_options(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": get_fw_options() })).into_response()
+}
+
+async fn api_save_fw_options(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<FwOptions>) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match save_fw_options(req) {
+        Ok(opts) => Json(json!({ "ok": true, "data": opts })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_sdn_ipam(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": list_sdn_ipam() })).into_response()
+}
+
+async fn api_list_ha_affinity(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": list_ha_affinity() })).into_response()
+}
+
+async fn api_upsert_ha_affinity(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<UpsertHaAffinityRequest>) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match upsert_ha_affinity(req) {
+        Ok(list) => (StatusCode::CREATED, Json(json!({ "data": list }))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_delete_ha_affinity(State(state): State<AppState>, headers: HeaderMap, Path(name): Path<String>) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match delete_ha_affinity(&name) {
+        Ok(list) => Json(json!({ "data": list })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_list_groups(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": list_groups() })).into_response()
+}
+
+async fn api_upsert_group(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<UpsertGroupRequest>) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match upsert_group(req) {
+        Ok(list) => (StatusCode::CREATED, Json(json!({ "data": list }))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_delete_group(State(state): State<AppState>, headers: HeaderMap, Path(name): Path<String>) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match delete_group(&name) {
+        Ok(list) => Json(json!({ "data": list })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
 }
