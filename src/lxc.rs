@@ -621,7 +621,6 @@ pub fn create_container(req: CreateContainerRequest) -> Result<(), String> {
             &release,
             "-a",
             &arch,
-            "--no-validate",
         ])
         .output()
         .map_err(|e| format!("lxc-create failed: {e}"))?;
