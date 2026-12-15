@@ -1629,8 +1629,17 @@ async fn api_get_cluster(State(state): State<AppState>, headers: HeaderMap) -> i
     Json(json!({ "data": cl })).into_response()
 }
 
-async fn api_create_cluster(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<CreateClusterRequest>) -> impl IntoResponse {
+async fn api_create_cluster(State(state): State<AppState>, headers: HeaderMap, Json(mut req): Json<CreateClusterRequest>) -> impl IntoResponse {
     if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    if req.endpoint.as_deref().unwrap_or("").trim().is_empty() {
+        if let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()).map(str::trim).filter(|s| !s.is_empty()) {
+            let host_only = host.strip_prefix('[').and_then(|s| s.split(']').next()).unwrap_or_else(|| host.split(':').next().unwrap_or(""));
+            if !host_only.is_empty() && host_only != "localhost" && !host_only.starts_with("127.") && host_only != "::1" {
+                let scheme = headers.get("x-forwarded-proto").and_then(|v| v.to_str().ok()).filter(|s| *s == "https" || *s == "http").unwrap_or("http");
+                req.endpoint = Some(format!("{scheme}://{host}"));
+            }
+        }
+    }
     match create_cluster(req) {
         Ok(c) => { state.tasks.record_instant("cluster-create", &c.cluster_name, &Ok(())).await; (StatusCode::CREATED, Json(json!({ "data": c }))).into_response() }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),

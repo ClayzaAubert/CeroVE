@@ -2871,17 +2871,20 @@ pub fn container_action(name: &str, action: &str) -> Result<(), String> {
             }
         }
     }
+    if action == "start" {
+        ensure_root_subids();
+    }
     let (bin, args): (&str, Vec<&str>) = match action {
         "start" => ("lxc-start", vec!["-n", &clean, "-d"]),
-        "stop" => ("lxc-stop", vec!["-n", &clean]),
+        "stop" => ("lxc-stop", vec!["-n", &clean, "-t", "15"]),
         "reboot" => ("lxc-stop", vec!["-n", &clean, "-r"]),
         "kill" => ("lxc-stop", vec!["-n", &clean, "-k"]),
         "destroy" => ("lxc-destroy", vec!["-n", &clean, "-f"]),
         _ => return Err("Unsupported container action".into()),
     };
 
-    let destroy_files: Vec<String> = if action == "destroy" {
-        let (_, _, _, _, _, _, _, _, _, mounts, _, _, _, rpath) = read_ct_config_meta(&clean);
+    let (destroy_ctid, destroy_files): (Option<u32>, Vec<String>) = if action == "destroy" {
+        let (cid_opt, _, _, _, _, _, _, _, _, mounts, _, _, _, rpath) = read_ct_config_meta(&clean);
         let mut files = Vec::new();
         if rpath.ends_with(".raw") {
             files.push(rpath);
@@ -2893,9 +2896,9 @@ pub fn container_action(name: &str, action: &str) -> Result<(), String> {
                 }
             }
         }
-        files
+        (cid_opt, files)
     } else {
-        Vec::new()
+        (None, Vec::new())
     };
 
     if action == "stop" || action == "kill" {
@@ -2998,6 +3001,9 @@ pub fn container_action(name: &str, action: &str) -> Result<(), String> {
     }
     if action == "destroy" {
         let _ = fs::remove_dir_all(ct_snaps_dir(&clean));
+        if let Some(cid) = destroy_ctid {
+            crate::cluster::unregister_cluster_guest_id(cid);
+        }
     }
     Ok(())
 }

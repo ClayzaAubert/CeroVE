@@ -2588,6 +2588,7 @@ pub fn delete_vm(id: u32) -> Result<(), String> {
     let _ = fs::remove_file(vm_serial_path(id));
     let _ = fs::remove_file(vm_tpm_sock_path(id));
     let _ = fs::remove_file(vm_pid_path(id));
+    crate::cluster::unregister_cluster_guest_id(id);
     Ok(())
 }
 

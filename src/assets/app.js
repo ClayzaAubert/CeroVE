@@ -4700,7 +4700,7 @@ function bindEvents() {
       e.preventDefault();
       const fd = new FormData(e.target);
       try {
-        await api("/cluster/create", "POST", { cluster_name: String(fd.get("cluster_name")) });
+        await api("/cluster/create", "POST", { cluster_name: String(fd.get("cluster_name")), endpoint: window.location.origin });
         flash("Cluster created."); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
       return;
@@ -4709,7 +4709,11 @@ function bindEvents() {
       e.preventDefault();
       const fd = new FormData(e.target);
       try {
-        await api("/cluster/join", "POST", { name: String(fd.get("name")), endpoint: String(fd.get("endpoint")) });
+        await api("/cluster/join", "POST", {
+          name: String(fd.get("name")),
+          endpoint: String(fd.get("endpoint")),
+          token: String(fd.get("token") || state.cluster?.join_token || ""),
+        });
         e.target.reset(); flash("Peer node added."); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
       return;
