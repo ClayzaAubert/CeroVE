@@ -886,14 +886,17 @@ pub async fn migrate_vm_to_peer(vmid: u32, target_node: &str, online: bool) -> R
     }
 
     // Copy OVMF efivars if present
-    let efivars = Path::new(DATA_ROOT).join("vms").join(format!("vm-{vmid}-efivars.fd"));
-    if efivars.exists() {
+    let efivars_q = crate::kvm::vm_efivars_path(vmid);
+    let efivars_raw = crate::kvm::vm_efivars_legacy_path(vmid);
+    let efivars = if efivars_q.exists() { Some(efivars_q.clone()) } else if efivars_raw.exists() { Some(efivars_raw.clone()) } else { None };
+    if let Some(ref efi_src) = efivars {
+        let fname = efi_src.file_name().and_then(|n| n.to_str()).unwrap_or("efivars.qcow2");
         let _ = tokio::process::Command::new("scp")
             .args([
                 "-o", "BatchMode=yes",
                 "-o", "StrictHostKeyChecking=accept-new",
-                &efivars.to_string_lossy(),
-                &format!("root@{host}:/var/lib/cero-ve/vms/vm-{vmid}-efivars.fd"),
+                &efi_src.to_string_lossy(),
+                &format!("root@{host}:/var/lib/cero-ve/vms/{fname}"),
             ])
             .status()
             .await;
@@ -987,9 +990,8 @@ pub async fn migrate_vm_to_peer(vmid: u32, target_node: &str, online: bool) -> R
         }
         let _ = crate::kvm::stop_vm(vmid, true);
         let _ = fs::remove_file(&cfg);
-        if efivars.exists() {
-            let _ = fs::remove_file(&efivars);
-        }
+        let _ = fs::remove_file(&efivars_q);
+        let _ = fs::remove_file(&efivars_raw);
         for (src_p, _) in &disk_transfers {
             let _ = fs::remove_file(src_p);
         }
@@ -1016,9 +1018,8 @@ pub async fn migrate_vm_to_peer(vmid: u32, target_node: &str, online: bool) -> R
         }
     }
     let _ = fs::remove_file(&cfg);
-    if efivars.exists() {
-        let _ = fs::remove_file(&efivars);
-    }
+    let _ = fs::remove_file(&efivars_q);
+    let _ = fs::remove_file(&efivars_raw);
     for (src_p, _) in &disk_transfers {
         let _ = fs::remove_file(src_p);
     }

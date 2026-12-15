@@ -164,6 +164,7 @@ pub fn list_pool_volumes_in(storage: Option<&str>) -> Vec<PoolVolumeEntry> {
         }
         if pool_id == "local" {
             owners.insert(format!("vm-{}-cloudinit.iso", v.config.id), vm_lbl.clone());
+            owners.insert(format!("vm-{}-efivars.qcow2", v.config.id), vm_lbl.clone());
             owners.insert(format!("vm-{}-efivars.fd", v.config.id), vm_lbl.clone());
         }
         for (idx, _) in v.config.extra_disks.iter().enumerate() {

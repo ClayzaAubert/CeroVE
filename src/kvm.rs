@@ -574,6 +574,23 @@ pub fn vm_tpm_sock_path(id: u32) -> PathBuf {
     Path::new(RUN_ROOT).join(format!("vm-{id}.tpm"))
 }
 
+pub fn vm_efivars_path(id: u32) -> PathBuf {
+    Path::new(DATA_ROOT).join("vms").join(format!("vm-{id}-efivars.qcow2"))
+}
+
+pub fn vm_efivars_legacy_path(id: u32) -> PathBuf {
+    Path::new(DATA_ROOT).join("vms").join(format!("vm-{id}-efivars.fd"))
+}
+
+fn efivars_drive_spec(path: &Path) -> String {
+    let fmt = if path.extension().and_then(|e| e.to_str()) == Some("qcow2") {
+        "qcow2"
+    } else {
+        "raw"
+    };
+    format!("if=pflash,format={fmt},file={}", path.display())
+}
+
 #[cfg_attr(not(any(unix, test)), allow(dead_code))]
 fn qga_busy_set() -> &'static std::sync::Mutex<std::collections::HashSet<u32>> {
     static BUSY: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<u32>>> =
@@ -2112,14 +2129,45 @@ pub fn start_vm_with_incoming(id: u32, incoming_port: Option<u16>) -> Result<(),
         } else {
             ("/usr/share/OVMF/OVMF_CODE_4M.fd", "/usr/share/OVMF/OVMF_VARS_4M.fd")
         };
-        let vars_dst = Path::new(DATA_ROOT).join("vms").join(format!("vm-{id}-efivars.fd"));
-        if Path::new(vars_src).exists() {
-            if !vars_dst.exists() {
-                let _ = fs::copy(vars_src, &vars_dst);
+        let vars_qcow2 = vm_efivars_path(id);
+        let vars_legacy = vm_efivars_legacy_path(id);
+        if !vars_qcow2.exists() {
+            let raw_src = if vars_legacy.exists() {
+                Some(vars_legacy.clone())
+            } else if Path::new(vars_src).exists() {
+                Some(PathBuf::from(vars_src))
+            } else {
+                None
+            };
+            if let Some(src) = raw_src {
+                let ok = Command::new("qemu-img")
+                    .args(["convert", "-f", "raw", "-O", "qcow2", &src.to_string_lossy(), &vars_qcow2.to_string_lossy()])
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                if ok && vars_qcow2.exists() {
+                    if vars_legacy.exists() {
+                        let _ = fs::remove_file(&vars_legacy);
+                    }
+                } else {
+                    let _ = fs::remove_file(&vars_qcow2);
+                    if !vars_legacy.exists() && Path::new(vars_src).exists() {
+                        let _ = fs::copy(vars_src, &vars_legacy);
+                    }
+                }
             }
+        }
+        let vars_active = if vars_qcow2.exists() {
+            Some(vars_qcow2)
+        } else if vars_legacy.exists() {
+            Some(vars_legacy)
+        } else {
+            None
+        };
+        if let Some(vars_p) = vars_active {
             cmd.args([
                 "-drive", &format!("if=pflash,format=raw,readonly=on,file={code_path}"),
-                "-drive", &format!("if=pflash,format=raw,file={}", vars_dst.display()),
+                "-drive", &efivars_drive_spec(&vars_p),
             ]);
             if cfg.secure_boot {
                 cmd.args([
@@ -2518,7 +2566,8 @@ pub fn delete_vm(id: u32) -> Result<(), String> {
     let _ = fs::remove_file(vm_config_path(id));
     let _ = fs::remove_file(vm_disk_path(id));
     let _ = fs::remove_file(Path::new(DATA_ROOT).join("vms").join(format!("{id}.snaps.json")));
-    let _ = fs::remove_file(Path::new(DATA_ROOT).join("vms").join(format!("vm-{id}-efivars.fd")));
+    let _ = fs::remove_file(vm_efivars_path(id));
+    let _ = fs::remove_file(vm_efivars_legacy_path(id));
     let _ = fs::remove_file(vm_cloudinit_path(id));
     let _ = fs::remove_file(vm_qmp_path(id));
     let _ = fs::remove_file(vm_qga_path(id));
@@ -2636,6 +2685,10 @@ pub fn create_snapshot(id: u32, name: &str) -> Result<(), String> {
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
+    let efi = vm_efivars_path(id);
+    if efi.exists() {
+        let _ = Command::new("qemu-img").args(["snapshot", "-c", &clean, &efi.to_string_lossy()]).output();
+    }
     Ok(())
 }
 
@@ -2658,6 +2711,10 @@ pub fn rollback_snapshot(id: u32, name: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    let efi = vm_efivars_path(id);
+    if efi.exists() {
+        let _ = Command::new("qemu-img").args(["snapshot", "-a", &clean, &efi.to_string_lossy()]).output();
     }
     if let Ok(mut cfg) = get_vm_config(id) {
         if cfg.hibernated {
@@ -2687,6 +2744,10 @@ pub fn delete_snapshot(id: u32, name: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    let efi = vm_efivars_path(id);
+    if efi.exists() {
+        let _ = Command::new("qemu-img").args(["snapshot", "-d", &clean, &efi.to_string_lossy()]).output();
     }
     Ok(())
 }
@@ -2951,9 +3012,12 @@ pub fn clone_vm_full_opts(
         new_meta.push(ExtraDiskMeta { storage: ed_dst_st, bus: bus_i });
     }
     cloned.extra_disk_meta = new_meta;
-    let src_efi = Path::new(DATA_ROOT).join("vms").join(format!("vm-{source_id}-efivars.fd"));
-    if src_efi.exists() {
-        let _ = fs::copy(src_efi, Path::new(DATA_ROOT).join("vms").join(format!("vm-{new_id}-efivars.fd")));
+    let src_efi_q = vm_efivars_path(source_id);
+    let src_efi_raw = vm_efivars_legacy_path(source_id);
+    if src_efi_q.exists() {
+        let _ = fs::copy(src_efi_q, vm_efivars_path(new_id));
+    } else if src_efi_raw.exists() {
+        let _ = fs::copy(src_efi_raw, vm_efivars_legacy_path(new_id));
     }
     cloned.id = new_id;
     cloned.name = if new_name.trim().is_empty() {
@@ -3360,5 +3424,15 @@ mod tests {
         assert!(QgaBusyGuard::try_acquire(999_002).is_some());
         drop(g1);
         assert!(QgaBusyGuard::try_acquire(999_001).is_some());
+    }
+
+    #[test]
+    fn efivars_uses_qcow2_pflash_for_snapshots() {
+        let q = vm_efivars_path(102);
+        let raw = vm_efivars_legacy_path(102);
+        assert!(q.to_string_lossy().ends_with("vm-102-efivars.qcow2"));
+        assert!(raw.to_string_lossy().ends_with("vm-102-efivars.fd"));
+        assert!(efivars_drive_spec(&q).starts_with("if=pflash,format=qcow2,file="));
+        assert!(efivars_drive_spec(&raw).starts_with("if=pflash,format=raw,file="));
     }
 }

@@ -393,11 +393,17 @@ pub async fn create_vm_backup_opts(
         format!("vms/{id}.json"),
         format!("images/vm-{id}.qcow2"),
     ];
-    let efivars_src = Path::new(DATA_ROOT).join("vms").join(format!("vm-{id}-efivars.fd"));
-    if efivars_src.is_file() {
-        let efivars_dst = stage.join(format!("vms/vm-{id}-efivars.fd"));
-        if fs::copy(&efivars_src, &efivars_dst).is_ok() {
-            tar_members.push(format!("vms/vm-{id}-efivars.fd"));
+    let efivars_q = crate::kvm::vm_efivars_path(id);
+    let efivars_raw = crate::kvm::vm_efivars_legacy_path(id);
+    if efivars_q.is_file() {
+        let member = format!("vms/vm-{id}-efivars.qcow2");
+        if fs::copy(&efivars_q, stage.join(&member)).is_ok() {
+            tar_members.push(member);
+        }
+    } else if efivars_raw.is_file() {
+        let member = format!("vms/vm-{id}-efivars.fd");
+        if fs::copy(&efivars_raw, stage.join(&member)).is_ok() {
+            tar_members.push(member);
         }
     }
     for (z_idx, _) in vm_cfg.extra_disks.iter().enumerate() {
@@ -899,10 +905,12 @@ pub async fn restore_backup_opts(
                 m.storage = dst_storage.clone();
             }
         }
-        let src_efi = stage.join(format!("vms/vm-{orig_id}-efivars.fd"));
-        if src_efi.is_file() {
-            let dst_efi = Path::new(DATA_ROOT).join("vms").join(format!("vm-{new_id}-efivars.fd"));
-            let _ = fs::copy(&src_efi, &dst_efi);
+        let src_efi_q = stage.join(format!("vms/vm-{orig_id}-efivars.qcow2"));
+        let src_efi_raw = stage.join(format!("vms/vm-{orig_id}-efivars.fd"));
+        if src_efi_q.is_file() {
+            let _ = fs::copy(&src_efi_q, crate::kvm::vm_efivars_path(new_id));
+        } else if src_efi_raw.is_file() {
+            let _ = fs::copy(&src_efi_raw, crate::kvm::vm_efivars_legacy_path(new_id));
         }
         let _ = fs::remove_dir_all(&stage);
         fs::write(vm_config_path(new_id), serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?)
