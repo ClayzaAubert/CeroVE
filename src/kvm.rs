@@ -574,6 +574,91 @@ pub fn vm_tpm_sock_path(id: u32) -> PathBuf {
     Path::new(RUN_ROOT).join(format!("vm-{id}.tpm"))
 }
 
+#[cfg_attr(not(any(unix, test)), allow(dead_code))]
+fn qga_busy_set() -> &'static std::sync::Mutex<std::collections::HashSet<u32>> {
+    static BUSY: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<u32>>> =
+        std::sync::OnceLock::new();
+    BUSY.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+#[cfg_attr(not(any(unix, test)), allow(dead_code))]
+struct QgaBusyGuard(u32);
+
+#[cfg_attr(not(any(unix, test)), allow(dead_code))]
+impl QgaBusyGuard {
+    fn try_acquire(id: u32) -> Option<Self> {
+        let mut set = qga_busy_set().lock().ok()?;
+        if set.insert(id) {
+            Some(Self(id))
+        } else {
+            None
+        }
+    }
+
+    #[cfg(unix)]
+    async fn acquire_timeout(id: u32, wait: std::time::Duration) -> Option<Self> {
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            if let Some(guard) = Self::try_acquire(id) {
+                return Some(guard);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return None;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+    }
+}
+
+impl Drop for QgaBusyGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = qga_busy_set().lock() {
+            set.remove(&self.0);
+        }
+    }
+}
+
+// Run blocking AF_UNIX connect(2) off Tokio core workers so QEMU single-client sockets never hit unix_wait_for_peer deadlock.
+#[cfg(unix)]
+pub fn connect_unix_sync_timeout(
+    path: &Path,
+    timeout: std::time::Duration,
+) -> Result<std::os::unix::net::UnixStream, String> {
+    let p = path.to_path_buf();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let res = std::os::unix::net::UnixStream::connect(&p);
+        let _ = tx.send(res);
+    });
+    match rx.recv_timeout(timeout) {
+        Ok(Ok(stream)) => Ok(stream),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err(format!("Unix socket connect timed out: {}", path.display())),
+    }
+}
+
+#[cfg(unix)]
+pub async fn connect_unix_async_timeout(
+    path: &Path,
+    timeout: std::time::Duration,
+) -> Result<UnixStream, String> {
+    let p = path.to_path_buf();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let res = std::os::unix::net::UnixStream::connect(&p);
+        let _ = tx.send(res);
+    });
+    match tokio::time::timeout(timeout, rx).await {
+        Ok(Ok(Ok(std_stream))) => {
+            std_stream.set_nonblocking(true).map_err(|e| e.to_string())?;
+            UnixStream::from_std(std_stream).map_err(|e| e.to_string())
+        }
+        Ok(Ok(Err(e))) => Err(e.to_string()),
+        Ok(Err(_)) => Err(format!("Unix socket connect canceled: {}", path.display())),
+        Err(_) => Err(format!("Unix socket connect timed out: {}", path.display())),
+    }
+}
+
 pub fn query_qga_ips(id: u32) -> Vec<String> {
     #[cfg(not(unix))]
     {
@@ -583,14 +668,16 @@ pub fn query_qga_ips(id: u32) -> Vec<String> {
     #[cfg(unix)]
     {
     use std::io::{Read, Write};
-    use std::os::unix::net::UnixStream as StdUnixStream;
     use std::time::Duration;
 
+    let Some(_qga_guard) = QgaBusyGuard::try_acquire(id) else {
+        return Vec::new();
+    };
     let path = vm_qga_path(id);
     if !path.exists() {
         return Vec::new();
     }
-    let Ok(mut stream) = StdUnixStream::connect(&path) else {
+    let Ok(mut stream) = connect_unix_sync_timeout(&path, Duration::from_millis(150)) else {
         return Vec::new();
     };
     let _ = stream.set_read_timeout(Some(Duration::from_millis(120)));
@@ -645,7 +732,10 @@ pub async fn qga_fsfreeze(id: u32, freeze: bool) -> bool {
     if !path.exists() {
         return false;
     }
-    let Ok(mut stream) = UnixStream::connect(&path).await else {
+    let Some(_qga_guard) = QgaBusyGuard::acquire_timeout(id, std::time::Duration::from_millis(300)).await else {
+        return false;
+    };
+    let Ok(mut stream) = connect_unix_async_timeout(&path, std::time::Duration::from_secs(1)).await else {
         return false;
     };
     let cmd = if freeze {
@@ -657,7 +747,7 @@ pub async fn qga_fsfreeze(id: u32, freeze: bool) -> bool {
         return false;
     }
     let mut buf = [0u8; 2048];
-    match tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut buf)).await {
+    match tokio::time::timeout(std::time::Duration::from_millis(1500), stream.read(&mut buf)).await {
         Ok(Ok(n)) if n > 0 => String::from_utf8_lossy(&buf[..n]).contains("\"return\""),
         _ => false,
     }
@@ -672,7 +762,7 @@ pub async fn qmp_live_migrate(id: u32, target_uri: &str) -> Result<(), String> {
     }
     #[cfg(unix)]
     {
-    let mut stream = UnixStream::connect(vm_qmp_path(id))
+    let mut stream = connect_unix_async_timeout(&vm_qmp_path(id), std::time::Duration::from_secs(3))
         .await
         .map_err(|e| format!("QMP connect failed: {e}"))?;
     let cmd = format!(
@@ -731,13 +821,9 @@ pub async fn qmp_read_reply(
 #[cfg(unix)]
 pub async fn qmp_connect_handshake(id: u32) -> Result<tokio::io::BufReader<UnixStream>, String> {
     use tokio::io::AsyncBufReadExt;
-    let stream = tokio::time::timeout(
-        std::time::Duration::from_secs(3),
-        UnixStream::connect(vm_qmp_path(id)),
-    )
-    .await
-    .map_err(|_| format!("VM {id} QMP connect timed out"))?
-    .map_err(|e| format!("VM {id} is not running / QMP unavailable: {e}"))?;
+    let stream = connect_unix_async_timeout(&vm_qmp_path(id), std::time::Duration::from_secs(3))
+        .await
+        .map_err(|e| format!("VM {id} is not running / QMP unavailable: {e}"))?;
     let mut reader = tokio::io::BufReader::new(stream);
     let mut greet = String::new();
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), reader.read_line(&mut greet)).await;
@@ -814,7 +900,7 @@ pub async fn qmp_monitor_command(id: u32, command_line: &str) -> Result<String, 
     if clean.is_empty() || clean.len() > 240 || clean.contains('\n') {
         return Err("Invalid QEMU monitor command".into());
     }
-    let mut stream = UnixStream::connect(vm_qmp_path(id))
+    let mut stream = connect_unix_async_timeout(&vm_qmp_path(id), std::time::Duration::from_secs(3))
         .await
         .map_err(|e| format!("VM {id} QMP unavailable: {e}"))?;
     let mut buf = [0u8; 8192];
@@ -880,7 +966,7 @@ pub async fn qmp_hotplug_memory(id: u32, memory_mb: u64) -> Result<String, Strin
     {
     let mb = memory_mb.clamp(256, 524_288);
     let bytes = mb * 1024 * 1024;
-    let mut stream = UnixStream::connect(vm_qmp_path(id))
+    let mut stream = connect_unix_async_timeout(&vm_qmp_path(id), std::time::Duration::from_secs(3))
         .await
         .map_err(|e| format!("VM {id} is not running / QMP unavailable: {e}"))?;
     let cmd = format!(
@@ -1236,7 +1322,7 @@ pub async fn move_vm_disk_live_opts(
     #[cfg(unix)]
     {
     use tokio::io::AsyncReadExt;
-    let mut stream = UnixStream::connect(vm_qmp_path(id))
+    let mut stream = connect_unix_async_timeout(&vm_qmp_path(id), std::time::Duration::from_secs(3))
         .await
         .map_err(|e| format!("VM {id} QMP unavailable: {e}"))?;
     let mut buf = [0u8; 8192];
@@ -2335,9 +2421,8 @@ fn apply_vm_cgroup_and_balloon(id: u32, cfg: &VmConfig) {
     #[cfg(unix)]
     if cfg.balloon_min_mb > 0 && cfg.balloon_min_mb < cfg.memory_mb {
         use std::io::Write;
-        use std::os::unix::net::UnixStream as StdUnixStream;
         use std::time::Duration;
-        if let Ok(mut s) = StdUnixStream::connect(vm_qmp_path(id)) {
+        if let Ok(mut s) = connect_unix_sync_timeout(&vm_qmp_path(id), Duration::from_millis(250)) {
             let _ = s.set_write_timeout(Some(Duration::from_millis(80)));
             let bytes = cfg.memory_mb.saturating_mul(1024 * 1024);
             let cmd = format!("{{\"execute\":\"qmp_capabilities\"}}\n{{\"execute\":\"balloon\",\"arguments\":{{\"value\":{bytes}}}}}\n");
@@ -3048,9 +3133,8 @@ pub fn resize_vm_disk_idx(id: u32, add_gb: u64, disk_idx: usize) -> Result<VmCon
             #[cfg(unix)]
             {
                 use std::io::Write;
-                use std::os::unix::net::UnixStream as StdUnixStream;
                 use std::time::Duration;
-                if let Ok(mut s) = StdUnixStream::connect(vm_qmp_path(id)) {
+                if let Ok(mut s) = connect_unix_sync_timeout(&vm_qmp_path(id), Duration::from_secs(2)) {
                     let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
                     let cmd = format!(
                         "{{\"execute\":\"qmp_capabilities\"}}\n{{\"execute\":\"block_resize\",\"arguments\":{{\"device\":\"{dev}\",\"size\":{new_bytes}}}}}\n"
@@ -3091,9 +3175,8 @@ pub fn resize_vm_disk_idx(id: u32, add_gb: u64, disk_idx: usize) -> Result<VmCon
         #[cfg(unix)]
         {
             use std::io::{BufRead, BufReader, Write};
-            use std::os::unix::net::UnixStream as StdUnixStream;
             use std::time::Duration;
-            let mut s = StdUnixStream::connect(vm_qmp_path(id))
+            let mut s = connect_unix_sync_timeout(&vm_qmp_path(id), Duration::from_secs(2))
                 .map_err(|e| format!("QMP connect failed for live resize: {e}"))?;
             let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
             let _ = s.set_write_timeout(Some(Duration::from_secs(3)));
@@ -3267,5 +3350,15 @@ mod tests {
                 .unwrap_err(),
             "Device not found"
         );
+    }
+
+    #[test]
+    fn qga_busy_guard_prevents_concurrent_qga_connections() {
+        let g1 = QgaBusyGuard::try_acquire(999_001);
+        assert!(g1.is_some());
+        assert!(QgaBusyGuard::try_acquire(999_001).is_none());
+        assert!(QgaBusyGuard::try_acquire(999_002).is_some());
+        drop(g1);
+        assert!(QgaBusyGuard::try_acquire(999_001).is_some());
     }
 }

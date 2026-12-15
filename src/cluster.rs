@@ -9,8 +9,6 @@ use crate::kvm::{
     ensure_dirs, list_vms, sanitize_tag, start_vm, vm_config_path, DATA_ROOT,
 };
 use tokio::io::AsyncWriteExt;
-#[cfg(unix)]
-use tokio::net::UnixStream;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClusterNode {
@@ -955,7 +953,7 @@ pub async fn migrate_vm_to_peer(vmid: u32, target_node: &str, online: bool) -> R
         #[cfg(unix)]
         {
         let qmp = Path::new(RUN_ROOT).join(format!("vm-{vmid}.qmp"));
-        let mut stream = UnixStream::connect(&qmp)
+        let mut stream = crate::kvm::connect_unix_async_timeout(&qmp, std::time::Duration::from_secs(3))
             .await
             .map_err(|e| format!("VM {vmid} QMP unavailable for live migration: {e}"))?;
         use tokio::io::AsyncReadExt;

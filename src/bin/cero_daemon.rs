@@ -949,7 +949,7 @@ async fn handle_shell_socket(ws: WebSocket, target: String, cols: u16, rows: u16
         }
         #[cfg(unix)]
         {
-        let Ok(stream) = tokio::net::UnixStream::connect(&sock_path).await else {
+        let Ok(stream) = cero_core::kvm::connect_unix_async_timeout(&sock_path, std::time::Duration::from_secs(3)).await else {
             let _ = ws_tx.send(Message::Text(format!("Serial0 socket {} unavailable (start VM {vid} first).\r\n", sock_path.display()).into())).await;
             return;
         };
@@ -1061,8 +1061,9 @@ async fn handle_shell_socket(ws: WebSocket, target: String, cols: u16, rows: u16
 
 async fn api_list_vms(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     let info = match require_auth(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
-    match list_vms() {
-        Ok(vms) => {
+    let res = tokio::task::spawn_blocking(list_vms).await;
+    match res {
+        Ok(Ok(vms)) => {
             let filtered: Vec<_> = if info.is_pve_admin() || info.role == "PVEAuditor" {
                 vms
             } else {
@@ -1070,7 +1071,8 @@ async fn api_list_vms(State(state): State<AppState>, headers: HeaderMap) -> impl
             };
             Json(json!({ "data": filtered })).into_response()
         }
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
+        Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": format!("list_vms task failed: {e}") }))).into_response(),
     }
 }
 
@@ -1354,8 +1356,9 @@ async fn api_protect_backup(
 
 async fn api_list_cts(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     let info = match require_auth(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
-    match list_containers() {
-        Ok(cts) => {
+    let res = tokio::task::spawn_blocking(list_containers).await;
+    match res {
+        Ok(Ok(cts)) => {
             let filtered: Vec<_> = if info.is_pve_admin() || info.role == "PVEAuditor" {
                 cts
             } else {
@@ -1363,7 +1366,8 @@ async fn api_list_cts(State(state): State<AppState>, headers: HeaderMap) -> impl
             };
             Json(json!({ "data": filtered })).into_response()
         }
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
+        Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": format!("list_containers task failed: {e}") }))).into_response(),
     }
 }
 
