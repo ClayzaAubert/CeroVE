@@ -63,10 +63,10 @@ use cero_core::kvm::{
     create_vm, delete_mapping, delete_snapshot, delete_vm, generate_cloudinit_iso,
     get_vm_config, import_vm_disk, list_mappings, list_pci_devices, list_snapshots,
     list_usb_devices, list_vms, move_vm_disk_live_opts, qmp_hotplug_disk, qmp_hotplug_memory,
-    qmp_hotplug_nic, qmp_hotplug_vcpu, qmp_live_rollback, qmp_live_snapshot, qmp_monitor_command,
-    qmp_shutdown, qmp_simple_action, record_snapshot_meta, remove_vm_extra_disk,
-    resize_vm_disk_idx, rollback_snapshot, sanitize_tag, start_vm, stop_vm, update_vm,
-    upsert_mapping, vm_serial_path, CloudInitConfig, CreateVmRequest, ResourceMapping,
+    qmp_hotplug_nic, qmp_hotplug_vcpu, qmp_live_delete_snapshot, qmp_live_rollback,
+    qmp_live_snapshot, qmp_monitor_command, qmp_shutdown, qmp_simple_action, record_snapshot_meta,
+    remove_vm_extra_disk, resize_vm_disk_idx, rollback_snapshot, sanitize_tag, start_vm, stop_vm,
+    update_vm, upsert_mapping, vm_serial_path, CloudInitConfig, CreateVmRequest, ResourceMapping,
     UpdateVmRequest,
 };
 use cero_core::lxc::{
@@ -1224,7 +1224,15 @@ async fn api_delete_snap(State(state): State<AppState>, headers: HeaderMap, Path
     if !can_access_object(&info, &format!("/vms/{id}"), true) {
         return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /vms/{id}") }))).into_response();
     }
-    let res = delete_snapshot(id, &name);
+    let running = list_vms()
+        .ok()
+        .map(|v| v.iter().any(|x| x.config.id == id && matches!(x.status.as_str(), "running" | "paused")))
+        .unwrap_or(false);
+    let res = if running {
+        qmp_live_delete_snapshot(id, &name).await
+    } else {
+        delete_snapshot(id, &name)
+    };
     state.tasks.record_instant("snapshot-delete", &format!("vm-{id}@{name}"), &res).await;
     match res {
         Ok(()) => Json(json!({ "ok": true })).into_response(),

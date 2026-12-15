@@ -4686,7 +4686,8 @@ function bindEvents() {
   });
 
   document.addEventListener("submit", async (e) => {
-    if (e.target.id === "shell-input-form") {
+    const formId = e.target?.getAttribute?.("id") || "";
+    if (formId === "shell-input-form") {
       e.preventDefault();
       const inp = $("#shell-cmd-input");
       if (!shellWs || shellWs.readyState !== WebSocket.OPEN) { connectShell(state.shellTarget); return; }
@@ -4695,7 +4696,7 @@ function bindEvents() {
       inp.value = "";
       return;
     }
-    if (e.target.id === "create-cluster-form") {
+    if (formId === "create-cluster-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       try {
@@ -4704,7 +4705,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "join-node-form") {
+    if (formId === "join-node-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       try {
@@ -4713,7 +4714,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "restore-modal-form") {
+    if (formId === "restore-modal-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       const archive = String(fd.get("archive") || "");
@@ -4737,7 +4738,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "ha-form") {
+    if (formId === "ha-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       const rawTarget = String(fd.get("ha_target") || "");
@@ -4754,7 +4755,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "ha-group-form") {
+    if (formId === "ha-group-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       const nodes = String(fd.get("nodes") || "").split(",").map((s) => s.trim()).filter(Boolean);
@@ -4768,7 +4769,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "ha-affinity-form") {
+    if (formId === "ha-affinity-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       const resources = String(fd.get("resources") || "").split(",").map((s) => s.trim()).filter(Boolean);
@@ -4783,7 +4784,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "fw-ipset-form") {
+    if (formId === "fw-ipset-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       const cidrs = String(fd.get("cidrs") || "").split(",").map((s) => s.trim()).filter(Boolean);
@@ -4797,7 +4798,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "fw-options-form") {
+    if (formId === "fw-options-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       try {
@@ -4811,7 +4812,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "group-form") {
+    if (formId === "group-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       const members = String(fd.get("members") || "").split(",").map((s) => s.trim()).filter(Boolean);
@@ -4825,7 +4826,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "mapping-form") {
+    if (formId === "mapping-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       try {
@@ -4840,7 +4841,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "add-bridge-form") {
+    if (formId === "add-bridge-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       try {
@@ -4857,7 +4858,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "add-bond-form") {
+    if (formId === "add-bond-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       try {
@@ -4872,7 +4873,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "add-vlan-form") {
+    if (formId === "add-vlan-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       try {
@@ -4887,7 +4888,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "host-sys-form") {
+    if (formId === "host-sys-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       try {
@@ -4902,7 +4903,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "fw-alias-form") {
+    if (formId === "fw-alias-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       try {
@@ -4911,7 +4912,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "fw-group-form") {
+    if (formId === "fw-group-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       const multiRaw = String(fd.get("multi_rules") || "").trim();
@@ -4932,7 +4933,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "rpool-form") {
+    if (formId === "rpool-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       const vms = String(fd.get("vms") || "").split(",").map((s) => Number(s.trim())).filter((n) => Number.isFinite(n) && n > 0);
@@ -4943,7 +4944,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "zfs-create-form") {
+    if (formId === "zfs-create-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       const devices = String(fd.get("devices") || "").split(",").map((s) => s.trim()).filter(Boolean);
@@ -4954,7 +4955,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "lvmthin-form") {
+    if (formId === "lvmthin-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       const dev = String(fd.get("device") || "");
@@ -4965,7 +4966,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "fw-form") {
+    if (formId === "fw-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       try {
@@ -4985,7 +4986,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "guest-fw-opts-form") {
+    if (formId === "guest-fw-opts-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       const scope = String(fd.get("scope") || "");
@@ -5002,7 +5003,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "acl-form") {
+    if (formId === "acl-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       try {
@@ -5011,7 +5012,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "zfs-snap-form") {
+    if (formId === "zfs-snap-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       try {
@@ -5020,7 +5021,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "sched-form") {
+    if (formId === "sched-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       const ttype = String(fd.get("target_type") || "all");
@@ -5046,7 +5047,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "prune-sim-form") {
+    if (formId === "prune-sim-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       state.pruneSim = {
@@ -5058,7 +5059,7 @@ function bindEvents() {
       renderMain();
       return;
     }
-    if (e.target.id === "dc-options-form") {
+    if (formId === "dc-options-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       try {
@@ -5078,7 +5079,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "node-cert-upload-form") {
+    if (formId === "node-cert-upload-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       try {
@@ -5091,7 +5092,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "notif-form") {
+    if (formId === "notif-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       try {
@@ -5112,7 +5113,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "realm-form") {
+    if (formId === "realm-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       try {
@@ -5127,7 +5128,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "sec-policy-form") {
+    if (formId === "sec-policy-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       try {
@@ -5136,7 +5137,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "remote-bak-form") {
+    if (formId === "remote-bak-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       try {
@@ -5154,7 +5155,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "iscsi-form") {
+    if (formId === "iscsi-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       try {
@@ -5163,7 +5164,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "ceph-pool-form") {
+    if (formId === "ceph-pool-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       try {
@@ -5172,7 +5173,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "ceph-fs-form") {
+    if (formId === "ceph-fs-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       try {
@@ -5181,7 +5182,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "acme-form") {
+    if (formId === "acme-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       try {
@@ -5197,7 +5198,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "ceph-osd-form") {
+    if (formId === "ceph-osd-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       try {
@@ -5206,7 +5207,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "user-form") {
+    if (formId === "user-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       try {
@@ -5221,7 +5222,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "pool-form") {
+    if (formId === "pool-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       try {
@@ -5237,7 +5238,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "raid-create-form") {
+    if (formId === "raid-create-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       const devs = String(fd.get("devices") || "").split(",").map((s) => s.trim()).filter(Boolean);
@@ -5248,7 +5249,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "smb-share-form") {
+    if (formId === "smb-share-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       try {
@@ -5263,7 +5264,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "smb-user-form") {
+    if (formId === "smb-user-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       try {
@@ -5272,7 +5273,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "import-disk-form") {
+    if (formId === "import-disk-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       flash("Converting & importing virtual disk (qemu-img convert)...");
@@ -5282,7 +5283,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "sdn-form") {
+    if (formId === "sdn-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       const svlanRaw = String(fd.get("s_vlan") || "").trim();
@@ -5301,7 +5302,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "rep-form") {
+    if (formId === "rep-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       try {
@@ -5315,7 +5316,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "token-form") {
+    if (formId === "token-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       const expStr = String(fd.get("expire_date") || "").trim();
@@ -5334,7 +5335,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "fw-edit-form") {
+    if (formId === "fw-edit-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       const id = fd.get("id");
@@ -5356,7 +5357,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "snippet-form") {
+    if (formId === "snippet-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       const st = e.target.dataset.storage || state.scopeId || "local";
@@ -5371,7 +5372,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "cloudinit-form") {
+    if (formId === "cloudinit-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       try {
@@ -5392,7 +5393,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "edit-vm-form") {
+    if (formId === "edit-vm-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       const splitCsv = (v) => String(v || "").split(",").map((s) => s.trim()).filter(Boolean);
@@ -5426,7 +5427,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "vm-hotplug-form") {
+    if (formId === "vm-hotplug-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       const diskRaw = String(fd.get("disk_gb") || "").trim();
@@ -5446,7 +5447,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "vm-monitor-form") {
+    if (formId === "vm-monitor-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       const cmd = String(fd.get("command") || "").trim();
@@ -5458,7 +5459,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "move-disk-form") {
+    if (formId === "move-disk-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       flash("Moving VM disk to target storage pool...");
@@ -5474,7 +5475,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "add-disk-form") {
+    if (formId === "add-disk-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       try {
@@ -5489,7 +5490,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "add-vm-nic-form") {
+    if (formId === "add-vm-nic-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       const vm = state.vms.find((v) => String(v.id) === String(state.scopeId));
@@ -5510,7 +5511,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "ct-add-nic-form") {
+    if (formId === "ct-add-nic-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       const vlan = String(fd.get("vlan") || "").trim();
@@ -5539,7 +5540,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "vm-cdrom-form") {
+    if (formId === "vm-cdrom-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       const iso = String(fd.get("iso") || "").trim();
@@ -5551,7 +5552,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "ct-vol-mp-form") {
+    if (formId === "ct-vol-mp-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       flash("Creating and formatting mount point volume...");
@@ -5569,7 +5570,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "ct-move-vol-form") {
+    if (formId === "ct-move-vol-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       flash("Moving CT volume to target storage pool...");
@@ -5585,7 +5586,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "ct-snap-form") {
+    if (formId === "ct-snap-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       const name = String(fd.get("name") || "").trim();
@@ -5598,7 +5599,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "tag-color-form") {
+    if (formId === "tag-color-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       const val = String(fd.get("tag_colors") || "").trim();
@@ -5607,7 +5608,7 @@ function bindEvents() {
       catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "bulk-modal-form") {
+    if (formId === "bulk-modal-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       const act = String(fd.get("action") || "start");
@@ -5636,7 +5637,7 @@ function bindEvents() {
       await refreshAll();
       return;
     }
-    if (e.target.id === "resize-disk-form") {
+    if (formId === "resize-disk-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       try {
@@ -5650,7 +5651,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "vm-options-form") {
+    if (formId === "vm-options-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       const tags = String(fd.get("tags") || "").split(",").map((s) => s.trim()).filter(Boolean);
@@ -5679,7 +5680,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "snap-form") {
+    if (formId === "snap-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       try {
@@ -5692,7 +5693,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "ct-edit-form") {
+    if (formId === "ct-edit-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       const body = {};
@@ -5742,7 +5743,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "ct-resize-form") {
+    if (formId === "ct-resize-form") {
       e.preventDefault();
       if (state.ctResizing) return;
       const fd = new FormData(e.target);
@@ -5768,7 +5769,7 @@ function bindEvents() {
       }
       return;
     }
-      if (e.target.id === "edit-pool-form") {
+      if (formId === "edit-pool-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       try {
@@ -5781,7 +5782,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "edit-net-form") {
+    if (formId === "edit-net-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       const mtuRaw = String(fd.get("mtu") || "").trim();
@@ -5801,7 +5802,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "cert-upload-form") {
+    if (formId === "cert-upload-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       try {
@@ -5814,7 +5815,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "apt-repo-form") {
+    if (formId === "apt-repo-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       try {
@@ -5826,7 +5827,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "clone-modal-form") {
+    if (formId === "clone-modal-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       const kind = String(fd.get("kind"));
@@ -5857,7 +5858,7 @@ function bindEvents() {
       } catch (err) { alert(err.message); }
       return;
     }
-    if (e.target.id === "migrate-modal-form") {
+    if (formId === "migrate-modal-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       const kind = String(fd.get("kind"));
@@ -5875,7 +5876,7 @@ function bindEvents() {
       } catch (err) { alert(err.message); }
       return;
     }
-    if (e.target.id === "user-edit-form") {
+    if (formId === "user-edit-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       const uname = String(fd.get("username"));
@@ -5894,7 +5895,7 @@ function bindEvents() {
       } catch (err) { alert(err.message); }
       return;
     }
-    if (e.target.id === "download-iso-form") {
+    if (formId === "download-iso-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       flash("Downloading ISO...");
@@ -5904,7 +5905,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "download-tpl-url-form") {
+    if (formId === "download-tpl-url-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       flash("Downloading CT template from URL...");
@@ -5914,7 +5915,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "pull-oci-form") {
+    if (formId === "pull-oci-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       flash("Pulling OCI image as CT rootfs template...");
@@ -5927,7 +5928,7 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
-    if (e.target.id === "upload-bak-form") {
+    if (formId === "upload-bak-form") {
       e.preventDefault();
       const file = e.target.querySelector("#bak-file")?.files?.[0];
       if (!file) return;
@@ -5973,7 +5974,7 @@ function bindEvents() {
       xhr.send(fd);
       return;
     }
-    if (e.target.id === "upload-tpl-form") {
+    if (formId === "upload-tpl-form") {
       e.preventDefault();
       const file = e.target.querySelector("#tpl-file")?.files?.[0];
       if (!file) return;
@@ -5985,7 +5986,7 @@ function bindEvents() {
       else { const j = await res.json().catch(() => ({})); state.error = j.error || "Upload failed"; renderMain(); }
       return;
     }
-    if (e.target.id === "upload-iso-form") {
+    if (formId === "upload-iso-form") {
       e.preventDefault();
       const file = e.target.querySelector("#iso-file")?.files?.[0];
       if (!file) return;

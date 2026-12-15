@@ -2376,13 +2376,9 @@ pub fn resize_ct_volume_opts(
     }
 
     if let Some(loop_dev) = active_loop {
-        let _ = Command::new("losetup").args(["-c", &loop_dev]).status();
-        let r = Command::new("resize2fs")
-            .arg(&loop_dev)
-            .output()
-            .map_err(|e| format!("online resize2fs failed: {e}"))?;
-        if !r.status.success() {
-            return Err(String::from_utf8_lossy(&r.stderr).trim().to_string());
+        if let Err(e) = online_resize_loop_ext4(&loop_dev) {
+            let _ = Command::new("truncate").args(["-s", &format!("{cur_gb}G"), &rootfs_path]).status();
+            return Err(e);
         }
         return Ok(format!(
             "Resized running CT '{clean}' disk online from {cur_gb} GiB to {target_gb} GiB"
@@ -2400,6 +2396,55 @@ pub fn resize_ct_volume_opts(
     Ok(format!(
         "Resized CT '{clean}' disk from {cur_gb} GiB to {target_gb} GiB"
     ))
+}
+
+fn online_resize_loop_ext4(loop_dev: &str) -> Result<(), String> {
+    let _ = Command::new("losetup").args(["-c", loop_dev]).status();
+    let direct = Command::new("resize2fs")
+        .arg(loop_dev)
+        .output()
+        .map_err(|e| format!("online resize2fs failed: {e}"))?;
+    if direct.status.success() {
+        return Ok(());
+    }
+    // Container loop mounts often live only in the container's mount namespace, so expose a host vfsmount briefly.
+    #[cfg(unix)]
+    let tmp_base = {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::path::PathBuf::from("/run/cero-ve/tmp");
+        fs::create_dir_all(&base).map_err(|e| e.to_string())?;
+        let _ = fs::set_permissions(&base, fs::Permissions::from_mode(0o700));
+        base
+    };
+    #[cfg(not(unix))]
+    let tmp_base = std::env::temp_dir();
+    let mnt = tmp_base.join(format!("resize-{}", crate::auth::random_hex(6)));
+    fs::create_dir_all(&mnt).map_err(|e| format!("create resize mountpoint failed: {e}"))?;
+    let mnt_s = mnt.to_string_lossy().to_string();
+    let mnt_out = Command::new("mount")
+        .args([loop_dev, &mnt_s])
+        .output()
+        .map_err(|e| {
+            let _ = fs::remove_dir(&mnt);
+            format!("resize mount failed: {e}")
+        })?;
+    if !mnt_out.status.success() {
+        let _ = fs::remove_dir(&mnt);
+        let d_err = String::from_utf8_lossy(&direct.stderr).trim().to_string();
+        let m_err = String::from_utf8_lossy(&mnt_out.stderr).trim().to_string();
+        return Err(format!("{d_err}; host mount fallback failed: {m_err}"));
+    }
+    let res = Command::new("resize2fs")
+        .arg(loop_dev)
+        .output()
+        .map_err(|e| format!("online resize2fs failed: {e}"));
+    let _ = Command::new("umount").arg(&mnt_s).status();
+    let _ = fs::remove_dir(&mnt);
+    let out = res?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(())
 }
 
 fn resize_raw_loop_image(clean: &str, label: &str, img_path: &str, size_gb: u64, exact: bool) -> Result<String, String> {
@@ -2439,9 +2484,10 @@ fn resize_raw_loop_image(clean: &str, label: &str, img_path: &str, size_gb: u64,
     let t = Command::new("truncate").args(["-s", &format!("{target_gb}G"), img_path]).output().map_err(|e| e.to_string())?;
     if !t.status.success() { return Err(String::from_utf8_lossy(&t.stderr).trim().to_string()); }
     if let Some(loop_dev) = active_loop {
-        let _ = Command::new("losetup").args(["-c", &loop_dev]).status();
-        let r = Command::new("resize2fs").arg(&loop_dev).output().map_err(|e| e.to_string())?;
-        if !r.status.success() { return Err(String::from_utf8_lossy(&r.stderr).trim().to_string()); }
+        if let Err(e) = online_resize_loop_ext4(&loop_dev) {
+            let _ = Command::new("truncate").args(["-s", &format!("{cur_gb}G"), img_path]).status();
+            return Err(e);
+        }
     } else {
         let fsck = Command::new("e2fsck").args(["-f", "-p", img_path]).output().map_err(|e| e.to_string())?;
         if !matches!(fsck.status.code(), Some(0) | Some(1)) {

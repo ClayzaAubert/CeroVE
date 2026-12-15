@@ -614,10 +614,25 @@ pub fn init_gpt_disk(device: &str) -> Result<String, String> {
     let dev = ensure_disk_safe_to_wipe(device)?;
     let out = match Command::new("sgdisk").args(["-Z", "-o", &dev]).output() {
         Ok(o) if o.status.success() => o,
-        _ => Command::new("parted")
-            .args(["-s", &dev, "mklabel", "gpt"])
-            .output()
-            .map_err(|e| format!("sgdisk/parted failed: {e}"))?,
+        _ => match Command::new("parted").args(["-s", &dev, "mklabel", "gpt"]).output() {
+            Ok(o) if o.status.success() => o,
+            _ => {
+                use std::io::Write;
+                let mut child = Command::new("sfdisk")
+                    .args(["--wipe", "always", "--wipe-partitions", "always", &dev])
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .map_err(|e| format!("sgdisk/parted/sfdisk failed: {e}"))?;
+                if let Some(mut sin) = child.stdin.take() {
+                    let _ = sin.write_all(b"label: gpt\n");
+                }
+                child
+                    .wait_with_output()
+                    .map_err(|e| format!("sfdisk failed: {e}"))?
+            }
+        },
     };
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());

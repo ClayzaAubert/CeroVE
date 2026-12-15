@@ -687,6 +687,70 @@ pub async fn qmp_live_migrate(id: u32, target_uri: &str) -> Result<(), String> {
     }
 }
 
+pub fn vm_paused_path(id: u32) -> PathBuf {
+    Path::new(RUN_ROOT).join(format!("vm-{id}.paused"))
+}
+
+pub fn classify_qmp_reply_line(line: &str) -> Option<Result<serde_json::Value, String>> {
+    let v = serde_json::from_str::<serde_json::Value>(line.trim()).ok()?;
+    if let Some(err) = v.get("error") {
+        let msg = err
+            .get("desc")
+            .and_then(|d| d.as_str())
+            .unwrap_or_else(|| line.trim());
+        return Some(Err(msg.to_string()));
+    }
+    v.get("return").cloned().map(Ok)
+}
+
+#[cfg(unix)]
+pub async fn qmp_read_reply(
+    reader: &mut tokio::io::BufReader<UnixStream>,
+    timeout_dur: std::time::Duration,
+) -> Result<serde_json::Value, String> {
+    use tokio::io::AsyncBufReadExt;
+    let deadline = tokio::time::Instant::now() + timeout_dur;
+    let mut line = String::new();
+    while tokio::time::Instant::now() < deadline {
+        line.clear();
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(rem, reader.read_line(&mut line)).await {
+            Ok(Ok(0)) => return Err("QMP connection closed unexpectedly".into()),
+            Ok(Ok(_)) => {
+                if let Some(res) = classify_qmp_reply_line(&line) {
+                    return res;
+                }
+            }
+            Ok(Err(e)) => return Err(format!("QMP read failed: {e}")),
+            Err(_) => break,
+        }
+    }
+    Err("QMP reply timed out".into())
+}
+
+#[cfg(unix)]
+pub async fn qmp_connect_handshake(id: u32) -> Result<tokio::io::BufReader<UnixStream>, String> {
+    use tokio::io::AsyncBufReadExt;
+    let stream = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        UnixStream::connect(vm_qmp_path(id)),
+    )
+    .await
+    .map_err(|_| format!("VM {id} QMP connect timed out"))?
+    .map_err(|e| format!("VM {id} is not running / QMP unavailable: {e}"))?;
+    let mut reader = tokio::io::BufReader::new(stream);
+    let mut greet = String::new();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), reader.read_line(&mut greet)).await;
+    reader
+        .get_mut()
+        .write_all(b"{\"execute\":\"qmp_capabilities\"}\n")
+        .await
+        .map_err(|e| e.to_string())?;
+    let _ = reader.get_mut().flush().await;
+    let _ = qmp_read_reply(&mut reader, std::time::Duration::from_secs(2)).await?;
+    Ok(reader)
+}
+
 pub async fn qmp_simple_action(id: u32, action: &str) -> Result<String, String> {
     #[cfg(not(unix))]
     {
@@ -700,12 +764,10 @@ pub async fn qmp_simple_action(id: u32, action: &str) -> Result<String, String> 
         if out.to_lowercase().contains("error") {
             return Err(format!("Hibernate savevm failed: {out}"));
         }
-        let mut stream = UnixStream::connect(vm_qmp_path(id))
-            .await
-            .map_err(|e| format!("VM {id} is not running / QMP unavailable: {e}"))?;
-        let _ = stream
-            .write_all(b"{\"execute\":\"qmp_capabilities\"}\n{\"execute\":\"quit\"}\n")
-            .await;
+        let mut reader = qmp_connect_handshake(id).await?;
+        let _ = reader.get_mut().write_all(b"{\"execute\":\"quit\"}\n").await;
+        let _ = reader.get_mut().flush().await;
+        let _ = fs::remove_file(vm_paused_path(id));
         if let Ok(mut cfg) = get_vm_config(id) {
             cfg.hibernated = true;
             let _ = fs::write(vm_config_path(id), serde_json::to_string_pretty(&cfg).unwrap_or_default());
@@ -718,58 +780,25 @@ pub async fn qmp_simple_action(id: u32, action: &str) -> Result<String, String> 
         "reset" => "{\"execute\":\"system_reset\"}\n",
         _ => return Err(format!("Unsupported QMP action: {action}")),
     };
-    let mut stream = UnixStream::connect(vm_qmp_path(id))
-        .await
-        .map_err(|e| format!("VM {id} is not running / QMP unavailable: {e}"))?;
-    stream
-        .write_all(b"{\"execute\":\"qmp_capabilities\"}\n")
-        .await
-        .map_err(|e| e.to_string())?;
-    stream
+    let mut reader = qmp_connect_handshake(id).await?;
+    reader
+        .get_mut()
         .write_all(qmp_cmd.as_bytes())
         .await
         .map_err(|e| e.to_string())?;
+    let _ = reader.get_mut().flush().await;
+    let _ = qmp_read_reply(&mut reader, std::time::Duration::from_secs(5)).await?;
+    if action == "pause" {
+        let _ = fs::write(vm_paused_path(id), "1");
+    } else {
+        let _ = fs::remove_file(vm_paused_path(id));
+    }
     Ok(format!("VM {id} {action} executed"))
     }
 }
 
 pub fn is_vm_paused(id: u32) -> bool {
-    #[cfg(not(unix))]
-    {
-        let _ = id;
-        return false;
-    }
-    #[cfg(unix)]
-    {
-    use std::io::{Read, Write};
-    use std::os::unix::net::UnixStream as StdUnixStream;
-    use std::time::Duration;
-
-    let path = vm_qmp_path(id);
-    if !path.exists() {
-        return false;
-    }
-    let Ok(mut stream) = StdUnixStream::connect(&path) else {
-        return false;
-    };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(120)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(120)));
-    let mut greet = [0u8; 2048];
-    let _ = stream.read(&mut greet);
-    if stream.write_all(b"{\"execute\":\"qmp_capabilities\"}\n").is_err() {
-        return false;
-    }
-    let _ = stream.read(&mut greet);
-    if stream.write_all(b"{\"execute\":\"query-status\"}\n").is_err() {
-        return false;
-    }
-    let mut buf = [0u8; 2048];
-    let n = stream.read(&mut buf).unwrap_or(0);
-    if n == 0 {
-        return false;
-    }
-    String::from_utf8_lossy(&buf[..n]).contains("\"paused\"")
-    }
+    read_running_pid(id).is_some() && vm_paused_path(id).exists()
 }
 
 pub async fn qmp_monitor_command(id: u32, command_line: &str) -> Result<String, String> {
@@ -803,7 +832,13 @@ pub async fn qmp_monitor_command(id: u32, command_line: &str) -> Result<String, 
         .write_all(format!("{payload}\n").as_bytes())
         .await
         .map_err(|e| e.to_string())?;
-    let wait_ms = if clean.starts_with("savevm") || clean.starts_with("loadvm") { 30_000 } else { 3_000 };
+    let wait_ms = if clean.starts_with("savevm") || clean.starts_with("loadvm") {
+        30_000
+    } else if clean.starts_with("delvm") {
+        15_000
+    } else {
+        3_000
+    };
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
     let mut collected = String::new();
     while tokio::time::Instant::now() < deadline {
@@ -1010,14 +1045,34 @@ pub async fn qmp_hotplug_nic(id: u32, bridge: &str, vlan: Option<u16>) -> Result
     Ok(format!("Added NIC net{idx} ({br}) to VM {id}"))
 }
 
+fn check_hmp_snap_output(out: &str) -> Result<String, String> {
+    let low = out.to_ascii_lowercase();
+    if low.contains("error") || low.contains("failed") || low.contains("could not") {
+        return Err(out.trim().to_string());
+    }
+    Ok(out.to_string())
+}
+
 pub async fn qmp_live_snapshot(id: u32, tag: &str) -> Result<String, String> {
     let clean = sanitize_tag(tag)?;
-    qmp_monitor_command(id, &format!("savevm {clean}")).await
+    let out = qmp_monitor_command(id, &format!("savevm {clean}")).await?;
+    check_hmp_snap_output(&out)
 }
 
 pub async fn qmp_live_rollback(id: u32, tag: &str) -> Result<String, String> {
     let clean = sanitize_tag(tag)?;
-    qmp_monitor_command(id, &format!("loadvm {clean}")).await
+    let out = qmp_monitor_command(id, &format!("loadvm {clean}")).await?;
+    check_hmp_snap_output(&out)
+}
+
+pub async fn qmp_live_delete_snapshot(id: u32, tag: &str) -> Result<(), String> {
+    let clean = sanitize_tag(tag)?;
+    let out = qmp_monitor_command(id, &format!("delvm {clean}")).await?;
+    check_hmp_snap_output(&out)?;
+    let mut meta = load_snaps_meta(id);
+    meta.retain(|s| s.tag != clean);
+    let _ = fs::write(snaps_meta_path(id), serde_json::to_string_pretty(&meta).unwrap_or_default());
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1828,6 +1883,7 @@ pub fn start_vm_with_incoming(id: u32, incoming_port: Option<u16>) -> Result<(),
     if read_running_pid(id).is_some() {
         return Ok(());
     }
+    let _ = fs::remove_file(vm_paused_path(id));
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut cfg = get_vm_config(id)?;
     if cfg.is_template {
@@ -2293,13 +2349,14 @@ fn apply_vm_cgroup_and_balloon(id: u32, cfg: &VmConfig) {
 pub async fn qmp_shutdown(id: u32) -> Result<(), String> {
     #[cfg(unix)]
     {
-    let qmp = vm_qmp_path(id);
-    if qmp.exists() {
-        if let Ok(mut stream) = UnixStream::connect(&qmp).await {
-            let _ = stream
-                .write_all(b"{\"execute\":\"qmp_capabilities\"}\n{\"execute\":\"system_powerdown\"}\n")
-                .await;
-            return Ok(());
+    if vm_qmp_path(id).exists() {
+        if let Ok(mut reader) = qmp_connect_handshake(id).await {
+            if reader.get_mut().write_all(b"{\"execute\":\"system_powerdown\"}\n").await.is_ok() {
+                let _ = reader.get_mut().flush().await;
+                let _ = qmp_read_reply(&mut reader, std::time::Duration::from_secs(3)).await;
+                let _ = fs::remove_file(vm_paused_path(id));
+                return Ok(());
+            }
         }
     }
     }
@@ -2307,6 +2364,7 @@ pub async fn qmp_shutdown(id: u32) -> Result<(), String> {
 }
 
 fn cleanup_vm_runtime(id: u32) {
+    let _ = fs::remove_file(vm_paused_path(id));
     let tpm_pid = Path::new(RUN_ROOT).join(format!("vm-{id}.swtpm.pid"));
     if let Ok(raw) = fs::read_to_string(&tpm_pid) {
         if let Ok(pid) = raw.trim().parse::<u32>() {
@@ -2426,7 +2484,7 @@ pub fn list_snapshots(id: u32) -> Result<Vec<SnapshotInfo>, String> {
         return Ok(meta);
     }
     let out = Command::new("qemu-img")
-        .args(["snapshot", "-l", &disk.to_string_lossy()])
+        .args(["snapshot", "-l", "-U", &disk.to_string_lossy()])
         .output()
         .map_err(|e| format!("qemu-img snapshot -l failed: {e}"))?;
     let text = String::from_utf8_lossy(&out.stdout);
@@ -3196,5 +3254,18 @@ mod tests {
         assert_eq!(full.rate_mbps, 50);
         assert_eq!(resolve_qemu_cpu_model("Skylake-Client"), "Skylake-Client-IBRS");
         assert_eq!(resolve_qemu_cpu_model("x86-64-v2-AES"), "x86-64-v2-AES");
+    }
+
+    #[test]
+    fn classifies_qmp_reply_lines() {
+        assert!(classify_qmp_reply_line("{\"QMP\":{\"version\":{}}}").is_none());
+        assert!(classify_qmp_reply_line("{\"event\":\"STOP\"}").is_none());
+        assert!(classify_qmp_reply_line("{\"return\":{}}").unwrap().is_ok());
+        assert_eq!(
+            classify_qmp_reply_line("{\"error\":{\"class\":\"GenericError\",\"desc\":\"Device not found\"}}")
+                .unwrap()
+                .unwrap_err(),
+            "Device not found"
+        );
     }
 }
