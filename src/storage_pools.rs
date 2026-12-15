@@ -88,6 +88,93 @@ pub fn pool_root_checked(storage_id: Option<&str>) -> Result<std::path::PathBuf,
     Ok(std::path::PathBuf::from(p.mountpoint))
 }
 
+pub fn is_shared_storage_kind(kind: &str) -> bool {
+    matches!(kind, "nfs" | "cifs" | "rbd")
+}
+
+pub fn is_shared_storage(storage_id: &str) -> bool {
+    let id = storage_id.trim();
+    if id.is_empty() || id == "local" {
+        return false;
+    }
+    load_custom_pools()
+        .into_iter()
+        .find(|p| p.id == id)
+        .map(|p| is_shared_storage_kind(&p.kind))
+        .unwrap_or(false)
+}
+
+pub fn is_shared_volume_path_in_pools(path: &str, pools: &[StoragePool]) -> bool {
+    let p_trimmed = path.trim();
+    if p_trimmed.is_empty() {
+        return false;
+    }
+    if p_trimmed.starts_with("rbd:") {
+        return true;
+    }
+    pools.iter().any(|pool| {
+        if !is_shared_storage_kind(&pool.kind) || pool.mountpoint.trim().is_empty() {
+            return false;
+        }
+        let mp = pool.mountpoint.trim().trim_end_matches('/');
+        !mp.is_empty() && (p_trimmed == mp || p_trimmed.starts_with(&format!("{mp}/")))
+    })
+}
+
+pub fn is_shared_volume_path(path: &str) -> bool {
+    is_shared_volume_path_in_pools(path, &load_custom_pools())
+}
+
+/// Ensures all enabled remote storage pools (NFS/CIFS) present in storage.json are mounted locally.
+pub fn ensure_remote_pools_mounted() -> usize {
+    let mut mounted = 0usize;
+    for p in load_custom_pools() {
+        if !p.enabled || !matches!(p.kind.as_str(), "nfs" | "cifs") || p.mountpoint.trim().is_empty() {
+            continue;
+        }
+        let already = Command::new("mountpoint")
+            .args(["-q", &p.mountpoint])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if already {
+            continue;
+        }
+        let _ = fs::create_dir_all(&p.mountpoint);
+        let ok = if p.kind == "nfs" {
+            let st = Command::new("timeout")
+                .args(["8", "mount", "-t", "nfs", "-o", "soft,timeo=50,retrans=2", &p.target, &p.mountpoint])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if st {
+                persist_fstab_pool(&p.id, &format!("{} {} nfs defaults,_netdev 0 0 # cero-pool:{}", p.target, p.mountpoint, p.id));
+            }
+            st
+        } else {
+            let cf = format!("/etc/cero-ve/cifs-{}.cred", p.id);
+            let opts = if Path::new(&cf).exists() {
+                format!("credentials={cf}")
+            } else {
+                "guest".to_string()
+            };
+            let st = Command::new("timeout")
+                .args(["8", "mount", "-t", "cifs", &p.target, &p.mountpoint, "-o", &opts])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if st {
+                persist_fstab_pool(&p.id, &format!("{} {} cifs {opts},_netdev 0 0 # cero-pool:{}", p.target, p.mountpoint, p.id));
+            }
+            st
+        };
+        if ok {
+            mounted += 1;
+        }
+    }
+    mounted
+}
+
 fn mount_usage(path: &str) -> (u64, u64) {
     if path.starts_with("/dev/") || path.starts_with("rbd:") || path.is_empty() {
         return (0, 0);
@@ -759,5 +846,40 @@ mod tests {
         );
         assert!(parse_block_volume_uri("/dev/zvol/--bad/vol").is_err());
         assert!(parse_block_volume_uri("/dev/pve/../etc").is_err());
+    }
+
+    #[test]
+    fn classifies_shared_storage_paths_safely() {
+        let pools = vec![
+            StoragePool {
+                id: "e2e-nfs".into(),
+                kind: "nfs".into(),
+                target: "192.168.56.13:/srv/shared".into(),
+                mountpoint: "/mnt/cero-storage/e2e-nfs".into(),
+                content: "images".into(),
+                enabled: true,
+                used_bytes: 0,
+                total_bytes: 0,
+            },
+            StoragePool {
+                id: "nfs-local".into(),
+                kind: "dir".into(),
+                target: "/mnt/cero-storage/e2e-nfs-local".into(),
+                mountpoint: "/mnt/cero-storage/e2e-nfs-local".into(),
+                content: "images".into(),
+                enabled: true,
+                used_bytes: 0,
+                total_bytes: 0,
+            },
+        ];
+        assert!(is_shared_storage_kind("nfs"));
+        assert!(is_shared_storage_kind("cifs"));
+        assert!(is_shared_storage_kind("rbd"));
+        assert!(!is_shared_storage_kind("dir"));
+        assert!(!is_shared_storage_kind("zfs"));
+        assert!(is_shared_volume_path_in_pools("/mnt/cero-storage/e2e-nfs/images/vm-120.qcow2", &pools));
+        assert!(is_shared_volume_path_in_pools("rbd:ceph-vm/vm-100-disk-0", &pools));
+        assert!(!is_shared_volume_path_in_pools("/mnt/cero-storage/e2e-nfs-local/images/vm-121.qcow2", &pools));
+        assert!(!is_shared_volume_path_in_pools("/var/lib/cero-ve/images/vm-100.qcow2", &pools));
     }
 }

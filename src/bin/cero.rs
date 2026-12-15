@@ -10,7 +10,7 @@ use cero_core::kvm::{
 };
 use cero_core::lxc::{clone_container, container_action, list_containers, resize_ct_disk};
 use cero_core::raid::list_disks_detailed;
-use cero_core::storage_pools::list_pools;
+use cero_core::storage_pools::{ensure_remote_pools_mounted, list_pools};
 use cero_core::telemetry::collect_telemetry;
 
 #[tokio::main]
@@ -213,6 +213,11 @@ fn handle_storage(args: &[String]) -> Result<(), String> {
             for d in list_disks_detailed() {
                 println!("{:<12} {:<8} {:<8} {:<20} {}", d.path, d.size, d.fstype, d.model, d.mountpoint);
             }
+            Ok(())
+        }
+        Some("sync-mounts") => {
+            let n = ensure_remote_pools_mounted();
+            println!("Mounted {n} remote storage pool(s)");
             Ok(())
         }
         _ => {

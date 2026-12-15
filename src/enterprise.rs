@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::path::Path;
 use std::process::Command;
 
 use crate::cluster::load_cluster;
@@ -119,6 +120,26 @@ pub fn create_ceph_osd(device: &str) -> Result<String, String> {
     if !dev.starts_with("/dev/") || dev.contains(' ') || dev.contains('\n') {
         return Err("Device must be a valid /dev/... path".into());
     }
+    if !Path::new("/var/lib/ceph/bootstrap-osd/ceph.keyring").exists()
+        && Path::new("/etc/ceph/ceph.client.admin.keyring").exists()
+    {
+        let _ = fs::create_dir_all("/var/lib/ceph/bootstrap-osd");
+        let _ = Command::new("ceph")
+            .args([
+                "auth",
+                "get-or-create",
+                "client.bootstrap-osd",
+                "mon",
+                "profile bootstrap-osd",
+                "mgr",
+                "allow r",
+                "-o",
+                "/var/lib/ceph/bootstrap-osd/ceph.keyring",
+            ])
+            .status();
+        let _ = Command::new("chmod").args(["600", "/var/lib/ceph/bootstrap-osd/ceph.keyring"]).status();
+        let _ = Command::new("chown").args(["-R", "ceph:ceph", "/var/lib/ceph/bootstrap-osd"]).status();
+    }
     let out = Command::new("ceph-volume")
         .args(["lvm", "create", "--data", dev])
         .output()
@@ -153,6 +174,33 @@ pub fn list_ceph_pools() -> Vec<CephPoolView> {
         .collect()
 }
 
+fn pick_ceph_mon_ip(ips: &[String], public_network: &str) -> String {
+    let prefix = if let Some((net, bits_str)) = public_network.trim().split_once('/') {
+        let octs: Vec<&str> = net.split('.').collect();
+        match bits_str.parse::<u32>().ok() {
+            Some(24) if octs.len() >= 3 => Some(format!("{}.{}.{}.", octs[0], octs[1], octs[2])),
+            Some(16) if octs.len() >= 2 => Some(format!("{}.{}.", octs[0], octs[1])),
+            Some(8) if !octs.is_empty() => Some(format!("{}.", octs[0])),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let non_loop: Vec<&String> = ips
+        .iter()
+        .filter(|s| !s.is_empty() && !s.starts_with("127.") && *s != "::1")
+        .collect();
+    if let Some(ref pfx) = prefix {
+        if let Some(hit) = non_loop.iter().find(|ip| ip.starts_with(pfx.as_str())) {
+            return (*hit).clone();
+        }
+    }
+    non_loop
+        .first()
+        .map(|s| (*s).clone())
+        .unwrap_or_else(|| "127.0.0.1".into())
+}
+
 pub fn bootstrap_ceph_mon(public_network: &str) -> Result<String, String> {
     let host = fs::read_to_string("/etc/hostname")
         .map(|s| s.trim().to_string())
@@ -160,12 +208,18 @@ pub fn bootstrap_ceph_mon(public_network: &str) -> Result<String, String> {
     let fsid = fs::read_to_string("/proc/sys/kernel/random/uuid")
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|_| "00000000-0000-4000-8000-000000000001".into());
-    let ip = Command::new("hostname")
+    let ips: Vec<String> = Command::new("hostname")
         .arg("-I")
         .output()
         .ok()
-        .and_then(|o| String::from_utf8_lossy(&o.stdout).split_whitespace().next().map(String::from))
-        .unwrap_or_else(|| "127.0.0.1".into());
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .split_whitespace()
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    let ip = pick_ceph_mon_ip(&ips, public_network);
     let net = if public_network.trim().is_empty() {
         format!("{ip}/24")
     } else {
@@ -186,12 +240,14 @@ pub fn bootstrap_ceph_mon(public_network: &str) -> Result<String, String> {
          ceph-authtool --create-keyring /etc/ceph/ceph.client.admin.keyring --gen-key -n client.admin --cap mon 'allow *' --cap osd 'allow *' --cap mds 'allow *' --cap mgr 'allow *'; \
          ceph-authtool /tmp/ceph.mon.keyring --import-keyring /etc/ceph/ceph.client.admin.keyring; \
          monmaptool --create --add {host} {ip} --fsid {fsid} /tmp/monmap --clobber; \
-         mkdir -p /var/lib/ceph/mon/ceph-{host} /var/lib/ceph/mgr/ceph-{host}; \
+         mkdir -p /var/lib/ceph/mon/ceph-{host} /var/lib/ceph/mgr/ceph-{host} /var/lib/ceph/bootstrap-osd /var/lib/ceph/bootstrap-mds /var/lib/ceph/bootstrap-mgr; \
          ceph-mon --mkfs -i {host} --monmap /tmp/monmap --keyring /tmp/ceph.mon.keyring; \
          chown -R ceph:ceph /var/lib/ceph /etc/ceph || true; \
          systemctl enable --now ceph-mon@{host}; \
+         ceph auth get-or-create client.bootstrap-osd mon 'profile bootstrap-osd' mgr 'allow r' -o /var/lib/ceph/bootstrap-osd/ceph.keyring; \
+         chmod 600 /var/lib/ceph/bootstrap-osd/ceph.keyring; \
          ceph auth get-or-create mgr.{host} mon 'allow profile mgr' osd 'allow *' mds 'allow *' -o /var/lib/ceph/mgr/ceph-{host}/keyring; \
-         chown -R ceph:ceph /var/lib/ceph/mgr/ceph-{host} || true; \
+         chown -R ceph:ceph /var/lib/ceph/mgr/ceph-{host} /var/lib/ceph/bootstrap-osd /var/lib/ceph/bootstrap-mds /var/lib/ceph/bootstrap-mgr || true; \
          systemctl enable --now ceph-mgr@{host}"
     );
     let out = Command::new("bash")
@@ -237,13 +293,29 @@ pub fn create_cephfs(name: &str) -> Result<String, String> {
         "set -e; \
          ceph osd pool create {clean}_data 32; \
          ceph osd pool create {clean}_meta 32; \
+         OSD_CNT=$(ceph osd ls 2>/dev/null | wc -l); \
+         if [ \"$OSD_CNT\" -le 1 ]; then \
+           ceph osd pool set {clean}_data size 1 --yes-i-really-mean-it || true; \
+           ceph osd pool set {clean}_data min_size 1 || true; \
+           ceph osd pool set {clean}_meta size 1 --yes-i-really-mean-it || true; \
+           ceph osd pool set {clean}_meta min_size 1 || true; \
+         fi; \
          ceph fs new {clean} {clean}_meta {clean}_data; \
          mkdir -p /var/lib/ceph/mds/ceph-{host}; \
          ceph auth get-or-create mds.{host} mon 'profile mds' mgr 'profile mds' mds 'allow *' osd 'allow *' -o /var/lib/ceph/mds/ceph-{host}/keyring; \
          chown -R ceph:ceph /var/lib/ceph/mds/ceph-{host} || true; \
          systemctl enable --now ceph-mds@{host}; \
+         for i in $(seq 1 20); do ceph fs status {clean} 2>/dev/null | grep -qi 'active' && break; sleep 1; done; \
+         ceph auth print-key client.admin > /etc/ceph/admin.secret; \
+         chmod 600 /etc/ceph/admin.secret; \
+         MON_HOST=$(awk -F= '/^[[:space:]]*mon host[[:space:]]*=/{{gsub(/[[:space:]]/,\"\",$2); print $2; exit}}' /etc/ceph/ceph.conf); \
+         [ -n \"$MON_HOST\" ] || MON_HOST=$(hostname -I | awk '{{print $1}}'); \
          mkdir -p /mnt/cero-cephfs/{clean}; \
-         (mount -t ceph :/ /mnt/cero-cephfs/{clean} -o name=admin || ceph-fuse -r / /mnt/cero-cephfs/{clean} || true)"
+         (mount -t ceph \"${{MON_HOST}}:/\" /mnt/cero-cephfs/{clean} -o \"name=admin,secretfile=/etc/ceph/admin.secret,fs={clean}\" \
+          || mount -t ceph \"${{MON_HOST}}:6789:/\" /mnt/cero-cephfs/{clean} -o \"name=admin,secretfile=/etc/ceph/admin.secret\" \
+          || mount -t ceph \":/\" /mnt/cero-cephfs/{clean} -o \"name=admin,secretfile=/etc/ceph/admin.secret\" \
+          || ceph-fuse -r / /mnt/cero-cephfs/{clean}); \
+         mountpoint -q /mnt/cero-cephfs/{clean} || {{ echo 'CephFS mount failed at /mnt/cero-cephfs/{clean}' >&2; exit 1; }}"
     );
     let out = Command::new("bash")
         .args(["-c", &script])
@@ -482,4 +554,17 @@ pub async fn renew_acme_cert() -> Result<String, String> {
         .args(["restart", "cero-proxy"])
         .status();
     Ok(format!("ACME ({}) certificate renewed for {}", cfg.challenge_type, cfg.domain))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picks_ceph_mon_ip_by_subnet() {
+        let ips = vec!["10.0.2.16".into(), "192.168.56.11".into()];
+        assert_eq!(pick_ceph_mon_ip(&ips, "192.168.56.0/24"), "192.168.56.11");
+        assert_eq!(pick_ceph_mon_ip(&ips, ""), "10.0.2.16");
+        assert_eq!(pick_ceph_mon_ip(&["127.0.0.1".into()], ""), "127.0.0.1");
+    }
 }

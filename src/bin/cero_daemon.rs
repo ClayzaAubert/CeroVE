@@ -40,11 +40,11 @@ use cero_core::backup::{
 };
 use cero_core::cluster::{
     add_cluster_node, create_cluster, delete_ha_affinity, delete_ha_group, delete_ha_resource,
-    fetch_cluster_peers, list_ha_affinity, list_ha_groups, list_ha_resources, load_cluster,
-    migrate_ct_to_peer, migrate_vm_to_peer, proxy_peer_api, remove_cluster_node,
-    sync_cluster_configs, upsert_ha_affinity, upsert_ha_group, upsert_ha_resource,
-    CreateClusterRequest, JoinNodeRequest, UpsertHaAffinityRequest, UpsertHaGroupRequest,
-    UpsertHaRequest,
+    fetch_cluster_peers, get_watchdog_cfg, list_ha_affinity, list_ha_groups, list_ha_resources,
+    load_cluster, migrate_ct_to_peer, migrate_vm_to_peer, proxy_peer_api, remove_cluster_node,
+    save_watchdog_cfg, sync_cluster_configs, upsert_ha_affinity, upsert_ha_group,
+    upsert_ha_resource, CreateClusterRequest, HaWatchdogConfig, JoinNodeRequest,
+    UpsertHaAffinityRequest, UpsertHaGroupRequest, UpsertHaRequest,
 };
 use cero_core::enterprise::{
     add_realm, bootstrap_ceph_mon, ceph_status, create_ceph_osd, create_ceph_pool, create_cephfs,
@@ -487,6 +487,7 @@ async fn main() {
         .route("/api/v1/ha/groups/{name}", delete(api_delete_ha_group))
         .route("/api/v1/ha/affinity", get(api_list_ha_affinity).post(api_upsert_ha_affinity))
         .route("/api/v1/ha/affinity/{name}", delete(api_delete_ha_affinity))
+        .route("/api/v1/ha/watchdog", get(api_get_ha_watchdog).put(api_save_ha_watchdog).post(api_save_ha_watchdog))
         .route("/api/v1/ha/{vmid}", delete(api_delete_ha))
         .route("/api/v1/firewall", get(api_list_fw).post(api_add_fw))
         .route("/api/v1/firewall/apply", post(api_apply_fw))
@@ -1681,6 +1682,29 @@ async fn api_delete_ha(State(state): State<AppState>, headers: HeaderMap, Path(v
     if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
     match delete_ha_resource(vmid) {
         Ok(list) => Json(json!({ "data": list })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_get_ha_watchdog(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({
+        "data": get_watchdog_cfg(),
+        "device_present": std::path::Path::new("/dev/watchdog").exists(),
+    }))
+    .into_response()
+}
+
+async fn api_save_ha_watchdog(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<HaWatchdogConfig>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    let res = save_watchdog_cfg(req);
+    state.tasks.record_instant("ha-watchdog", "watchdog", &res.as_ref().map(|_| ()).map_err(|e| e.clone())).await;
+    match res {
+        Ok(saved) => Json(json!({ "data": saved })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
 }
