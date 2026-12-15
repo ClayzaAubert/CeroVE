@@ -537,6 +537,7 @@ pub fn query_qga_ips(id: u32) -> Vec<String> {
 }
 
 pub async fn qga_fsfreeze(id: u32, freeze: bool) -> bool {
+    use tokio::io::AsyncReadExt;
     let path = vm_qga_path(id);
     if !path.exists() {
         return false;
@@ -549,7 +550,14 @@ pub async fn qga_fsfreeze(id: u32, freeze: bool) -> bool {
     } else {
         b"{\"execute\":\"guest-fsfreeze-thaw\"}\n".as_slice()
     };
-    stream.write_all(cmd).await.is_ok()
+    if stream.write_all(cmd).await.is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 2048];
+    match tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut buf)).await {
+        Ok(Ok(n)) if n > 0 => String::from_utf8_lossy(&buf[..n]).contains("\"return\""),
+        _ => false,
+    }
 }
 
 pub async fn qmp_live_migrate(id: u32, target_uri: &str) -> Result<(), String> {
@@ -568,11 +576,27 @@ pub async fn qmp_live_migrate(id: u32, target_uri: &str) -> Result<(), String> {
 }
 
 pub async fn qmp_simple_action(id: u32, action: &str) -> Result<String, String> {
+    if action == "hibernate" {
+        let out = qmp_monitor_command(id, "savevm cero-hibernate").await?;
+        if out.to_lowercase().contains("error") {
+            return Err(format!("Hibernate savevm failed: {out}"));
+        }
+        let mut stream = UnixStream::connect(vm_qmp_path(id))
+            .await
+            .map_err(|e| format!("VM {id} is not running / QMP unavailable: {e}"))?;
+        let _ = stream
+            .write_all(b"{\"execute\":\"qmp_capabilities\"}\n{\"execute\":\"quit\"}\n")
+            .await;
+        if let Ok(mut cfg) = get_vm_config(id) {
+            cfg.hibernated = true;
+            let _ = fs::write(vm_config_path(id), serde_json::to_string_pretty(&cfg).unwrap_or_default());
+        }
+        return Ok(format!("VM {id} hibernate executed"));
+    }
     let qmp_cmd = match action {
         "pause" => "{\"execute\":\"stop\"}\n",
         "resume" => "{\"execute\":\"cont\"}\n",
         "reset" => "{\"execute\":\"system_reset\"}\n",
-        "hibernate" => "{\"execute\":\"human-monitor-command\",\"arguments\":{\"command-line\":\"savevm cero-hibernate\"}}\n{\"execute\":\"quit\"}\n",
         _ => return Err(format!("Unsupported QMP action: {action}")),
     };
     let mut stream = UnixStream::connect(vm_qmp_path(id))
@@ -586,12 +610,6 @@ pub async fn qmp_simple_action(id: u32, action: &str) -> Result<String, String> 
         .write_all(qmp_cmd.as_bytes())
         .await
         .map_err(|e| e.to_string())?;
-    if action == "hibernate" {
-        if let Ok(mut cfg) = get_vm_config(id) {
-            cfg.hibernated = true;
-            let _ = fs::write(vm_config_path(id), serde_json::to_string_pretty(&cfg).unwrap_or_default());
-        }
-    }
     Ok(format!("VM {id} {action} executed"))
 }
 
@@ -607,12 +625,15 @@ pub fn is_vm_paused(id: u32) -> bool {
     let Ok(mut stream) = StdUnixStream::connect(&path) else {
         return false;
     };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(80)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(80)));
-    if stream
-        .write_all(b"{\"execute\":\"qmp_capabilities\"}\n{\"execute\":\"query-status\"}\n")
-        .is_err()
-    {
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(120)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(120)));
+    let mut greet = [0u8; 2048];
+    let _ = stream.read(&mut greet);
+    if stream.write_all(b"{\"execute\":\"qmp_capabilities\"}\n").is_err() {
+        return false;
+    }
+    let _ = stream.read(&mut greet);
+    if stream.write_all(b"{\"execute\":\"query-status\"}\n").is_err() {
         return false;
     }
     let mut buf = [0u8; 2048];
@@ -633,12 +654,12 @@ pub async fn qmp_monitor_command(id: u32, command_line: &str) -> Result<String, 
         .await
         .map_err(|e| format!("VM {id} QMP unavailable: {e}"))?;
     let mut buf = [0u8; 8192];
-    let _ = tokio::time::timeout(std::time::Duration::from_millis(250), stream.read(&mut buf)).await;
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(300), stream.read(&mut buf)).await;
     stream
         .write_all(b"{\"execute\":\"qmp_capabilities\"}\n")
         .await
         .map_err(|e| e.to_string())?;
-    let _ = tokio::time::timeout(std::time::Duration::from_millis(250), stream.read(&mut buf)).await;
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(300), stream.read(&mut buf)).await;
     let payload = serde_json::json!({
         "execute": "human-monitor-command",
         "arguments": { "command-line": clean }
@@ -647,23 +668,31 @@ pub async fn qmp_monitor_command(id: u32, command_line: &str) -> Result<String, 
         .write_all(format!("{payload}\n").as_bytes())
         .await
         .map_err(|e| e.to_string())?;
-    let n = tokio::time::timeout(std::time::Duration::from_millis(800), stream.read(&mut buf))
-        .await
-        .ok()
-        .and_then(|r| r.ok())
-        .unwrap_or(0);
-    let raw = String::from_utf8_lossy(&buf[..n]).to_string();
-    for line in raw.lines() {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
-            if let Some(ret) = v.get("return").and_then(|r| r.as_str()) {
-                return Ok(ret.to_string());
+    let wait_ms = if clean.starts_with("savevm") || clean.starts_with("loadvm") { 30_000 } else { 3_000 };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
+    let mut collected = String::new();
+    while tokio::time::Instant::now() < deadline {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(rem.min(std::time::Duration::from_millis(1000)), stream.read(&mut buf)).await {
+            Ok(Ok(n)) if n > 0 => {
+                collected.push_str(&String::from_utf8_lossy(&buf[..n]));
+                for line in collected.lines() {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                        if let Some(ret) = v.get("return").and_then(|r| r.as_str()) {
+                            return Ok(ret.to_string());
+                        }
+                        if let Some(err) = v.get("error").and_then(|e| e.get("desc")).and_then(|d| d.as_str()) {
+                            return Err(err.to_string());
+                        }
+                    }
+                }
             }
-            if let Some(err) = v.get("error").and_then(|e| e.get("desc")).and_then(|d| d.as_str()) {
-                return Err(err.to_string());
-            }
+            Ok(Ok(_)) => break,
+            Ok(Err(e)) => return Err(e.to_string()),
+            Err(_) => {}
         }
     }
-    Ok(raw)
+    Ok(collected)
 }
 
 pub fn vm_serial_path(id: u32) -> PathBuf {
@@ -713,14 +742,17 @@ pub fn vm_extra_disk_path_for(id: u32, idx: usize, storage_id: &str) -> PathBuf 
 }
 
 pub fn resolve_iso_path(iso_name: &str) -> Option<PathBuf> {
-    let local = isos_dir().join(iso_name);
+    let clean = crate::storage::sanitize_filename(iso_name).ok()?;
+    let local = isos_dir().join(&clean);
     if local.exists() {
         return Some(local);
     }
     for pool in crate::storage_pools::list_pools() {
-        let cand = PathBuf::from(&pool.mountpoint).join("isos").join(iso_name);
-        if cand.exists() {
-            return Some(cand);
+        if pool.mountpoint.starts_with('/') && !pool.mountpoint.starts_with("/dev/") {
+            let cand = PathBuf::from(&pool.mountpoint).join("isos").join(&clean);
+            if cand.exists() {
+                return Some(cand);
+            }
         }
     }
     None
@@ -797,7 +829,12 @@ pub async fn qmp_hotplug_nic(id: u32, bridge: &str, vlan: Option<u16>) -> Result
     let br = sanitize_tag(bridge)?;
     let mut cfg = get_vm_config(id)?;
     let idx = cfg.extra_nics.len() + 1;
-    cfg.extra_nics.push(br.clone());
+    let spec = if let Some(v) = vlan.filter(|v| (1..=4094).contains(v)) {
+        format!("bridge={br};tag={v}")
+    } else {
+        br.clone()
+    };
+    cfg.extra_nics.push(spec);
     fs::write(vm_config_path(id), serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
     if read_running_pid(id).is_some() {
@@ -987,9 +1024,17 @@ pub async fn move_vm_disk_live_opts(
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
+    use tokio::io::AsyncReadExt;
     let mut stream = UnixStream::connect(vm_qmp_path(id))
         .await
         .map_err(|e| format!("VM {id} QMP unavailable: {e}"))?;
+    let mut buf = [0u8; 8192];
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(300), stream.read(&mut buf)).await;
+    stream
+        .write_all(b"{\"execute\":\"qmp_capabilities\"}\n")
+        .await
+        .map_err(|e| e.to_string())?;
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(300), stream.read(&mut buf)).await;
     let mirror = serde_json::json!({
         "execute": "drive-mirror",
         "arguments": {
@@ -1001,16 +1046,69 @@ pub async fn move_vm_disk_live_opts(
         }
     });
     stream
-        .write_all(format!("{{\"execute\":\"qmp_capabilities\"}}\n{mirror}\n").as_bytes())
+        .write_all(format!("{mirror}\n").as_bytes())
         .await
         .map_err(|e| e.to_string())?;
-    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    let ack_n = tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut buf))
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .unwrap_or(0);
+    let ack = String::from_utf8_lossy(&buf[..ack_n]);
+    if ack.contains("\"error\"") {
+        return Err(format!("QMP drive-mirror rejected: {}", ack.trim()));
+    }
+    let mut ready = false;
+    for _ in 0..3600 {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        if stream.write_all(b"{\"execute\":\"query-block-jobs\"}\n").await.is_err() {
+            break;
+        }
+        if let Ok(Ok(n)) = tokio::time::timeout(std::time::Duration::from_secs(2), stream.read(&mut buf)).await {
+            let txt = String::from_utf8_lossy(&buf[..n]);
+            for line in txt.lines() {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                    if let Some(arr) = v.get("return").and_then(|r| r.as_array()) {
+                        if let Some(job) = arr.iter().find(|j| j.get("device").and_then(|d| d.as_str()) == Some(drive_id.as_str())) {
+                            if job.get("ready").and_then(|r| r.as_bool()) == Some(true) {
+                                ready = true;
+                            }
+                        } else if arr.is_empty() && ready {
+                            break;
+                        }
+                    }
+                }
+            }
+            if ready {
+                break;
+            }
+        }
+    }
+    if !ready {
+        let cancel = serde_json::json!({ "execute": "block-job-cancel", "arguments": { "device": drive_id } });
+        let _ = stream.write_all(format!("{cancel}\n").as_bytes()).await;
+        return Err("Live drive-mirror timed out or failed before reaching ready state (source disk preserved)".into());
+    }
     let complete = serde_json::json!({
         "execute": "block-job-complete",
         "arguments": { "device": drive_id }
     });
-    let _ = stream.write_all(format!("{complete}\n").as_bytes()).await;
-    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    stream
+        .write_all(format!("{complete}\n").as_bytes())
+        .await
+        .map_err(|e| format!("QMP block-job-complete failed: {e}"))?;
+    let mut completed = false;
+    for _ in 0..60 {
+        if let Ok(Ok(n)) = tokio::time::timeout(std::time::Duration::from_millis(500), stream.read(&mut buf)).await {
+            if n > 0 && String::from_utf8_lossy(&buf[..n]).contains("BLOCK_JOB_COMPLETED") {
+                completed = true;
+                break;
+            }
+        }
+    }
+    if !completed || !dst.exists() {
+        return Err("block-job-complete did not confirm completion (source disk preserved)".into());
+    }
     if delete_source && src.exists() {
         let _ = fs::remove_file(&src);
     }
@@ -1224,6 +1322,22 @@ pub fn next_vm_id(existing: &[VmView]) -> u32 {
     max_id.max(99) + 1
 }
 
+fn allocate_vnc_port(id: u32) -> u16 {
+    let used: std::collections::HashSet<u16> = list_vms()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|v| v.config.vnc_port)
+        .collect();
+    let start = 5900 + ((id % 900) as u16);
+    for off in 0..900u16 {
+        let cand = 5900 + ((start - 5900 + off) % 900);
+        if !used.contains(&cand) {
+            return cand;
+        }
+    }
+    start
+}
+
 pub fn create_vm(req: CreateVmRequest) -> Result<VmView, String> {
     ensure_dirs()?;
     let name = req.name.trim().to_string();
@@ -1264,7 +1378,14 @@ pub fn create_vm(req: CreateVmRequest) -> Result<VmView, String> {
         }
     };
 
-    let vnc_port = 5900 + ((id % 900) as u16);
+    let clean_iso = req
+        .iso
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(crate::storage::sanitize_filename)
+        .transpose()?;
+    let vnc_port = allocate_vnc_port(id);
     let mac = req
         .mac_addr
         .as_deref()
@@ -1286,7 +1407,7 @@ pub fn create_vm(req: CreateVmRequest) -> Result<VmView, String> {
         disk_gb: req.disk_gb.max(1),
         storage: storage_id,
         disk_bus: req.disk_bus.unwrap_or_else(default_disk_bus),
-        iso: req.iso.filter(|s| !s.trim().is_empty()),
+        iso: clean_iso,
         bridge: req.bridge.unwrap_or_else(|| "vmbr0".into()),
         vlan: req.vlan,
         net0_rate_mbps: req.net0_rate_mbps.unwrap_or(0).min(100_000),
@@ -1377,7 +1498,8 @@ pub fn update_vm(id: u32, req: UpdateVmRequest) -> Result<VmConfig, String> {
         cfg.cpu_units = u.clamp(1, 10000);
     }
     if let Some(iso) = req.iso {
-        cfg.iso = if iso.trim().is_empty() { None } else { Some(iso) };
+        let t = iso.trim();
+        cfg.iso = if t.is_empty() { None } else { Some(crate::storage::sanitize_filename(t)?) };
     }
     if let Some(br) = req.bridge {
         cfg.bridge = br;
@@ -1569,10 +1691,15 @@ pub fn start_vm_with_incoming(id: u32, incoming_port: Option<u16>) -> Result<(),
         drive_opts.push_str(&format!(",throttling.iops-total={}", cfg.io_iops));
     }
 
+    let machine_arg = if cfg.bios == "ovmf" && cfg.secure_boot && !cfg.machine.contains("smm=") {
+        format!("{},smm=on", cfg.machine)
+    } else {
+        cfg.machine.clone()
+    };
     let mut cmd = Command::new("qemu-system-x86_64");
     cmd.args([
         "-name", &cfg.name,
-        "-machine", &cfg.machine,
+        "-machine", &machine_arg,
         "-smp", &format!("{total_vcpus},maxcpus={max_vcpus},sockets={sockets},cores={max_cores}"),
         "-m", &cfg.memory_mb.to_string(),
         "-vnc", &format!("127.0.0.1:{}", cfg.vnc_port.saturating_sub(5900)),
@@ -1664,6 +1791,12 @@ pub fn start_vm_with_incoming(id: u32, incoming_port: Option<u16>) -> Result<(),
                 "-drive", &format!("if=pflash,format=raw,readonly=on,file={code_path}"),
                 "-drive", &format!("if=pflash,format=raw,file={}", vars_dst.display()),
             ]);
+            if cfg.secure_boot {
+                cmd.args([
+                    "-global", "driver=cfi.pflash01,property=secure,value=on",
+                    "-global", "ICH9-LPC.disable_s3=1",
+                ]);
+            }
         } else {
             cmd.args(["-bios", code_path]);
         }
@@ -1841,12 +1974,15 @@ pub fn start_vm_with_incoming(id: u32, incoming_port: Option<u16>) -> Result<(),
         let tpm_dir = Path::new(DATA_ROOT).join("tpm").join(format!("vm-{id}"));
         let _ = fs::create_dir_all(&tpm_dir);
         let sock = vm_tpm_sock_path(id);
+        let tpm_pid = Path::new(RUN_ROOT).join(format!("vm-{id}.swtpm.pid"));
         let _ = fs::remove_file(&sock);
+        let _ = fs::remove_file(&tpm_pid);
         let ok = Command::new("swtpm")
             .args([
                 "socket",
                 "--tpmstate", &format!("dir={}", tpm_dir.display()),
                 "--ctrl", &format!("type=unixio,path={}", sock.display()),
+                "--pid", &format!("file={}", tpm_pid.display()),
                 "--tpm2",
                 "--daemon",
             ])
@@ -1900,6 +2036,7 @@ pub fn start_vm_with_incoming(id: u32, incoming_port: Option<u16>) -> Result<(),
 fn apply_vm_cgroup_and_balloon(id: u32, cfg: &VmConfig) {
     if let Some(pid) = read_running_pid(id) {
         if Path::new("/sys/fs/cgroup/cgroup.controllers").exists() {
+            let _ = fs::write("/sys/fs/cgroup/cgroup.subtree_control", "+cpu");
             let cg_dir = format!("/sys/fs/cgroup/cero-vm-{id}");
             if fs::create_dir_all(&cg_dir).is_ok() {
                 if cfg.cpu_limit > 0.0 {
@@ -1915,7 +2052,7 @@ fn apply_vm_cgroup_and_balloon(id: u32, cfg: &VmConfig) {
         }
     }
     #[cfg(unix)]
-    if cfg.balloon_min_mb > 0 && cfg.balloon_min_mb <= cfg.memory_mb {
+    if cfg.balloon_min_mb > 0 && cfg.balloon_min_mb < cfg.memory_mb {
         use std::io::Write;
         use std::os::unix::net::UnixStream as StdUnixStream;
         use std::time::Duration;
@@ -1941,16 +2078,29 @@ pub async fn qmp_shutdown(id: u32) -> Result<(), String> {
     stop_vm(id, false)
 }
 
+fn cleanup_vm_runtime(id: u32) {
+    let tpm_pid = Path::new(RUN_ROOT).join(format!("vm-{id}.swtpm.pid"));
+    if let Ok(raw) = fs::read_to_string(&tpm_pid) {
+        if let Ok(pid) = raw.trim().parse::<u32>() {
+            let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+        }
+    }
+    let _ = fs::remove_file(&tpm_pid);
+    let _ = fs::remove_file(vm_tpm_sock_path(id));
+    let _ = fs::remove_dir(format!("/sys/fs/cgroup/cero-vm-{id}"));
+    cleanup_vm_taps(id);
+}
+
 pub fn stop_vm(id: u32, force: bool) -> Result<(), String> {
     let Some(pid) = read_running_pid(id) else {
-        cleanup_vm_taps(id);
+        cleanup_vm_runtime(id);
         return Ok(());
     };
     let sig = if force { "-9" } else { "-15" };
     let _ = Command::new("kill").args([sig, &pid.to_string()]).status();
     if force {
         let _ = fs::remove_file(vm_pid_path(id));
-        cleanup_vm_taps(id);
+        cleanup_vm_runtime(id);
     }
     Ok(())
 }
@@ -1962,7 +2112,7 @@ pub fn delete_vm(id: u32) -> Result<(), String> {
         }
     }
     let _ = stop_vm(id, true);
-    cleanup_vm_taps(id);
+    cleanup_vm_runtime(id);
     if let Ok(cfg) = get_vm_config(id) {
         if !cfg.volume_uri.is_empty() {
             crate::storage_pools::destroy_block_volume(&cfg.volume_uri);
@@ -1974,6 +2124,7 @@ pub fn delete_vm(id: u32) -> Result<(), String> {
             let _ = fs::remove_file(vm_extra_disk_path_for(id, idx, &cfg.storage));
         }
     }
+    let _ = fs::remove_dir_all(Path::new(DATA_ROOT).join("tpm").join(format!("vm-{id}")));
     let _ = fs::remove_file(vm_config_path(id));
     let _ = fs::remove_file(vm_disk_path(id));
     let _ = fs::remove_file(Path::new(DATA_ROOT).join("vms").join(format!("{id}.snaps.json")));
@@ -2051,8 +2202,18 @@ pub fn parse_qemu_snapshots(output: &str) -> Vec<SnapshotInfo> {
     let mut list: Vec<SnapshotInfo> = Vec::new();
     for line in output.lines().skip(2) {
         let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() >= 5 {
-            let parent = list.last().map(|s| s.tag.clone()).unwrap_or_default();
+        let parent = list.last().map(|s| s.tag.clone()).unwrap_or_default();
+        if cols.len() >= 6 && matches!(cols[3], "B" | "KiB" | "MiB" | "GiB" | "TiB" | "KB" | "MB" | "GB" | "TB") {
+            list.push(SnapshotInfo {
+                id: cols[0].to_string(),
+                tag: cols[1].to_string(),
+                size: format!("{} {}", cols[2], cols[3]),
+                date: format!("{} {}", cols[4], cols[5]),
+                parent,
+                description: String::new(),
+                include_ram: cols[2] != "0",
+            });
+        } else if cols.len() >= 5 {
             list.push(SnapshotInfo {
                 id: cols[0].to_string(),
                 tag: cols[1].to_string(),
@@ -2149,17 +2310,25 @@ pub fn sanitize_tag(raw: &str) -> Result<String, String> {
 }
 
 pub fn render_cloudinit_user_data(ci: &CloudInitConfig) -> String {
-    let user = if ci.user.trim().is_empty() { "ubuntu" } else { ci.user.trim() };
+    let clean_user: String = ci
+        .user
+        .trim()
+        .chars()
+        .filter(|&c| c != '\n' && c != '\r' && c != ':')
+        .collect();
+    let user = if clean_user.is_empty() { "ubuntu" } else { clean_user.as_str() };
     let mut out = String::from("#cloud-config\nmanage_etc_hosts: true\nssh_pwauth: true\n");
-    if !ci.searchdomain.trim().is_empty() {
-        out.push_str(&format!("searchdomain: {}\n", ci.searchdomain.trim()));
+    let clean_search = ci.searchdomain.trim().replace(['\n', '\r'], "");
+    if !clean_search.is_empty() {
+        out.push_str(&format!("searchdomain: {clean_search}\n"));
     }
     out.push_str(&format!("users:\n  - name: {user}\n    sudo: ALL=(ALL) NOPASSWD:ALL\n    shell: /bin/bash\n    lock_passwd: false\n"));
     if !ci.ssh_key.trim().is_empty() {
-        out.push_str(&format!("    ssh_authorized_keys:\n      - {}\n", ci.ssh_key.trim()));
+        let key_json = serde_json::to_string(ci.ssh_key.trim()).unwrap_or_else(|_| "\"\"".into());
+        out.push_str(&format!("    ssh_authorized_keys:\n      - {key_json}\n"));
     }
     if !ci.password.is_empty() {
-        let safe_pw = ci.password.replace('\n', "");
+        let safe_pw = ci.password.replace(['\n', '\r'], "");
         out.push_str(&format!("chpasswd:\n  expire: false\n  list: |\n    {user}:{safe_pw}\n"));
     }
     if !ci.custom_user_data.trim().is_empty() {
@@ -2177,7 +2346,12 @@ pub fn generate_cloudinit_iso(id: u32, ci: CloudInitConfig) -> Result<String, St
     let _ = fs::remove_dir_all(&work);
     fs::create_dir_all(&work).map_err(|e| e.to_string())?;
 
-    let meta = format!("instance-id: cero-{id}\nlocal-hostname: {}\n", cfg.name);
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let safe_host = cfg.name.replace(['\n', '\r'], "");
+    let meta = format!("instance-id: cero-{id}-{ts}\nlocal-hostname: {safe_host}\n");
     fs::write(work.join("meta-data"), meta).map_err(|e| e.to_string())?;
     fs::write(work.join("user-data"), render_cloudinit_user_data(&ci)).map_err(|e| e.to_string())?;
 
@@ -2310,15 +2484,21 @@ pub fn clone_vm_full_opts(
 ) -> Result<VmView, String> {
     ensure_dirs()?;
     let src = get_vm_config(source_id)?;
+    if linked && !src.is_template {
+        return Err("Linked clones require a template VM".into());
+    }
     let existing = list_vms()?;
     let new_id = target_id.unwrap_or_else(|| next_vm_id(&existing));
     if let Some(owner) = guest_id_in_use(new_id) {
         return Err(format!("Guest ID {new_id} is already used by {owner}"));
     }
-    let dst_storage = target_storage
+    let norm_target_storage = target_storage
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .and_then(|s| sanitize_tag(s).ok())
+        .map(sanitize_tag)
+        .transpose()?;
+    let dst_storage = norm_target_storage
+        .clone()
         .unwrap_or_else(|| src.storage.clone());
     let src_disk = vm_disk_path_for(source_id, &src.storage);
     let dst_disk = vm_disk_path_for(new_id, &dst_storage);
@@ -2365,7 +2545,7 @@ pub fn clone_vm_full_opts(
     let mut new_meta = Vec::new();
     for (idx, _) in src.extra_disks.iter().enumerate() {
         let (st_i, bus_i) = extra_disk_storage_and_bus(&src, idx);
-        let ed_dst_st = target_storage.map(|_| dst_storage.clone()).unwrap_or(st_i.clone());
+        let ed_dst_st = norm_target_storage.clone().unwrap_or(st_i.clone());
         let src_e = vm_extra_disk_path_for(source_id, idx + 1, &st_i);
         let dst_e = vm_extra_disk_path_for(new_id, idx + 1, &ed_dst_st);
         if src_e.exists() {
@@ -2391,7 +2571,7 @@ pub fn clone_vm_full_opts(
     };
     cloned.is_template = false;
     cloned.hibernated = false;
-    cloned.vnc_port = 5900 + ((new_id % 900) as u16);
+    cloned.vnc_port = allocate_vnc_port(new_id);
     cloned.mac_addr = default_mac_for_id(new_id, 0);
     cloned.protection = false;
     let json = serde_json::to_string_pretty(&cloned).map_err(|e| e.to_string())?;
@@ -2500,8 +2680,11 @@ pub fn remove_vm_extra_disk(id: u32, idx: usize) -> Result<VmConfig, String> {
 pub async fn change_vm_cdrom(id: u32, iso: Option<String>) -> Result<String, String> {
     let mut cfg = get_vm_config(id)?;
     let clean_iso = iso
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(crate::storage::sanitize_filename)
+        .transpose()?;
     let resolved_path = if let Some(ref name) = clean_iso {
         Some(
             resolve_iso_path(name)
@@ -2541,30 +2724,71 @@ pub fn resize_vm_disk(id: u32, add_gb: u64) -> Result<VmConfig, String> {
 pub fn resize_vm_disk_idx(id: u32, add_gb: u64, disk_idx: usize) -> Result<VmConfig, String> {
     let add = add_gb.clamp(1, 10240);
     let mut cfg = get_vm_config(id)?;
-    let disk = if disk_idx == 0 {
-        vm_disk_path_for(id, &cfg.storage)
+    let (disk, drive_id, new_total_gb) = if disk_idx == 0 {
+        let node = match cfg.disk_bus.as_str() {
+            "scsi" => "drive-scsi0".to_string(),
+            "sata" => "drive-sata0".to_string(),
+            _ => "drive-virtio0".to_string(),
+        };
+        (vm_disk_path_for(id, &cfg.storage), Some(node), cfg.disk_gb.saturating_add(add))
     } else {
         let z = disk_idx - 1;
         if z >= cfg.extra_disks.len() {
             return Err(format!("Extra disk index {disk_idx} not found on VM {id}"));
         }
-        let (st, _) = extra_disk_storage_and_bus(&cfg, z);
-        vm_extra_disk_path_for(id, disk_idx, &st)
+        let (st, bus) = extra_disk_storage_and_bus(&cfg, z);
+        let node = if bus == "scsi" { Some(format!("drive-extra{disk_idx}")) } else { None };
+        (vm_extra_disk_path_for(id, disk_idx, &st), node, cfg.extra_disks[z].saturating_add(add))
     };
     if !disk.exists() {
         return Err(format!("Disk for VM {id} not found"));
     }
-    let out = Command::new("qemu-img")
-        .args(["resize", &disk.to_string_lossy(), &format!("+{add}G")])
-        .output()
-        .map_err(|e| format!("qemu-img resize failed: {e}"))?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    if read_running_pid(id).is_some() {
+        let dev = drive_id.ok_or_else(|| format!("Stop VM {id} before resizing non-SCSI extra disk"))?;
+        let new_bytes = new_total_gb.saturating_mul(1024 * 1024 * 1024);
+        #[cfg(unix)]
+        {
+            use std::io::{BufRead, BufReader, Write};
+            use std::os::unix::net::UnixStream as StdUnixStream;
+            use std::time::Duration;
+            let mut s = StdUnixStream::connect(vm_qmp_path(id))
+                .map_err(|e| format!("QMP connect failed for live resize: {e}"))?;
+            let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+            let _ = s.set_write_timeout(Some(Duration::from_secs(3)));
+            let cmd = format!(
+                "{{\"execute\":\"qmp_capabilities\"}}\n{{\"execute\":\"block_resize\",\"arguments\":{{\"device\":\"{dev}\",\"size\":{new_bytes}}}}}\n"
+            );
+            s.write_all(cmd.as_bytes()).map_err(|e| format!("QMP write failed: {e}"))?;
+            let mut reader = BufReader::new(s);
+            let mut line = String::new();
+            for _ in 0..8 {
+                line.clear();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                if line.contains("\"error\"") {
+                    return Err(format!("QMP block_resize failed: {}", line.trim()));
+                }
+                if line.contains("\"return\"") && !line.contains("QMP") {
+                    break;
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = (dev, new_bytes);
+    } else {
+        let out = Command::new("qemu-img")
+            .args(["resize", &disk.to_string_lossy(), &format!("+{add}G")])
+            .output()
+            .map_err(|e| format!("qemu-img resize failed: {e}"))?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
     }
     if disk_idx == 0 {
-        cfg.disk_gb = cfg.disk_gb.saturating_add(add);
+        cfg.disk_gb = new_total_gb;
     } else {
-        cfg.extra_disks[disk_idx - 1] = cfg.extra_disks[disk_idx - 1].saturating_add(add);
+        cfg.extra_disks[disk_idx - 1] = new_total_gb;
     }
     let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
     fs::write(vm_config_path(id), json).map_err(|e| e.to_string())?;

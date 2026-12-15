@@ -427,9 +427,20 @@ pub async fn dispatch_notification(title: &str, message: &str) -> Result<Vec<Str
         let port = if cfg.smtp_port == 0 { 587 } else { cfg.smtp_port };
         let scheme = if port == 465 { "smtps" } else { "smtp" };
         let from = if cfg.smtp_from.trim().is_empty() { "cerove@localhost" } else { cfg.smtp_from.trim() };
-        let mail_path = "/tmp/cero-notify-mail.eml";
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let _ = fs::create_dir_all("/run/cero-ve");
+        let mail_path = format!("/run/cero-ve/notify-{}-{stamp}.eml", std::process::id());
+        let netrc_path = format!("/run/cero-ve/notify-{}-{stamp}.netrc", std::process::id());
         let eml = format!("From: {from}\r\nTo: {}\r\nSubject: [Cero VE] {title}\r\n\r\n{message}\r\n", cfg.smtp_to.trim());
-        let _ = fs::write(mail_path, eml);
+        let _ = fs::write(&mail_path, eml);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&mail_path, fs::Permissions::from_mode(0o600));
+        }
         let mut cmd = tokio::process::Command::new("curl");
         cmd.args([
             "-sf",
@@ -442,16 +453,27 @@ pub async fn dispatch_notification(title: &str, message: &str) -> Result<Vec<Str
             "--mail-rcpt",
             cfg.smtp_to.trim(),
             "--upload-file",
-            mail_path,
+            &mail_path,
         ]);
         if port == 587 {
             cmd.arg("--ssl-reqd");
         }
-        if !cfg.smtp_user.trim().is_empty() {
-            cmd.args(["--user", &format!("{}:{}", cfg.smtp_user.trim(), cfg.smtp_pass)]);
+        let has_auth = !cfg.smtp_user.trim().is_empty();
+        if has_auth {
+            let line = format!("machine {} login {} password {}\n", cfg.smtp_host.trim(), cfg.smtp_user.trim(), cfg.smtp_pass);
+            let _ = fs::write(&netrc_path, line);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&netrc_path, fs::Permissions::from_mode(0o600));
+            }
+            cmd.args(["--netrc-file", &netrc_path]);
         }
         let out = cmd.output().await;
-        let _ = fs::remove_file(mail_path);
+        let _ = fs::remove_file(&mail_path);
+        if has_auth {
+            let _ = fs::remove_file(&netrc_path);
+        }
         match out {
             Ok(o) if o.status.success() => delivered.push("smtp".into()),
             Ok(o) => errors.push(format!("smtp: {}", String::from_utf8_lossy(&o.stderr).trim())),
@@ -592,29 +614,62 @@ pub fn upload_custom_tls_cert(cert_pem: &str, key_pem: &str) -> Result<TlsCertIn
     if !cert.contains("BEGIN CERTIFICATE") || !key.contains("PRIVATE KEY") {
         return Err("Provide valid PEM certificate and private key".into());
     }
-    let tmp_cert = "/tmp/cero-upload-cert.pem";
-    let tmp_key = "/tmp/cero-upload-key.pem";
-    fs::write(tmp_cert, format!("{cert}\n")).map_err(|e| e.to_string())?;
-    fs::write(tmp_key, format!("{key}\n")).map_err(|e| e.to_string())?;
-    let verify = Command::new("openssl")
-        .args(["x509", "-in", tmp_cert, "-noout"])
-        .output()
-        .map_err(|e| format!("openssl failed: {e}"))?;
-    if !verify.status.success() {
+    fs::create_dir_all("/etc/cero-ve/tls").map_err(|e| e.to_string())?;
+    let tmp_cert = "/etc/cero-ve/tls/.upload-cert.pem.tmp";
+    let tmp_key = "/etc/cero-ve/tls/.upload-key.pem.tmp";
+    let cleanup = || {
         let _ = fs::remove_file(tmp_cert);
         let _ = fs::remove_file(tmp_key);
-        return Err(format!("Invalid X.509 certificate: {}", String::from_utf8_lossy(&verify.stderr).trim()));
+    };
+    fs::write(tmp_key, format!("{key}\n")).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(tmp_key, fs::Permissions::from_mode(0o600));
     }
-    let _ = fs::create_dir_all("/etc/cero-ve/tls");
-    fs::write(TLS_CERT_PATH, format!("{cert}\n")).map_err(|e| e.to_string())?;
-    fs::write(TLS_KEY_PATH, format!("{key}\n")).map_err(|e| e.to_string())?;
+    fs::write(tmp_cert, format!("{cert}\n")).map_err(|e| {
+        cleanup();
+        e.to_string()
+    })?;
+    let verify_cert = Command::new("openssl")
+        .args(["x509", "-in", tmp_cert, "-noout"])
+        .output()
+        .map_err(|e| {
+            cleanup();
+            format!("openssl failed: {e}")
+        })?;
+    if !verify_cert.status.success() {
+        cleanup();
+        return Err(format!("Invalid X.509 certificate: {}", String::from_utf8_lossy(&verify_cert.stderr).trim()));
+    }
+    let verify_key = Command::new("openssl")
+        .args(["pkey", "-in", tmp_key, "-noout"])
+        .output()
+        .map_err(|e| {
+            cleanup();
+            format!("openssl pkey failed: {e}")
+        })?;
+    if !verify_key.status.success() {
+        cleanup();
+        return Err(format!("Invalid private key: {}", String::from_utf8_lossy(&verify_key.stderr).trim()));
+    }
+    let cert_pub = Command::new("openssl").args(["x509", "-in", tmp_cert, "-pubkey", "-noout"]).output().ok();
+    let key_pub = Command::new("openssl").args(["pkey", "-in", tmp_key, "-pubout"]).output().ok();
+    if let (Some(cp), Some(kp)) = (cert_pub, key_pub) {
+        if cp.status.success() && kp.status.success() && cp.stdout != kp.stdout {
+            cleanup();
+            return Err("Certificate public key does not match private key".into());
+        }
+    }
+    fs::rename(tmp_cert, TLS_CERT_PATH).map_err(|e| { cleanup(); e.to_string() })?;
+    fs::rename(tmp_key, TLS_KEY_PATH).map_err(|e| { cleanup(); e.to_string() })?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(TLS_KEY_PATH, fs::Permissions::from_mode(0o600));
+        let _ = fs::set_permissions(TLS_CERT_PATH, fs::Permissions::from_mode(0o644));
     }
-    let _ = fs::remove_file(tmp_cert);
-    let _ = fs::remove_file(tmp_key);
+    let _ = Command::new("chown").args(["-R", "cero:cero", "/etc/cero-ve/tls"]).status();
     let _ = Command::new("systemctl").args(["try-restart", "cero-proxy"]).status();
     Ok(get_tls_cert_info())
 }
@@ -641,7 +696,8 @@ fn apt_repo_files() -> Vec<String> {
             .flatten()
             .filter_map(|e| {
                 let p = e.path();
-                if p.extension().and_then(|s| s.to_str()) == Some("list") {
+                let ext = p.extension().and_then(|s| s.to_str());
+                if matches!(ext, Some("list" | "sources")) {
                     Some(p.to_string_lossy().to_string())
                 } else {
                     None
@@ -658,6 +714,58 @@ pub fn list_apt_repos() -> Vec<AptRepoEntry> {
     let mut out = Vec::new();
     for file in apt_repo_files() {
         let Ok(raw) = fs::read_to_string(&file) else { continue };
+        if file.ends_with(".sources") {
+            let mut stanza_start = 0usize;
+            let mut kind = String::new();
+            let mut uri = String::new();
+            let mut suites = String::new();
+            let mut components = String::new();
+            let mut enabled = true;
+            let flush = |out: &mut Vec<AptRepoEntry>, file: &str, idx: usize, kind: &mut String, uri: &mut String, suites: &mut String, components: &mut String, enabled: &mut bool| {
+                if !uri.is_empty() {
+                    out.push(AptRepoEntry {
+                        file: file.to_string(),
+                        index: idx,
+                        enabled: *enabled,
+                        kind: if kind.is_empty() { "deb".into() } else { kind.clone() },
+                        uri: uri.clone(),
+                        suites: suites.clone(),
+                        components: components.clone(),
+                        raw: format!("{} {} {} {}", kind, uri, suites, components),
+                    });
+                }
+                kind.clear();
+                uri.clear();
+                suites.clear();
+                components.clear();
+                *enabled = true;
+            };
+            for (idx, line) in raw.lines().enumerate() {
+                let t = line.trim();
+                if t.is_empty() {
+                    flush(&mut out, &file, stanza_start, &mut kind, &mut uri, &mut suites, &mut components, &mut enabled);
+                    stanza_start = idx + 1;
+                    continue;
+                }
+                if t.starts_with('#') {
+                    continue;
+                }
+                if let Some((k, v)) = t.split_once(':') {
+                    let kl = k.trim().to_ascii_lowercase();
+                    let val = v.trim().to_string();
+                    match kl.as_str() {
+                        "types" => kind = val,
+                        "uris" => uri = val,
+                        "suites" => suites = val,
+                        "components" => components = val,
+                        "enabled" => enabled = !val.eq_ignore_ascii_case("no") && !val.eq_ignore_ascii_case("false"),
+                        _ => {}
+                    }
+                }
+            }
+            flush(&mut out, &file, stanza_start, &mut kind, &mut uri, &mut suites, &mut components, &mut enabled);
+            continue;
+        }
         for (idx, line) in raw.lines().enumerate() {
             let t = line.trim();
             if t.is_empty() {
@@ -713,6 +821,19 @@ pub fn toggle_apt_repo(file: &str, index: usize, enabled: bool) -> Result<Vec<Ap
     let mut lines: Vec<String> = raw.lines().map(String::from).collect();
     if index >= lines.len() {
         return Err("Invalid repository line index".into());
+    }
+    if file.ends_with(".sources") {
+        let end = ((index)..lines.len())
+            .find(|&i| lines[i].trim().is_empty())
+            .unwrap_or(lines.len());
+        let en_line = format!("Enabled: {}", if enabled { "yes" } else { "no" });
+        if let Some(ei) = (index..end).find(|&i| lines[i].trim().to_ascii_lowercase().starts_with("enabled:")) {
+            lines[ei] = en_line;
+        } else {
+            lines.insert(end, en_line);
+        }
+        fs::write(file, format!("{}\n", lines.join("\n"))).map_err(|e| e.to_string())?;
+        return Ok(list_apt_repos());
     }
     let cur = lines[index].trim().to_string();
     lines[index] = if enabled {

@@ -214,9 +214,9 @@ pub fn create_ceph_pool(name: &str, pg_num: u32, register_storage: bool) -> Resu
     if register_storage {
         let _ = crate::storage_pools::add_pool(crate::storage_pools::AddPoolRequest {
             id: clean.clone(),
-            kind: "dir".into(),
-            target: format!("/mnt/cero-ceph/{clean}"),
-            content: Some("images, backups".into()),
+            kind: "rbd".into(),
+            target: clean.clone(),
+            content: Some("images, rootdir".into()),
             username: None,
             password: None,
         });
@@ -238,7 +238,8 @@ pub fn create_cephfs(name: &str) -> Result<String, String> {
          ceph auth get-or-create mds.{host} mon 'profile mds' mgr 'profile mds' mds 'allow *' osd 'allow *' -o /var/lib/ceph/mds/ceph-{host}/keyring; \
          chown -R ceph:ceph /var/lib/ceph/mds/ceph-{host} || true; \
          systemctl enable --now ceph-mds@{host}; \
-         mkdir -p /mnt/cero-cephfs/{clean}"
+         mkdir -p /mnt/cero-cephfs/{clean}; \
+         (mount -t ceph :/ /mnt/cero-cephfs/{clean} -o name=admin || ceph-fuse -r / /mnt/cero-cephfs/{clean} || true)"
     );
     let out = Command::new("bash")
         .args(["-c", &script])
@@ -288,29 +289,38 @@ pub fn render_corosync_conf() -> Result<String, String> {
         cluster.cluster_name
     );
     for (idx, n) in cluster.nodes.iter().enumerate() {
-        let addr = n
+        let stripped = n
             .endpoint
             .trim_start_matches("https://")
             .trim_start_matches("http://")
             .split('/')
             .next()
-            .unwrap_or("127.0.0.1")
-            .split(':')
-            .next()
             .unwrap_or("127.0.0.1");
+        let addr = if let Some(v6) = stripped.strip_prefix('[') {
+            v6.split(']').next().unwrap_or("127.0.0.1")
+        } else {
+            stripped.split(':').next().unwrap_or("127.0.0.1")
+        };
         conf.push_str(&format!(
             "  node {{\n    ring0_addr: {addr}\n    name: {}\n    nodeid: {}\n  }}\n",
             n.name,
             idx + 1
         ));
     }
-    conf.push_str("}\n\nquorum {\n  provider: corosync_votequorum\n  two_node: 1\n}\n");
+    if cluster.nodes.len() == 2 {
+        conf.push_str("}\n\nquorum {\n  provider: corosync_votequorum\n  two_node: 1\n}\n");
+    } else {
+        conf.push_str("}\n\nquorum {\n  provider: corosync_votequorum\n}\n");
+    }
     Ok(conf)
 }
 
 pub fn init_corosync() -> Result<String, String> {
     let conf = render_corosync_conf()?;
     let _ = fs::create_dir_all("/etc/corosync");
+    if !std::path::Path::new("/etc/corosync/authkey").exists() {
+        let _ = Command::new("corosync-keygen").arg("-l").status();
+    }
     fs::write("/etc/corosync/corosync.conf", &conf)
         .map_err(|e| format!("Failed writing /etc/corosync/corosync.conf: {e}"))?;
     let _ = Command::new("systemctl").args(["restart", "corosync"]).status();

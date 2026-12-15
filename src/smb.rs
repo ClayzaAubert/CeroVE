@@ -160,8 +160,18 @@ pub fn apply_smb_config() -> Result<(), String> {
 pub fn add_share(req: AddShareRequest) -> Result<SmbShare, String> {
     let name = sanitize_tag(&req.name)?;
     let path = req.path.trim().to_string();
-    if !path.starts_with('/') || path.contains('\n') || path.contains("..") {
-        return Err("Share path must be an absolute path (e.g. /mnt/cero-disks/data)".into());
+    let norm = path.trim_end_matches('/');
+    if !path.starts_with('/')
+        || path.contains('\n')
+        || path.contains('\r')
+        || path.contains("..")
+        || matches!(norm, "" | "/etc" | "/var" | "/usr" | "/bin" | "/sbin" | "/boot" | "/root" | "/proc" | "/sys" | "/dev" | "/lib" | "/lib64")
+    {
+        return Err("Share path must be a dedicated absolute path (not a system root directory)".into());
+    }
+    let vu = req.valid_users.unwrap_or_default().trim().to_string();
+    if vu.contains('\n') || vu.contains('\r') || vu.contains('[') || vu.contains(']') {
+        return Err("Invalid valid_users string".into());
     }
     let mut list = list_shares();
     if list.iter().any(|s| s.name == name) {
@@ -173,7 +183,7 @@ pub fn add_share(req: AddShareRequest) -> Result<SmbShare, String> {
         browseable: true,
         read_only: req.read_only.unwrap_or(false),
         guest_ok: req.guest_ok.unwrap_or(true),
-        valid_users: req.valid_users.unwrap_or_default(),
+        valid_users: vu,
     };
     list.push(share.clone());
     save_shares(&list)?;

@@ -4,9 +4,12 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::RwLock;
+
+static TASK_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const TASKS_DIR: &str = "/var/log/cero-ve/tasks";
 const TASKS_INDEX: &str = "/var/log/cero-ve/tasks/index.json";
@@ -89,7 +92,7 @@ impl TaskStore {
             .map(|s| s.trim().to_string())
             .unwrap_or_else(|_| "cerove".into());
         let mut guard = self.entries.write().await;
-        let seq = guard.len() + 1;
+        let seq = TASK_SEQ.fetch_add(1, Ordering::Relaxed);
         let id = format!("UPID:{host}:{now:08X}:{seq:04X}:{action}:{user}");
         let entry = TaskEntry {
             id: id.clone(),

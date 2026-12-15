@@ -240,6 +240,65 @@ pub async fn create_vm_backup_opts(
 
     // Live point-in-time QMP drive-backup when VM is running in snapshot mode
     let mut used_qmp_backup = false;
+    let qmp_run_drive_backup = |dev_id: String, dst_path: PathBuf| async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::UnixStream::connect(format!("/run/cero-ve/vm-{id}.qmp"))
+            .await
+            .map_err(|e| format!("QMP unavailable: {e}"))?;
+        let mut buf = [0u8; 8192];
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(250), stream.read(&mut buf)).await;
+        stream.write_all(b"{\"execute\":\"qmp_capabilities\"}\n").await.map_err(|e| e.to_string())?;
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(250), stream.read(&mut buf)).await;
+        let qmp_cmd = serde_json::json!({
+            "execute": "drive-backup",
+            "arguments": {
+                "device": dev_id,
+                "target": dst_path.to_string_lossy(),
+                "sync": "full",
+                "format": "qcow2"
+            }
+        });
+        stream.write_all(format!("{qmp_cmd}\n").as_bytes()).await.map_err(|e| e.to_string())?;
+        let ack_n = tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut buf))
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or(0);
+        let ack = String::from_utf8_lossy(&buf[..ack_n]);
+        if ack.contains("\"error\"") {
+            return Err(format!("QMP drive-backup error for {dev_id}: {}", ack.trim()));
+        }
+        for _ in 0..7200 {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            if let Ok(Ok(n)) = tokio::time::timeout(std::time::Duration::from_millis(200), stream.read(&mut buf)).await {
+                if n > 0 && String::from_utf8_lossy(&buf[..n]).contains("BLOCK_JOB_COMPLETED") && dst_path.exists() {
+                    return Ok(());
+                }
+            }
+            if stream.write_all(b"{\"execute\":\"query-block-jobs\"}\n").await.is_err() {
+                break;
+            }
+            if let Ok(Ok(n)) = tokio::time::timeout(std::time::Duration::from_secs(2), stream.read(&mut buf)).await {
+                let txt = String::from_utf8_lossy(&buf[..n]);
+                if txt.contains("BLOCK_JOB_COMPLETED") && dst_path.exists() {
+                    return Ok(());
+                }
+                for line in txt.lines() {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                        if let Some(arr) = v.get("return").and_then(|r| r.as_array()) {
+                            let active = arr.iter().any(|j| j.get("device").and_then(|d| d.as_str()) == Some(dev_id.as_str()));
+                            if !active && dst_path.exists() {
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let cancel = serde_json::json!({ "execute": "block-job-cancel", "arguments": { "device": dev_id } });
+        let _ = stream.write_all(format!("{cancel}\n").as_bytes()).await;
+        Err(format!("QMP drive-backup timed out on {dev_id}"))
+    };
     if was_running && mode == "snapshot" {
         let frozen = qga_fsfreeze(id, true).await;
         let dev_id = match vm_cfg.disk_bus.as_str() {
@@ -247,44 +306,12 @@ pub async fn create_vm_backup_opts(
             "sata" => "drive-sata0",
             _ => "drive-virtio0",
         };
-        let qmp_cmd = serde_json::json!({
-            "execute": "drive-backup",
-            "arguments": {
-                "device": dev_id,
-                "target": staged_qcow2.to_string_lossy(),
-                "sync": "full",
-                "format": "qcow2"
-            }
-        });
-        if let Ok(mut stream) = tokio::net::UnixStream::connect(format!("/run/cero-ve/vm-{id}.qmp")).await {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            let mut buf = [0u8; 4096];
-            let _ = tokio::time::timeout(std::time::Duration::from_millis(200), stream.read(&mut buf)).await;
-            let _ = stream.write_all(b"{\"execute\":\"qmp_capabilities\"}\n").await;
-            let _ = tokio::time::timeout(std::time::Duration::from_millis(200), stream.read(&mut buf)).await;
-            if stream.write_all(format!("{qmp_cmd}\n").as_bytes()).await.is_ok() {
-                if frozen {
-                    let _ = qga_fsfreeze(id, false).await;
-                }
-                // Wait until QMP emits BLOCK_JOB_COMPLETED (or job finishes writing file)
-                for _ in 0..120 {
-                    if let Ok(Ok(n)) = tokio::time::timeout(std::time::Duration::from_millis(500), stream.read(&mut buf)).await {
-                        let txt = String::from_utf8_lossy(&buf[..n]);
-                        if txt.contains("BLOCK_JOB_COMPLETED") {
-                            used_qmp_backup = staged_qcow2.exists();
-                            break;
-                        }
-                        if txt.contains("\"error\"") {
-                            break;
-                        }
-                    }
-                }
-            } else if frozen {
-                let _ = qga_fsfreeze(id, false).await;
-            }
-        } else if frozen {
+        let qmp_res = qmp_run_drive_backup(dev_id.to_string(), staged_qcow2.clone()).await;
+        if frozen {
             let _ = qga_fsfreeze(id, false).await;
         }
+        qmp_res?;
+        used_qmp_backup = true;
     }
 
     if !used_qmp_backup {
@@ -320,16 +347,23 @@ pub async fn create_vm_backup_opts(
         let src_extra = crate::kvm::vm_extra_disk_path_for(id, d_idx, &st);
         let staged_extra = stage.join(format!("images/vm-{id}-disk-{d_idx}.qcow2"));
         if src_extra.exists() {
-            let conv = tokio::process::Command::new("qemu-img")
-                .args([
-                    "convert", "-O", "qcow2",
-                    &src_extra.to_string_lossy(),
-                    &staged_extra.to_string_lossy(),
-                ])
-                .output()
-                .await;
-            if !conv.map(|o| o.status.success()).unwrap_or(false) {
-                let _ = fs::copy(&src_extra, &staged_extra);
+            let mut extra_ok = false;
+            if was_running && mode == "snapshot" {
+                let extra_dev = format!("drive-extra{d_idx}");
+                extra_ok = qmp_run_drive_backup(extra_dev, staged_extra.clone()).await.is_ok();
+            }
+            if !extra_ok {
+                let conv = tokio::process::Command::new("qemu-img")
+                    .args([
+                        "convert", "-O", "qcow2",
+                        &src_extra.to_string_lossy(),
+                        &staged_extra.to_string_lossy(),
+                    ])
+                    .output()
+                    .await;
+                if !conv.map(|o| o.status.success()).unwrap_or(false) {
+                    let _ = fs::copy(&src_extra, &staged_extra);
+                }
             }
             if staged_extra.exists() {
                 tar_members.push(format!("images/vm-{id}-disk-{d_idx}.qcow2"));
@@ -676,27 +710,25 @@ pub async fn restore_backup_opts(
         if pass.trim().is_empty() {
             return Err("Encrypted backup requires Backup Encryption Key configured under Datacenter -> Backup".into());
         }
-        let dec = PathBuf::from(format!("/tmp/cero-dec-{}", now_secs()));
-        let dec_name = clean.trim_end_matches(".enc").to_string();
-        let dec_file = dec.with_extension(dec_name.rsplit('.').next().unwrap_or("tar"));
+        let stem_base = clean.trim_end_matches(".enc");
+        let tmp_name = format!("cero-dec-{}-{}-{stem_base}", now_secs(), std::process::id());
+        let target_copy = backups_dir_for(storage).join(&tmp_name);
         let out = tokio::process::Command::new("openssl")
             .env("CERO_BAK_KEY", pass.trim())
             .args([
                 "enc", "-d", "-aes-256-cbc", "-pbkdf2",
                 "-in", &archive_path.to_string_lossy(),
-                "-out", &dec_file.to_string_lossy(),
+                "-out", &target_copy.to_string_lossy(),
                 "-pass", "env:CERO_BAK_KEY",
             ])
             .output()
             .await
             .map_err(|e| format!("openssl decrypt failed: {e}"))?;
         if !out.status.success() {
-            let _ = fs::remove_file(&dec_file);
+            let _ = fs::remove_file(&target_copy);
             return Err("Backup decryption failed (wrong encryption key?)".into());
         }
-        let target_copy = backups_dir_for(storage).join(&dec_name);
-        let _ = fs::rename(&dec_file, &target_copy);
-        let res = Box::pin(restore_backup_opts(storage, &dec_name, opts)).await;
+        let res = Box::pin(restore_backup_opts(storage, &tmp_name, opts)).await;
         let _ = fs::remove_file(&target_copy);
         return res;
     }
@@ -1450,10 +1482,10 @@ pub fn inspect_backup_config(storage: Option<&str>, name: &str) -> Result<String
     }
     let path_str = path.to_string_lossy().to_string();
     if clean.ends_with(".tar.zst") || clean.ends_with(".tar.gz") || clean.ends_with(".tar.xz") {
-        let targets = if clean.contains("vzdump-lxc") {
-            ["./etc/vzdump/pct.conf", "etc/vzdump/pct.conf"]
+        let targets: Vec<&str> = if clean.contains("vzdump-lxc") {
+            vec!["./etc/vzdump/pct.conf", "etc/vzdump/pct.conf"]
         } else {
-            ["./config.json", "config.json"]
+            vec!["./config.json", "config.json"]
         };
         for cand in targets {
             let out = std::process::Command::new("tar")
@@ -1465,19 +1497,47 @@ pub fn inspect_backup_config(storage: Option<&str>, name: &str) -> Result<String
                 }
             }
         }
+        if let Ok(list_out) = std::process::Command::new("tar").args(["-tf", &path_str]).output() {
+            if let Some(member) = String::from_utf8_lossy(&list_out.stdout)
+                .lines()
+                .find(|l| {
+                    let t = l.trim().trim_start_matches("./");
+                    (t.starts_with("vms/") && t.ends_with(".json")) || t == "qemu-server.conf" || t.ends_with("/config")
+                })
+                .map(str::to_string)
+            {
+                if let Ok(o) = std::process::Command::new("tar").args(["-xOf", &path_str, &member]).output() {
+                    if o.status.success() && !o.stdout.is_empty() {
+                        return Ok(String::from_utf8_lossy(&o.stdout).to_string());
+                    }
+                }
+            }
+        }
         return Err(format!("No embedded configuration found inside {clean}"));
     }
     if clean.contains(".vma") {
-        // VMA config blobs sit in header before disk extents; decode readable ASCII config lines from first 64 KiB
-        let raw_bytes = if clean.ends_with(".vma.zst") {
-            std::process::Command::new("zstd").args(["-dc", &path_str]).output().map(|o| o.stdout).unwrap_or_default()
-        } else if clean.ends_with(".vma.gz") {
-            std::process::Command::new("gzip").args(["-dc", &path_str]).output().map(|o| o.stdout).unwrap_or_default()
-        } else {
-            fs::read(&path).unwrap_or_default()
-        };
-        let slice = &raw_bytes[..raw_bytes.len().min(65536)];
-        let lines: Vec<String> = String::from_utf8_lossy(slice)
+        use std::io::Read;
+        // Read only first 128 KiB (header) without buffering multi-GB VMA payload into RAM
+        let mut slice = Vec::with_capacity(131072);
+        if clean.ends_with(".vma.zst") || clean.ends_with(".vma.gz") {
+            let bin = if clean.ends_with(".vma.zst") { "zstd" } else { "gzip" };
+            if let Ok(mut child) = std::process::Command::new(bin)
+                .args(["-dc", &path_str])
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+            {
+                if let Some(mut stdout) = child.stdout.take() {
+                    let mut handle = stdout.by_ref().take(131072);
+                    let _ = handle.read_to_end(&mut slice);
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        } else if let Ok(f) = fs::File::open(&path) {
+            let mut handle = f.take(131072);
+            let _ = handle.read_to_end(&mut slice);
+        }
+        let lines: Vec<String> = String::from_utf8_lossy(&slice)
             .split('\0')
             .filter(|s| s.contains(": ") && (s.contains("cores:") || s.contains("memory:") || s.contains("name:")))
             .map(str::to_string)
@@ -1617,24 +1677,27 @@ pub fn delete_schedule(id: u64) -> Result<(), String> {
 }
 
 pub fn schedule_is_due(now: u64, last_run: u64, interval_hours: u64, start_time: &str) -> bool {
+    let interval_secs = interval_hours.max(1).saturating_mul(3600);
     let st = start_time.trim();
     if let Some((hh, mm)) = st.split_once(':') {
         if let (Ok(h), Ok(m)) = (hh.parse::<u64>(), mm.parse::<u64>()) {
-            if h < 24 && m < 60 {
+            if h < 24 && m < 60 && interval_hours >= 24 {
                 let day_start = (now / 86400) * 86400;
                 let target_ts = day_start + h * 3600 + m * 60;
-                let min_gap = interval_hours.saturating_mul(3600).min(3600);
-                return now >= target_ts && last_run < target_ts && now.saturating_sub(last_run) >= min_gap;
+                return now >= target_ts
+                    && last_run < target_ts
+                    && now.saturating_sub(last_run) >= interval_secs.saturating_sub(300);
             }
         }
     }
-    now.saturating_sub(last_run) >= interval_hours.saturating_mul(3600)
+    now.saturating_sub(last_run) >= interval_secs
 }
 
 pub async fn run_due_schedules() {
     let mut list = list_schedules();
     let now = now_secs();
     let mut changed = false;
+    let rcfg = get_remote_backup_config();
     for sched in &mut list {
         if !sched.enabled {
             continue;
@@ -1643,6 +1706,8 @@ pub async fn run_due_schedules() {
             continue;
         }
         let st = Some(sched.target_storage.as_str());
+        let mut errors: Vec<String> = Vec::new();
+        let mut created_files: Vec<String> = Vec::new();
         if sched.target_type == "ct" || sched.target_type == "all" {
             let ct_targets: Vec<String> = match &sched.ct_name {
                 Some(n) => vec![n.clone()],
@@ -1663,7 +1728,10 @@ pub async fn run_due_schedules() {
                 } else if was_running && sched.mode == "suspend" {
                     let _ = std::process::Command::new("lxc-freeze").args(["-n", &ct]).status();
                 }
-                let _ = create_ct_backup_in(&ct, st, &sched.compression).await;
+                match create_ct_backup_in(&ct, st, &sched.compression).await {
+                    Ok(fname) => created_files.push(fname),
+                    Err(e) => errors.push(format!("CT {ct}: {e}")),
+                }
                 if was_running && sched.mode == "stop" {
                     let _ = crate::lxc::container_action(&ct, "start");
                 } else if was_running && sched.mode == "suspend" {
@@ -1699,7 +1767,10 @@ pub async fn run_due_schedules() {
                     .collect(),
             };
             for vmid in targets {
-                let _ = create_vm_backup_opts(vmid, st, &sched.compression, &sched.mode).await;
+                match create_vm_backup_opts(vmid, st, &sched.compression, &sched.mode).await {
+                    Ok(fname) => created_files.push(fname),
+                    Err(e) => errors.push(format!("VM {vmid}: {e}")),
+                }
                 if let Ok(all) = list_backups_in(st) {
                     let prefix = format!("cero-backup-vm-{vmid}-");
                     let matching: Vec<_> = all
@@ -1719,12 +1790,29 @@ pub async fn run_due_schedules() {
                 }
             }
         }
+        for mut f in created_files {
+            if rcfg.auto_encrypt && !rcfg.encryption_key.trim().is_empty() {
+                if let Ok(enc) = encrypt_backup_in(st, &f).await {
+                    f = enc;
+                }
+            }
+            if rcfg.auto_sync {
+                let _ = sync_backup_to_remote(st, &f).await;
+            }
+        }
         if crate::system::get_notification_config().notify_on_backup {
-            let _ = crate::system::dispatch_notification(
-                "Scheduled Backup Completed",
-                &format!("Backup job #{} ({}) finished on storage '{}'", sched.id, sched.mode, sched.target_storage),
-            )
-            .await;
+            let (title, body) = if errors.is_empty() {
+                (
+                    "Scheduled Backup Completed",
+                    format!("Backup job #{} ({}) finished on storage '{}'", sched.id, sched.mode, sched.target_storage),
+                )
+            } else {
+                (
+                    "Scheduled Backup Failed",
+                    format!("Backup job #{} had {} error(s): {}", sched.id, errors.len(), errors.join("; ")),
+                )
+            };
+            let _ = crate::system::dispatch_notification(title, &body).await;
         }
         sched.last_run = now;
         changed = true;
@@ -1833,10 +1921,10 @@ pub fn extract_vma_disks(vma_path: &Path, out_dir: &Path) -> Result<(String, Vec
     if &head[0..4] != b"VMA\0" {
         return Err("Invalid VMA header magic (expected VMA\\0)".into());
     }
-    let header_size = u32::from_be_bytes([head[44], head[45], head[46], head[47]]) as usize;
+    let header_size = u32::from_be_bytes([head[56], head[57], head[58], head[59]]) as usize;
     let blob_off = u32::from_be_bytes([head[48], head[49], head[50], head[51]]) as usize;
     let blob_size = u32::from_be_bytes([head[52], head[53], head[54], head[55]]) as usize;
-    if header_size < 10304 || header_size > 16 * 1024 * 1024 {
+    if header_size < 12288 || header_size > 16 * 1024 * 1024 {
         return Err(format!("Unsupported VMA header size: {header_size}"));
     }
     let mut full_head = vec![0u8; header_size];
@@ -1858,8 +1946,8 @@ pub fn extract_vma_disks(vma_path: &Path, out_dir: &Path) -> Result<(String, Vec
         }
     };
     for i in 0..256 {
-        let noff = 64 + i * 4;
-        let doff = 1088 + i * 4;
+        let noff = 2044 + i * 4;
+        let doff = 3068 + i * 4;
         let nptr = u32::from_be_bytes([full_head[noff], full_head[noff + 1], full_head[noff + 2], full_head[noff + 3]]);
         let dptr = u32::from_be_bytes([full_head[doff], full_head[doff + 1], full_head[doff + 2], full_head[doff + 3]]);
         if nptr == 0 || dptr == 0 {
@@ -1873,10 +1961,10 @@ pub fn extract_vma_disks(vma_path: &Path, out_dir: &Path) -> Result<(String, Vec
         }
     }
 
-    // Discover up to 8 disks (dev_id = 1..=8) from VMA dev_info table (offset 2112 + dev_id * 32)
+    // Discover up to 8 disks (dev_id = 1..=8) from VMA dev_info table (vma_spec.txt: offset 4096 + dev_id * 32)
     let mut files: BTreeMap<u8, (PathBuf, fs::File, u64)> = BTreeMap::new();
     for dev_id in 1u8..=8 {
-        let d = 2112 + (dev_id as usize) * 32;
+        let d = 4096 + (dev_id as usize) * 32;
         if d + 16 > full_head.len() {
             break;
         }
@@ -1894,7 +1982,7 @@ pub fn extract_vma_disks(vma_path: &Path, out_dir: &Path) -> Result<(String, Vec
         }
     }
 
-    let mut ext_hdr = [0u8; 4096];
+    let mut ext_hdr = [0u8; 512];
     let mut blk = [0u8; 4096];
     while f.read_exact(&mut ext_hdr).is_ok() {
         if &ext_hdr[0..4] != b"VMAE" {
@@ -1903,7 +1991,7 @@ pub fn extract_vma_disks(vma_path: &Path, out_dir: &Path) -> Result<(String, Vec
         let block_count = u16::from_be_bytes([ext_hdr[6], ext_hdr[7]]) as usize;
         let mut blocks_read = 0usize;
         for entry in 0..59 {
-            let eoff = 32 + entry * 8;
+            let eoff = 40 + entry * 8;
             let mask = u16::from_be_bytes([ext_hdr[eoff], ext_hdr[eoff + 1]]);
             let dev_id = ext_hdr[eoff + 3];
             let cluster_num = u32::from_be_bytes([ext_hdr[eoff + 4], ext_hdr[eoff + 5], ext_hdr[eoff + 6], ext_hdr[eoff + 7]]) as u64;
@@ -2243,12 +2331,12 @@ mod tests {
         let vma = dir.join("test.vma");
         let raw = dir.join("disk.raw");
 
-        let mut hdr = vec![0u8; 12288];
+        let mut hdr = vec![0u8; 16384];
         hdr[0..4].copy_from_slice(b"VMA\0");
-        hdr[44..48].copy_from_slice(&(12288u32).to_be_bytes());
-        let blob_off = 10304usize;
+        hdr[56..60].copy_from_slice(&(16384u32).to_be_bytes());
+        let blob_off = 12288usize;
         hdr[48..52].copy_from_slice(&(blob_off as u32).to_be_bytes());
-        hdr[52..56].copy_from_slice(&(1024u32).to_be_bytes());
+        hdr[52..56].copy_from_slice(&(2048u32).to_be_bytes());
         // Write blob 1 (config name) at ptr=1, blob 2 (config body) at ptr=32
         let cname = b"qemu-server.conf\0";
         hdr[blob_off + 1..blob_off + 3].copy_from_slice(&(cname.len() as u16).to_le_bytes());
@@ -2256,17 +2344,17 @@ mod tests {
         let cbody = b"name: migrated-win\ncores: 4\nmemory: 4096\nbios: ovmf\n";
         hdr[blob_off + 32..blob_off + 34].copy_from_slice(&(cbody.len() as u16).to_le_bytes());
         hdr[blob_off + 34..blob_off + 34 + cbody.len()].copy_from_slice(cbody);
-        hdr[64..68].copy_from_slice(&1u32.to_be_bytes());
-        hdr[1088..1092].copy_from_slice(&32u32.to_be_bytes());
-        // dev_id = 1 size = 4096
-        hdr[2112 + 32 + 8..2112 + 32 + 16].copy_from_slice(&4096u64.to_be_bytes());
+        hdr[2044..2048].copy_from_slice(&1u32.to_be_bytes());
+        hdr[3068..3072].copy_from_slice(&32u32.to_be_bytes());
+        // dev_id = 1 size = 4096 at 4096 + dev_id * 32
+        hdr[4096 + 32 + 8..4096 + 32 + 16].copy_from_slice(&4096u64.to_be_bytes());
 
-        let mut ext = vec![0u8; 4096 + 4096];
+        let mut ext = vec![0u8; 512 + 4096];
         ext[0..4].copy_from_slice(b"VMAE");
         ext[6..8].copy_from_slice(&1u16.to_be_bytes());
-        ext[32..34].copy_from_slice(&1u16.to_be_bytes()); // mask bit 0
-        ext[35] = 1; // dev_id = 1
-        ext[4096..4100].copy_from_slice(b"CERO");
+        ext[40..42].copy_from_slice(&1u16.to_be_bytes()); // mask bit 0 at blockinfo[0]
+        ext[43] = 1; // dev_id = 1
+        ext[512..516].copy_from_slice(b"CERO");
 
         let mut bytes = hdr;
         bytes.extend_from_slice(&ext);
@@ -2332,5 +2420,8 @@ mod tests {
         assert!(schedule_is_due(day0 + 7200, 0, 24, "02:00"));
         assert!(!schedule_is_due(day0 + 7300, day0 + 7205, 24, "02:00"));
         assert!(schedule_is_due(day0 + 86400 + 7200, day0 + 7205, 24, "02:00"));
+        assert!(!schedule_is_due(day0 + 86400 + 7200, day0 + 7205, 168, "02:00"));
+        assert!(schedule_is_due(day0 + 7 * 86400 + 7200, day0 + 7205, 168, "02:00"));
+        assert!(schedule_is_due(day0 + 6 * 3600, day0, 6, "02:00"));
     }
 }

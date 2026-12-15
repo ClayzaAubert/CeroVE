@@ -56,7 +56,7 @@ const state = {
   fwAliases: [],
   fwGroups: [],
   fwIpsets: [],
-  fwOptions: { enabled: true, policy_in: "ACCEPT", policy_out: "ACCEPT" },
+  fwOptions: { enabled: true, policy_in: "ACCEPT", policy_out: "ACCEPT", log_level: "nolog" },
   fwLog: [],
   monitorLog: "",
   clusterPeers: [],
@@ -108,6 +108,7 @@ const state = {
   notice: "",
   error: "",
   uploading: false,
+  refreshing: false,
   ctResizing: false,
 };
 
@@ -138,6 +139,19 @@ function formatUptime(sec = 0) {
 function formatTime(epoch) {
   if (!epoch) return "-";
   return new Date(epoch * 1000).toLocaleTimeString();
+}
+
+function formatDateTime(epoch) {
+  if (!epoch) return "-";
+  return new Date(epoch * 1000).toLocaleString();
+}
+
+function closeActiveConsoles() {
+  if (shellResizeObs) { try { shellResizeObs.disconnect(); } catch {} shellResizeObs = null; }
+  if (shellWs) { try { shellWs.close(); } catch {} shellWs = null; }
+  if (xtermTerm) { try { xtermTerm.dispose(); } catch {} xtermTerm = null; }
+  if (inlineRfb) { try { inlineRfb.disconnect(); } catch {} inlineRfb = null; }
+  if (activeRfb) { try { activeRfb.disconnect(); } catch {} activeRfb = null; }
 }
 
 function pct(used = 0, total = 0) {
@@ -188,6 +202,8 @@ async function api(path, method = "GET", body = null) {
 }
 
 async function refreshAll(silent = false) {
+  if (silent && state.refreshing) return;
+  state.refreshing = true;
   try {
     // Fast core endpoints only (~10ms) so login and 2.5s polling stay instant & ultra-low CPU
     const node = await api("/node/telemetry");
@@ -368,7 +384,7 @@ async function refreshAll(silent = false) {
       const peerMap = { services: "/api/v1/node/services", network: "/api/v1/network", updates: "/api/v1/node/updates", disks: "/api/v1/disks/detailed", tasks: "/api/v1/tasks" };
       if (peerMap[tb]) {
         lazy.push(api("/cluster/proxy", "POST", { node: state.scopeId, method: "GET", path: peerMap[tb] })
-          .then((r) => { state.peerDetail = r.data || r.upgrading !== undefined ? r : (r.data || []); }).catch(() => { state.peerDetail = null; }));
+          .then((r) => { state.peerDetail = r.upgrading !== undefined ? r : (r.data || []); }).catch(() => { state.peerDetail = null; }));
       }
     }
     if ((sc === "peervm" || sc === "peerct") && (tb === "snapshots" || tb === "backup")) {
@@ -399,6 +415,8 @@ async function refreshAll(silent = false) {
       state.error = err.message;
       renderMain();
     }
+  } finally {
+    state.refreshing = false;
   }
 }
 
@@ -419,7 +437,10 @@ function renderAll(silent = false) {
   renderTree();
   renderContextNav();
   renderTasksDock();
-  if (!(silent && (state.tab === "shell" || state.tab === "console" || state.openDrawer))) {
+  const activeTag = document.activeElement?.tagName;
+  const focusedInMain = $("#main-content")?.contains(document.activeElement)
+    && (activeTag === "INPUT" || activeTag === "SELECT" || activeTag === "TEXTAREA");
+  if (!(silent && (state.tab === "shell" || state.tab === "console" || state.openDrawer || state.uploading || focusedInMain || shellWs || inlineRfb))) {
     renderMain();
   }
 }
@@ -1018,6 +1039,8 @@ function renderMain() {
             <div class="field-group" style="margin:0;"><label>Daily</label><input name="keep_daily" type="number" min="0" max="365" value="0" style="width:68px;" /></div>
             <div class="field-group" style="margin:0;"><label>Weekly</label><input name="keep_weekly" type="number" min="0" max="52" value="0" style="width:68px;" /></div>
             <div class="field-group" style="margin:0;"><label>Monthly</label><input name="keep_monthly" type="number" min="0" max="24" value="0" style="width:68px;" /></div>
+            <label class="check-row" style="margin-bottom:8px;"><input type="checkbox" name="auto_encrypt" value="1" /> Auto-encrypt</label>
+            <label class="check-row" style="margin-bottom:8px;"><input type="checkbox" name="auto_sync" value="1" /> Auto-sync</label>
             <button type="submit" class="btn-primary">Add Schedule</button>
           </form>
           <div class="table-wrap"><table><thead><tr><th>ID</th><th>Target</th><th>Pool / Comp / Mode</th><th>Schedule</th><th>Retention (GFS)</th><th>Last Run</th><th>Remove</th></tr></thead>
@@ -1120,7 +1143,7 @@ function renderMain() {
             <button type="submit" class="btn-primary">Create API Token</button>
           </form>
           <div class="table-wrap"><table><thead><tr><th>Token ID</th><th>Role</th><th>Expires</th><th>Comment</th><th>Created</th><th>Action</th></tr></thead>
-          <tbody>${state.tokens.map((tk) => `<tr><td><code>${esc(tk.id)}</code></td><td>${esc(tk.role)}</td><td>${tk.expires_at ? formatTime(tk.expires_at) : "Never"}</td><td>${esc(tk.comment || "-")}</td><td>${formatTime(tk.created_at)}</td><td><button type="button" class="btn-danger btn-xs" data-token-del="${esc(tk.id)}">Revoke</button></td></tr>`).join("") || `<tr><td colspan="6">No API tokens created.</td></tr>`}</tbody></table></div>
+          <tbody>${state.tokens.map((tk) => `<tr><td><code>${esc(tk.id)}</code></td><td>${esc(tk.role)}</td><td>${tk.expires_at ? formatDateTime(tk.expires_at) : "Never"}</td><td>${esc(tk.comment || "-")}</td><td>${formatDateTime(tk.created_at)}</td><td><button type="button" class="btn-danger btn-xs" data-token-del="${esc(tk.id)}">Revoke</button></td></tr>`).join("") || `<tr><td colspan="6">No API tokens created.</td></tr>`}</tbody></table></div>
         </section>` : ""}
         ${psub === "realms" ? `<section class="panel">
           <div class="panel-head"><h2>External Authentication Realms (LDAP / Active Directory / OIDC)</h2></div>
@@ -1271,7 +1294,7 @@ function renderMain() {
   } else if (state.scopeType === "node") {
     heading = `Node '${host}' - ${state.tab[0].toUpperCase() + state.tab.slice(1)}`;
     toolbar.innerHTML = `<button type="button" class="btn-secondary btn-sm" id="open-bulk-modal-btn">Bulk Actions</button>
-      <button type="button" class="btn-secondary btn-sm" id="node-quick-shell">Shell</button>
+      <button type="button" class="btn-secondary btn-sm" data-node-shell="1">Shell</button>
       <button type="button" class="btn-secondary btn-sm" data-node-power="reboot">Reboot</button>
       <button type="button" class="btn-danger btn-sm" data-node-power="shutdown">Shutdown</button>`;
     if (state.tab === "summary") {
@@ -1803,6 +1826,7 @@ function renderMain() {
            <button type="button" class="btn-secondary btn-sm" data-popout-shell="lxc:${esc(ct.name)}">Pop-out Console</button>
            <button type="button" class="btn-secondary btn-sm" data-edit-tags="ct|${esc(ct.name)}">Tags</button>
            <button type="button" class="btn-secondary btn-sm" data-ct-act="reboot" data-ct-name="${esc(ct.name)}">Reboot</button>
+           <button type="button" class="btn-secondary btn-sm" data-ct-migrate="${esc(ct.name)}">Migrate</button>
            <button type="button" class="btn-danger btn-sm" data-ct-act="stop" data-ct-name="${esc(ct.name)}">Shutdown</button>
            <button type="button" class="btn-danger btn-sm" data-ct-act="kill" data-ct-name="${esc(ct.name)}">Stop</button>`
         : `${ct.is_template ? "" : `<button type="button" class="btn-primary btn-sm" data-ct-act="start" data-ct-name="${esc(ct.name)}">Start</button>`}
@@ -1832,7 +1856,7 @@ function renderMain() {
           <div class="field-group" style="margin:0;"><label>Cores</label><input name="cores" type="number" min="1" max="64" value="${cores}" /></div>
           <div class="field-group" style="margin:0;"><label>CPU Limit (0=unlim)</label><input name="cpu_limit" type="number" min="0" max="64" step="0.5" value="${ct?.cpu_limit || 0}" style="width:90px;" /></div>
           <div class="field-group" style="margin:0;"><label>CPU Units</label><input name="cpu_units" type="number" min="8" max="10000" value="${ct?.cpu_units || 1024}" style="width:90px;" /></div>
-          <div class="field-group" style="margin:0;"><label>IO Limit (MB/s, 0=unlim)</label><input name="io_mbps" type="number" min="0" value="0" /></div>
+          <div class="field-group" style="margin:0;"><label>IO Limit (MB/s, 0=unlim)</label><input name="io_mbps" type="number" min="0" value="${ct?.io_mbps || 0}" /></div>
           <button type="submit" class="btn-primary">Save</button>
         </form>` : ""}
         ${state.openDrawer === "ct-mp" ? `<form id="ct-vol-mp-form" class="drawer-form field-row" style="align-items:end;">
@@ -1893,9 +1917,9 @@ function renderMain() {
         </form>` : ""}
         ${state.openDrawer === "ct-net" ? `<form id="ct-edit-form" class="drawer-form field-row" style="align-items:end;">
           <div class="field-group" style="margin:0;"><label>Bridge</label><select name="bridge">${bridges.map((b) => `<option value="${esc(b)}" ${(ct?.bridge || "vmbr0") === b ? "selected" : ""}>${esc(b)}</option>`).join("")}</select></div>
-          <div class="field-group" style="margin:0;"><label>IPv4 / CIDR (blank = DHCP)</label><input name="ip_cidr" value="${esc(ct?.ipv4 && ct.ipv4 !== "-" ? ct.ipv4 : "")}" placeholder="192.168.100.50/24" /></div>
+          <div class="field-group" style="margin:0;"><label>IPv4 / CIDR (blank = DHCP)</label><input name="ip_cidr" value="${esc(ct?.config_ipv4 || (ct?.ipv4 && ct.ipv4 !== "-" ? ct.ipv4 : ""))}" placeholder="192.168.100.50/24" /></div>
           <div class="field-group" style="margin:0;"><label>Gateway (IPv4)</label><input name="gateway" value="${esc(ct?.gw4 || "")}" placeholder="192.168.100.1" /></div>
-          <div class="field-group" style="margin:0;"><label>IPv6 / CIDR (opt.)</label><input name="ipv6_cidr" value="${esc(ct?.ipv6 && ct.ipv6 !== "-" ? ct.ipv6 : "")}" placeholder="fd00::50/64" /></div>
+          <div class="field-group" style="margin:0;"><label>IPv6 / CIDR (opt.)</label><input name="ipv6_cidr" value="${esc(ct?.config_ipv6 || (ct?.ipv6 && ct.ipv6 !== "-" ? ct.ipv6 : ""))}" placeholder="fd00::50/64" /></div>
           <div class="field-group" style="margin:0;"><label>Gateway (IPv6)</label><input name="ipv6_gateway" value="${esc(ct?.gw6 || "")}" placeholder="fd00::1" /></div>
           <div class="field-group" style="margin:0;"><label>VLAN Tag</label><input name="vlan" type="number" min="0" max="4094" value="${ct?.vlan || ""}" placeholder="none" /></div>
           <div class="field-group" style="margin:0;"><label>MAC Address</label><input name="mac_addr" value="${esc(ct?.mac_addr || "")}" placeholder="auto" /></div>
@@ -1909,13 +1933,13 @@ function renderMain() {
     } else if (state.tab === "dns") {
       html = `<section class="panel"><div class="panel-head"><h2>DNS &amp; Hostname Settings</h2><button type="button" class="btn-secondary btn-sm" data-toggle-drawer="ct-dns">Edit</button></div>
         ${state.openDrawer === "ct-dns" ? `<form id="ct-edit-form" class="drawer-form field-row" style="align-items:end;">
-          <div class="field-group" style="margin:0;"><label>Hostname</label><input name="hostname" value="${esc(ct?.name || state.scopeId)}" required /></div>
+          <div class="field-group" style="margin:0;"><label>Hostname</label><input name="hostname" value="${esc(ct?.hostname || ct?.name || state.scopeId)}" required /></div>
           <div class="field-group" style="margin:0;"><label>DNS Search Domain</label><input name="searchdomain" value="${esc(ct?.searchdomain || "")}" placeholder="home.arpa" /></div>
           <div class="field-group" style="margin:0;"><label>DNS Servers (comma-separated)</label><input name="dns" value="${esc(ct?.dns === "use host settings" ? "" : (ct?.dns || ""))}" placeholder="1.1.1.1, 8.8.8.8" /></div>
           <button type="submit" class="btn-primary">Save</button>
         </form>` : ""}
         <table class="kv-table"><tbody>
-          <tr><td>Hostname</td><td><strong>${esc(ct?.name || state.scopeId)}</strong></td></tr>
+          <tr><td>Hostname</td><td><strong>${esc(ct?.hostname || ct?.name || state.scopeId)}</strong></td></tr>
           <tr><td>DNS Domain</td><td><code>${esc(ct?.searchdomain || "use host settings")}</code></td></tr>
           <tr><td>DNS Servers</td><td><code>${esc(ct?.dns || "use host settings")}</code></td></tr>
         </tbody></table></section>`;
@@ -2050,7 +2074,7 @@ function renderMain() {
         const ifaces = Array.isArray(pd) ? pd : [];
         html = `<section class="panel"><div class="panel-head"><h2>Peer '${esc(peer.name)}' Network Interfaces</h2></div>
           <div class="table-wrap"><table><thead><tr><th>Interface</th><th>Type / State</th><th>Address</th></tr></thead><tbody>
-          ${ifaces.map((n) => `<tr><td><code>${esc(n.name || n.iface || "")}</code></td><td>${esc(n.kind || n.state || "-")}</td><td><code>${esc(n.cidr || n.address || "-")}</code></td></tr>`).join("") || `<tr><td colspan="3">No peer interfaces loaded.</td></tr>`}
+          ${ifaces.map((n) => `<tr><td><code>${esc(n.name || n.iface || "")}</code></td><td>${esc(n.kind || n.state || "-")}</td><td><code>${esc([n.ipv4 || n.cidr || n.address, n.ipv6].filter(Boolean).join(" · ") || "-")}</code></td></tr>`).join("") || `<tr><td colspan="3">No peer interfaces loaded.</td></tr>`}
           </tbody></table></div></section>`;
       } else if (state.tab === "updates") {
         const upd = Array.isArray(pd?.data) ? pd.data : (Array.isArray(pd) ? pd : []);
@@ -2066,7 +2090,7 @@ function renderMain() {
         const disks = Array.isArray(pd) ? pd : [];
         html = `<section class="panel"><div class="panel-head"><h2>Peer '${esc(peer.name)}' Physical Disks</h2></div>
           <div class="table-wrap"><table><thead><tr><th>Device</th><th>Model</th><th>Size</th><th>Mount / Usage</th></tr></thead><tbody>
-          ${disks.map((d) => `<tr><td><code>${esc(d.device || d.name || "")}</code></td><td>${esc(d.model || "-")}</td><td>${esc(d.size || formatBytes(d.size_bytes || 0))}</td><td><code>${esc(d.mountpoint || d.fstype || "-")}</code></td></tr>`).join("") || `<tr><td colspan="4">No peer disks reported.</td></tr>`}
+          ${disks.map((d) => `<tr><td><code>${esc(d.path || d.device || d.name || "")}</code></td><td>${esc(d.model || "-")}</td><td>${esc(d.capacity || d.size || formatBytes(d.size_bytes || 0))}</td><td><code>${esc(d.used_by || d.mountpoint || d.fstype || "-")}</code></td></tr>`).join("") || `<tr><td colspan="4">No peer disks reported.</td></tr>`}
           </tbody></table></div></section>`;
       } else if (state.tab === "tasks") {
         const ptasks = Array.isArray(pd) ? pd : [];
@@ -2183,10 +2207,16 @@ function renderMain() {
       const poolCts = state.containers.filter((c) => (c.rootfs_path || "").startsWith(pool.mountpoint) || (pool.id === "local" && (c.rootfs_path || "").startsWith("/var/lib/")));
       const ctMpRows = [];
       for (const c of state.containers) {
-        (c.mount_points || []).forEach((mp, idx) => {
+        (c.mounts || []).forEach((mp, idx) => {
           const line = String(mp || "");
           if (line.includes(pool.mountpoint) || (pool.id === "local" && !line.includes("/mnt/"))) {
             ctMpRows.push(`<tr><td><strong>${esc(c.name)}</strong> (mp${idx})</td><td><code>${esc(line)}</code></td><td><code>mountpoint</code></td><td>-</td></tr>`);
+          }
+        });
+        (c.mp_volumes || []).forEach((row) => {
+          const [mpId, rawPath, mpDst, gb] = String(row || "").split("|");
+          if (rawPath && (rawPath.startsWith(pool.mountpoint) || (pool.id === "local" && rawPath.startsWith("/var/lib/")))) {
+            ctMpRows.push(`<tr><td><strong>${esc(c.name)}</strong> (${esc(mpId)})</td><td><code>${esc(rawPath)} → /${esc(mpDst)}</code></td><td><code>raw</code></td><td>${gb || 0} GiB</td></tr>`);
           }
         });
       }
@@ -2324,9 +2354,7 @@ function renderShellPane(target) {
 }
 
 async function connectShell(target) {
-  if (shellResizeObs) { try { shellResizeObs.disconnect(); } catch {} shellResizeObs = null; }
-  if (shellWs) { try { shellWs.close(); } catch {} shellWs = null; }
-  if (xtermTerm) { try { xtermTerm.dispose(); } catch {} xtermTerm = null; }
+  closeActiveConsoles();
   state.shellTarget = target;
   state.shellOutput = "";
   const box = $("#shell-output-box");
@@ -2335,11 +2363,8 @@ async function connectShell(target) {
 
   const fitCols = Math.max(52, Math.floor(((box.clientWidth || 720) - 24) / 8.2));
   const fitRows = Math.max(18, Math.floor(((box.clientHeight || 420) - 16) / 17.5));
-  const proto = window.location.protocol === "https:" ? "wss" : "ws";
-  const ws = new WebSocket(`${proto}://${window.location.host}/api/v1/shell/ws?target=${encodeURIComponent(target)}&cols=${fitCols}&rows=${fitRows}`);
-  shellWs = ws;
 
-  // Try loading offline Debian libjs-xterm (/xterm/*) first, then CDN, else built-in shell box
+  // Load offline Debian libjs-xterm (/xterm/*) or CDN before connecting WebSocket so early output renders cleanly
   let usingXterm = false;
   let term = null;
   const loadScript = (src) => new Promise((res, rej) => {
@@ -2373,7 +2398,6 @@ async function connectShell(target) {
       const mod = await import("https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/+esm");
       TermCtor = mod.Terminal;
     }
-    if (ws !== shellWs) return;
     if (TermCtor) {
       box.innerHTML = "";
       box.className = "xterm-host";
@@ -2389,29 +2413,35 @@ async function connectShell(target) {
       xtermTerm = term;
       term.open(box);
       term.focus();
-      term.onData((d) => { if (ws === shellWs && ws.readyState === WebSocket.OPEN) ws.send(d); });
-      if (typeof ResizeObserver !== "undefined") {
-        let rTimer = null;
-        shellResizeObs = new ResizeObserver(() => {
-          if (ws !== shellWs || term !== xtermTerm) return;
-          clearTimeout(rTimer);
-          rTimer = setTimeout(() => {
-            const c = Math.max(52, Math.floor(((box.clientWidth || 720) - 24) / 8.2));
-            const r = Math.max(18, Math.floor(((box.clientHeight || 420) - 16) / 17.5));
-            try { term.resize(c, r); } catch {}
-            if (ws === shellWs && ws.readyState === WebSocket.OPEN) {
-              ws.send(`\x1bcero-resize:${c}x${r}`);
-            }
-          }, 120);
-        });
-        shellResizeObs.observe(box);
-      }
       usingXterm = true;
     }
   } catch {
     if (fallbackForm) fallbackForm.hidden = false;
   }
   if (!usingXterm && fallbackForm) fallbackForm.hidden = false;
+
+  const proto = window.location.protocol === "https:" ? "wss" : "ws";
+  const ws = new WebSocket(`${proto}://${window.location.host}/api/v1/shell/ws?target=${encodeURIComponent(target)}&cols=${fitCols}&rows=${fitRows}`);
+  shellWs = ws;
+  if (usingXterm && term) {
+    term.onData((d) => { if (ws === shellWs && ws.readyState === WebSocket.OPEN) ws.send(d); });
+    if (typeof ResizeObserver !== "undefined") {
+      let rTimer = null;
+      shellResizeObs = new ResizeObserver(() => {
+        if (ws !== shellWs || term !== xtermTerm) return;
+        clearTimeout(rTimer);
+        rTimer = setTimeout(() => {
+          const c = Math.max(52, Math.floor(((box.clientWidth || 720) - 24) / 8.2));
+          const r = Math.max(18, Math.floor(((box.clientHeight || 420) - 16) / 17.5));
+          try { term.resize(c, r); } catch {}
+          if (ws === shellWs && ws.readyState === WebSocket.OPEN) {
+            ws.send(`\x1bcero-resize:${c}x${r}`);
+          }
+        }, 120);
+      });
+      shellResizeObs.observe(box);
+    }
+  }
 
   ws.onopen = () => {
     if (ws !== shellWs) return;
@@ -2439,10 +2469,14 @@ async function loadRfbClass() {
 }
 
 async function connectInlineVnc(vmId) {
+  closeActiveConsoles();
+  if (state.shellTarget) {
+    state.shellTarget = "";
+    renderMain();
+  }
   const screen = $("#inline-vnc-screen");
   const status = $("#inline-vnc-status");
   if (!screen) return;
-  if (inlineRfb) { try { inlineRfb.disconnect(); } catch {} inlineRfb = null; }
   screen.innerHTML = "";
   if (status) status.textContent = "Connecting to noVNC...";
   try {
@@ -2653,9 +2687,22 @@ function bindEvents() {
   });
 
   $("#logout-btn").addEventListener("click", async () => {
+    closeActiveConsoles();
     await api("/auth/logout", "POST").catch(() => {});
+    state.lastCreatedToken = "";
+    state.lastTotpSecret = "";
     state.authed = false;
     renderAuth();
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      if (activeRfb) { try { activeRfb.disconnect(); } catch {} activeRfb = null; }
+      const pop = $("#global-search-popover");
+      if (pop) pop.hidden = true;
+      const menu = $("#tree-ctx-menu");
+      if (menu) menu.hidden = true;
+    }
   });
 
   $("#toggle-dock-btn").addEventListener("click", () => {
@@ -2699,14 +2746,13 @@ function bindEvents() {
   $("#tree-backdrop").addEventListener("click", closeTree);
 
   $("#vnc-close-btn").addEventListener("click", () => { if (activeRfb) { try { activeRfb.disconnect(); } catch {} activeRfb = null; } $("#vnc-modal").close(); });
+  $("#vnc-modal")?.addEventListener("close", () => { if (activeRfb) { try { activeRfb.disconnect(); } catch {} activeRfb = null; } });
   $("#vnc-cad-btn").addEventListener("click", () => { if (activeRfb) activeRfb.sendCtrlAltDel(); });
 
   $("#open-vm-modal-btn").addEventListener("click", openCreateVmModal);
   async function openCreateVmModal() {
-    if (!state.isos.length) {
-      const r = await api("/storage/isos").catch(() => ({ data: [] }));
-      state.isos = r.data || [];
-    }
+    const r = await api("/storage/isos").catch(() => ({ data: [] }));
+    state.isos = r.data || [];
     if (!state.rpools.length) {
       const rp = await api("/resource-pools").catch(() => ({ data: [] }));
       state.rpools = rp.data || [];
@@ -2718,6 +2764,11 @@ function bindEvents() {
     if ($("#vm-disk-storage")) $("#vm-disk-storage").innerHTML = poolOpts;
     if ($("#vm-rpool")) $("#vm-rpool").innerHTML = [`<option value="">None</option>`, ...state.rpools.map((r) => `<option value="${esc(r.id)}">${esc(r.id)}</option>`)].join("");
     $("#vm-iso").innerHTML = [`<option value="">-- Select ISO image --</option>`, ...state.isos.map((i) => `<option value="${esc(i.name)}">${esc(i.name)} (${formatBytes(i.size_bytes)})</option>`)].join("");
+    const isoRadio = $("#create-vm-form")?.querySelector('input[name="os_media"][value="iso"]');
+    if (isoRadio) isoRadio.checked = true;
+    if ($("#vm-iso-row")) $("#vm-iso-row").style.opacity = "1";
+    $("#vm-iso").disabled = false;
+    $("#vm-iso-storage").disabled = false;
     $("#vm-error").hidden = true;
     setWizStep(0);
     $("#vm-modal").showModal();
@@ -2858,6 +2909,15 @@ function bindEvents() {
         .then((r) => flash(r.message || "Spindown timeout updated."))
         .catch((err) => alert(err.message));
     }
+    if (e.target.id === "vm-iso-storage") {
+      const st = encodeURIComponent(e.target.value || "local");
+      api(`/storage/isos?storage=${st}`).then((r) => {
+        state.isos = r.data || [];
+        if ($("#vm-iso")) {
+          $("#vm-iso").innerHTML = [`<option value="">-- Select ISO image --</option>`, ...state.isos.map((i) => `<option value="${esc(i.name)}">${esc(i.name)} (${formatBytes(i.size_bytes)})</option>`)].join("");
+        }
+      }).catch(() => {});
+    }
     if (e.target.id === "ct-tpl-storage") {
       const st = encodeURIComponent(e.target.value || "local");
       api(`/storage/lxc-templates?storage=${st}`).then((r) => {
@@ -2918,9 +2978,9 @@ function bindEvents() {
     } else if (sc === "vm") {
       const vm = state.vms.find((v) => String(v.id) === String(id));
       if (!vm) return;
-      menu.innerHTML = vm.status === "running"
+      menu.innerHTML = (vm.status === "running" || vm.status === "paused")
         ? `<button type="button" class="ctx-menu-item" data-vm-vnc="${vm.id}" data-vm-name="${esc(vm.name)}">Console</button>
-           <button type="button" class="ctx-menu-item" data-vm-act="pause" data-vm-id="${vm.id}">Pause</button>
+           ${vm.status === "paused" ? `<button type="button" class="ctx-menu-item" data-vm-act="resume" data-vm-id="${vm.id}">Resume</button>` : `<button type="button" class="ctx-menu-item" data-vm-act="pause" data-vm-id="${vm.id}">Pause</button>`}
            <button type="button" class="ctx-menu-item" data-vm-act="reset" data-vm-id="${vm.id}">Reset</button>
            <button type="button" class="ctx-menu-item" data-vm-migrate="${vm.id}" data-vm-online="1">Migrate</button>
            <div class="ctx-menu-sep"></div>
@@ -2935,7 +2995,7 @@ function bindEvents() {
       const [pNode, ...rest] = String(id || "").split("::");
       const pId = rest.join("::");
       const isVm = sc === "peervm";
-      const peer = (state.cluster?.peers || []).find((p) => p.name === pNode);
+      const peer = (state.clusterPeers || []).find((p) => p.name === pNode);
       const guest = isVm
         ? (peer?.vms || []).find((v) => String(v.id) === String(pId))
         : (peer?.containers || []).find((c) => c.name === pId);
@@ -3154,7 +3214,7 @@ function bindEvents() {
       return;
     }
     const hwRow = e.target.closest("[data-hw-row]");
-    if (hwRow) {
+    if (hwRow && !e.target.closest("button,a,input,select")) {
       state.selectedHwRow = hwRow.dataset.hwRow;
       renderMain();
       return;
@@ -3203,10 +3263,15 @@ function bindEvents() {
     const scopeBtn = e.target.closest("[data-scope]");
     if (scopeBtn) {
       if (searchPop) searchPop.hidden = true;
+      closeActiveConsoles();
       state.scopeType = scopeBtn.dataset.scope;
       state.scopeId = scopeBtn.dataset.id;
       state.tab = "summary";
       state.openDrawer = "";
+      state.peerDetail = null;
+      state.selectedHwRow = "";
+      state.monitorLog = "";
+      state.backupFileArchive = "";
       closeTree();
       renderAll();
       await refreshAll(true);
@@ -3214,6 +3279,7 @@ function bindEvents() {
     }
     const tabBtn = e.target.closest("[data-tab]");
     if (tabBtn) {
+      closeActiveConsoles();
       state.tab = tabBtn.dataset.tab;
       state.openDrawer = "";
       renderAll();
@@ -3228,9 +3294,18 @@ function bindEvents() {
       return;
     }
     const closeBtn = e.target.closest("[data-close-modal]");
-    if (closeBtn) { document.getElementById(closeBtn.dataset.closeModal)?.close(); return; }
+    if (closeBtn) {
+      if (closeBtn.dataset.closeModal === "vnc-modal" && activeRfb) {
+        try { activeRfb.disconnect(); } catch {}
+        activeRfb = null;
+      }
+      document.getElementById(closeBtn.dataset.closeModal)?.close();
+      return;
+    }
     if (e.target.id === "shell-connect-btn") { connectShell(state.shellTarget); return; }
-    if (e.target.id === "node-quick-shell") {
+    if (e.target.id === "node-quick-shell" || e.target.closest("[data-node-shell]")) {
+      state.scopeType = "node";
+      state.scopeId = state.telemetry?.hostname || "cerove";
       state.tab = "shell";
       renderAll();
       connectShell("host");
@@ -3400,13 +3475,20 @@ function bindEvents() {
     }
 
     const vmAct = e.target.closest("[data-vm-act]");
-    if (vmAct) { await api(`/vms/${vmAct.dataset.vmId}/${vmAct.dataset.vmAct}`, "POST"); flash(`VM ${vmAct.dataset.vmId}: ${vmAct.dataset.vmAct}`); await refreshAll(); return; }
+    if (vmAct) {
+      try { await api(`/vms/${vmAct.dataset.vmId}/${vmAct.dataset.vmAct}`, "POST"); flash(`VM ${vmAct.dataset.vmId}: ${vmAct.dataset.vmAct}`); await refreshAll(); }
+      catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
 
     const vmDel = e.target.closest("[data-vm-del]");
     if (vmDel && confirm(`Delete VM ${vmDel.dataset.vmDel}?`)) {
-      await api(`/vms/${vmDel.dataset.vmDel}`, "DELETE");
-      state.scopeType = "datacenter"; state.scopeId = "datacenter"; state.tab = "summary";
-      flash(`Deleted VM ${vmDel.dataset.vmDel}`); await refreshAll(); return;
+      try {
+        await api(`/vms/${vmDel.dataset.vmDel}`, "DELETE");
+        state.scopeType = "datacenter"; state.scopeId = "datacenter"; state.tab = "summary";
+        flash(`Deleted VM ${vmDel.dataset.vmDel}`); await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return;
     }
 
     const vmBak = e.target.closest("[data-vm-backup]");
@@ -3477,22 +3559,52 @@ function bindEvents() {
     }
 
     const snapRb = e.target.closest("[data-snap-rb]");
-    if (snapRb && confirm(`Rollback to ${snapRb.dataset.snapRb}?`)) { await api(`/vms/${state.scopeId}/snapshots/${encodeURIComponent(snapRb.dataset.snapRb)}/rollback`, "POST"); flash("Rollback complete."); return; }
+    if (snapRb && confirm(`Rollback to ${snapRb.dataset.snapRb}?`)) {
+      try { await api(`/vms/${state.scopeId}/snapshots/${encodeURIComponent(snapRb.dataset.snapRb)}/rollback`, "POST"); flash("Rollback complete."); await refreshAll(); }
+      catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
 
     const snapDel = e.target.closest("[data-snap-del]");
-    if (snapDel) { await api(`/vms/${state.scopeId}/snapshots/${encodeURIComponent(snapDel.dataset.snapDel)}`, "DELETE"); await refreshAll(); return; }
+    if (snapDel && confirm(`Delete snapshot ${snapDel.dataset.snapDel}?`)) {
+      try { await api(`/vms/${state.scopeId}/snapshots/${encodeURIComponent(snapDel.dataset.snapDel)}`, "DELETE"); await refreshAll(); }
+      catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
 
     const ctAct = e.target.closest("[data-ct-act]");
-    if (ctAct) { await api(`/containers/${encodeURIComponent(ctAct.dataset.ctName)}/${ctAct.dataset.ctAct}`, "POST"); await refreshAll(); return; }
+    if (ctAct) {
+      if (ctAct.dataset.ctAct === "destroy" && !confirm(`Permanently destroy CT '${ctAct.dataset.ctName}' and all its disks?`)) return;
+      try {
+        await api(`/containers/${encodeURIComponent(ctAct.dataset.ctName)}/${ctAct.dataset.ctAct}`, "POST");
+        if (ctAct.dataset.ctAct === "destroy") {
+          state.scopeType = "datacenter"; state.scopeId = "datacenter"; state.tab = "summary";
+        }
+        await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
 
     const isoDel = e.target.closest("[data-iso-del]");
-    if (isoDel && confirm(`Delete ${isoDel.dataset.isoDel}?`)) { await api(`/storage/isos/${encodeURIComponent(isoDel.dataset.isoDel)}${storageQS()}`, "DELETE"); await refreshAll(); return; }
+    if (isoDel && confirm(`Delete ${isoDel.dataset.isoDel}?`)) {
+      try { await api(`/storage/isos/${encodeURIComponent(isoDel.dataset.isoDel)}${storageQS()}`, "DELETE"); await refreshAll(); }
+      catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
 
     const cRm = e.target.closest("[data-cluster-rm]");
-    if (cRm) { await api(`/cluster/nodes/${encodeURIComponent(cRm.dataset.clusterRm)}`, "DELETE"); await refreshAll(); return; }
+    if (cRm && confirm(`Remove cluster node '${cRm.dataset.clusterRm}'?`)) {
+      try { await api(`/cluster/nodes/${encodeURIComponent(cRm.dataset.clusterRm)}`, "DELETE"); await refreshAll(); }
+      catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
 
     const haDel = e.target.closest("[data-ha-del]");
-    if (haDel) { await api(`/ha/${haDel.dataset.haDel}`, "DELETE"); await refreshAll(); return; }
+    if (haDel) {
+      try { await api(`/ha/${haDel.dataset.haDel}`, "DELETE"); await refreshAll(); }
+      catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
 
     const fwMove = e.target.closest("[data-fw-move]");
     if (fwMove) {
@@ -3514,7 +3626,7 @@ function bindEvents() {
         $("#fwem-port").value = rule.port || "";
         const sgSel = $("#fwem-sg");
         if (sgSel) {
-          sgSel.innerHTML = `<option value="">Manual Proto/Port</option>${(state.securityGroups || []).map((g) => `<option value="${esc(g.name)}">${esc(g.name)}</option>`).join("")}`;
+          sgSel.innerHTML = `<option value="">Manual Proto/Port</option>${(state.fwGroups || []).map((g) => `<option value="${esc(g.name)}">${esc(g.name)}</option>`).join("")}`;
           sgSel.value = rule.security_group || "";
         }
         $("#fwem-cmt").value = rule.comment || "";
@@ -3536,7 +3648,11 @@ function bindEvents() {
     }
 
     const fwDel = e.target.closest("[data-fw-del]");
-    if (fwDel) { await api(`/firewall/${fwDel.dataset.fwDel}`, "DELETE"); await refreshAll(); return; }
+    if (fwDel) {
+      try { await api(`/firewall/${fwDel.dataset.fwDel}`, "DELETE"); await refreshAll(); }
+      catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
 
     const volDel = e.target.closest("[data-vol-del]");
     if (volDel && confirm(`Delete unattached volume '${volDel.dataset.volDel}'?`)) {
@@ -3568,7 +3684,11 @@ function bindEvents() {
     }
 
     const schedDel = e.target.closest("[data-sched-del]");
-    if (schedDel) { await api(`/schedules/${schedDel.dataset.schedDel}`, "DELETE"); await refreshAll(); return; }
+    if (schedDel) {
+      try { await api(`/schedules/${schedDel.dataset.schedDel}`, "DELETE"); await refreshAll(); }
+      catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
 
     const userEdit = e.target.closest("[data-user-edit]");
     if (userEdit) {
@@ -3704,15 +3824,26 @@ function bindEvents() {
     }
 
     const realmDel = e.target.closest("[data-realm-del]");
-    if (realmDel) { await api(`/realms/${encodeURIComponent(realmDel.dataset.realmDel)}`, "DELETE"); await refreshAll(); return; }
+    if (realmDel) {
+      try { await api(`/realms/${encodeURIComponent(realmDel.dataset.realmDel)}`, "DELETE"); await refreshAll(); }
+      catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
 
     const aclDel = e.target.closest("[data-acl-del]");
-    if (aclDel) { await api(`/acls/${aclDel.dataset.aclDel}`, "DELETE"); await refreshAll(); return; }
+    if (aclDel) {
+      try { await api(`/acls/${aclDel.dataset.aclDel}`, "DELETE"); await refreshAll(); }
+      catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
 
     const zfsScrub = e.target.closest("[data-zfs-scrub]");
     if (zfsScrub) {
-      const r = await api("/storage/zfs/scrub", "POST", { pool: zfsScrub.dataset.zfsScrub });
-      flash(r.message || "ZFS scrub started."); await refreshAll(); return;
+      try {
+        const r = await api("/storage/zfs/scrub", "POST", { pool: zfsScrub.dataset.zfsScrub });
+        flash(r.message || "ZFS scrub started."); await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return;
     }
 
     const histRange = e.target.closest("[data-hist-range]");
@@ -3805,10 +3936,18 @@ function bindEvents() {
     }
 
     const sdnDel = e.target.closest("[data-sdn-del]");
-    if (sdnDel) { await api(`/sdn/${encodeURIComponent(sdnDel.dataset.sdnDel)}`, "DELETE"); await refreshAll(); return; }
+    if (sdnDel) {
+      try { await api(`/sdn/${encodeURIComponent(sdnDel.dataset.sdnDel)}`, "DELETE"); await refreshAll(); }
+      catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
 
     const repDel = e.target.closest("[data-rep-del]");
-    if (repDel) { await api(`/replication/${repDel.dataset.repDel}`, "DELETE"); await refreshAll(); return; }
+    if (repDel) {
+      try { await api(`/replication/${repDel.dataset.repDel}`, "DELETE"); await refreshAll(); }
+      catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
 
     const tplDl = e.target.closest("[data-tpl-dl]");
     if (tplDl) {
@@ -4010,6 +4149,7 @@ function bindEvents() {
         const body = peerBtn.dataset.peerBody ? JSON.parse(peerBtn.dataset.peerBody) : null;
         await api("/cluster/proxy", "POST", { node: peerBtn.dataset.peerNode, method: "POST", path: peerBtn.dataset.peerPath, body });
         flash(`Proxied action to peer '${peerBtn.dataset.peerNode}'.`);
+        await api("/cluster/peers").then((r) => { state.clusterPeers = r.data || []; }).catch(() => {});
         await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
       return;
@@ -4108,14 +4248,20 @@ function bindEvents() {
     if (e.target.id === "create-cluster-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
-      await api("/cluster/create", "POST", { cluster_name: String(fd.get("cluster_name")) });
-      flash("Cluster created."); await refreshAll(); return;
+      try {
+        await api("/cluster/create", "POST", { cluster_name: String(fd.get("cluster_name")) });
+        flash("Cluster created."); await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return;
     }
     if (e.target.id === "join-node-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
-      await api("/cluster/join", "POST", { name: String(fd.get("name")), endpoint: String(fd.get("endpoint")) });
-      e.target.reset(); flash("Peer node added."); await refreshAll(); return;
+      try {
+        await api("/cluster/join", "POST", { name: String(fd.get("name")), endpoint: String(fd.get("endpoint")) });
+        e.target.reset(); flash("Peer node added."); await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return;
     }
     if (e.target.id === "restore-modal-form") {
       e.preventDefault();
@@ -4395,14 +4541,20 @@ function bindEvents() {
     if (e.target.id === "acl-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
-      await api("/acls", "POST", { path: String(fd.get("path")), user: String(fd.get("user")), role: String(fd.get("role")) });
-      e.target.reset(); flash("Object ACL added."); await refreshAll(); return;
+      try {
+        await api("/acls", "POST", { path: String(fd.get("path")), user: String(fd.get("user")), role: String(fd.get("role")) });
+        e.target.reset(); flash("Object ACL added."); await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return;
     }
     if (e.target.id === "zfs-snap-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
-      const r = await api("/storage/zfs/snapshots", "POST", { dataset: String(fd.get("dataset")), name: String(fd.get("name")) });
-      e.target.reset(); flash(r.message || "ZFS snapshot created."); await refreshAll(); return;
+      try {
+        const r = await api("/storage/zfs/snapshots", "POST", { dataset: String(fd.get("dataset")), name: String(fd.get("name")) });
+        e.target.reset(); flash(r.message || "ZFS snapshot created."); await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return;
     }
     if (e.target.id === "sched-form") {
       e.preventDefault();
@@ -4424,6 +4576,8 @@ function bindEvents() {
           keep_daily: Number(fd.get("keep_daily") || 0),
           keep_weekly: Number(fd.get("keep_weekly") || 0),
           keep_monthly: Number(fd.get("keep_monthly") || 0),
+          auto_encrypt: fd.get("auto_encrypt") === "1",
+          auto_sync: fd.get("auto_sync") === "1",
           enabled: true,
         });
         flash("Backup schedule created."); await refreshAll();
@@ -4678,13 +4832,14 @@ function bindEvents() {
       const fd = new FormData(e.target);
       const id = fd.get("id");
       try {
+        const rawIp = String(fd.get("target_ip") || "").trim();
         await api(`/firewall/${id}`, "PUT", {
           direction: String(fd.get("direction") || "IN"),
           action: String(fd.get("action") || "ACCEPT"),
           protocol: String(fd.get("protocol") || "tcp"),
-          target_ip: String(fd.get("target_ip") || "any").trim() || "any",
+          target_ip: rawIp === "any" ? "" : rawIp,
           port: String(fd.get("port") || "any").trim() || "any",
-          security_group: String(fd.get("security_group") || "").trim() || null,
+          security_group: String(fd.get("security_group") || "").trim(),
           comment: String(fd.get("comment") || "").trim(),
         });
         $("#fw-edit-modal")?.close();
@@ -5052,7 +5207,7 @@ function bindEvents() {
       if (fd.has("features_fuse")) body.features_fuse = fd.get("features_fuse") === "1";
       if (fd.has("console_mode")) body.console_mode = String(fd.get("console_mode") || "tty");
       if (fd.has("tty")) body.tty = Number(fd.get("tty") ?? 2);
-      if (fd.has("entrypoint") && String(fd.get("entrypoint")).trim()) body.entrypoint = String(fd.get("entrypoint")).trim();
+      if (fd.has("entrypoint")) body.entrypoint = String(fd.get("entrypoint") || "").trim();
       if (fd.has("env_vars")) body.env_vars = String(fd.get("env_vars") || "").split(/[\n,]+/).map((s) => s.trim()).filter((s) => s.includes("="));
       if (fd.has("protection")) body.protection = fd.get("protection") === "1";
       if (fd.has("startup_order")) body.startup_order = Number(fd.get("startup_order") || 0);
@@ -5224,8 +5379,11 @@ function bindEvents() {
       e.preventDefault();
       const fd = new FormData(e.target);
       flash("Downloading ISO...");
-      await api(`/storage/isos/download${storageQS()}`, "POST", { url: String(fd.get("url")), filename: String(fd.get("filename")) });
-      e.target.reset(); flash("ISO downloaded."); await refreshAll(); return;
+      try {
+        await api(`/storage/isos/download${storageQS()}`, "POST", { url: String(fd.get("url")), filename: String(fd.get("filename")) });
+        e.target.reset(); flash("ISO downloaded."); await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return;
     }
     if (e.target.id === "download-tpl-url-form") {
       e.preventDefault();
@@ -5317,7 +5475,29 @@ function bindEvents() {
       xhr.onload = async () => {
         state.uploading = false;
         $("#upload-iso-btn").disabled = false;
-        if (xhr.status >= 200 && xhr.status < 300) { e.target.reset(); $("#upload-bar-wrap").hidden = true; flash(`Uploaded ${file.name}`); await refreshAll(); }
+        if (xhr.status >= 200 && xhr.status < 300) {
+          e.target.reset();
+          $("#upload-bar-wrap").hidden = true;
+          flash(`Uploaded ${file.name}`);
+          await refreshAll();
+        } else {
+          let errMsg = `ISO upload failed (HTTP ${xhr.status})`;
+          try { const j = JSON.parse(xhr.responseText); if (j.error) errMsg = j.error; } catch {}
+          state.error = errMsg;
+          renderMain();
+        }
+      };
+      xhr.onerror = () => {
+        state.uploading = false;
+        $("#upload-iso-btn").disabled = false;
+        state.error = "ISO upload network error";
+        renderMain();
+      };
+      xhr.onabort = () => {
+        state.uploading = false;
+        $("#upload-iso-btn").disabled = false;
+        state.error = "ISO upload aborted";
+        renderMain();
       };
       xhr.send(fd);
     }
@@ -5375,6 +5555,7 @@ async function boot() {
   await refreshAll();
   const popTarget = new URLSearchParams(window.location.search).get("console");
   if (state.authed && popTarget) {
+    document.body.classList.add("popout-mode");
     $(".pve-tree-pane")?.setAttribute("hidden", "");
     $("#split-tree")?.setAttribute("hidden", "");
     $(".pve-context-pane")?.setAttribute("hidden", "");

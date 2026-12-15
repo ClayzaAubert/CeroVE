@@ -109,6 +109,21 @@ pub fn add_vnet(req: AddVnetRequest) -> Result<SdnVnet, String> {
     if list.iter().any(|v| v.name == name) {
         return Err(format!("VNet '{name}' already exists"));
     }
+    let cidr_s = req.cidr.unwrap_or_default().trim().to_string();
+    if !cidr_s.is_empty() {
+        let Some((ip, pfx)) = cidr_s.split_once('/') else {
+            return Err("SDN CIDR must be in IPv4/prefix format (e.g. 10.10.0.1/24)".into());
+        };
+        if ip.parse::<std::net::Ipv4Addr>().is_err() || pfx.parse::<u8>().map(|n| n > 32).unwrap_or(true) {
+            return Err("Invalid SDN IPv4 CIDR".into());
+        }
+    }
+    let peers_s = req.peers.unwrap_or_default().trim().to_string();
+    if peers_s.starts_with('-')
+        || !peers_s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ',' | ':' | '-' | '_'))
+    {
+        return Err("Invalid SDN peers/uplink value".into());
+    }
     let item = SdnVnet {
         name,
         zone: req
@@ -118,8 +133,8 @@ pub fn add_vnet(req: AddVnetRequest) -> Result<SdnVnet, String> {
         zone_kind,
         vni,
         s_vlan,
-        peers: req.peers.unwrap_or_default().trim().to_string(),
-        cidr: req.cidr.unwrap_or_default().trim().to_string(),
+        peers: peers_s,
+        cidr: cidr_s,
         dhcp_range: req.dhcp_range.unwrap_or_default().trim().to_string(),
         snat: req.snat.unwrap_or(false),
     };
@@ -136,19 +151,30 @@ pub fn delete_vnet(name: &str) -> Result<(), String> {
         let _ = Command::new("ip")
             .args(["link", "del", &format!("vxlan{}", v.vni)])
             .status();
+        let raw = if v.peers.is_empty() { "vmbr0" } else { v.peers.as_str() };
+        if v.zone_kind == "vlan" {
+            let _ = Command::new("ip").args(["link", "del", &format!("{raw}.{}", v.vni)]).status();
+        }
         if v.zone_kind == "qinq" && v.s_vlan > 0 {
-            let raw = if v.peers.is_empty() { "vmbr0" } else { v.peers.as_str() };
-            let _ = Command::new("ip")
-                .args(["link", "del", &format!("{raw}.s{}.{}", v.s_vlan, v.vni)])
-                .status();
+            let _ = Command::new("ip").args(["link", "del", &format!("{raw}.s{}.{}", v.s_vlan, v.vni)]).status();
+            let _ = Command::new("ip").args(["link", "del", &format!("{raw}.s{}", v.s_vlan)]).status();
+        }
+        let pidf = format!("/run/cero-dnsmasq-{}.pid", v.name);
+        if let Ok(old_pid) = fs::read_to_string(&pidf) {
+            let _ = Command::new("kill").arg(old_pid.trim()).status();
+            let _ = fs::remove_file(&pidf);
         }
     }
     list.retain(|x| x.name != clean);
-    save_vnets(&list)
+    save_vnets(&list)?;
+    let _ = apply_sdn();
+    Ok(())
 }
 
 pub fn apply_sdn() -> Result<(), String> {
-    for v in list_vnets() {
+    let vnets = list_vnets();
+    let mut nat_rules = Vec::new();
+    for v in &vnets {
         let _ = Command::new("ip").args(["link", "add", &v.name, "type", "bridge"]).status();
         let _ = Command::new("ip").args(["link", "set", &v.name, "up"]).status();
         if !v.cidr.is_empty() {
@@ -158,12 +184,11 @@ pub fn apply_sdn() -> Result<(), String> {
             "simple" => {
                 let _ = fs::write("/proc/sys/net/ipv4/ip_forward", "1\n");
                 if v.snat && !v.cidr.is_empty() {
-                    let nft = format!(
-                        "table ip cero_sdn_nat\ndelete table ip cero_sdn_nat\ntable ip cero_sdn_nat {{\n  chain postrouting {{\n    type nat hook postrouting priority 100;\n    oifname != \"{}\" ip saddr {} masquerade\n  }}\n}}\n",
-                        v.name, v.cidr
-                    );
-                    let _ = fs::write("/etc/cero-ve/sdn-nat.nft", nft);
-                    let _ = Command::new("nft").args(["-f", "/etc/cero-ve/sdn-nat.nft"]).status();
+                    if let Some((ip, pfx)) = v.cidr.split_once('/') {
+                        if ip.parse::<std::net::Ipv4Addr>().is_ok() && pfx.parse::<u8>().map(|n| n <= 32).unwrap_or(false) {
+                            nat_rules.push(format!("    oifname != \"{}\" ip saddr {} masquerade\n", v.name, v.cidr));
+                        }
+                    }
                 }
                 if !v.dhcp_range.is_empty() {
                     let pidf = format!("/run/cero-dnsmasq-{}.pid", v.name);
@@ -243,6 +268,17 @@ pub fn apply_sdn() -> Result<(), String> {
                 }
             }
         }
+    }
+    if !nat_rules.is_empty() {
+        let nft = format!(
+            "table ip cero_sdn_nat\ndelete table ip cero_sdn_nat\ntable ip cero_sdn_nat {{\n  chain postrouting {{\n    type nat hook postrouting priority 100;\n{}  }}\n}}\n",
+            nat_rules.join("")
+        );
+        let _ = fs::write("/etc/cero-ve/sdn-nat.nft", nft);
+        let _ = Command::new("nft").args(["-f", "/etc/cero-ve/sdn-nat.nft"]).status();
+    } else {
+        let _ = fs::write("/etc/cero-ve/sdn-nat.nft", "table ip cero_sdn_nat\ndelete table ip cero_sdn_nat\n");
+        let _ = Command::new("nft").args(["-f", "/etc/cero-ve/sdn-nat.nft"]).status();
     }
     Ok(())
 }
@@ -350,7 +386,10 @@ pub fn add_replication_job(req: AddReplicationRequest) -> Result<ReplicationJob,
         return Err("Invalid ZFS dataset name".into());
     }
     let host = req.target_host.trim().to_string();
-    if host.is_empty() || !host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '@')) {
+    if host.is_empty()
+        || host.starts_with('-')
+        || !host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '@'))
+    {
         return Err("Invalid target host".into());
     }
     let mut list = list_replication_jobs();
@@ -385,6 +424,19 @@ pub async fn run_due_replications() {
             continue;
         }
         let snap = format!("{}@cero-rep-{now}", job.dataset);
+        let prev_snaps: Vec<String> = Command::new("zfs")
+            .args(["list", "-H", "-t", "snapshot", "-o", "name", "-s", "creation", &job.dataset])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .map(|l| l.trim().to_string())
+                    .filter(|n| n.contains("@cero-rep-"))
+                    .collect()
+            })
+            .unwrap_or_default();
         let snap_ok = tokio::process::Command::new("zfs")
             .args(["snapshot", &snap])
             .status()
@@ -392,16 +444,28 @@ pub async fn run_due_replications() {
             .map(|s| s.success())
             .unwrap_or(false);
         if snap_ok {
-            let cmd = format!(
-                "zfs send '{}' | ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new '{}' zfs recv -F '{}'",
-                snap, job.target_host, job.target_dataset
-            );
+            let send_cmd = if let Some(prev) = prev_snaps.last() {
+                format!(
+                    "zfs send -i '{}' '{}' | ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -- '{}' zfs recv -F '{}'",
+                    prev, snap, job.target_host, job.target_dataset
+                )
+            } else {
+                format!(
+                    "zfs send '{}' | ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -- '{}' zfs recv -F '{}'",
+                    snap, job.target_host, job.target_dataset
+                )
+            };
             let ok = tokio::process::Command::new("sh")
-                .args(["-c", &cmd])
+                .args(["-c", &send_cmd])
                 .status()
                 .await
                 .map(|s| s.success())
                 .unwrap_or(false);
+            if ok {
+                for old in prev_snaps {
+                    let _ = tokio::process::Command::new("zfs").args(["destroy", &old]).status().await;
+                }
+            }
             job.last_status = if ok { "ok".into() } else { "error".into() };
         } else {
             job.last_status = "zfs-not-available".into();

@@ -324,7 +324,20 @@ pub fn read_net_totals() -> (u64, u64) {
     for line in content.lines().skip(2) {
         let Some((iface, rest)) = line.split_once(':') else { continue };
         let name = iface.trim();
-        if name == "lo" || name.starts_with("lxcbr") {
+        if name == "lo"
+            || name.starts_with("lxcbr")
+            || name.starts_with("vmbr")
+            || name.starts_with("tap")
+            || name.starts_with("veth")
+            || name.starts_with("fwbr")
+            || name.starts_with("fwpr")
+            || name.starts_with("fwln")
+            || name.starts_with("docker")
+            || name.starts_with("br-")
+            || name.starts_with("virbr")
+            || name.starts_with("vxlan")
+            || name.starts_with("bond")
+        {
             continue;
         }
         let cols: Vec<u64> = rest

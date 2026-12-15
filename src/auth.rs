@@ -148,8 +148,28 @@ pub fn delete_resource_pool(id: &str) -> Result<Vec<ResourcePool>, String> {
     Ok(list)
 }
 
+fn escape_ldap_dn_value(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if matches!(c, '\\' | ',' | '+' | '"' | '<' | '>' | ';' | '=' | '#' | '\0' | '(' | ')' | '*') {
+            out.push('\\');
+        }
+        if c != '\n' && c != '\r' && c != '\0' {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Optional live LDAP/OIDC external realm check when configured under Realms.
 pub fn verify_external_realm(username: &str, password: &str, realm_filter: Option<&str>) -> Option<String> {
+    if password.is_empty() || password.contains('\0') {
+        return None;
+    }
+    let clean_user = escape_ldap_dn_value(username.trim());
+    if clean_user.is_empty() {
+        return None;
+    }
     for realm in crate::enterprise::list_realms() {
         if let Some(rf) = realm_filter {
             if !rf.is_empty() && realm.name != rf {
@@ -158,14 +178,25 @@ pub fn verify_external_realm(username: &str, password: &str, realm_filter: Optio
         }
         if realm.kind == "ldap" || realm.kind == "ad" {
             let bind_dn = if realm.kind == "ad" {
-                format!("{username}@{}", realm.base_dn_or_client)
+                format!("{clean_user}@{}", realm.base_dn_or_client)
             } else {
-                format!("uid={username},{}", realm.base_dn_or_client)
+                format!("uid={clean_user},{}", realm.base_dn_or_client)
             };
-            if let Ok(out) = std::process::Command::new("ldapwhoami")
-                .args(["-x", "-H", &realm.endpoint, "-D", &bind_dn, "-w", password])
-                .output()
+            let pw_path = format!("/run/cero-ve/ldap-pw-{}.tmp", std::process::id());
+            let _ = fs::create_dir_all("/run/cero-ve");
+            if fs::write(&pw_path, password.as_bytes()).is_err() {
+                continue;
+            }
+            #[cfg(unix)]
             {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&pw_path, fs::Permissions::from_mode(0o600));
+            }
+            let out = std::process::Command::new("ldapwhoami")
+                .args(["-x", "-H", &realm.endpoint, "-D", &bind_dn, "-y", &pw_path])
+                .output();
+            let _ = fs::remove_file(&pw_path);
+            if let Ok(out) = out {
                 if out.status.success() {
                     let role = if realm.default_role.is_empty() {
                         "PVEAdmin".to_string()
@@ -307,7 +338,14 @@ pub fn can_access_object(info: &SessionInfo, object_path: &str, write: bool) -> 
         .filter(|a| a.user == info.username || member_groups.contains(&a.user))
         .collect();
     if user_acls.is_empty() {
-        return if write { info.can_write() } else { true };
+        if info.is_pve_admin() {
+            return true;
+        }
+        if info.role == "PVEAuditor" && !write {
+            return true;
+        }
+        // Fail-closed for PVEVMUser with no explicit ACLs (prevents implicit wildcard access).
+        return false;
     }
     user_acls.iter().any(|a| {
         let matches = a.path == "/" || object_path == a.path || object_path.starts_with(&format!("{}/", a.path));
@@ -329,6 +367,8 @@ pub fn can_access_object(info: &SessionInfo, object_path: &str, write: bool) -> 
 pub struct SessionInfo {
     pub username: String,
     pub role: String,
+    #[serde(default)]
+    pub expires_at: u64,
 }
 
 impl SessionInfo {
@@ -480,23 +520,39 @@ impl AuthStore {
         self.verify_credentials_in_realm(user, pass, totp_code, None)
     }
 
-    pub fn verify_credentials_in_realm(
+    pub fn verify_credentials_detailed(
         &self,
         user: &str,
         pass: &str,
         totp_code: Option<&str>,
         realm: Option<&str>,
-    ) -> Option<String> {
+    ) -> Result<String, &'static str> {
         let r = realm.map(str::trim).filter(|s| !s.is_empty());
         if let Some(rf) = r {
             if rf != "pam" && rf != "pve" {
-                return verify_external_realm(user, pass, Some(rf));
+                return verify_external_realm(user, pass, Some(rf))
+                    .filter(|_| !get_security_policy().enforce_2fa)
+                    .ok_or("invalid");
             }
         }
         if r.is_none() || r == Some("pam") {
             let (expected_user, expected_pass) = load_admin_credentials();
             if user == expected_user && verify_password(pass, &expected_pass) {
-                return Some("Administrator".into());
+                if let Some(root_rec) = load_users().into_iter().find(|u| u.username == "root") {
+                    if let Some(ref secret) = root_rec.totp_secret {
+                        let Some(code) = totp_code.map(str::trim).filter(|c| !c.is_empty()) else {
+                            return Err("totp_required");
+                        };
+                        if !verify_totp(secret, code) {
+                            return Err("invalid");
+                        }
+                    } else if get_security_policy().enforce_2fa {
+                        return Err("invalid");
+                    }
+                } else if get_security_policy().enforce_2fa {
+                    return Err("invalid");
+                }
+                return Ok("Administrator".into());
             }
         }
         if r.is_none() || r == Some("pve") || r == Some("pam") {
@@ -504,22 +560,37 @@ impl AuthStore {
                 if u.enabled && u.username == user && verify_password(pass, &u.password) {
                     if let Some(ref secret) = u.totp_secret {
                         let Some(code) = totp_code.map(str::trim).filter(|c| !c.is_empty()) else {
-                            return None;
+                            return Err("totp_required");
                         };
                         if !verify_totp(secret, code) {
-                            return None;
+                            return Err("invalid");
                         }
                     } else if get_security_policy().enforce_2fa {
-                        return None;
+                        return Err("invalid");
                     }
-                    return Some(u.role);
+                    return Ok(u.role);
                 }
             }
         }
         if r.is_none() {
-            return verify_external_realm(user, pass, None);
+            if let Some(role) = verify_external_realm(user, pass, None) {
+                if get_security_policy().enforce_2fa {
+                    return Err("invalid");
+                }
+                return Ok(role);
+            }
         }
-        None
+        Err("invalid")
+    }
+
+    pub fn verify_credentials_in_realm(
+        &self,
+        user: &str,
+        pass: &str,
+        totp_code: Option<&str>,
+        realm: Option<&str>,
+    ) -> Option<String> {
+        self.verify_credentials_detailed(user, pass, totp_code, realm).ok()
     }
 
     /// Perform OIDC authorization URL discovery using <issuer>/.well-known/openid-configuration.
@@ -603,20 +674,40 @@ impl AuthStore {
 
     pub async fn create_session(&self, username: &str, role: &str) -> String {
         let token = format!("cero_{}", random_hex(16));
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         let mut guard = self.sessions.write().await;
+        guard.retain(|_, v| v.expires_at == 0 || v.expires_at > now);
         guard.insert(
             token.clone(),
             SessionInfo {
                 username: username.to_string(),
                 role: role.to_string(),
+                expires_at: now.saturating_add(43200),
             },
         );
         persist_sessions(&guard);
         token
     }
 
+    pub async fn revoke_user_sessions(&self, username: &str) {
+        let mut guard = self.sessions.write().await;
+        let before = guard.len();
+        guard.retain(|_, v| v.username != username);
+        if guard.len() != before {
+            persist_sessions(&guard);
+        }
+    }
+
     pub async fn validate_session(&self, token: &str) -> Option<SessionInfo> {
-        self.sessions.read().await.get(token).cloned()
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let info = self.sessions.read().await.get(token).cloned()?;
+        if info.expires_at > 0 && now > info.expires_at {
+            let mut guard = self.sessions.write().await;
+            guard.remove(token);
+            persist_sessions(&guard);
+            return None;
+        }
+        Some(info)
     }
 
     pub async fn validate_request(
@@ -626,13 +717,20 @@ impl AuthStore {
     ) -> Option<SessionInfo> {
         if let Some(tok) = extract_cookie_token(cookie_header) {
             if let Some(info) = self.validate_session(&tok).await {
-                return Some(info);
+                if info.username == "root" || info.username == "@cluster" || load_users().iter().any(|u| u.enabled && u.username == info.username) {
+                    return Some(info);
+                }
             }
         }
         if let Some((id, secret)) = extract_api_token(auth_header) {
             let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            let users = load_users();
             for t in load_tokens() {
-                if t.id == id && t.secret == secret {
+                if t.id == id && constant_time_eq(&t.secret, &secret) {
+                    let user_active = t.user == "root" || users.iter().any(|u| u.enabled && u.username == t.user);
+                    if !user_active {
+                        continue;
+                    }
                     if let Some(exp) = t.expires_at {
                         if exp > 0 && now > exp {
                             continue;
@@ -641,6 +739,7 @@ impl AuthStore {
                     return Some(SessionInfo {
                         username: t.user,
                         role: t.role,
+                        expires_at: t.expires_at.unwrap_or(0),
                     });
                 }
             }
@@ -694,7 +793,18 @@ fn random_bytes(len: usize) -> Vec<u8> {
     buf
 }
 
-fn random_hex(bytes: usize) -> String {
+pub fn constant_time_eq(a: &str, b: &str) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.as_bytes()
+        .iter()
+        .zip(b.as_bytes())
+        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+        == 0
+}
+
+pub fn random_hex(bytes: usize) -> String {
     random_bytes(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -815,11 +925,17 @@ pub fn update_user(username: &str, req: UpdateUserRequest) -> Result<(UserView, 
     let username = sanitize_tag(username)?;
     if username == "root" {
         if let Some(ref pass) = req.password {
-            if pass.len() < 4 {
-                return Err("Password must be at least 4 characters".into());
+            if pass.len() < 4 || pass.contains('\n') || pass.contains('\r') {
+                return Err("Password must be at least 4 characters and single-line".into());
             }
+            let hashed = hash_password(pass)?;
             let _ = fs::create_dir_all("/etc/cero-ve");
-            fs::write(AUTH_FILE, format!("user=root\npass={pass}\n")).map_err(|e| e.to_string())?;
+            fs::write(AUTH_FILE, format!("user=root\npass={hashed}\n")).map_err(|e| e.to_string())?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(AUTH_FILE, fs::Permissions::from_mode(0o600));
+            }
             return Ok((
                 UserView {
                     username: "root".into(),
@@ -1147,6 +1263,7 @@ mod tests {
         let auditor = SessionInfo {
             username: "viewer".into(),
             role: "PVEAuditor".into(),
+            expires_at: 0,
         };
         assert!(!auditor.can_write());
         assert!(!auditor.is_admin());
@@ -1154,6 +1271,7 @@ mod tests {
         let admin = SessionInfo {
             username: "root".into(),
             role: "Administrator".into(),
+            expires_at: 0,
         };
         assert!(admin.can_write());
         assert!(admin.is_admin());
@@ -1168,11 +1286,16 @@ mod tests {
     fn allows_pve_vm_user_role() {
         assert_eq!(normalize_role("PVEVMUser").as_deref(), Ok("PVEVMUser"));
         let vm_user = SessionInfo {
-            username: "op".into(),
+            username: "op-no-acl-user".into(),
             role: "PVEVMUser".into(),
+            expires_at: 0,
         };
         assert!(vm_user.can_write());
         assert!(!vm_user.is_pve_admin());
         assert!(!vm_user.is_admin());
+        assert!(!can_access_object(&vm_user, "/vms/100", true));
+        assert!(!can_access_object(&vm_user, "/vms/100", false));
+        assert!(constant_time_eq("abc123", "abc123"));
+        assert!(!constant_time_eq("abc123", "abc124"));
     }
 }

@@ -273,10 +273,22 @@ pub fn add_bond(req: CreateBondRequest) -> Result<(), String> {
     if existing.contains(&format!("iface {name} ")) {
         return Err(format!("Interface {name} already exists"));
     }
+    let valid_token = |s: &str| {
+        !s.contains('\n')
+            && !s.contains('\r')
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '/' | '-' | '_' | ' '))
+    };
     let mut stanza = format!("\nauto {name}\n");
     if let Some(cidr) = req.cidr.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if !valid_token(cidr) {
+            return Err("Invalid CIDR address".into());
+        }
         stanza.push_str(&format!("iface {name} inet static\n    address {cidr}\n"));
         if let Some(gw) = req.gateway.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if !valid_token(gw) {
+                return Err("Invalid gateway address".into());
+            }
             stanza.push_str(&format!("    gateway {gw}\n"));
         }
     } else {
@@ -295,16 +307,31 @@ pub fn add_vlan(req: CreateVlanRequest) -> Result<(), String> {
     if existing.contains(&format!("iface {name} ")) {
         return Err(format!("Interface {name} already exists"));
     }
+    let valid_token = |s: &str| {
+        !s.contains('\n')
+            && !s.contains('\r')
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '/' | '-' | '_' | ' '))
+    };
     let mut stanza = format!("\nauto {name}\n");
     if let Some(cidr) = req.cidr.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if !valid_token(cidr) {
+            return Err("Invalid CIDR address".into());
+        }
         stanza.push_str(&format!("iface {name} inet static\n    address {cidr}\n"));
         if let Some(gw) = req.gateway.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if !valid_token(gw) {
+                return Err("Invalid gateway address".into());
+            }
             stanza.push_str(&format!("    gateway {gw}\n"));
         }
     } else {
         stanza.push_str(&format!("iface {name} inet manual\n"));
     }
     if let Some(raw) = req.raw_device.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if !raw.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')) {
+            return Err("Invalid raw device name".into());
+        }
         stanza.push_str(&format!("    vlan-raw-device {raw}\n"));
     }
     fs::write(NET_STAGED, format!("{existing}{stanza}")).map_err(|e| e.to_string())
@@ -316,21 +343,45 @@ pub fn update_interface(name: &str, req: UpdateInterfaceRequest) -> Result<(), S
         return Err("Invalid interface name".into());
     }
     let valid_token = |s: &str| {
-        s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '/' | '-' | '_' | ' '))
+        !s.contains('\n')
+            && !s.contains('\r')
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '/' | '-' | '_' | ' '))
     };
     let existing = read_staged_or_active();
     let mut kept_lines = Vec::new();
     let mut old_block = Vec::new();
     let mut in_target = false;
+    let mut in_target_v6 = false;
     for line in existing.lines() {
         let t = line.trim();
-        if t == format!("auto {clean}") {
+        if let Some(auto_rest) = t.strip_prefix("auto ") {
+            let mut others: Vec<&str> = auto_rest.split_whitespace().collect();
+            if others.contains(&clean) {
+                others.retain(|x| *x != clean);
+                if !others.is_empty() {
+                    kept_lines.push(format!("auto {}", others.join(" ")));
+                }
+                continue;
+            }
+        }
+        if t.starts_with(&format!("iface {clean} inet6 ")) {
+            in_target = false;
+            in_target_v6 = true;
+            kept_lines.push(line.to_string());
             continue;
         }
         if t.starts_with(&format!("iface {clean} ")) {
+            in_target_v6 = false;
             in_target = true;
             old_block.push(line.to_string());
+            continue;
+        }
+        if in_target_v6 {
+            kept_lines.push(line.to_string());
+            if t.is_empty() || t.starts_with("auto ") || t.starts_with("iface ") || t.starts_with("source") {
+                in_target_v6 = false;
+            }
             continue;
         }
         if in_target && (t.starts_with("auto ") || t.starts_with("iface ") || t.starts_with("source") || t.is_empty()) {
@@ -393,7 +444,13 @@ pub fn update_interface(name: &str, req: UpdateInterfaceRequest) -> Result<(), S
             }
         }
     }
-    if let Some(cmt) = req.comment.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.contains('\n')) {
+    for l in &old_block {
+        let t = l.trim();
+        if t.starts_with("vlan-raw-device ") || t.starts_with("dns-") || t.starts_with("up ") || t.starts_with("post-up ") || t.starts_with("pre-down ") {
+            new_stanza.push_str(&format!("    {t}\n"));
+        }
+    }
+    if let Some(cmt) = req.comment.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.contains('\n') && !s.contains('\r')) {
         new_stanza.push_str(&format!("    # {cmt}\n"));
     }
 
@@ -408,12 +465,19 @@ pub fn delete_interface(name: &str) -> Result<(), String> {
         return Err("Refusing to delete primary management interface (lo/vmbr0)".into());
     }
     let existing = read_staged_or_active();
-    let mut out = Vec::new();
+    let mut out: Vec<String> = Vec::new();
     let mut skip = false;
     for line in existing.lines() {
         let t = line.trim();
-        if t == format!("auto {clean}") {
-            continue;
+        if let Some(auto_rest) = t.strip_prefix("auto ") {
+            let mut others: Vec<&str> = auto_rest.split_whitespace().collect();
+            if others.contains(&clean) {
+                others.retain(|x| *x != clean);
+                if !others.is_empty() {
+                    out.push(format!("auto {}", others.join(" ")));
+                }
+                continue;
+            }
         }
         if t.starts_with(&format!("iface {clean} ")) {
             skip = true;
@@ -423,7 +487,7 @@ pub fn delete_interface(name: &str) -> Result<(), String> {
             skip = false;
         }
         if !skip {
-            out.push(line);
+            out.push(line.to_string());
         }
     }
     fs::write(NET_STAGED, format!("{}\n", out.join("\n"))).map_err(|e| e.to_string())

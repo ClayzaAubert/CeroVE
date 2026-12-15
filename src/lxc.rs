@@ -74,6 +74,10 @@ pub struct ContainerView {
     pub tty: u32,
     pub entrypoint: String,
     pub env_vars: Vec<String>,
+    pub hostname: String,
+    pub io_mbps: u64,
+    pub config_ipv4: String,
+    pub config_ipv6: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -235,6 +239,36 @@ pub fn validate_ip_addr(raw: &str, v6: bool) -> Result<String, String> {
     Ok(s.to_string())
 }
 
+fn read_ct_view_extras(name: &str) -> (String, u64, String, String) {
+    let mut hostname = name.to_string();
+    let mut io_mbps = 0u64;
+    let mut config_ipv4 = String::new();
+    let mut config_ipv6 = String::new();
+    if let Ok(cfg) = fs::read_to_string(format!("/var/lib/lxc/{name}/config")) {
+        for line in cfg.lines() {
+            let Some((k, v)) = line.trim().split_once('=') else { continue };
+            let k = k.trim();
+            let v = v.trim();
+            match k {
+                "lxc.uts.name" if !v.is_empty() => hostname = v.to_string(),
+                "lxc.cgroup2.io.max" => {
+                    if let Some(bps) = v
+                        .split_whitespace()
+                        .find_map(|tok| tok.strip_prefix("rbps="))
+                        .and_then(|n| n.parse::<u64>().ok())
+                    {
+                        io_mbps = bps / 1_048_576;
+                    }
+                }
+                "lxc.net.0.ipv4.address" => config_ipv4 = v.to_string(),
+                "lxc.net.0.ipv6.address" => config_ipv6 = v.to_string(),
+                _ => {}
+            }
+        }
+    }
+    (hostname, io_mbps, config_ipv4, config_ipv6)
+}
+
 fn build_container_view(
     name: String,
     state: String,
@@ -290,6 +324,7 @@ fn build_container_view(
     let (gw4, gw6, searchdomain, cpu_limit, cpu_units, mp_volumes) =
         read_ct_pve_meta(&name, &mounts);
     let (tty, entrypoint, env_vars) = read_ct_pve9_opts(&name);
+    let (hostname, io_mbps, config_ipv4, config_ipv6) = read_ct_view_extras(&name);
     ContainerView {
         ctid,
         name,
@@ -337,6 +372,10 @@ fn build_container_view(
         tty,
         entrypoint,
         env_vars,
+        hostname,
+        io_mbps,
+        config_ipv4,
+        config_ipv6,
     }
 }
 
@@ -391,22 +430,43 @@ pub fn parse_lxc_ls(output: &str) -> Vec<ContainerView> {
 }
 
 fn parse_lxc_ls_with_used(output: &str, used_ids: &mut HashSet<u32>) -> Vec<ContainerView> {
+    let is_autostart = |s: &str| {
+        s == "0" || s == "1" || s.eq_ignore_ascii_case("yes") || s.eq_ignore_ascii_case("no")
+    };
     let mut list = Vec::new();
     for line in output.lines().skip(1) {
         let cols: Vec<&str> = line.split_whitespace().collect();
         if cols.len() >= 4 {
             let name = cols[0].to_string();
             let state = cols[1].to_lowercase();
-            let ipv4 = cols[2].to_string();
-            let (ipv6, autostart_col, pid_opt) = if cols.len() >= 6 {
-                (
-                    cols[3].to_string(),
-                    cols[4],
-                    cols[5].parse::<u32>().ok(),
-                )
+            let last = cols[cols.len() - 1];
+            let (mid_end, autostart_col, pid_opt) = if cols.len() >= 5
+                && (last == "-" || last.parse::<u32>().is_ok())
+                && is_autostart(cols[cols.len() - 2])
+            {
+                (cols.len() - 2, cols[cols.len() - 2], last.parse::<u32>().ok())
+            } else if is_autostart(last) {
+                (cols.len() - 1, last, None)
+            } else if cols.len() >= 6 {
+                (4, cols[4], cols[5].parse::<u32>().ok())
             } else {
-                ("-".to_string(), cols[3], None)
+                (3, cols[3], None)
             };
+            let mut v4 = Vec::new();
+            let mut v6 = Vec::new();
+            for &raw_tok in &cols[2..mid_end] {
+                let tok = raw_tok.trim_end_matches(',');
+                if tok.is_empty() || tok == "-" {
+                    continue;
+                }
+                if tok.contains(':') {
+                    v6.push(tok.to_string());
+                } else {
+                    v4.push(tok.to_string());
+                }
+            }
+            let ipv4 = if v4.is_empty() { "-".into() } else { v4.join(", ") };
+            let ipv6 = if v6.is_empty() { "-".into() } else { v6.join(", ") };
             let autostart = autostart_col == "1" || autostart_col.eq_ignore_ascii_case("yes");
             let idx = list.len() as u32;
             list.push(build_container_view(name, state, ipv4, ipv6, autostart, pid_opt, idx, used_ids));
@@ -768,9 +828,9 @@ fn read_ct_config_meta(name: &str) -> (Option<u32>, u32, u64, u64, String, Strin
                     "lxc.apparmor.allow_nesting" if v == "1" => nesting = true,
                     "lxc.include" if v.contains("nesting.conf") => nesting = true,
                     "lxc.mount.entry" => {
-                        if v.starts_with("/dev/") {
+                        if v.starts_with("/dev/") && !v.starts_with("/dev/fuse") {
                             devices.push(v.to_string());
-                        } else {
+                        } else if !v.starts_with("/dev/fuse") {
                             mounts.push(v.to_string());
                         }
                     }
@@ -1014,8 +1074,8 @@ fn read_proc_net_bytes(pid: u32) -> u64 {
     total
 }
 
-fn read_ct_dns(_name: &str, rootfs_path: &str) -> String {
-    fs::read_to_string(format!("{rootfs_path}/etc/resolv.conf"))
+fn read_ct_dns(name: &str, rootfs_path: &str) -> String {
+    if let Some(found) = fs::read_to_string(format!("{rootfs_path}/etc/resolv.conf"))
         .ok()
         .map(|s| {
             s.lines()
@@ -1025,7 +1085,20 @@ fn read_ct_dns(_name: &str, rootfs_path: &str) -> String {
                 .join(", ")
         })
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "use host settings".into())
+    {
+        return found;
+    }
+    if let Some(cfg_dns) = fs::read_to_string(format!("/var/lib/lxc/{name}/config"))
+        .ok()
+        .and_then(|c| {
+            c.lines()
+                .find_map(|l| l.trim().strip_prefix("# cero-dns:").map(|v| v.trim().to_string()))
+        })
+        .filter(|s| !s.is_empty())
+    {
+        return cfg_dns;
+    }
+    "use host settings".into()
 }
 
 pub fn create_container(req: CreateContainerRequest) -> Result<(), String> {
@@ -1177,10 +1250,19 @@ pub fn create_container(req: CreateContainerRequest) -> Result<(), String> {
         req.ipv6_gateway.as_deref().map(str::trim),
         effective_dns.as_deref(),
     );
-    if let Some(pw) = req.password.as_deref().filter(|p| !p.is_empty() && !p.contains('\n')) {
-        let _ = Command::new("chroot")
-            .args([&orig_rootfs, "/bin/sh", "-c", &format!("echo 'root:{pw}' | chpasswd")])
-            .status();
+    if let Some(pw) = req.password.as_deref().filter(|p| !p.is_empty() && !p.contains('\n') && !p.contains('\r')) {
+        use std::io::Write;
+        use std::process::Stdio;
+        if let Ok(mut child) = Command::new("chroot")
+            .args([&orig_rootfs, "/usr/sbin/chpasswd"])
+            .stdin(Stdio::piped())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = writeln!(stdin, "root:{pw}");
+            }
+            let _ = child.wait();
+        }
     }
     if let Some(ssh_k) = req.ssh_key.as_deref().map(str::trim).filter(|k| !k.is_empty() && !k.contains('\n')) {
         let ssh_dir = Path::new(&orig_rootfs).join("root/.ssh");
@@ -1407,15 +1489,31 @@ pub fn update_container(name: &str, req: UpdateContainerRequest) -> Result<(), S
         let host_clean = sanitize_tag(h)?;
         updates.push(("lxc.uts.name", host_clean));
     }
-    if let Some(cores) = req.cores {
-        updates.push(("lxc.cgroup2.cpu.max", format!("{}00000 100000", cores.clamp(1, 64))));
-    }
-    if let Some(lim) = req.cpu_limit {
-        if lim > 0.0 {
-            let clamped = lim.clamp(0.05, 64.0);
-            let quota = ((clamped * 100_000.0).round() as u64).max(5_000);
-            updates.push(("lxc.cgroup2.cpu.max", format!("{quota} 100000")));
-        }
+    if req.cores.is_some() || req.cpu_limit.is_some() {
+        let existing_cores = raw
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.trim().split_once('=')?;
+                if k.trim() == "lxc.cgroup2.cpu.max" {
+                    v.split_whitespace().next()?.parse::<u64>().ok().map(|q| (q / 100_000).max(1) as u32)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(1);
+        let existing_lim = raw
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("# cero-cpulimit:")?.trim().parse::<f64>().ok())
+            .unwrap_or(0.0);
+        let eff_cores = req.cores.unwrap_or(existing_cores).clamp(1, 64);
+        let eff_lim = req.cpu_limit.unwrap_or(existing_lim);
+        let cpu_max_val = if eff_lim > 0.0 {
+            let quota = ((eff_lim.clamp(0.05, 64.0) * 100_000.0).round() as u64).max(5_000);
+            format!("{quota} 100000")
+        } else {
+            format!("{}00000 100000", eff_cores)
+        };
+        updates.push(("lxc.cgroup2.cpu.max", cpu_max_val));
     }
     if let Some(units) = req.cpu_units {
         updates.push(("lxc.cgroup2.cpu.weight", format!("{}", (units.clamp(8, 10000) / 10).clamp(1, 10000))));
@@ -1618,9 +1716,17 @@ pub fn update_container(name: &str, req: UpdateContainerRequest) -> Result<(), S
                 return Err(format!("Guest ID {cid} is already used by {owner}"));
             }
         }
-        lines.retain(|l| !l.trim().starts_with("# cero-ctid:") && !l.trim().starts_with("lxc.net.0.veth.pair"));
+        lines.retain(|l| {
+            let t = l.trim();
+            !t.starts_with("# cero-ctid:") && !(t.starts_with("lxc.net.") && t.contains(".veth.pair"))
+        });
         lines.push(format!("# cero-ctid: {cid}"));
         lines.push(format!("lxc.net.0.veth.pair = veth{cid}i0"));
+        for idx in 1..=7usize {
+            if lines.iter().any(|l| l.trim().starts_with(&format!("lxc.net.{idx}.type"))) {
+                lines.push(format!("lxc.net.{idx}.veth.pair = veth{cid}i{idx}"));
+            }
+        }
     }
     if let Some(dns_raw) = req.dns.as_deref().map(str::trim).filter(|s| !s.contains('\n')) {
         lines.retain(|l| !l.trim().starts_with("# cero-dns:"));
@@ -1654,11 +1760,15 @@ pub fn update_container(name: &str, req: UpdateContainerRequest) -> Result<(), S
         }
         let images_dir = crate::storage_pools::pool_root(Some(vmp.storage.as_str())).join("images");
         fs::create_dir_all(&images_dir).map_err(|e| format!("mkdir images failed: {e}"))?;
+        let pools = crate::storage_pools::list_pools();
         let mut idx = 0usize;
         let mp_raw = loop {
-            let cand = images_dir.join(format!("ct-{clean}-mp{idx}.raw"));
-            if !cand.exists() {
-                break cand;
+            let fname = format!("ct-{clean}-mp{idx}.raw");
+            let taken = pools
+                .iter()
+                .any(|p| crate::storage_pools::pool_root(Some(&p.id)).join("images").join(&fname).exists());
+            if !taken && !images_dir.join(&fname).exists() {
+                break images_dir.join(fname);
             }
             idx += 1;
         };
@@ -1759,12 +1869,16 @@ pub fn update_container(name: &str, req: UpdateContainerRequest) -> Result<(), S
     }
     if let Some(rm_dev) = req.remove_device_idx {
         let mut cur_dev = 0usize;
+        let mut removed_dri = false;
         lines.retain(|l| {
             if l.trim().starts_with("lxc.mount.entry") {
                 if let Some((_, val)) = l.split_once('=') {
                     let v = val.trim();
-                    if v.starts_with("/dev/") {
+                    if v.starts_with("/dev/") && !v.starts_with("/dev/fuse") {
                         let keep = cur_dev != rm_dev;
+                        if !keep && v.starts_with("/dev/dri") {
+                            removed_dri = true;
+                        }
                         cur_dev += 1;
                         return keep;
                     }
@@ -1772,6 +1886,9 @@ pub fn update_container(name: &str, req: UpdateContainerRequest) -> Result<(), S
             }
             true
         });
+        if removed_dri && !lines.iter().any(|l| l.contains("/dev/dri")) {
+            lines.retain(|l| l.trim() != "lxc.cgroup2.devices.allow = c 226:* rwm");
+        }
     }
     fs::write(&cfg_path, format!("{}\n", lines.join("\n"))).map_err(|e| e.to_string())?;
 
@@ -2029,6 +2146,14 @@ pub fn resize_ct_volume_opts(
     mode: &str,
 ) -> Result<String, String> {
     let clean = sanitize_tag(name)?;
+    {
+        let locks = RESIZE_LOCKS.get_or_init(|| Mutex::new(HashSet::new()));
+        let mut guard = locks.lock().map_err(|_| "Resize lock poisoned".to_string())?;
+        if !guard.insert(clean.clone()) {
+            return Err(format!("Disk resize already in progress for CT '{clean}' — wait for current operation to finish"));
+        }
+    }
+    let _resize_guard = ResizeLockGuard(clean.clone());
     let vol = volume.map(str::trim).filter(|s| !s.is_empty() && *s != "rootfs");
     if let Some(mp_tag) = vol {
         let (_, _, _, _, _, _, _, _, _, mounts, _, _, _, _) = read_ct_config_meta(&clean);
@@ -2041,14 +2166,6 @@ pub fn resize_ct_volume_opts(
         return resize_raw_loop_image(&clean, mp_tag, &raw_path, size_gb, mode.eq_ignore_ascii_case("set"));
     }
     let exact = mode.eq_ignore_ascii_case("set");
-    {
-        let locks = RESIZE_LOCKS.get_or_init(|| Mutex::new(HashSet::new()));
-        let mut guard = locks.lock().map_err(|_| "Resize lock poisoned".to_string())?;
-        if !guard.insert(clean.clone()) {
-            return Err(format!("Disk resize already in progress for CT '{clean}' — wait for current operation to finish"));
-        }
-    }
-    let _resize_guard = ResizeLockGuard(clean.clone());
 
     let (_, _, _, _, _, _, _, _, _, _, _, _, _, rootfs_path) = read_ct_config_meta(&clean);
 
@@ -2257,7 +2374,14 @@ fn resize_raw_loop_image(clean: &str, label: &str, img_path: &str, size_gb: u64,
         if find_ct_pid(clean).is_some() || active_loop.is_some() {
             return Err(format!("Stop CT '{clean}' before shrinking {label} from {cur_gb} GiB to {target_gb} GiB"));
         }
-        let _ = Command::new("e2fsck").args(["-f", "-y", img_path]).output();
+        let fsck = Command::new("e2fsck").args(["-f", "-y", img_path]).output().map_err(|e| e.to_string())?;
+        if !matches!(fsck.status.code(), Some(0) | Some(1)) {
+            return Err(format!(
+                "e2fsck failed before shrink ({}): {}",
+                fsck.status,
+                String::from_utf8_lossy(&fsck.stderr).trim()
+            ));
+        }
         let r = Command::new("resize2fs").args([img_path, &format!("{target_gb}G")]).output().map_err(|e| e.to_string())?;
         if !r.status.success() { return Err(String::from_utf8_lossy(&r.stderr).trim().to_string()); }
         let t = Command::new("truncate").args(["-s", &format!("{target_gb}G"), img_path]).output().map_err(|e| e.to_string())?;
@@ -2271,7 +2395,14 @@ fn resize_raw_loop_image(clean: &str, label: &str, img_path: &str, size_gb: u64,
         let r = Command::new("resize2fs").arg(&loop_dev).output().map_err(|e| e.to_string())?;
         if !r.status.success() { return Err(String::from_utf8_lossy(&r.stderr).trim().to_string()); }
     } else {
-        let _ = Command::new("e2fsck").args(["-f", "-p", img_path]).output();
+        let fsck = Command::new("e2fsck").args(["-f", "-p", img_path]).output().map_err(|e| e.to_string())?;
+        if !matches!(fsck.status.code(), Some(0) | Some(1)) {
+            return Err(format!(
+                "e2fsck failed before resize ({}): {}",
+                fsck.status,
+                String::from_utf8_lossy(&fsck.stderr).trim()
+            ));
+        }
         let r = Command::new("resize2fs").arg(img_path).output().map_err(|e| e.to_string())?;
         if !r.status.success() { return Err(String::from_utf8_lossy(&r.stderr).trim().to_string()); }
     }
@@ -2390,16 +2521,24 @@ pub fn clone_container_opts(
             .lines()
             .filter(|l| {
                 let t = l.trim();
+                let is_net_reset = (0..=7usize).any(|idx| {
+                    t.starts_with(&format!("lxc.net.{idx}.veth.pair"))
+                        || t.starts_with(&format!("lxc.net.{idx}.hwaddr"))
+                });
                 t != "# cero-template"
                     && t != "# cero-protection: 1"
                     && !t.starts_with("# cero-ctid:")
-                    && !t.starts_with("lxc.net.0.veth.pair")
-                    && !t.starts_with("lxc.net.0.hwaddr")
+                    && !is_net_reset
             })
             .map(String::from)
             .collect();
         cleaned.push(format!("# cero-ctid: {new_id}"));
         cleaned.push(format!("lxc.net.0.veth.pair = veth{new_id}i0"));
+        for idx in 1..=7usize {
+            if cleaned.iter().any(|l| l.trim().starts_with(&format!("lxc.net.{idx}.type"))) {
+                cleaned.push(format!("lxc.net.{idx}.veth.pair = veth{new_id}i{idx}"));
+            }
+        }
         let _ = fs::write(&cfg_path, format!("{}\n", cleaned.join("\n")));
     }
     Ok(format!("Cloned CT '{s}' to '{d}' (ID {new_id})"))
@@ -2573,6 +2712,11 @@ pub fn container_action(name: &str, action: &str) -> Result<(), String> {
     }
     let mut applied_cpuset = false;
     if action == "start" {
+        if let Ok(raw_cfg) = fs::read_to_string(format!("/var/lib/lxc/{clean}/config")) {
+            if raw_cfg.lines().any(|l| l.trim() == "# cero-template") {
+                return Err(format!("CT '{clean}' is a template; clone it before starting"));
+            }
+        }
         // Ensure lxcfs is active so /proc/meminfo, /proc/cpuinfo, /proc/stat & /sys cpu reflect CT quotas (1:1 Proxmox)
         if Path::new("/usr/bin/lxcfs").exists() && !Path::new("/var/lib/lxcfs/proc/meminfo").exists() {
             let _ = Command::new("systemctl").args(["start", "lxcfs.service"]).status();
@@ -2980,17 +3124,29 @@ pub fn create_ct_snapshot_named(name: &str, snap_name: Option<&str>) -> Result<(
             return Err(format!("Snapshot '{sid}' already exists for CT '{clean}'"));
         }
         fs::create_dir_all(&sdir).map_err(|e| e.to_string())?;
+        let was_running = find_ct_pid(&clean).is_some();
+        if was_running {
+            let _ = Command::new("lxc-freeze").args(["-n", &clean]).status();
+        }
         let _ = Command::new("sync").status();
         let dst_raw = sdir.join("rootfs.raw");
         let dst_raw_str = dst_raw.to_string_lossy().to_string();
         let cp = Command::new("cp")
             .args(["--reflink=auto", "--sparse=always", &rootfs_path, &dst_raw_str])
             .output();
-        if !matches!(cp, Ok(ref o) if o.status.success()) {
-            if let Err(e) = fs::copy(&rootfs_path, &dst_raw) {
+        let copy_res = if matches!(cp, Ok(ref o) if o.status.success()) {
+            Ok(())
+        } else {
+            fs::copy(&rootfs_path, &dst_raw).map(|_| ()).map_err(|e| {
                 let _ = fs::remove_dir_all(&sdir);
-                return Err(format!("Snapshot copy failed: {e}"));
+                format!("Snapshot copy failed: {e}")
+            })
+        };
+        if let Err(err) = copy_res {
+            if was_running {
+                let _ = Command::new("lxc-unfreeze").args(["-n", &clean]).status();
             }
+            return Err(err);
         }
         let cfg_src = format!("/var/lib/lxc/{clean}/config");
         if Path::new(&cfg_src).exists() {
@@ -3010,6 +3166,9 @@ pub fn create_ct_snapshot_named(name: &str, snap_name: Option<&str>) -> Result<(
                     let _ = fs::copy(cols[1], &dst_mp);
                 }
             }
+        }
+        if was_running {
+            let _ = Command::new("lxc-unfreeze").args(["-n", &clean]).status();
         }
         return Ok(());
     }
@@ -3050,9 +3209,28 @@ pub fn rollback_ct_snapshot(name: &str, snap_id: &str) -> Result<String, String>
     let sdir = ct_snaps_dir(&clean).join(&sid);
     let snap_raw = sdir.join("rootfs.raw");
     if snap_raw.is_file() {
-        let (_, _, _, _, _, _, _, _, _, _, _, _, _, rootfs_path) = read_ct_config_meta(&clean);
+        let snap_cfg = sdir.join("config");
+        let snap_rootfs_path = if snap_cfg.is_file() {
+            fs::read_to_string(&snap_cfg).ok().and_then(|c| {
+                c.lines().find_map(|l| {
+                    let (k, v) = l.trim().split_once('=')?;
+                    if k.trim() == "lxc.rootfs.path" {
+                        Some(v.trim().strip_prefix("loop:").unwrap_or(v.trim()).to_string())
+                    } else {
+                        None
+                    }
+                })
+            })
+        } else {
+            None
+        };
+        let (_, _, _, _, _, _, _, _, _, _, _, _, _, cur_rootfs_path) = read_ct_config_meta(&clean);
+        let rootfs_path = snap_rootfs_path.unwrap_or(cur_rootfs_path);
         if !rootfs_path.ends_with(".raw") {
             return Err(format!("CT '{clean}' rootfs is not a .raw image ({rootfs_path})"));
+        }
+        if let Some(p) = Path::new(&rootfs_path).parent() {
+            let _ = fs::create_dir_all(p);
         }
         let snap_raw_str = snap_raw.to_string_lossy().to_string();
         let cp = Command::new("cp")
@@ -3061,7 +3239,6 @@ pub fn rollback_ct_snapshot(name: &str, snap_id: &str) -> Result<String, String>
         if !matches!(cp, Ok(ref o) if o.status.success()) {
             fs::copy(&snap_raw, &rootfs_path).map_err(|e| format!("Rollback copy failed: {e}"))?;
         }
-        let snap_cfg = sdir.join("config");
         if snap_cfg.is_file() {
             let _ = fs::copy(&snap_cfg, format!("/var/lib/lxc/{clean}/config"));
         }
@@ -3072,6 +3249,9 @@ pub fn rollback_ct_snapshot(name: &str, snap_id: &str) -> Result<String, String>
             if cols.len() >= 2 {
                 let src_mp = sdir.join(format!("{}.raw", cols[0]));
                 if src_mp.is_file() {
+                    if let Some(p) = Path::new(cols[1]).parent() {
+                        let _ = fs::create_dir_all(p);
+                    }
                     let src_mp_str = src_mp.to_string_lossy().to_string();
                     let cp_mp = Command::new("cp")
                         .args(["--reflink=auto", "--sparse=always", &src_mp_str, cols[1]])
@@ -3184,5 +3364,20 @@ lxc.net.1.ipv4.address = 10.10.0.5/24
         assert!(fuse);
         assert_eq!(console_mode, "shell");
         assert_eq!(nics, vec!["net1|eth1|vmbr1|10.10.0.5/24||30||||"]);
+    }
+
+    #[test]
+    fn parses_lxc_ls_with_multi_ips() {
+        let sample = "NAME STATE IPV4 IPV6 AUTOSTART PID\nweb RUNNING 192.168.100.10, 10.0.0.2 fe80::1 1 2048\ndb STOPPED - - 0 -\n";
+        let cts = parse_lxc_ls(sample);
+        assert_eq!(cts.len(), 2);
+        let web = cts.iter().find(|c| c.name == "web").unwrap();
+        assert_eq!(web.ipv4, "192.168.100.10, 10.0.0.2");
+        assert_eq!(web.ipv6, "fe80::1");
+        assert!(web.autostart);
+        let db = cts.iter().find(|c| c.name == "db").unwrap();
+        assert_eq!(db.ipv4, "-");
+        assert_eq!(db.ipv6, "-");
+        assert!(!db.autostart);
     }
 }

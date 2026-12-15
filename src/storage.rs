@@ -102,11 +102,14 @@ pub struct PoolVolumeEntry {
 }
 
 pub fn images_dir_for(storage: Option<&str>) -> std::path::PathBuf {
-    crate::storage_pools::pool_root(storage).join("images")
+    crate::storage_pools::pool_root_checked(storage).unwrap_or_else(|_| crate::storage_pools::pool_root(None)).join("images")
 }
 
 pub fn list_pool_volumes_in(storage: Option<&str>) -> Vec<PoolVolumeEntry> {
-    let dir = images_dir_for(storage);
+    let Ok(root) = crate::storage_pools::pool_root_checked(storage) else {
+        return Vec::new();
+    };
+    let dir = root.join("images");
     let _ = fs::create_dir_all(&dir);
     let mut owners: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let pool_id = storage.unwrap_or("local");
@@ -114,6 +117,10 @@ pub fn list_pool_volumes_in(storage: Option<&str>) -> Vec<PoolVolumeEntry> {
         let vm_lbl = format!("VM {} ({})", v.config.id, v.config.name);
         if v.config.storage == pool_id {
             owners.insert(format!("vm-{}.qcow2", v.config.id), vm_lbl.clone());
+        }
+        if pool_id == "local" {
+            owners.insert(format!("vm-{}-cloudinit.iso", v.config.id), vm_lbl.clone());
+            owners.insert(format!("vm-{}-efivars.fd", v.config.id), vm_lbl.clone());
         }
         for (idx, _) in v.config.extra_disks.iter().enumerate() {
             let (st, _) = crate::kvm::extra_disk_storage_and_bus(&v.config, idx);
@@ -124,13 +131,19 @@ pub fn list_pool_volumes_in(storage: Option<&str>) -> Vec<PoolVolumeEntry> {
     }
     for c in crate::lxc::list_containers().unwrap_or_default() {
         let ct_lbl = format!("CT {} ({})", c.ctid, c.name);
-        if let Some(fnm) = std::path::Path::new(&c.rootfs_path).file_name().and_then(|s| s.to_str()) {
-            owners.insert(fnm.to_string(), ct_lbl.clone());
+        let rp = std::path::Path::new(&c.rootfs_path);
+        if rp.parent() == Some(dir.as_path()) {
+            if let Some(fnm) = rp.file_name().and_then(|s| s.to_str()) {
+                owners.insert(fnm.to_string(), ct_lbl.clone());
+            }
         }
         for row in c.mp_volumes {
             if let Some(p) = row.split('|').nth(1) {
-                if let Some(fnm) = std::path::Path::new(p).file_name().and_then(|s| s.to_str()) {
-                    owners.insert(fnm.to_string(), ct_lbl.clone());
+                let mp_p = std::path::Path::new(p);
+                if mp_p.parent() == Some(dir.as_path()) {
+                    if let Some(fnm) = mp_p.file_name().and_then(|s| s.to_str()) {
+                        owners.insert(fnm.to_string(), ct_lbl.clone());
+                    }
                 }
             }
         }
@@ -158,6 +171,7 @@ pub fn list_pool_volumes_in(storage: Option<&str>) -> Vec<PoolVolumeEntry> {
 }
 
 pub fn delete_orphan_volume_in(storage: Option<&str>, filename: &str) -> Result<(), String> {
+    let root = crate::storage_pools::pool_root_checked(storage)?;
     let clean = sanitize_filename(filename)?;
     let vols = list_pool_volumes_in(storage);
     if let Some(v) = vols.iter().find(|v| v.filename == clean) {
@@ -165,7 +179,7 @@ pub fn delete_orphan_volume_in(storage: Option<&str>, filename: &str) -> Result<
             return Err(format!("Volume '{clean}' is still attached to {own}"));
         }
     }
-    fs::remove_file(images_dir_for(storage).join(&clean)).map_err(|e| e.to_string())
+    fs::remove_file(root.join("images").join(&clean)).map_err(|e| e.to_string())
 }
 
 #[derive(Debug, Clone, Serialize)]

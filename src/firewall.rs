@@ -231,16 +231,26 @@ pub fn render_nftables_ruleset_full(
     render_nftables_ruleset_v2(rules, aliases, groups, &[], &FwOptions::default())
 }
 
+fn is_valid_ip_cidr(s: &str, v6: bool) -> bool {
+    let Some((ip, pfx)) = s.split_once('/') else { return false };
+    if v6 {
+        ip.parse::<std::net::Ipv6Addr>().is_ok() && pfx.parse::<u8>().map(|n| n <= 128).unwrap_or(false)
+    } else {
+        ip.parse::<std::net::Ipv4Addr>().is_ok() && pfx.parse::<u8>().map(|n| n <= 32).unwrap_or(false)
+    }
+}
+
 fn expand_addr_prefixes(
     target_ip: &str,
     dir_kw: &str,
     aliases: &[FwAlias],
     ipsets: &[FwIpSet],
-) -> Vec<String> {
-    if target_ip.is_empty() {
-        return vec![String::new()];
+) -> Vec<(String, bool)> {
+    let clean = target_ip.trim();
+    if clean.is_empty() || clean.eq_ignore_ascii_case("any") {
+        return vec![(String::new(), false), (String::new(), true)].into_iter().take(1).collect();
     }
-    if let Some(set_name) = target_ip.strip_prefix('+') {
+    if let Some(set_name) = clean.strip_prefix('+') {
         let Some(set) = ipsets.iter().find(|s| s.name == set_name) else {
             return Vec::new();
         };
@@ -248,30 +258,35 @@ fn expand_addr_prefixes(
             .cidrs
             .iter()
             .map(String::as_str)
-            .filter(|c| !c.contains(':'))
+            .filter(|c| !c.contains(':') && (c.parse::<std::net::Ipv4Addr>().is_ok() || is_valid_ip_cidr(c, false)))
             .collect();
         let v6: Vec<&str> = set
             .cidrs
             .iter()
             .map(String::as_str)
-            .filter(|c| c.contains(':'))
+            .filter(|c| c.contains(':') && (c.parse::<std::net::Ipv6Addr>().is_ok() || is_valid_ip_cidr(c, true)))
             .collect();
         let mut out = Vec::new();
         if !v4.is_empty() {
-            out.push(format!("ip {dir_kw} {{ {} }} ", v4.join(", ")));
+            out.push((format!("ip {dir_kw} {{ {} }} ", v4.join(", ")), false));
         }
         if !v6.is_empty() {
-            out.push(format!("ip6 {dir_kw} {{ {} }} ", v6.join(", ")));
+            out.push((format!("ip6 {dir_kw} {{ {} }} ", v6.join(", ")), true));
         }
         return out;
     }
     let resolved = aliases
         .iter()
-        .find(|a| a.name == target_ip)
+        .find(|a| a.name == clean)
         .map(|a| a.cidr.as_str())
-        .unwrap_or(target_ip);
-    let fam = if resolved.contains(':') { "ip6" } else { "ip" };
-    vec![format!("{fam} {dir_kw} {resolved} ")]
+        .unwrap_or(clean);
+    if resolved.parse::<std::net::Ipv4Addr>().is_ok() || is_valid_ip_cidr(resolved, false) {
+        vec![(format!("ip {dir_kw} {resolved} "), false)]
+    } else if resolved.parse::<std::net::Ipv6Addr>().is_ok() || is_valid_ip_cidr(resolved, true) {
+        vec![(format!("ip6 {dir_kw} {resolved} "), true)]
+    } else {
+        Vec::new()
+    }
 }
 
 pub fn render_nftables_ruleset_v2(
@@ -333,20 +348,25 @@ pub fn render_nftables_ruleset_v3(
 
     let policy_in_base = if opts.policy_in == "DROP" { "drop" } else { "accept" };
     let policy_out_base = if opts.policy_out == "DROP" { "drop" } else { "accept" };
+    let log_drop = !opts.log_level.eq_ignore_ascii_case("nolog");
 
-    // Key: (if_match_pattern, chain_iface_id, dir_tag)
-    let mut guest_chains: std::collections::BTreeMap<(String, String, String), Vec<String>> = std::collections::BTreeMap::new();
+    // Key: (is_wildcard, if_match_pattern, chain_iface_id, dir_tag) — exact NICs jump before wildcards
+    let mut guest_chains: std::collections::BTreeMap<(bool, String, String, String), Vec<String>> = std::collections::BTreeMap::new();
 
     let mut out = format!(
-        "table inet cero_fw\ndelete table inet cero_fw\ntable inet cero_fw {{\n  chain input {{\n    type filter hook input priority 0; policy {policy_in_base};\n    iif \"lo\" accept\n    ct state established,related accept\n    tcp dport {{ 22, 8006 }} accept\n"
+        "table inet cero_fw\ndelete table inet cero_fw\ntable bridge cero_fw_bridge\ndelete table bridge cero_fw_bridge\ntable inet cero_fw {{\n  chain input {{\n    type filter hook input priority 0; policy {policy_in_base};\n    iif \"lo\" accept\n    ct state established,related accept\n    tcp dport {{ 22, 8006 }} accept\n"
     );
     for raw in rules.iter().filter(|r| r.enabled && r.scope == "datacenter" && r.direction == "IN") {
         let r = expand_rule(raw);
-        for addr_p in expand_addr_prefixes(&r.target_ip, "saddr", aliases, ipsets) {
-            out.push_str(&format_nft_rule(&r, &addr_p));
+        for (addr_p, is_v6) in expand_addr_prefixes(&r.target_ip, "saddr", aliases, ipsets) {
+            let any_addr = addr_p.is_empty();
+            out.push_str(&format_nft_rule(&r, &addr_p, any_addr, is_v6, log_drop));
         }
     }
     if opts.policy_in == "REJECT" {
+        if log_drop {
+            out.push_str("    limit rate 5/second log prefix \"cero_fw DROP: \"\n");
+        }
         out.push_str("    reject\n");
     }
     out.push_str("  }\n  chain forward {\n    type filter hook forward priority 0; policy accept;\n    ct state established,related accept\n");
@@ -360,15 +380,18 @@ pub fn render_nftables_ruleset_v3(
         let dir_kw = if r.direction == "IN" { "saddr" } else { "daddr" };
         let match_if: String = r.iface.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '*')).collect();
         let chain_if = match_if.replace('*', "all");
+        let is_wild = match_if.contains('*');
         if !match_if.is_empty() {
             let dir_tag = if r.direction == "IN" { "in" } else { "out" };
-            let entry = guest_chains.entry((match_if, chain_if, dir_tag.to_string())).or_default();
-            for addr_p in expand_addr_prefixes(&r.target_ip, dir_kw, aliases, ipsets) {
-                entry.push(format_nft_rule(&r, &addr_p));
+            let entry = guest_chains.entry((is_wild, match_if, chain_if, dir_tag.to_string())).or_default();
+            for (addr_p, is_v6) in expand_addr_prefixes(&r.target_ip, dir_kw, aliases, ipsets) {
+                let any_addr = addr_p.is_empty();
+                entry.push(format_nft_rule(&r, &addr_p, any_addr, is_v6, log_drop));
             }
         } else {
-            for addr_p in expand_addr_prefixes(&r.target_ip, dir_kw, aliases, ipsets) {
-                out.push_str(&format_nft_rule(&r, &addr_p));
+            for (addr_p, is_v6) in expand_addr_prefixes(&r.target_ip, dir_kw, aliases, ipsets) {
+                let any_addr = addr_p.is_empty();
+                out.push_str(&format_nft_rule(&r, &addr_p, any_addr, is_v6, log_drop));
             }
         }
     }
@@ -390,12 +413,15 @@ pub fn render_nftables_ruleset_v3(
                     .lines()
                     .find_map(|l| l.trim().strip_prefix("# cero-ctid:").map(|s| s.trim().to_string()))
                     .filter(|s| s.chars().all(|c| c.is_ascii_digit()))?;
-                let mac = cfg.lines().find_map(|l| {
-                    l.trim()
-                        .split_once('=')
-                        .filter(|(k, _)| k.trim() == "lxc.net.0.hwaddr")
-                        .map(|(_, v)| v.trim().to_string())
-                })?;
+                let mac = cfg
+                    .lines()
+                    .find_map(|l| {
+                        l.trim()
+                            .split_once('=')
+                            .filter(|(k, _)| k.trim() == "lxc.net.0.hwaddr")
+                            .map(|(_, v)| v.trim().to_string())
+                    })
+                    .unwrap_or_else(|| crate::kvm::default_mac_for_id(cid.parse().unwrap_or(100), 0));
                 if mac.len() == 17 {
                     return Some((format!("veth{cid}i0"), mac));
                 }
@@ -412,29 +438,41 @@ pub fn render_nftables_ruleset_v3(
             let chain_if = match_if.replace('*', "all");
             if gopt.macfilter {
                 if let Some((if0, mac0)) = resolve_guest_net0_mac(scope) {
-                    let entry = guest_chains.entry((match_if.clone(), chain_if.clone(), "out".into())).or_default();
+                    let entry = guest_chains.entry((true, match_if.clone(), chain_if.clone(), "out".into())).or_default();
                     entry.insert(0, format!("    iifname \"{if0}\" ether saddr != {} drop\n", mac0.to_lowercase()));
                 }
             }
             if gopt.policy_in != "ACCEPT" {
-                let entry = guest_chains.entry((match_if.clone(), chain_if.clone(), "in".into())).or_default();
+                let entry = guest_chains.entry((true, match_if.clone(), chain_if.clone(), "in".into())).or_default();
                 if gopt.dhcp {
                     entry.push("    udp dport 68 accept\n".into());
+                }
+                if log_drop {
+                    entry.push("    limit rate 5/second log prefix \"cero_fw DROP: \"\n".into());
                 }
                 entry.push(if gopt.policy_in == "REJECT" { "    reject\n".into() } else { "    drop\n".into() });
             }
             if gopt.policy_out != "ACCEPT" {
-                let entry = guest_chains.entry((match_if, chain_if, "out".into())).or_default();
+                let entry = guest_chains.entry((true, match_if, chain_if, "out".into())).or_default();
                 if gopt.dhcp {
                     entry.push("    udp dport 67 accept\n".into());
+                }
+                if log_drop {
+                    entry.push("    limit rate 5/second log prefix \"cero_fw DROP: \"\n".into());
                 }
                 entry.push(if gopt.policy_out == "REJECT" { "    reject\n".into() } else { "    drop\n".into() });
             }
         }
     }
-    for (match_if, chain_if, dir_tag) in guest_chains.keys() {
-        let hook_if = if dir_tag == "in" { "oifname" } else { "iifname" };
-        out.push_str(&format!("    {hook_if} \"{match_if}\" jump guest_{chain_if}_{dir_tag}\n"));
+    let non_mac_guest_jumps: Vec<String> = guest_chains
+        .iter()
+        .map(|((_, match_if, chain_if, dir_tag), _)| {
+            let hook_if = if dir_tag == "in" { "oifname" } else { "iifname" };
+            format!("    {hook_if} \"{match_if}\" jump guest_{chain_if}_{dir_tag}\n")
+        })
+        .collect();
+    for j in &non_mac_guest_jumps {
+        out.push_str(j);
     }
     out.push_str(&format!(
         "  }}\n  chain output {{\n    type filter hook output priority 0; policy {policy_out_base};\n"
@@ -444,15 +482,31 @@ pub fn render_nftables_ruleset_v3(
     }
     for raw in rules.iter().filter(|r| r.enabled && r.scope == "datacenter" && r.direction == "OUT") {
         let r = expand_rule(raw);
-        for addr_p in expand_addr_prefixes(&r.target_ip, "daddr", aliases, ipsets) {
-            out.push_str(&format_nft_rule(&r, &addr_p));
+        for (addr_p, is_v6) in expand_addr_prefixes(&r.target_ip, "daddr", aliases, ipsets) {
+            let any_addr = addr_p.is_empty();
+            out.push_str(&format_nft_rule(&r, &addr_p, any_addr, is_v6, log_drop));
         }
     }
     if opts.policy_out == "REJECT" {
         out.push_str("    reject\n");
     }
     out.push_str("  }\n");
-    for ((_match_if, chain_if, dir_tag), chain_rules) in guest_chains {
+    for ((_, _match_if, chain_if, dir_tag), chain_rules) in &guest_chains {
+        out.push_str(&format!("  chain guest_{chain_if}_{dir_tag} {{\n"));
+        for line in chain_rules {
+            if !line.contains("ether saddr") {
+                out.push_str(line);
+            }
+        }
+        out.push_str("  }\n");
+    }
+    out.push_str("}\ntable bridge cero_fw_bridge {\n  chain forward {\n    type filter hook forward priority 0; policy accept;\n");
+    for ((_, match_if, chain_if, dir_tag), _) in &guest_chains {
+        let hook_if = if dir_tag == "in" { "oifname" } else { "iifname" };
+        out.push_str(&format!("    {hook_if} \"{match_if}\" jump guest_{chain_if}_{dir_tag}\n"));
+    }
+    out.push_str("  }\n");
+    for ((_, _match_if, chain_if, dir_tag), chain_rules) in guest_chains {
         out.push_str(&format!("  chain guest_{chain_if}_{dir_tag} {{\n"));
         for line in chain_rules {
             out.push_str(&line);
@@ -463,21 +517,29 @@ pub fn render_nftables_ruleset_v3(
     out
 }
 
-fn format_nft_rule(r: &FirewallRule, prefix: &str) -> String {
+fn format_nft_rule(r: &FirewallRule, prefix: &str, any_addr: bool, is_v6: bool, log_drop: bool) -> String {
+    if !any_addr && ((r.protocol == "icmp" && is_v6) || (r.protocol == "icmpv6" && !is_v6)) {
+        return String::new();
+    }
     let verdict = r.action.to_lowercase();
-    let port = r.port.trim();
+    let log_prefix = if log_drop && matches!(verdict.as_str(), "drop" | "reject") {
+        "limit rate 5/second log prefix \"cero_fw DROP: \" "
+    } else {
+        ""
+    };
+    let port: String = r.port.chars().filter(|c| !c.is_whitespace()).collect();
     if (r.protocol == "tcp" || r.protocol == "udp")
         && !port.is_empty()
         && port != "any"
-        && port.chars().all(|c| c.is_ascii_digit() || c == ',' || c == '-' || c == ' ')
+        && port.chars().all(|c| c.is_ascii_digit() || c == ',' || c == '-')
     {
-        format!("    {prefix}{} dport {{ {} }} {}\n", r.protocol, port, verdict)
+        format!("    {prefix}{} dport {{ {} }} {log_prefix}{verdict}\n", r.protocol, port)
     } else if r.protocol == "icmp" {
-        format!("    {prefix}ip protocol icmp {}\n", verdict)
+        format!("    {prefix}ip protocol icmp {log_prefix}{verdict}\n")
     } else if r.protocol == "icmpv6" {
-        format!("    {prefix}ip6 nexthdr icmpv6 {}\n", verdict)
+        format!("    {prefix}ip6 nexthdr icmpv6 {log_prefix}{verdict}\n")
     } else {
-        format!("    {prefix}meta l4proto {} {}\n", r.protocol, verdict)
+        format!("    {prefix}meta l4proto {} {log_prefix}{verdict}\n", r.protocol)
     }
 }
 
@@ -517,6 +579,8 @@ pub struct FwOptions {
     pub policy_in: String,
     #[serde(default = "default_fw_accept")]
     pub policy_out: String,
+    #[serde(default = "default_fw_log_level")]
+    pub log_level: String,
 }
 
 fn default_fw_true() -> bool {
@@ -525,6 +589,9 @@ fn default_fw_true() -> bool {
 fn default_fw_accept() -> String {
     "ACCEPT".into()
 }
+fn default_fw_log_level() -> String {
+    "nolog".into()
+}
 
 impl Default for FwOptions {
     fn default() -> Self {
@@ -532,6 +599,7 @@ impl Default for FwOptions {
             enabled: true,
             policy_in: "ACCEPT".into(),
             policy_out: "ACCEPT".into(),
+            log_level: "nolog".into(),
         }
     }
 }
@@ -614,6 +682,12 @@ pub fn save_fw_options(mut opts: FwOptions) -> Result<FwOptions, String> {
     };
     opts.policy_in = norm(&opts.policy_in)?;
     opts.policy_out = norm(&opts.policy_out)?;
+    opts.log_level = match opts.log_level.trim().to_lowercase().as_str() {
+        "emerg" | "alert" | "crit" | "err" | "warning" | "notice" | "info" | "debug" => {
+            opts.log_level.trim().to_lowercase()
+        }
+        _ => "nolog".into(),
+    };
     fs::write(
         fw_options_path(),
         serde_json::to_string_pretty(&opts).map_err(|e| e.to_string())?,
@@ -752,12 +826,23 @@ pub fn list_security_groups() -> Vec<FwSecurityGroup> {
 pub fn add_security_group(name: &str, protocol: &str, ports: &str, comment: &str) -> Result<Vec<FwSecurityGroup>, String> {
     ensure_dirs()?;
     let n = crate::kvm::sanitize_tag(name)?;
+    let proto = protocol.trim().to_lowercase();
+    if !matches!(proto.as_str(), "tcp" | "udp" | "icmp" | "icmpv6") {
+        return Err("Security group protocol must be tcp, udp, icmp, or icmpv6".into());
+    }
+    let clean_ports: String = ports.chars().filter(|c| !c.is_whitespace()).collect();
+    if clean_ports != "any"
+        && !clean_ports.is_empty()
+        && !clean_ports.chars().all(|c| c.is_ascii_digit() || c == ',' || c == '-')
+    {
+        return Err("Security group ports must be digits, commas, ranges, or 'any'".into());
+    }
     let mut list = list_security_groups();
     list.retain(|g| g.name != n);
     list.push(FwSecurityGroup {
         name: n,
-        protocol: protocol.trim().to_lowercase(),
-        ports: ports.trim().into(),
+        protocol: proto,
+        ports: if clean_ports.is_empty() { "any".into() } else { clean_ports },
         comment: comment.trim().into(),
     });
     fs::write(groups_path(), serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
@@ -880,6 +965,7 @@ mod tests {
                 enabled: true,
                 policy_in: "DROP".into(),
                 policy_out: "ACCEPT".into(),
+                log_level: "nolog".into(),
             },
         );
         assert!(txt.contains("policy drop;"));
@@ -889,5 +975,18 @@ mod tests {
         assert!(txt.contains("oifname \"tap105i*\" jump guest_tap105iall_in"));
         assert!(txt.contains("chain guest_tap105iall_in"));
         assert!(txt.contains("tcp dport { 3306 } drop"));
+        let logged = render_nftables_ruleset_v2(
+            &[],
+            &[],
+            &[],
+            &[],
+            &FwOptions {
+                enabled: true,
+                policy_in: "REJECT".into(),
+                policy_out: "ACCEPT".into(),
+                log_level: "info".into(),
+            },
+        );
+        assert!(logged.contains("log prefix \"cero_fw DROP: \""));
     }
 }

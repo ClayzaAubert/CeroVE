@@ -65,19 +65,34 @@ fn save_custom_pools(list: &[StoragePool]) -> Result<(), String> {
 }
 
 pub fn pool_root(storage_id: Option<&str>) -> std::path::PathBuf {
+    pool_root_checked(storage_id).unwrap_or_else(|_| std::path::PathBuf::from(DATA_ROOT))
+}
+
+pub fn pool_root_checked(storage_id: Option<&str>) -> Result<std::path::PathBuf, String> {
     let id = storage_id.map(str::trim).unwrap_or("local");
     if id.is_empty() || id == "local" {
-        return std::path::PathBuf::from(DATA_ROOT);
+        return Ok(std::path::PathBuf::from(DATA_ROOT));
     }
-    if let Some(p) = load_custom_pools().into_iter().find(|p| p.id == id) {
-        if !p.mountpoint.is_empty() && !p.mountpoint.starts_with("/dev/") {
-            return std::path::PathBuf::from(p.mountpoint);
-        }
+    let p = load_custom_pools()
+        .into_iter()
+        .find(|p| p.id == id)
+        .ok_or_else(|| format!("Storage pool '{id}' not found"))?;
+    if !p.enabled {
+        return Err(format!("Storage pool '{id}' is disabled"));
     }
-    std::path::PathBuf::from(DATA_ROOT)
+    if p.kind == "lvmthin" || p.kind == "rbd" || p.mountpoint.starts_with("/dev/") || p.mountpoint.starts_with("rbd:") {
+        return Err(format!("Storage pool '{id}' ({}) is block/object storage, not file-backed", p.kind));
+    }
+    if p.mountpoint.is_empty() {
+        return Err(format!("Storage pool '{id}' has no mountpoint"));
+    }
+    Ok(std::path::PathBuf::from(p.mountpoint))
 }
 
 fn mount_usage(path: &str) -> (u64, u64) {
+    if path.starts_with("/dev/") || path.starts_with("rbd:") || path.is_empty() {
+        return (0, 0);
+    }
     let Ok(out) = Command::new("df").args(["-B1", "--output=used,size", path]).output() else {
         return (0, 0);
     };
@@ -95,6 +110,40 @@ fn mount_usage(path: &str) -> (u64, u64) {
     (0, 0)
 }
 
+fn pool_usage(pool: &StoragePool) -> (u64, u64) {
+    if pool.kind == "lvmthin" {
+        if let Ok(out) = Command::new("lvs").args(["--noheadings", "--units", "b", "--nosuffix", "-o", "lv_size,data_percent", &pool.target]).output() {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout);
+                let cols: Vec<&str> = s.split_whitespace().collect();
+                if cols.len() >= 2 {
+                    let tot = cols[0].trim().parse::<f64>().unwrap_or(0.0) as u64;
+                    let pct = cols[1].trim().parse::<f64>().unwrap_or(0.0);
+                    return (((tot as f64) * pct / 100.0) as u64, tot);
+                }
+            }
+        }
+        return (0, 0);
+    }
+    if pool.kind == "rbd" {
+        if let Ok(out) = Command::new("ceph").args(["df", "-f", "json"]).output() {
+            if out.status.success() {
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+                    if let Some(arr) = v.get("pools").and_then(|x| x.as_array()) {
+                        if let Some(hit) = arr.iter().find(|p| p.get("name").and_then(|n| n.as_str()) == Some(pool.target.as_str())) {
+                            let used = hit.pointer("/stats/bytes_used").and_then(|x| x.as_u64()).unwrap_or(0);
+                            let avail = hit.pointer("/stats/max_avail").and_then(|x| x.as_u64()).unwrap_or(0);
+                            return (used, used.saturating_add(avail));
+                        }
+                    }
+                }
+            }
+        }
+        return (0, 0);
+    }
+    mount_usage(&pool.mountpoint)
+}
+
 pub fn list_pools() -> Vec<StoragePool> {
     let mut out = vec![StoragePool {
         id: "local".into(),
@@ -109,7 +158,7 @@ pub fn list_pools() -> Vec<StoragePool> {
     out.extend(load_custom_pools());
     for p in &mut out {
         if p.enabled {
-            let (u, t) = mount_usage(&p.mountpoint);
+            let (u, t) = pool_usage(p);
             p.used_bytes = u;
             p.total_bytes = t;
         }
@@ -142,8 +191,8 @@ pub fn add_pool(req: AddPoolRequest) -> Result<StoragePool, String> {
         _ => return Err("Storage type must be dir, nfs, cifs, zfs, lvmthin, or rbd".into()),
     };
     let target = req.target.trim().to_string();
-    if target.is_empty() || target.contains('\n') || target.contains('\r') {
-        return Err("Invalid storage target".into());
+    if target.is_empty() || target.contains('\n') || target.contains('\r') || target.chars().any(char::is_whitespace) {
+        return Err("Invalid storage target (no spaces or newlines)".into());
     }
     let mut list = load_custom_pools();
     if list.iter().any(|p| p.id == id) {
@@ -171,11 +220,28 @@ pub fn add_pool(req: AddPoolRequest) -> Result<StoragePool, String> {
         "cifs" => {
             let mp = format!("/mnt/cero-storage/{id}");
             fs::create_dir_all(&mp).map_err(|e| e.to_string())?;
+            let mut cred_file: Option<String> = None;
             let opts = match (
                 req.username.as_deref().map(str::trim).filter(|s| !s.is_empty()),
                 req.password.as_deref(),
             ) {
-                (Some(u), Some(p)) => format!("username={u},password={p}"),
+                (Some(u), Some(p)) => {
+                    if u.contains('\n') || u.contains('\r') || u.contains(',') || u.chars().any(char::is_whitespace)
+                        || p.contains('\n') || p.contains('\r')
+                    {
+                        return Err("CIFS credentials cannot contain newlines, commas in username, or whitespace in username".into());
+                    }
+                    let _ = fs::create_dir_all("/etc/cero-ve");
+                    let cf = format!("/etc/cero-ve/cifs-{id}.cred");
+                    fs::write(&cf, format!("username={u}\npassword={p}\n")).map_err(|e| e.to_string())?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(&cf, fs::Permissions::from_mode(0o600));
+                    }
+                    cred_file = Some(cf.clone());
+                    format!("credentials={cf}")
+                }
                 _ => "guest".into(),
             };
             let out = Command::new("mount")
@@ -183,6 +249,9 @@ pub fn add_pool(req: AddPoolRequest) -> Result<StoragePool, String> {
                 .output()
                 .map_err(|e| format!("mount cifs failed: {e}"))?;
             if !out.status.success() {
+                if let Some(cf) = cred_file {
+                    let _ = fs::remove_file(cf);
+                }
                 return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
             }
             persist_fstab_pool(&id, &format!("{target} {mp} cifs {opts},_netdev 0 0 # cero-pool:{id}"));
@@ -244,6 +313,7 @@ pub fn delete_pool(id: &str) -> Result<(), String> {
             let _ = Command::new("umount").arg(&pool.mountpoint).status();
             remove_fstab_pool(id);
         }
+        let _ = fs::remove_file(format!("/etc/cero-ve/cifs-{id}.cred"));
     }
     list.retain(|p| p.id != id);
     save_custom_pools(&list)

@@ -56,11 +56,18 @@ async fn main() {
             if let Some(acc) = acceptor {
                 // Auto-detect TLS ClientHello (0x16) vs plain HTTP on same port 8006
                 let mut first = [0u8; 1];
-                if stream.peek(&mut first).await.unwrap_or(0) == 1 && first[0] == 0x16 {
-                    if let Ok(tls_stream) = acc.accept(stream).await {
-                        handle_stream(tls_stream, &target).await;
+                if let Ok(Ok(1)) = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    stream.peek(&mut first),
+                )
+                .await
+                {
+                    if first[0] == 0x16 {
+                        if let Ok(tls_stream) = acc.accept(stream).await {
+                            handle_stream(tls_stream, &target).await;
+                        }
+                        return;
                     }
-                    return;
                 }
             }
             handle_stream(stream, &target).await;
@@ -135,15 +142,18 @@ where
 }
 
 fn match_static_asset(first_line: &str) -> Option<(&'static str, &'static [u8])> {
-    if first_line.starts_with("GET / HTTP/") || first_line.starts_with("GET /index.html HTTP/") {
-        Some(("text/html; charset=utf-8", INDEX_HTML))
-    } else if first_line.starts_with("GET /assets/app.css HTTP/") {
-        Some(("text/css; charset=utf-8", APP_CSS))
-    } else if first_line.starts_with("GET /assets/app.js HTTP/") {
-        Some(("application/javascript; charset=utf-8", APP_JS))
-    } else if first_line.starts_with("GET /assets/logo.png HTTP/") {
-        Some(("image/png", LOGO_PNG))
-    } else {
-        None
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let uri = parts.next().unwrap_or("");
+    if method != "GET" {
+        return None;
+    }
+    let path = uri.split('?').next().unwrap_or(uri);
+    match path {
+        "/" | "/index.html" => Some(("text/html; charset=utf-8", INDEX_HTML)),
+        "/assets/app.css" => Some(("text/css; charset=utf-8", APP_CSS)),
+        "/assets/app.js" => Some(("application/javascript; charset=utf-8", APP_JS)),
+        "/assets/logo.png" => Some(("image/png", LOGO_PNG)),
+        _ => None,
     }
 }

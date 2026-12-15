@@ -140,7 +140,7 @@ pub fn create_cluster(req: CreateClusterRequest) -> Result<ClusterState, String>
     ensure_dirs()?;
     let name = sanitize_tag(&req.cluster_name)?;
     let now = now_secs();
-    let token = format!("cero-join-{now:x}-{:x}", std::process::id());
+    let token = format!("cero-join-{}", crate::auth::random_hex(24));
     let local_host = fs::read_to_string("/etc/hostname")
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|_| "cerove".into());
@@ -164,6 +164,10 @@ pub fn create_cluster(req: CreateClusterRequest) -> Result<ClusterState, String>
 pub fn add_cluster_node(req: JoinNodeRequest) -> Result<ClusterState, String> {
     ensure_dirs()?;
     let mut state = load_cluster().ok_or_else(|| "Create a cluster first".to_string())?;
+    let provided_tok = req.token.as_deref().map(str::trim).unwrap_or("");
+    if !state.join_token.is_empty() && !crate::auth::constant_time_eq(provided_tok, &state.join_token) {
+        return Err("Invalid cluster join token".into());
+    }
     let node_name = sanitize_tag(&req.name)?;
     let endpoint = req.endpoint.trim().trim_end_matches('/').to_string();
     if !endpoint.starts_with("http://") && !endpoint.starts_with("https://") {
@@ -346,27 +350,18 @@ pub async fn run_ha_watchdog() {
     use std::io::Write;
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
     let mut dead_streaks: std::collections::HashMap<String, u8> = std::collections::HashMap::new();
+    let mut restart_counts: std::collections::HashMap<(String, u32), u32> = std::collections::HashMap::new();
     let mut wdt_fd: Option<fs::File> = None;
     loop {
         interval.tick().await;
-        if load_watchdog_cfg().softdog_enabled && Path::new("/dev/watchdog").exists() {
-            if wdt_fd.is_none() {
-                wdt_fd = fs::OpenOptions::new().write(true).open("/dev/watchdog").ok();
-            }
-            if let Some(ref mut f) = wdt_fd {
-                let _ = f.write_all(b"1");
-            }
-        }
         let ha_list = list_ha_resources();
-        if ha_list.is_empty() {
-            continue;
-        }
         let local_host = fs::read_to_string("/etc/hostname")
             .map(|s| s.trim().to_string())
             .unwrap_or_else(|_| "cerove".into());
 
         let mut fenced_peers: Vec<String> = Vec::new();
         let mut peer_loads: Vec<(String, f64)> = Vec::new();
+        let mut has_quorum = true;
         let local_tel = crate::telemetry::collect_telemetry();
         let local_mem_pct = if local_tel.mem_total_bytes > 0 {
             (local_tel.mem_used_bytes as f64 / local_tel.mem_total_bytes as f64) * 100.0
@@ -377,60 +372,72 @@ pub async fn run_ha_watchdog() {
 
         if let Some(mut cl) = load_cluster() {
             if cl.nodes.len() > 1 {
-                if !crate::enterprise::quorum_status().quorate {
-                    continue;
-                }
-                for peer in &cl.nodes {
-                    if peer.name == local_host || peer.endpoint.contains("127.0.0.1") {
-                        continue;
-                    }
-                    let alive_tel = peer_http_get(&peer.endpoint, "/api/v1/node/telemetry", None, None).await;
-                    let alive = alive_tel.is_some()
-                        || peer_http_get(&peer.endpoint, "/api/v1/health", None, None).await.is_some();
-                    if alive {
-                        dead_streaks.insert(peer.name.clone(), 0);
-                        let p_cpu = alive_tel
-                            .as_ref()
-                            .and_then(|v| v.get("telemetry"))
-                            .and_then(|d| d.get("cpu_usage_pct"))
-                            .and_then(|x| x.as_f64())
-                            .unwrap_or(50.0);
-                        let p_mem_u = alive_tel
-                            .as_ref()
-                            .and_then(|v| v.get("telemetry"))
-                            .and_then(|d| d.get("mem_used_bytes"))
-                            .and_then(|x| x.as_f64())
-                            .unwrap_or(0.0);
-                        let p_mem_t = alive_tel
-                            .as_ref()
-                            .and_then(|v| v.get("telemetry"))
-                            .and_then(|d| d.get("mem_total_bytes"))
-                            .and_then(|x| x.as_f64())
-                            .unwrap_or(1.0);
-                        let score = p_cpu + (p_mem_u / p_mem_t.max(1.0)) * 100.0;
-                        peer_loads.push((peer.name.clone(), score));
-                    } else {
-                        let cnt = dead_streaks.entry(peer.name.clone()).or_insert(0);
-                        *cnt = cnt.saturating_add(1);
-                        if *cnt >= 3 {
-                            fenced_peers.push(peer.name.clone());
+                has_quorum = crate::enterprise::quorum_status().quorate;
+                if has_quorum {
+                    let ctok = cl.join_token.clone();
+                    for peer in &cl.nodes {
+                        if peer.name == local_host || peer.endpoint.contains("127.0.0.1") {
+                            continue;
+                        }
+                        let alive_tel = peer_http_get(&peer.endpoint, "/api/v1/node/telemetry", None, None, Some(&ctok)).await;
+                        let alive = alive_tel.is_some()
+                            || peer_http_get(&peer.endpoint, "/api/v1/health", None, None, None).await.is_some();
+                        if alive {
+                            dead_streaks.insert(peer.name.clone(), 0);
+                            let p_cpu = alive_tel
+                                .as_ref()
+                                .and_then(|v| v.get("telemetry"))
+                                .and_then(|d| d.get("cpu_usage_pct"))
+                                .and_then(|x| x.as_f64())
+                                .unwrap_or(50.0);
+                            let p_mem_u = alive_tel
+                                .as_ref()
+                                .and_then(|v| v.get("telemetry"))
+                                .and_then(|d| d.get("mem_used_bytes"))
+                                .and_then(|x| x.as_f64())
+                                .unwrap_or(0.0);
+                            let p_mem_t = alive_tel
+                                .as_ref()
+                                .and_then(|v| v.get("telemetry"))
+                                .and_then(|d| d.get("mem_total_bytes"))
+                                .and_then(|x| x.as_f64())
+                                .unwrap_or(1.0);
+                            let score = p_cpu + (p_mem_u / p_mem_t.max(1.0)) * 100.0;
+                            peer_loads.push((peer.name.clone(), score));
+                        } else {
+                            let cnt = dead_streaks.entry(peer.name.clone()).or_insert(0);
+                            *cnt = cnt.saturating_add(1);
+                            if *cnt >= 3 {
+                                fenced_peers.push(peer.name.clone());
+                            }
                         }
                     }
-                }
-                // Automatic primary promotion if primary is fenced and this node is first surviving member
-                if let Some(prim) = cl.nodes.iter().find(|n| n.role == "primary").map(|n| n.name.clone()) {
-                    if fenced_peers.contains(&prim) {
-                        if let Some(first_alive) = cl.nodes.iter().find(|n| !fenced_peers.contains(&n.name)).map(|n| n.name.clone()) {
-                            if first_alive == local_host {
-                                for n in &mut cl.nodes {
-                                    n.role = if n.name == local_host { "primary".into() } else { "member".into() };
+                    // Automatic primary promotion if primary is fenced and this node is first surviving member
+                    if let Some(prim) = cl.nodes.iter().find(|n| n.role == "primary").map(|n| n.name.clone()) {
+                        if fenced_peers.contains(&prim) {
+                            if let Some(first_alive) = cl.nodes.iter().find(|n| !fenced_peers.contains(&n.name)).map(|n| n.name.clone()) {
+                                if first_alive == local_host {
+                                    for n in &mut cl.nodes {
+                                        n.role = if n.name == local_host { "primary".into() } else { "member".into() };
+                                    }
+                                    let _ = fs::write(cluster_path(), serde_json::to_string_pretty(&cl).unwrap_or_default());
                                 }
-                                let _ = fs::write(cluster_path(), serde_json::to_string_pretty(&cl).unwrap_or_default());
                             }
                         }
                     }
                 }
             }
+        }
+        if has_quorum && load_watchdog_cfg().softdog_enabled && Path::new("/dev/watchdog").exists() {
+            if wdt_fd.is_none() {
+                wdt_fd = fs::OpenOptions::new().write(true).open("/dev/watchdog").ok();
+            }
+            if let Some(ref mut f) = wdt_fd {
+                let _ = f.write_all(b"1");
+            }
+        }
+        if !has_quorum || ha_list.is_empty() {
+            continue;
         }
 
         let groups = list_ha_groups();
@@ -494,6 +501,7 @@ pub async fn run_ha_watchdog() {
                     }
                 }
             }
+            let rk = (ha.resource_type.clone(), ha.vmid);
             if ha.resource_type == "ct" {
                 let target_ct = if !ha.ct_name.is_empty() {
                     cts.iter().find(|c| c.name == ha.ct_name)
@@ -501,26 +509,54 @@ pub async fn run_ha_watchdog() {
                     cts.iter().find(|c| c.ctid == ha.vmid)
                 };
                 if let Some(ct) = target_ct {
-                    if ct.state != "running" {
-                        let _ = crate::lxc::container_action(&ct.name, "start");
-                        if crate::system::get_notification_config().notify_on_ha {
-                            let _ = crate::system::dispatch_notification(
-                                "HA Auto-Recovery",
-                                &format!("Started CT {} ({}) on {}", ct.name, ct.ctid, local_host),
-                            )
-                            .await;
+                    if ct.state == "running" {
+                        restart_counts.remove(&rk);
+                    } else {
+                        let cnt = restart_counts.entry(rk.clone()).or_insert(0);
+                        if *cnt < ha.max_restart.max(1) {
+                            *cnt += 1;
+                            if crate::lxc::container_action(&ct.name, "start").is_ok() {
+                                if is_failover {
+                                    let mut updated = list_ha_resources();
+                                    if let Some(ent) = updated.iter_mut().find(|r| r.vmid == ha.vmid && r.resource_type == "ct") {
+                                        ent.owner_node = local_host.clone();
+                                        let _ = fs::write(ha_path(), serde_json::to_string_pretty(&updated).unwrap_or_default());
+                                    }
+                                }
+                                if crate::system::get_notification_config().notify_on_ha {
+                                    let _ = crate::system::dispatch_notification(
+                                        "HA Auto-Recovery",
+                                        &format!("Started CT {} ({}) on {}", ct.name, ct.ctid, local_host),
+                                    )
+                                    .await;
+                                }
+                            }
                         }
                     }
                 }
             } else if let Some(vm) = vms.iter().find(|v| v.config.id == ha.vmid) {
-                if vm.status == "stopped" {
-                    let _ = start_vm(ha.vmid);
-                    if crate::system::get_notification_config().notify_on_ha {
-                        let _ = crate::system::dispatch_notification(
-                            "HA Auto-Recovery",
-                            &format!("Started VM {} ({}) on {}", vm.config.name, vm.config.id, local_host),
-                        )
-                        .await;
+                if vm.status == "running" {
+                    restart_counts.remove(&rk);
+                } else if vm.status == "stopped" {
+                    let cnt = restart_counts.entry(rk.clone()).or_insert(0);
+                    if *cnt < ha.max_restart.max(1) {
+                        *cnt += 1;
+                        if start_vm(ha.vmid).is_ok() {
+                            if is_failover {
+                                let mut updated = list_ha_resources();
+                                if let Some(ent) = updated.iter_mut().find(|r| r.vmid == ha.vmid && r.resource_type == "vm") {
+                                    ent.owner_node = local_host.clone();
+                                    let _ = fs::write(ha_path(), serde_json::to_string_pretty(&updated).unwrap_or_default());
+                                }
+                            }
+                            if crate::system::get_notification_config().notify_on_ha {
+                                let _ = crate::system::dispatch_notification(
+                                    "HA Auto-Recovery",
+                                    &format!("Started VM {} ({}) on {}", vm.config.name, vm.config.id, local_host),
+                                )
+                                .await;
+                            }
+                        }
                     }
                 }
             }
@@ -539,18 +575,37 @@ pub struct ClusterPeerOverview {
     pub containers: Vec<serde_json::Value>,
 }
 
-async fn peer_http_get(endpoint: &str, path: &str, cookie: Option<&str>, auth: Option<&str>) -> Option<serde_json::Value> {
+async fn peer_http_get(
+    endpoint: &str,
+    path: &str,
+    cookie: Option<&str>,
+    auth: Option<&str>,
+    cluster_token: Option<&str>,
+) -> Option<serde_json::Value> {
     let url = format!("{}{}", endpoint.trim_end_matches('/'), path);
+    let mut hdrs = String::new();
+    if let Some(c) = cookie.filter(|s| !s.contains('\n') && !s.contains('\r')) {
+        hdrs.push_str(&format!("header = \"Cookie: {c}\"\n"));
+    }
+    if let Some(a) = auth.filter(|s| !s.contains('\n') && !s.contains('\r')) {
+        hdrs.push_str(&format!("header = \"Authorization: {a}\"\n"));
+    }
+    if let Some(t) = cluster_token.filter(|s| !s.is_empty() && !s.contains('\n')) {
+        hdrs.push_str(&format!("header = \"X-Cero-Cluster-Token: {t}\"\n"));
+    }
     let mut cmd = tokio::process::Command::new("curl");
     cmd.args(["-skf", "--max-time", "3"]);
-    if let Some(c) = cookie {
-        cmd.args(["-H", &format!("Cookie: {c}")]);
+    if !hdrs.is_empty() {
+        cmd.args(["-K", "-"]).stdin(std::process::Stdio::piped());
     }
-    if let Some(a) = auth {
-        cmd.args(["-H", &format!("Authorization: {a}")]);
+    cmd.arg(&url).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().ok()?;
+    if !hdrs.is_empty() {
+        if let Some(mut sin) = child.stdin.take() {
+            let _ = sin.write_all(hdrs.as_bytes()).await;
+        }
     }
-    cmd.arg(&url);
-    let out = cmd.output().await.ok()?;
+    let out = child.wait_with_output().await.ok()?;
     if !out.status.success() {
         return None;
     }
@@ -560,6 +615,7 @@ async fn peer_http_get(endpoint: &str, path: &str, cookie: Option<&str>, auth: O
 /// Aggregate live telemetry, VMs, and CTs from all remote cluster peers for Single-Pane-of-Glass tree.
 pub async fn fetch_cluster_peers(cookie: Option<&str>, auth: Option<&str>) -> Vec<ClusterPeerOverview> {
     let Some(cl) = load_cluster() else { return Vec::new() };
+    let ctok = cl.join_token.clone();
     let local_host = fs::read_to_string("/etc/hostname")
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|_| "cerove".into());
@@ -568,10 +624,10 @@ pub async fn fetch_cluster_peers(cookie: Option<&str>, auth: Option<&str>) -> Ve
         if node.name == local_host || node.endpoint.contains("127.0.0.1") {
             continue;
         }
-        let tel = peer_http_get(&node.endpoint, "/api/v1/node/telemetry", cookie, auth).await;
+        let tel = peer_http_get(&node.endpoint, "/api/v1/node/telemetry", cookie, auth, Some(&ctok)).await;
         let online = tel.is_some();
         let vms = if online {
-            peer_http_get(&node.endpoint, "/api/v1/vms", cookie, auth)
+            peer_http_get(&node.endpoint, "/api/v1/vms", cookie, auth, Some(&ctok))
                 .await
                 .and_then(|v| v.get("data").and_then(|d| d.as_array()).cloned())
                 .unwrap_or_default()
@@ -579,7 +635,7 @@ pub async fn fetch_cluster_peers(cookie: Option<&str>, auth: Option<&str>) -> Ve
             Vec::new()
         };
         let containers = if online {
-            peer_http_get(&node.endpoint, "/api/v1/containers", cookie, auth)
+            peer_http_get(&node.endpoint, "/api/v1/containers", cookie, auth, Some(&ctok))
                 .await
                 .and_then(|v| v.get("data").and_then(|d| d.as_array()).cloned())
                 .unwrap_or_default()
@@ -625,19 +681,32 @@ pub async fn proxy_peer_api(
         _ => return Err("Unsupported HTTP method".into()),
     };
     let url = format!("{}{}", peer.endpoint.trim_end_matches('/'), api_path);
+    let mut hdrs = String::new();
+    if let Some(c) = cookie.filter(|s| !s.contains('\n') && !s.contains('\r')) {
+        hdrs.push_str(&format!("header = \"Cookie: {c}\"\n"));
+    }
+    if let Some(a) = auth.filter(|s| !s.contains('\n') && !s.contains('\r')) {
+        hdrs.push_str(&format!("header = \"Authorization: {a}\"\n"));
+    }
+    if !cl.join_token.is_empty() {
+        hdrs.push_str(&format!("header = \"X-Cero-Cluster-Token: {}\"\n", cl.join_token));
+    }
     let mut cmd = tokio::process::Command::new("curl");
     cmd.args(["-sk", "--max-time", "15", "-X", m, "-H", "Content-Type: application/json"]);
-    if let Some(c) = cookie {
-        cmd.args(["-H", &format!("Cookie: {c}")]);
-    }
-    if let Some(a) = auth {
-        cmd.args(["-H", &format!("Authorization: {a}")]);
+    if !hdrs.is_empty() {
+        cmd.args(["-K", "-"]).stdin(std::process::Stdio::piped());
     }
     if let Some(b) = body {
         cmd.args(["-d", &b.to_string()]);
     }
-    cmd.arg(&url);
-    let out = cmd.output().await.map_err(|e| format!("peer proxy failed: {e}"))?;
+    cmd.arg(&url).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("peer proxy failed: {e}"))?;
+    if !hdrs.is_empty() {
+        if let Some(mut sin) = child.stdin.take() {
+            let _ = sin.write_all(hdrs.as_bytes()).await;
+        }
+    }
+    let out = child.wait_with_output().await.map_err(|e| format!("peer proxy failed: {e}"))?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
@@ -742,14 +811,11 @@ fn extract_host(endpoint: &str) -> String {
     let stripped = endpoint
         .trim_start_matches("https://")
         .trim_start_matches("http://");
-    stripped
-        .split('/')
-        .next()
-        .unwrap_or("")
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .to_string()
+    let authority = stripped.split('/').next().unwrap_or("");
+    if let Some(rest) = authority.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or("").to_string();
+    }
+    authority.split(':').next().unwrap_or("").to_string()
 }
 
 /// Migrate a VM (offline disk+config transfer via SSH/SCP, or QMP live TCP migration if online=true).
@@ -825,7 +891,7 @@ pub async fn migrate_vm_to_peer(vmid: u32, target_node: &str, online: bool) -> R
     if online {
         // Pre-copy all disks to peer, launch incoming QEMU listener, then execute QMP live TCP RAM migration
         for (src_p, dst_p) in &disk_transfers {
-            let _ = tokio::process::Command::new("rsync")
+            let rs = tokio::process::Command::new("rsync")
                 .args([
                     "-a",
                     "--sparse",
@@ -834,29 +900,74 @@ pub async fn migrate_vm_to_peer(vmid: u32, target_node: &str, online: bool) -> R
                     &src_p.to_string_lossy(),
                     &format!("root@{host}:{dst_p}"),
                 ])
-                .status()
-                .await;
+                .output()
+                .await
+                .map_err(|e| format!("rsync failed: {e}"))?;
+            if !rs.status.success() {
+                return Err(format!("Pre-copy rsync failed: {}", String::from_utf8_lossy(&rs.stderr).trim()));
+            }
         }
-        let _ = tokio::process::Command::new("ssh")
+        let inc = tokio::process::Command::new("ssh")
             .args([
                 "-o", "BatchMode=yes",
                 "-o", "StrictHostKeyChecking=accept-new",
                 &format!("root@{host}"),
                 &format!("cero vm start-incoming {vmid} 49152"),
             ])
-            .status()
-            .await;
-        let qmp = Path::new(RUN_ROOT).join(format!("vm-{vmid}.qmp"));
-        if let Ok(mut stream) = UnixStream::connect(&qmp).await {
-            let cmd = format!(
-                "{{\"execute\":\"qmp_capabilities\"}}\n{{\"execute\":\"migrate\",\"arguments\":{{\"uri\":\"tcp:{host}:49152\"}}}}\n"
-            );
-            let _ = stream.write_all(cmd.as_bytes()).await;
-            return Ok(format!("Live migration (disk + RAM) initiated to {target_node} ({host}:49152)"));
+            .output()
+            .await
+            .map_err(|e| format!("ssh start-incoming failed: {e}"))?;
+        if !inc.status.success() {
+            return Err(format!("Remote incoming start failed: {}", String::from_utf8_lossy(&inc.stderr).trim()));
         }
+        let qmp = Path::new(RUN_ROOT).join(format!("vm-{vmid}.qmp"));
+        let mut stream = UnixStream::connect(&qmp)
+            .await
+            .map_err(|e| format!("VM {vmid} QMP unavailable for live migration: {e}"))?;
+        use tokio::io::AsyncReadExt;
+        let mut buf = [0u8; 4096];
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(250), stream.read(&mut buf)).await;
+        stream.write_all(b"{\"execute\":\"qmp_capabilities\"}\n").await.map_err(|e| e.to_string())?;
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(250), stream.read(&mut buf)).await;
+        let cmd = format!(
+            "{{\"execute\":\"migrate\",\"arguments\":{{\"uri\":\"tcp:{host}:49152\"}}}}\n"
+        );
+        stream.write_all(cmd.as_bytes()).await.map_err(|e| format!("QMP migrate failed: {e}"))?;
+        let mut done = false;
+        for _ in 0..600 {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            if stream.write_all(b"{\"execute\":\"query-migrate\"}\n").await.is_err() {
+                break;
+            }
+            if let Ok(Ok(n)) = tokio::time::timeout(std::time::Duration::from_secs(2), stream.read(&mut buf)).await {
+                let txt = String::from_utf8_lossy(&buf[..n]);
+                if txt.contains("\"completed\"") {
+                    done = true;
+                    break;
+                }
+                if txt.contains("\"failed\"") || txt.contains("\"cancelled\"") {
+                    return Err(format!("Live migration failed on QMP: {}", txt.trim()));
+                }
+            }
+        }
+        if !done {
+            return Err("Live migration timed out before QMP completion (source VM preserved)".into());
+        }
+        let _ = crate::kvm::stop_vm(vmid, true);
+        let _ = fs::remove_file(&cfg);
+        if efivars.exists() {
+            let _ = fs::remove_file(&efivars);
+        }
+        for (src_p, _) in &disk_transfers {
+            let _ = fs::remove_file(src_p);
+        }
+        return Ok(format!("Live migration completed to {target_node} ({host}:49152)"));
     }
 
-    for (i, (src_p, dst_p)) in disk_transfers.iter().enumerate() {
+    if list_vms().unwrap_or_default().iter().any(|v| v.config.id == vmid && v.status == "running") {
+        return Err(format!("Stop VM {vmid} before offline migration or enable Online migration"));
+    }
+    for (src_p, dst_p) in &disk_transfers {
         let scp_disk = tokio::process::Command::new("scp")
             .args([
                 "-o", "BatchMode=yes",
@@ -867,8 +978,8 @@ pub async fn migrate_vm_to_peer(vmid: u32, target_node: &str, online: bool) -> R
             .output()
             .await
             .map_err(|e| format!("scp disk failed: {e}"))?;
-        if i == 0 && !scp_disk.status.success() {
-            return Err(String::from_utf8_lossy(&scp_disk.stderr).trim().to_string());
+        if !scp_disk.status.success() {
+            return Err(format!("scp disk failed ({}): {}", src_p.display(), String::from_utf8_lossy(&scp_disk.stderr).trim()));
         }
     }
     let _ = fs::remove_file(&cfg);
@@ -883,8 +994,24 @@ pub async fn migrate_vm_to_peer(vmid: u32, target_node: &str, online: bool) -> R
 
 pub async fn sync_cluster_configs() -> Result<usize, String> {
     let state = load_cluster().ok_or_else(|| "Cluster not configured".to_string())?;
-    // Refresh global guest ID registry to prevent VMID/CTID collisions across nodes
-    let mut guest_ids: Vec<u32> = list_vms().unwrap_or_default().into_iter().map(|v| v.config.id).collect();
+    let local_host = fs::read_to_string("/etc/hostname")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "cerove".into());
+    let is_primary = state
+        .nodes
+        .iter()
+        .find(|n| n.name == local_host)
+        .map(|n| n.role == "primary")
+        .unwrap_or(false);
+    if !is_primary {
+        return Ok(0);
+    }
+    // Union local guest IDs into global registry without wiping other nodes' IDs
+    let mut guest_ids: Vec<u32> = fs::read_to_string("/var/lib/cero-ve/cluster-guests.json")
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    guest_ids.extend(list_vms().unwrap_or_default().into_iter().map(|v| v.config.id));
     if let Ok(cts) = crate::lxc::list_containers() {
         guest_ids.extend(cts.into_iter().map(|c| c.ctid));
     }

@@ -1,7 +1,10 @@
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::net::SocketAddr;
 use std::process::Stdio;
+use std::sync::Arc;
+use tokio::sync::Mutex;
 
 use axum::{
     body::Body,
@@ -21,7 +24,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use cero_core::auth::{
-    add_acl, can_access_object, create_token, create_user, delete_acl, delete_group,
+    add_acl, can_access_object, constant_time_eq, create_token, create_user, delete_acl, delete_group,
     delete_resource_pool, delete_token, delete_user, extract_cookie_token, get_security_policy,
     list_acls, list_audit_log, list_groups, list_resource_pools, list_tokens, list_users,
     record_audit, save_security_policy, update_user, upsert_group, upsert_resource_pool,
@@ -120,6 +123,7 @@ use cero_core::telemetry::{
 struct AppState {
     auth: AuthStore,
     tasks: TaskStore,
+    login_failures: Arc<Mutex<HashMap<String, Vec<u64>>>>,
 }
 
 #[derive(Deserialize)]
@@ -381,6 +385,7 @@ async fn main() {
     let state = AppState {
         auth: AuthStore::new(),
         tasks: TaskStore::new(),
+        login_failures: Arc::new(Mutex::new(HashMap::new())),
     };
     if !list_vnets().is_empty() {
         let _ = apply_sdn();
@@ -592,6 +597,17 @@ async fn require_auth(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<SessionInfo, (StatusCode, Json<serde_json::Value>)> {
+    if let Some(ctok) = headers.get("x-cero-cluster-token").and_then(|v| v.to_str().ok()) {
+        if let Some(cl) = load_cluster() {
+            if !cl.join_token.is_empty() && constant_time_eq(ctok.trim(), &cl.join_token) {
+                return Ok(SessionInfo {
+                    username: "@cluster".into(),
+                    role: "Administrator".into(),
+                    expires_at: 0,
+                });
+            }
+        }
+    }
     let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
     let auth = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
     if let Some(info) = state.auth.validate_request(cookie, auth).await {
@@ -643,23 +659,43 @@ async fn api_health() -> impl IntoResponse {
     }))
 }
 
-async fn api_login(State(state): State<AppState>, Json(req): Json<LoginRequest>) -> impl IntoResponse {
-    let missing_totp = req.totp_code.as_deref().map(str::trim).unwrap_or("").is_empty();
-    let Some(role) = state.auth.verify_credentials_in_realm(&req.username, &req.password, req.totp_code.as_deref(), req.realm.as_deref()) else {
-        if missing_totp && state.auth.user_requires_totp(&req.username) {
+fn is_https_request(headers: &HeaderMap) -> bool {
+    headers.get("x-forwarded-proto").and_then(|v| v.to_str().ok()).map(|s| s.eq_ignore_ascii_case("https")).unwrap_or(false)
+        || headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()).map(|s| s.starts_with("https://")).unwrap_or(false)
+        || headers.get(header::REFERER).and_then(|v| v.to_str().ok()).map(|s| s.starts_with("https://")).unwrap_or(false)
+}
+
+async fn api_login(State(state): State<AppState>, in_headers: HeaderMap, Json(req): Json<LoginRequest>) -> impl IntoResponse {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    {
+        let mut guard = state.login_failures.lock().await;
+        let entry = guard.entry(req.username.clone()).or_default();
+        entry.retain(|ts| now.saturating_sub(*ts) < 60);
+        if entry.len() >= 10 {
+            return (StatusCode::TOO_MANY_REQUESTS, HeaderMap::new(), Json(json!({ "error": "Too many failed login attempts; retry in 60s" })));
+        }
+    }
+    let role = match state.auth.verify_credentials_detailed(&req.username, &req.password, req.totp_code.as_deref(), req.realm.as_deref()) {
+        Ok(r) => r,
+        Err("totp_required") => {
             return (
                 StatusCode::UNAUTHORIZED,
                 HeaderMap::new(),
                 Json(json!({ "error": "Enter your 6-digit 2FA TOTP code", "totp_required": true })),
             );
         }
-        record_audit(&req.username, "login-failed", "auth", false, "invalid credentials or 2FA");
-        return (StatusCode::UNAUTHORIZED, HeaderMap::new(), Json(json!({ "error": "Invalid username or password (or 2FA required by policy)" })));
+        Err(_) => {
+            state.login_failures.lock().await.entry(req.username.clone()).or_default().push(now);
+            record_audit(&req.username, "login-failed", "auth", false, "invalid credentials or 2FA");
+            return (StatusCode::UNAUTHORIZED, HeaderMap::new(), Json(json!({ "error": "Invalid username or password (or 2FA required by policy)" })));
+        }
     };
+    state.login_failures.lock().await.remove(&req.username);
     let token = state.auth.create_session(&req.username, &role).await;
     record_audit(&req.username, "login", "auth", true, &format!("role={role}"));
     let mut headers = HeaderMap::new();
-    let cookie = format!("CeroSession={token}; Path=/; HttpOnly; SameSite=Lax");
+    let sec = if is_https_request(&in_headers) { "; Secure" } else { "" };
+    let cookie = format!("CeroSession={token}; Path=/; HttpOnly; SameSite=Lax{sec}");
     if let Ok(hv) = HeaderValue::from_str(&cookie) {
         headers.insert(header::SET_COOKIE, hv);
     }
@@ -736,7 +772,7 @@ async fn ws_vnc_proxy(
     ws: WebSocketUpgrade,
 ) -> impl IntoResponse {
     let info = match require_auth(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
-    if !can_access_object(&info, &format!("/vms/{id}"), false) {
+    if !can_access_object(&info, &format!("/vms/{id}"), true) {
         return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /vms/{id}") }))).into_response();
     }
     let cfg = match get_vm_config(id) {
@@ -775,7 +811,10 @@ async fn handle_vnc_socket(ws: WebSocket, vnc_port: u16) {
             }
         }
     });
-    let _ = tokio::select! { _ = to_ws => {}, _ = to_tcp => {} };
+    tokio::select! {
+        _ = to_ws => { to_tcp.abort(); },
+        _ = to_tcp => { to_ws.abort(); },
+    }
 }
 
 async fn ws_shell(
@@ -847,14 +886,22 @@ async fn handle_shell_socket(ws: WebSocket, target: String, cols: u16, rows: u16
         let from_ws = tokio::spawn(async move {
             while let Some(Ok(msg)) = ws_rx.next().await {
                 match msg {
-                    Message::Text(txt) => { if sw.write_all(txt.as_bytes()).await.is_err() { break; } }
+                    Message::Text(txt) => {
+                        if txt.starts_with("\x1bcero-resize:") {
+                            continue;
+                        }
+                        if sw.write_all(txt.as_bytes()).await.is_err() { break; }
+                    }
                     Message::Binary(b) => { if sw.write_all(&b).await.is_err() { break; } }
                     Message::Close(_) => break,
                     _ => {}
                 }
             }
         });
-        let _ = tokio::select! { _ = to_ws => {}, _ = from_ws => {} };
+        tokio::select! {
+            _ = to_ws => { from_ws.abort(); },
+            _ = from_ws => { to_ws.abort(); },
+        }
         return;
     }
 
@@ -924,20 +971,32 @@ async fn handle_shell_socket(ws: WebSocket, target: String, cols: u16, rows: u16
             }
         }
     });
-    let _ = tokio::select! { _ = out_task => {}, _ = err_task => {}, _ = in_task => {} };
+    tokio::select! {
+        _ = out_task => { err_task.abort(); in_task.abort(); },
+        _ = err_task => { out_task.abort(); in_task.abort(); },
+        _ = in_task => { out_task.abort(); err_task.abort(); },
+    }
     let _ = child.kill().await;
 }
 
 async fn api_list_vms(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
-    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    let info = match require_auth(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
     match list_vms() {
-        Ok(vms) => Json(json!({ "data": vms })).into_response(),
+        Ok(vms) => {
+            let filtered: Vec<_> = if info.is_pve_admin() || info.role == "PVEAuditor" {
+                vms
+            } else {
+                vms.into_iter().filter(|v| can_access_object(&info, &format!("/vms/{}", v.config.id), false)).collect()
+            };
+            Json(json!({ "data": filtered })).into_response()
+        }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
     }
 }
 
 async fn api_create_vm(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<CreateVmRequest>) -> impl IntoResponse {
-    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    let info = match require_pve_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let _ = info;
     let name = req.name.clone();
     match create_vm(req) {
         Ok(vm) => { state.tasks.record_instant("vm-create", &format!("vm-{} ({name})", vm.config.id), &Ok(())).await; (StatusCode::CREATED, Json(json!({ "data": vm }))).into_response() }
@@ -949,6 +1008,18 @@ async fn api_update_vm(State(state): State<AppState>, headers: HeaderMap, Path(i
     let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
     if !can_access_object(&info, &format!("/vms/{id}"), true) {
         return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /vms/{id}") }))).into_response();
+    }
+    if !info.is_pve_admin() {
+        let iso_bad = req.iso.as_deref().map(|s| s.contains('/') || s.contains('\\') || s.contains("..")).unwrap_or(false);
+        if req.virtiofs_shares.is_some()
+            || req.add_virtiofs.is_some()
+            || req.pci_devices.is_some()
+            || req.usb_devices.is_some()
+            || req.volume_uri.is_some()
+            || iso_bad
+        {
+            return (StatusCode::FORBIDDEN, Json(json!({ "error": "PVEAdmin or Administrator required for host device/path/virtiofs assignment" }))).into_response();
+        }
     }
     match update_vm(id, req) {
         Ok(cfg) => { state.tasks.record_instant("vm-config", &format!("vm-{id}"), &Ok(())).await; Json(json!({ "data": cfg })).into_response() }
@@ -976,10 +1047,7 @@ async fn api_vm_action(State(state): State<AppState>, headers: HeaderMap, Path((
 }
 
 async fn api_vm_monitor(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<u32>, Json(req): Json<MonitorRequest>) -> impl IntoResponse {
-    let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
-    if !can_access_object(&info, &format!("/vms/{id}"), true) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /vms/{id}") }))).into_response();
-    }
+    if let Err(e) = require_pve_admin(&state, &headers).await { return e.into_response(); }
     match qmp_monitor_command(id, &req.command).await {
         Ok(out) => Json(json!({ "ok": true, "output": out })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
@@ -1025,20 +1093,25 @@ async fn api_create_snap(State(state): State<AppState>, headers: HeaderMap, Path
     if !can_access_object(&info, &format!("/vms/{id}"), true) {
         return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /vms/{id}") }))).into_response();
     }
-    let inc_ram = req.include_ram.unwrap_or(true);
+    let want_ram = req.include_ram.unwrap_or(true);
     let desc = req.description.unwrap_or_default();
+    let mut actual_ram = false;
     let res = match sanitize_tag(&req.name) {
         Ok(clean) => {
-            let r = if inc_ram {
+            let running = get_vm_config(id).ok().and_then(|_| list_vms().ok()).map(|v| v.iter().any(|x| x.config.id == id && x.status == "running")).unwrap_or(false);
+            let r = if running {
                 match qmp_live_snapshot(id, &clean).await {
-                    Ok(_) => Ok(()),
-                    Err(_) => create_snapshot(id, &clean),
+                    Ok(_) => {
+                        actual_ram = want_ram;
+                        Ok(())
+                    }
+                    Err(e) => Err(format!("Live snapshot failed on running VM {id}: {e}")),
                 }
             } else {
                 create_snapshot(id, &clean)
             };
             if r.is_ok() {
-                record_snapshot_meta(id, &clean, &desc, inc_ram);
+                record_snapshot_meta(id, &clean, &desc, actual_ram);
             }
             r
         }
@@ -1149,7 +1222,7 @@ async fn api_restore_backup(
     Path(name): Path<String>,
     opts: Option<Json<RestoreOptions>>,
 ) -> impl IntoResponse {
-    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    if let Err(e) = require_pve_admin(&state, &headers).await { return e.into_response(); }
     let tid = state.tasks.start("restore", &name).await;
     let ropts = opts.map(|Json(o)| o).unwrap_or_default();
     match restore_backup_opts(q.storage.as_deref(), &name, ropts).await {
@@ -1165,7 +1238,7 @@ async fn api_restore_backup(
 }
 
 async fn api_delete_backup(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<StorageQuery>, Path(name): Path<String>) -> impl IntoResponse {
-    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    if let Err(e) = require_pve_admin(&state, &headers).await { return e.into_response(); }
     match delete_backup_in(q.storage.as_deref(), &name) {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
@@ -1179,7 +1252,7 @@ async fn api_protect_backup(
     Path(name): Path<String>,
     Json(req): Json<BackupProtectRequest>,
 ) -> impl IntoResponse {
-    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    if let Err(e) = require_pve_admin(&state, &headers).await { return e.into_response(); }
     match set_backup_protection_in(q.storage.as_deref(), &name, req.protected, req.notes) {
         Ok(entry) => Json(json!({ "ok": true, "data": entry })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
@@ -1187,15 +1260,22 @@ async fn api_protect_backup(
 }
 
 async fn api_list_cts(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
-    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    let info = match require_auth(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
     match list_containers() {
-        Ok(cts) => Json(json!({ "data": cts })).into_response(),
+        Ok(cts) => {
+            let filtered: Vec<_> = if info.is_pve_admin() || info.role == "PVEAuditor" {
+                cts
+            } else {
+                cts.into_iter().filter(|c| can_access_object(&info, &format!("/cts/{}", c.name), false)).collect()
+            };
+            Json(json!({ "data": filtered })).into_response()
+        }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
     }
 }
 
 async fn api_create_ct(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<CreateContainerRequest>) -> impl IntoResponse {
-    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    if let Err(e) = require_pve_admin(&state, &headers).await { return e.into_response(); }
     let name = req.name.clone();
     let tid = state.tasks.start("ct-create", &name).await;
     let res = tokio::task::spawn_blocking(move || create_container(req))
@@ -1222,6 +1302,9 @@ async fn api_update_ct(
     let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
     if !can_access_object(&info, &format!("/cts/{name}"), true) {
         return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /cts/{name}") }))).into_response();
+    }
+    if !info.is_pve_admin() && (req.add_mount.is_some() || req.add_device.is_some()) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "PVEAdmin or Administrator required for host bind-mounts/devices" }))).into_response();
     }
     let res = update_container(&name, req);
     state.tasks.record_instant("ct-config", &name, &res).await;
@@ -1372,7 +1455,7 @@ async fn api_upload_iso(State(state): State<AppState>, headers: HeaderMap, Query
 }
 
 async fn api_delete_iso(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<StorageQuery>, Path(name): Path<String>) -> impl IntoResponse {
-    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    if let Err(e) = require_pve_admin(&state, &headers).await { return e.into_response(); }
     let res = delete_iso_in(q.storage.as_deref(), &name);
     state.tasks.record_instant("iso-delete", &name, &res).await;
     match res {
@@ -1393,7 +1476,7 @@ async fn api_list_pool_volumes(State(state): State<AppState>, headers: HeaderMap
 }
 
 async fn api_delete_orphan_volume(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<StorageQuery>, Path(name): Path<String>) -> impl IntoResponse {
-    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    if let Err(e) = require_pve_admin(&state, &headers).await { return e.into_response(); }
     let res = delete_orphan_volume_in(q.storage.as_deref(), &name);
     state.tasks.record_instant("volume-delete", &name, &res).await;
     match res {
@@ -1408,7 +1491,11 @@ async fn api_list_snippets(State(state): State<AppState>, headers: HeaderMap, Qu
 }
 
 async fn api_read_snippet(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<StorageQuery>, Path(name): Path<String>) -> impl IntoResponse {
-    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    let info = match require_auth(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let sp = format!("/storage/{}", q.storage.as_deref().unwrap_or("local"));
+    if !info.is_pve_admin() && info.role != "PVEAuditor" && !can_access_object(&info, &sp, false) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for {sp}") }))).into_response();
+    }
     match read_snippet_in(q.storage.as_deref(), &name) {
         Ok(content) => Json(json!({ "name": name, "content": content })).into_response(),
         Err(e) => (StatusCode::NOT_FOUND, Json(json!({ "error": e }))).into_response(),
@@ -1416,7 +1503,7 @@ async fn api_read_snippet(State(state): State<AppState>, headers: HeaderMap, Que
 }
 
 async fn api_save_snippet(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<StorageQuery>, Json(req): Json<SaveSnippetReq>) -> impl IntoResponse {
-    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    if let Err(e) = require_pve_admin(&state, &headers).await { return e.into_response(); }
     match save_snippet_in(q.storage.as_deref(), &req.name, &req.content) {
         Ok(()) => (StatusCode::CREATED, Json(json!({ "ok": true }))).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
@@ -1424,7 +1511,7 @@ async fn api_save_snippet(State(state): State<AppState>, headers: HeaderMap, Que
 }
 
 async fn api_delete_snippet(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<StorageQuery>, Path(name): Path<String>) -> impl IntoResponse {
-    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    if let Err(e) = require_pve_admin(&state, &headers).await { return e.into_response(); }
     match delete_snippet_in(q.storage.as_deref(), &name) {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
@@ -1432,8 +1519,14 @@ async fn api_delete_snippet(State(state): State<AppState>, headers: HeaderMap, Q
 }
 
 async fn api_get_cluster(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
-    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
-    Json(json!({ "data": load_cluster() })).into_response()
+    let info = match require_auth(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let mut cl = load_cluster();
+    if !info.is_admin() {
+        if let Some(ref mut c) = cl {
+            c.join_token = "********".into();
+        }
+    }
+    Json(json!({ "data": cl })).into_response()
 }
 
 async fn api_create_cluster(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<CreateClusterRequest>) -> impl IntoResponse {
@@ -1488,6 +1581,27 @@ async fn api_list_fw(State(state): State<AppState>, headers: HeaderMap) -> impl 
     Json(json!({ "data": list_rules() })).into_response()
 }
 
+fn fw_iface_matches_scope(scope: &str, iface: Option<&str>) -> bool {
+    let Some(ifc) = iface.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    if let Some(id) = scope.strip_prefix("vm:") {
+        return ifc.starts_with(&format!("tap{id}i"));
+    }
+    if let Some(ct) = scope.strip_prefix("ct:") {
+        if ifc.starts_with(&format!("veth{ct}i")) {
+            return true;
+        }
+        if let Ok(cts) = list_containers() {
+            if let Some(c) = cts.into_iter().find(|c| c.name == ct) {
+                return ifc.starts_with(&format!("veth{}i", c.ctid));
+            }
+        }
+        return false;
+    }
+    true
+}
+
 async fn api_add_fw(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<AddFirewallRuleRequest>) -> impl IntoResponse {
     let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
     let sc = req.scope.as_deref().unwrap_or("datacenter").to_string();
@@ -1501,6 +1615,9 @@ async fn api_add_fw(State(state): State<AppState>, headers: HeaderMap, Json(req)
         }
     } else if !info.is_pve_admin() {
         return (StatusCode::FORBIDDEN, Json(json!({ "error": "PVEAdmin or Administrator role required" }))).into_response();
+    }
+    if !info.is_pve_admin() && !fw_iface_matches_scope(&sc, req.iface.as_deref()) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("Interface does not belong to {sc}") }))).into_response();
     }
     match add_rule(req) {
         Ok(rules) => { state.tasks.record_instant("firewall-add", &sc, &Ok(())).await; (StatusCode::CREATED, Json(json!({ "data": rules }))).into_response() }
@@ -1524,7 +1641,7 @@ async fn api_update_fw(
     } else {
         info.is_pve_admin()
     };
-    if !allowed {
+    if !allowed || (!info.is_pve_admin() && !fw_iface_matches_scope(req_scope, req.iface.as_deref())) {
         return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for firewall rule #{id}") }))).into_response();
     }
     match update_rule(id, req) {
@@ -1684,7 +1801,7 @@ async fn api_add_schedule(
     headers: HeaderMap,
     Json(req): Json<AddScheduleRequest>,
 ) -> impl IntoResponse {
-    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    if let Err(e) = require_pve_admin(&state, &headers).await { return e.into_response(); }
     match add_schedule(req) {
         Ok(item) => {
             state.tasks.record_instant("backup-schedule-add", &format!("sched/{}", item.id), &Ok(())).await;
@@ -1699,7 +1816,7 @@ async fn api_delete_schedule(
     headers: HeaderMap,
     Path(id): Path<u64>,
 ) -> impl IntoResponse {
-    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    if let Err(e) = require_pve_admin(&state, &headers).await { return e.into_response(); }
     match delete_schedule(id) {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
@@ -1740,8 +1857,12 @@ async fn api_update_user(
     if !info.is_admin() && !is_self_password_only {
         return (StatusCode::FORBIDDEN, Json(json!({ "error": "Administrator role required" }))).into_response();
     }
+    let revoke_target = req.enabled == Some(false) || req.password.as_deref().map(|p| !p.is_empty()).unwrap_or(false) || req.role.is_some();
     match update_user(&username, req) {
         Ok((user, totp_secret)) => {
+            if revoke_target {
+                state.auth.revoke_user_sessions(&username).await;
+            }
             state.tasks.record_instant("user-update", &user.username, &Ok(())).await;
             Json(json!({ "data": user, "totp_secret": totp_secret })).into_response()
         }
@@ -1756,7 +1877,10 @@ async fn api_delete_user(
 ) -> impl IntoResponse {
     if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
     match delete_user(&username) {
-        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Ok(()) => {
+            state.auth.revoke_user_sessions(&username).await;
+            Json(json!({ "ok": true })).into_response()
+        }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
 }
@@ -2211,7 +2335,7 @@ async fn api_create_zfs_snap(
     headers: HeaderMap,
     Json(req): Json<ZfsSnapRequest>,
 ) -> impl IntoResponse {
-    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    if let Err(e) = require_pve_admin(&state, &headers).await { return e.into_response(); }
     let res = create_zfs_snapshot(&req.dataset, &req.name);
     state.tasks.record_instant("zfs-snap", &req.dataset, &res.as_ref().map(|_| ()).map_err(|e| e.clone())).await;
     match res {
@@ -2381,11 +2505,13 @@ async fn api_delete_rep(
     }
 }
 
-async fn api_prometheus_metrics() -> impl IntoResponse {
+async fn api_prometheus_metrics(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
     (
         [(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")],
         render_prometheus_metrics(),
     )
+        .into_response()
 }
 
 async fn api_list_services(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
@@ -2430,16 +2556,26 @@ async fn api_refresh_updates(State(state): State<AppState>, headers: HeaderMap) 
 }
 
 async fn api_get_notifications(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
-    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
-    Json(json!({ "data": get_notification_config() })).into_response()
+    let info = match require_auth(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let mut cfg = get_notification_config();
+    if !info.is_admin() {
+        if !cfg.smtp_pass.is_empty() { cfg.smtp_pass = "********".into(); }
+        if !cfg.gotify_token.is_empty() { cfg.gotify_token = "********".into(); }
+        if !cfg.webhook_url.is_empty() { cfg.webhook_url = "********".into(); }
+    }
+    Json(json!({ "data": cfg })).into_response()
 }
 
 async fn api_save_notifications(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(req): Json<NotificationConfig>,
+    Json(mut req): Json<NotificationConfig>,
 ) -> impl IntoResponse {
     if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    let prev = get_notification_config();
+    if req.smtp_pass == "********" { req.smtp_pass = prev.smtp_pass; }
+    if req.gotify_token == "********" { req.gotify_token = prev.gotify_token; }
+    if req.webhook_url == "********" { req.webhook_url = prev.webhook_url; }
     match save_notification_config(req) {
         Ok(cfg) => {
             state.tasks.record_instant("notifications-save", "datacenter", &Ok(())).await;
@@ -2493,7 +2629,19 @@ async fn api_save_note(
     headers: HeaderMap,
     Json(req): Json<SaveNoteRequest>,
 ) -> impl IntoResponse {
-    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let allowed = if info.is_pve_admin() {
+        true
+    } else if let Some(vid) = req.key.strip_prefix("vm:") {
+        can_access_object(&info, &format!("/vms/{vid}"), true)
+    } else if let Some(ct) = req.key.strip_prefix("ct:") {
+        can_access_object(&info, &format!("/cts/{ct}"), true)
+    } else {
+        false
+    };
+    if !allowed {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for note '{}'", req.key) }))).into_response();
+    }
     match save_note(&req.key, req.text) {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
@@ -2551,8 +2699,16 @@ async fn api_corosync_init(State(state): State<AppState>, headers: HeaderMap) ->
 }
 
 async fn api_list_realms(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
-    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
-    Json(json!({ "data": list_realms() })).into_response()
+    let info = match require_auth(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let mut list = list_realms();
+    if !info.is_admin() {
+        for r in &mut list {
+            if !r.client_secret.is_empty() {
+                r.client_secret = "********".into();
+            }
+        }
+    }
+    Json(json!({ "data": list })).into_response()
 }
 
 async fn api_add_realm(
@@ -2583,16 +2739,23 @@ async fn api_delete_realm(
 }
 
 async fn api_get_acme(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
-    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
-    Json(json!({ "data": get_acme_config() })).into_response()
+    let info = match require_auth(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let mut cfg = get_acme_config();
+    if !info.is_admin() && !cfg.dns_api_token.is_empty() {
+        cfg.dns_api_token = "********".into();
+    }
+    Json(json!({ "data": cfg })).into_response()
 }
 
 async fn api_save_acme(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(req): Json<AcmeConfig>,
+    Json(mut req): Json<AcmeConfig>,
 ) -> impl IntoResponse {
     if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    if req.dns_api_token == "********" {
+        req.dns_api_token = get_acme_config().dns_api_token;
+    }
     match save_acme_config(req) {
         Ok(c) => Json(json!({ "data": c })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
@@ -2623,10 +2786,26 @@ async fn api_backup_ct(
         return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /cts/{name}") }))).into_response();
     }
     let comp = q.compression.unwrap_or_else(|| "zstd".into());
+    let mode = q.mode.unwrap_or_else(|| "snapshot".into());
+    let was_running = matches!(mode.as_str(), "stop" | "suspend")
+        && list_containers()
+            .unwrap_or_default()
+            .iter()
+            .any(|c| c.name == name && c.state == "running");
+    if was_running && mode == "stop" {
+        let _ = container_action(&name, "stop");
+    } else if was_running && mode == "suspend" {
+        let _ = std::process::Command::new("lxc-freeze").args(["-n", &name]).status();
+    }
     let res = create_ct_backup_in(&name, q.storage.as_deref(), &comp).await;
+    if was_running && mode == "stop" {
+        let _ = container_action(&name, "start");
+    } else if was_running && mode == "suspend" {
+        let _ = std::process::Command::new("lxc-unfreeze").args(["-n", &name]).status();
+    }
     state
         .tasks
-        .record_instant("ct-backup", &format!("ct/{name}"), &res.as_ref().map(|_| ()).map_err(|e| e.clone()))
+        .record_instant("ct-backup", &format!("ct/{name} ({mode})"), &res.as_ref().map(|_| ()).map_err(|e| e.clone()))
         .await;
     match res {
         Ok(archive) => (StatusCode::CREATED, Json(json!({ "archive": archive }))).into_response(),
@@ -2734,10 +2913,7 @@ async fn api_import_vm_disk(
     Path(id): Path<u32>,
     Json(req): Json<ImportDiskRequest>,
 ) -> impl IntoResponse {
-    let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
-    if !can_access_object(&info, &format!("/vms/{id}"), true) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /vms/{id}") }))).into_response();
-    }
+    if let Err(e) = require_pve_admin(&state, &headers).await { return e.into_response(); }
     let res = import_vm_disk(id, &req.source_path);
     state
         .tasks
@@ -2941,7 +3117,26 @@ async fn api_cluster_peers(State(state): State<AppState>, headers: HeaderMap) ->
 }
 
 async fn api_cluster_proxy(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<PeerProxyRequest>) -> impl IntoResponse {
-    let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let is_get = req.method.eq_ignore_ascii_case("GET");
+    let info = if is_get {
+        match require_auth(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() }
+    } else {
+        match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() }
+    };
+    if !info.is_pve_admin() && (!is_get || info.role != "PVEAuditor") {
+        let allowed = if let Some(rest) = req.path.strip_prefix("/api/v1/vms/") {
+            let vid = rest.split('/').next().unwrap_or("");
+            !vid.is_empty() && can_access_object(&info, &format!("/vms/{vid}"), !is_get)
+        } else if let Some(rest) = req.path.strip_prefix("/api/v1/containers/") {
+            let ct = rest.split('/').next().unwrap_or("");
+            !ct.is_empty() && can_access_object(&info, &format!("/cts/{ct}"), !is_get)
+        } else {
+            false
+        };
+        if !allowed {
+            return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for peer proxy {}", req.path) }))).into_response();
+        }
+    }
     let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
     let auth = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
     let res = proxy_peer_api(&req.node, &req.method, &req.path, req.body, cookie, auth).await;
@@ -3099,7 +3294,11 @@ async fn api_download_backup(
     Query(q): Query<StorageQuery>,
     Path(name): Path<String>,
 ) -> impl IntoResponse {
-    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    let info = match require_auth(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let st_acl = format!("/storage/{}", q.storage.as_deref().unwrap_or("local"));
+    if !info.is_pve_admin() && info.role != "PVEAuditor" && !can_access_object(&info, &st_acl, false) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for {st_acl}") }))).into_response();
+    }
     let clean = match sanitize_filename(&name) {
         Ok(n) => n,
         Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
@@ -3199,7 +3398,11 @@ async fn api_toggle_apt_repo(
 }
 
 async fn api_download_backup_file(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<BackupFileQuery>, Path(name): Path<String>) -> impl IntoResponse {
-    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    let info = match require_auth(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let st_acl = format!("/storage/{}", q.storage.as_deref().unwrap_or("local"));
+    if !info.is_pve_admin() && info.role != "PVEAuditor" && !can_access_object(&info, &st_acl, false) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for {st_acl}") }))).into_response();
+    }
     match extract_backup_file(q.storage.as_deref(), &name, &q.path).await {
         Ok(bytes) => {
             let fname = q.path.rsplit('/').next().unwrap_or("restored-file");
@@ -3232,7 +3435,13 @@ async fn api_task_detail(State(state): State<AppState>, headers: HeaderMap, Path
 }
 
 async fn api_task_cancel(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> impl IntoResponse {
-    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    if !info.is_pve_admin() {
+        let is_owner = state.tasks.get_detail(&id).await.map(|(e, _)| e.user == info.username).unwrap_or(false);
+        if !is_owner {
+            return (StatusCode::FORBIDDEN, Json(json!({ "error": "PVEAdmin or task owner required to cancel task" }))).into_response();
+        }
+    }
     match state.tasks.cancel(&id).await {
         Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
