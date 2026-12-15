@@ -1012,10 +1012,8 @@ async fn api_update_vm(State(state): State<AppState>, headers: HeaderMap, Path(i
     if !info.is_pve_admin() {
         let iso_bad = req.iso.as_deref().map(|s| s.contains('/') || s.contains('\\') || s.contains("..")).unwrap_or(false);
         if req.virtiofs_shares.is_some()
-            || req.add_virtiofs.is_some()
             || req.pci_devices.is_some()
             || req.usb_devices.is_some()
-            || req.volume_uri.is_some()
             || iso_bad
         {
             return (StatusCode::FORBIDDEN, Json(json!({ "error": "PVEAdmin or Administrator required for host device/path/virtiofs assignment" }))).into_response();

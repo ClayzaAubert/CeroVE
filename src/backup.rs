@@ -190,6 +190,66 @@ pub async fn create_vm_backup_in(
     create_vm_backup_opts(id, target_storage, compression, "snapshot").await
 }
 
+async fn qmp_run_drive_backup(id: u32, dev_id: &str, dst_path: &Path) -> Result<(), String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::UnixStream::connect(format!("/run/cero-ve/vm-{id}.qmp"))
+        .await
+        .map_err(|e| format!("QMP unavailable: {e}"))?;
+    let mut buf = [0u8; 8192];
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(250), stream.read(&mut buf)).await;
+    stream.write_all(b"{\"execute\":\"qmp_capabilities\"}\n").await.map_err(|e| e.to_string())?;
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(250), stream.read(&mut buf)).await;
+    let qmp_cmd = serde_json::json!({
+        "execute": "drive-backup",
+        "arguments": {
+            "device": dev_id,
+            "target": dst_path.to_string_lossy(),
+            "sync": "full",
+            "format": "qcow2"
+        }
+    });
+    stream.write_all(format!("{qmp_cmd}\n").as_bytes()).await.map_err(|e| e.to_string())?;
+    let ack_n = tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut buf))
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .unwrap_or(0);
+    let ack = String::from_utf8_lossy(&buf[..ack_n]);
+    if ack.contains("\"error\"") {
+        return Err(format!("QMP drive-backup error for {dev_id}: {}", ack.trim()));
+    }
+    for _ in 0..7200 {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        if let Ok(Ok(n)) = tokio::time::timeout(std::time::Duration::from_millis(200), stream.read(&mut buf)).await {
+            if n > 0 && String::from_utf8_lossy(&buf[..n]).contains("BLOCK_JOB_COMPLETED") && dst_path.exists() {
+                return Ok(());
+            }
+        }
+        if stream.write_all(b"{\"execute\":\"query-block-jobs\"}\n").await.is_err() {
+            break;
+        }
+        if let Ok(Ok(n)) = tokio::time::timeout(std::time::Duration::from_secs(2), stream.read(&mut buf)).await {
+            let txt = String::from_utf8_lossy(&buf[..n]);
+            if txt.contains("BLOCK_JOB_COMPLETED") && dst_path.exists() {
+                return Ok(());
+            }
+            for line in txt.lines() {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                    if let Some(arr) = v.get("return").and_then(|r| r.as_array()) {
+                        let active = arr.iter().any(|j| j.get("device").and_then(|d| d.as_str()) == Some(dev_id));
+                        if !active && dst_path.exists() {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let cancel = serde_json::json!({ "execute": "block-job-cancel", "arguments": { "device": dev_id } });
+    let _ = stream.write_all(format!("{cancel}\n").as_bytes()).await;
+    Err(format!("QMP drive-backup timed out on {dev_id}"))
+}
+
 pub async fn create_vm_backup_opts(
     id: u32,
     target_storage: Option<&str>,
@@ -240,65 +300,6 @@ pub async fn create_vm_backup_opts(
 
     // Live point-in-time QMP drive-backup when VM is running in snapshot mode
     let mut used_qmp_backup = false;
-    let qmp_run_drive_backup = |dev_id: String, dst_path: PathBuf| async move {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let mut stream = tokio::net::UnixStream::connect(format!("/run/cero-ve/vm-{id}.qmp"))
-            .await
-            .map_err(|e| format!("QMP unavailable: {e}"))?;
-        let mut buf = [0u8; 8192];
-        let _ = tokio::time::timeout(std::time::Duration::from_millis(250), stream.read(&mut buf)).await;
-        stream.write_all(b"{\"execute\":\"qmp_capabilities\"}\n").await.map_err(|e| e.to_string())?;
-        let _ = tokio::time::timeout(std::time::Duration::from_millis(250), stream.read(&mut buf)).await;
-        let qmp_cmd = serde_json::json!({
-            "execute": "drive-backup",
-            "arguments": {
-                "device": dev_id,
-                "target": dst_path.to_string_lossy(),
-                "sync": "full",
-                "format": "qcow2"
-            }
-        });
-        stream.write_all(format!("{qmp_cmd}\n").as_bytes()).await.map_err(|e| e.to_string())?;
-        let ack_n = tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut buf))
-            .await
-            .ok()
-            .and_then(|r| r.ok())
-            .unwrap_or(0);
-        let ack = String::from_utf8_lossy(&buf[..ack_n]);
-        if ack.contains("\"error\"") {
-            return Err(format!("QMP drive-backup error for {dev_id}: {}", ack.trim()));
-        }
-        for _ in 0..7200 {
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            if let Ok(Ok(n)) = tokio::time::timeout(std::time::Duration::from_millis(200), stream.read(&mut buf)).await {
-                if n > 0 && String::from_utf8_lossy(&buf[..n]).contains("BLOCK_JOB_COMPLETED") && dst_path.exists() {
-                    return Ok(());
-                }
-            }
-            if stream.write_all(b"{\"execute\":\"query-block-jobs\"}\n").await.is_err() {
-                break;
-            }
-            if let Ok(Ok(n)) = tokio::time::timeout(std::time::Duration::from_secs(2), stream.read(&mut buf)).await {
-                let txt = String::from_utf8_lossy(&buf[..n]);
-                if txt.contains("BLOCK_JOB_COMPLETED") && dst_path.exists() {
-                    return Ok(());
-                }
-                for line in txt.lines() {
-                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
-                        if let Some(arr) = v.get("return").and_then(|r| r.as_array()) {
-                            let active = arr.iter().any(|j| j.get("device").and_then(|d| d.as_str()) == Some(dev_id.as_str()));
-                            if !active && dst_path.exists() {
-                                return Ok(());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let cancel = serde_json::json!({ "execute": "block-job-cancel", "arguments": { "device": dev_id } });
-        let _ = stream.write_all(format!("{cancel}\n").as_bytes()).await;
-        Err(format!("QMP drive-backup timed out on {dev_id}"))
-    };
     if was_running && mode == "snapshot" {
         let frozen = qga_fsfreeze(id, true).await;
         let dev_id = match vm_cfg.disk_bus.as_str() {
@@ -306,7 +307,7 @@ pub async fn create_vm_backup_opts(
             "sata" => "drive-sata0",
             _ => "drive-virtio0",
         };
-        let qmp_res = qmp_run_drive_backup(dev_id.to_string(), staged_qcow2.clone()).await;
+        let qmp_res = qmp_run_drive_backup(id, dev_id, &staged_qcow2).await;
         if frozen {
             let _ = qga_fsfreeze(id, false).await;
         }
@@ -350,7 +351,7 @@ pub async fn create_vm_backup_opts(
             let mut extra_ok = false;
             if was_running && mode == "snapshot" {
                 let extra_dev = format!("drive-extra{d_idx}");
-                extra_ok = qmp_run_drive_backup(extra_dev, staged_extra.clone()).await.is_ok();
+                extra_ok = qmp_run_drive_backup(id, &extra_dev, &staged_extra).await.is_ok();
             }
             if !extra_ok {
                 let conv = tokio::process::Command::new("qemu-img")

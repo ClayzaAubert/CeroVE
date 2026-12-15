@@ -1055,6 +1055,8 @@ function renderMain() {
             <div class="field-group" style="margin:0;"><label>Access Key</label><input name="access_key" value="${esc(state.remoteBackup?.access_key || "")}" placeholder="Optional" /></div>
             <div class="field-group" style="margin:0;"><label>Secret Key</label><input name="secret_key" type="password" value="${esc(state.remoteBackup?.secret_key || "")}" placeholder="Optional" /></div>
             <div class="field-group" style="margin:0;"><label>AES-256 Encryption Passphrase</label><input name="encryption_key" type="password" value="${esc(state.remoteBackup?.encryption_key || "")}" placeholder="Required to encrypt/decrypt .enc" /></div>
+            <label class="check-row" style="margin-bottom:8px;"><input type="checkbox" name="auto_encrypt" value="1" ${state.remoteBackup?.auto_encrypt ? "checked" : ""} /> Auto-encrypt backups</label>
+            <label class="check-row" style="margin-bottom:8px;"><input type="checkbox" name="auto_sync" value="1" ${state.remoteBackup?.auto_sync ? "checked" : ""} /> Auto-sync remote</label>
             <button type="submit" class="btn-primary">Save Remote &amp; Encryption</button>
           </form>
         </section>`;
@@ -4640,8 +4642,8 @@ function bindEvents() {
           access_key: String(fd.get("access_key") || ""),
           secret_key: String(fd.get("secret_key") || ""),
           encryption_key: String(fd.get("encryption_key") || ""),
-          auto_encrypt: false,
-          auto_sync: false,
+          auto_encrypt: fd.get("auto_encrypt") === "1",
+          auto_sync: fd.get("auto_sync") === "1",
         });
         flash("Remote backup & encryption settings saved."); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
