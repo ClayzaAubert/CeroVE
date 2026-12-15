@@ -562,14 +562,61 @@ pub fn get_pool(storage_id: &str) -> Option<StoragePool> {
 
 /// Provision a native block volume (ZFS zvol, LVM-Thin LV, or Ceph RBD image) when pool is block-backed.
 /// Returns Ok(Some(volume_uri)) for block pools, or Ok(None) for directory/NFS/CIFS pools (use qcow2).
+fn sanitize_pool_seg(raw: &str) -> Result<String, String> {
+    let t = raw.trim();
+    if t.is_empty()
+        || t.starts_with('-')
+        || t.contains("..")
+        || !t.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err(format!("Invalid storage segment '{t}'"));
+    }
+    Ok(t.to_string())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlockVolumeRef {
+    Zfs(String),
+    Rbd(String),
+    Lvm { vg: String, lv: String },
+}
+
+pub fn parse_block_volume_uri(volume_uri: &str) -> Result<BlockVolumeRef, String> {
+    let uri = volume_uri.trim();
+    if let Some(ds) = uri.strip_prefix("/dev/zvol/") {
+        let segs: Vec<String> = ds.split('/').map(sanitize_pool_seg).collect::<Result<Vec<_>, _>>()?;
+        if segs.len() < 2 {
+            return Err("Invalid ZFS zvol URI".into());
+        }
+        return Ok(BlockVolumeRef::Zfs(segs.join("/")));
+    }
+    if let Some(spec) = uri.strip_prefix("rbd:") {
+        let (pool, img) = spec.split_once('/').ok_or_else(|| "Invalid RBD volume URI".to_string())?;
+        return Ok(BlockVolumeRef::Rbd(format!("{}/{}", sanitize_pool_seg(pool)?, sanitize_pool_seg(img)?)));
+    }
+    if let Some(rest) = uri.strip_prefix("/dev/") {
+        let (vg, lv) = rest.split_once('/').ok_or_else(|| "Invalid LVM volume URI".to_string())?;
+        return Ok(BlockVolumeRef::Lvm { vg: sanitize_pool_seg(vg)?, lv: sanitize_pool_seg(lv)? });
+    }
+    Err("Unsupported block volume URI".into())
+}
+
 pub fn provision_block_volume(storage_id: &str, vol_name: &str, size_gb: u64) -> Result<Option<String>, String> {
     let Some(pool) = load_custom_pools().into_iter().find(|p| p.id == storage_id) else {
         return Ok(None);
     };
-    let gb = size_gb.max(1);
+    let clean_vol = sanitize_pool_seg(vol_name)?;
+    let gb = size_gb.clamp(1, 65536);
     match pool.kind.as_str() {
         "zfs" => {
-            let ds = format!("{}/{vol_name}", pool.target.trim_matches('/'));
+            let mut segs: Vec<String> = pool
+                .target
+                .trim_matches('/')
+                .split('/')
+                .map(sanitize_pool_seg)
+                .collect::<Result<Vec<_>, _>>()?;
+            segs.push(clean_vol);
+            let ds = segs.join("/");
             let out = Command::new("zfs")
                 .args(["create", "-V", &format!("{gb}G"), &ds])
                 .output()
@@ -580,19 +627,22 @@ pub fn provision_block_volume(storage_id: &str, vol_name: &str, size_gb: u64) ->
             Ok(Some(format!("/dev/zvol/{ds}")))
         }
         "lvmthin" => {
-            let (vg, thin) = pool.target.split_once('/').unwrap_or((pool.target.as_str(), "thinpool"));
+            let (raw_vg, raw_thin) = pool.target.split_once('/').unwrap_or((pool.target.as_str(), "thinpool"));
+            let vg = sanitize_pool_seg(raw_vg)?;
+            let thin = sanitize_pool_seg(raw_thin)?;
             let out = Command::new("lvcreate")
-                .args(["-V", &format!("{gb}G"), "-T", &format!("{vg}/{thin}"), "-n", vol_name])
+                .args(["-V", &format!("{gb}G"), "-T", &format!("{vg}/{thin}"), "-n", &clean_vol])
                 .output()
                 .map_err(|e| format!("lvcreate thin failed: {e}"))?;
             if !out.status.success() {
                 return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
             }
-            Ok(Some(format!("/dev/{vg}/{vol_name}")))
+            Ok(Some(format!("/dev/{vg}/{clean_vol}")))
         }
         "rbd" => {
-            let mb = gb * 1024;
-            let spec = format!("{}/{vol_name}", pool.target.trim());
+            let mb = gb.saturating_mul(1024);
+            let rbd_pool = sanitize_pool_seg(&pool.target)?;
+            let spec = format!("{rbd_pool}/{clean_vol}");
             let out = Command::new("rbd")
                 .args(["create", "--size", &mb.to_string(), &spec])
                 .output()
@@ -607,49 +657,76 @@ pub fn provision_block_volume(storage_id: &str, vol_name: &str, size_gb: u64) ->
 }
 
 pub fn destroy_block_volume(volume_uri: &str) {
-    if let Some(ds) = volume_uri.strip_prefix("/dev/zvol/") {
-        let _ = Command::new("zfs").args(["destroy", "-r", ds]).status();
-    } else if let Some(spec) = volume_uri.strip_prefix("rbd:") {
-        let _ = Command::new("rbd").args(["rm", "--no-progress", spec]).status();
-    } else if volume_uri.starts_with("/dev/") {
-        let _ = Command::new("lvremove").args(["-f", volume_uri]).status();
+    match parse_block_volume_uri(volume_uri) {
+        Ok(BlockVolumeRef::Zfs(ds)) => {
+            let _ = Command::new("zfs").args(["destroy", "-r", &ds]).status();
+        }
+        Ok(BlockVolumeRef::Rbd(spec)) => {
+            let _ = Command::new("rbd").args(["rm", "--no-progress", &spec]).status();
+        }
+        Ok(BlockVolumeRef::Lvm { vg, lv }) => {
+            let _ = Command::new("lvremove").args(["-f", &format!("/dev/{vg}/{lv}")]).status();
+        }
+        Err(_) => {}
     }
 }
 
+pub fn resize_block_volume(volume_uri: &str, new_gb: u64) -> Result<(), String> {
+    let gb = new_gb.clamp(1, 65536);
+    let out = match parse_block_volume_uri(volume_uri)? {
+        BlockVolumeRef::Zfs(ds) => Command::new("zfs")
+            .args(["set", &format!("volsize={gb}G"), &ds])
+            .output(),
+        BlockVolumeRef::Rbd(spec) => Command::new("rbd")
+            .args(["resize", "--size", &gb.saturating_mul(1024).to_string(), &spec])
+            .output(),
+        BlockVolumeRef::Lvm { vg, lv } => Command::new("lvresize")
+            .args(["-L", &format!("{gb}G"), &format!("/dev/{vg}/{lv}")])
+            .output(),
+    }
+    .map_err(|e| format!("block volume resize failed: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(())
+}
+
 pub fn block_volume_snapshot(volume_uri: &str, snap: &str, action: &str) -> Result<(), String> {
-    if let Some(ds) = volume_uri.strip_prefix("/dev/zvol/") {
-        let target = format!("{ds}@{snap}");
-        let args: Vec<&str> = match action {
-            "create" => vec!["snapshot", &target],
-            "rollback" => vec!["rollback", "-r", &target],
-            "delete" => vec!["destroy", &target],
-            _ => return Err("Invalid block snapshot action".into()),
-        };
-        let out = Command::new("zfs").args(&args).output().map_err(|e| e.to_string())?;
-        if !out.status.success() {
-            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    let clean_snap = sanitize_pool_seg(snap)?;
+    match parse_block_volume_uri(volume_uri)? {
+        BlockVolumeRef::Zfs(ds) => {
+            let target = format!("{ds}@{clean_snap}");
+            let args: Vec<&str> = match action {
+                "create" => vec!["snapshot", &target],
+                "rollback" => vec!["rollback", "-r", &target],
+                "delete" => vec!["destroy", &target],
+                _ => return Err("Invalid block snapshot action".into()),
+            };
+            let out = Command::new("zfs").args(&args).output().map_err(|e| e.to_string())?;
+            if !out.status.success() {
+                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+            }
+            Ok(())
         }
-        return Ok(());
-    }
-    if let Some(spec) = volume_uri.strip_prefix("rbd:") {
-        let target = format!("{spec}@{snap}");
-        let args: Vec<&str> = match action {
-            "create" => vec!["snap", "create", &target],
-            "rollback" => vec!["snap", "rollback", &target],
-            "delete" => vec!["snap", "rm", &target],
-            _ => return Err("Invalid rbd snapshot action".into()),
-        };
-        let out = Command::new("rbd").args(&args).output().map_err(|e| e.to_string())?;
-        if !out.status.success() {
-            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        BlockVolumeRef::Rbd(spec) => {
+            let target = format!("{spec}@{clean_snap}");
+            let args: Vec<&str> = match action {
+                "create" => vec!["snap", "create", &target],
+                "rollback" => vec!["snap", "rollback", &target],
+                "delete" => vec!["snap", "rm", &target],
+                _ => return Err("Invalid rbd snapshot action".into()),
+            };
+            let out = Command::new("rbd").args(&args).output().map_err(|e| e.to_string())?;
+            if !out.status.success() {
+                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+            }
+            Ok(())
         }
-        return Ok(());
-    }
-    if let Some(rest) = volume_uri.strip_prefix("/dev/") {
-        if let Some((vg, lv)) = rest.split_once('/') {
-            let snap_lv = format!("{lv}_snap_{snap}");
+        BlockVolumeRef::Lvm { vg, lv } => {
+            let snap_lv = format!("{lv}_snap_{clean_snap}");
+            let dev_path = format!("/dev/{vg}/{lv}");
             let out = match action {
-                "create" => Command::new("lvcreate").args(["-s", "-n", &snap_lv, volume_uri]).output(),
+                "create" => Command::new("lvcreate").args(["-s", "-n", &snap_lv, &dev_path]).output(),
                 "rollback" => Command::new("lvconvert").args(["--merge", &format!("{vg}/{snap_lv}")]).output(),
                 "delete" => Command::new("lvremove").args(["-f", &format!("{vg}/{snap_lv}")]).output(),
                 _ => return Err("Invalid lvm snapshot action".into()),
@@ -658,8 +735,30 @@ pub fn block_volume_snapshot(volume_uri: &str, snap: &str, action: &str) -> Resu
             if !out.status.success() {
                 return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
             }
-            return Ok(());
+            Ok(())
         }
     }
-    Err("Unsupported block volume URI".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_block_volume_uris_strictly() {
+        assert_eq!(
+            parse_block_volume_uri("/dev/zvol/rpool/vm-100-disk-0").unwrap(),
+            BlockVolumeRef::Zfs("rpool/vm-100-disk-0".into())
+        );
+        assert_eq!(
+            parse_block_volume_uri("rbd:ceph-vm/vm-100-disk-0").unwrap(),
+            BlockVolumeRef::Rbd("ceph-vm/vm-100-disk-0".into())
+        );
+        assert_eq!(
+            parse_block_volume_uri("/dev/pve/vm-100-disk-0").unwrap(),
+            BlockVolumeRef::Lvm { vg: "pve".into(), lv: "vm-100-disk-0".into() }
+        );
+        assert!(parse_block_volume_uri("/dev/zvol/--bad/vol").is_err());
+        assert!(parse_block_volume_uri("/dev/pve/../etc").is_err());
+    }
 }

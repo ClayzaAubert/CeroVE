@@ -26,16 +26,16 @@ use tokio::net::TcpStream;
 use cero_core::auth::{
     add_acl, can_access_object, constant_time_eq, create_token, create_user, delete_acl, delete_group,
     delete_resource_pool, delete_token, delete_user, extract_cookie_token, get_security_policy,
-    list_acls, list_audit_log, list_groups, list_resource_pools, list_tokens, list_users,
-    record_audit, save_security_policy, update_user, upsert_group, upsert_resource_pool,
-    AddAclRequest, AuthStore, CreateTokenRequest, CreateUserRequest, SecurityPolicy, SessionInfo,
-    UpdateUserRequest, UpsertGroupRequest, UpsertResourcePoolRequest,
+    list_acls, list_audit_log, list_groups, list_resource_pools, list_roles, list_tokens,
+    list_users, record_audit, save_security_policy, update_user, upsert_group,
+    upsert_resource_pool, AddAclRequest, AuthStore, CreateTokenRequest, CreateUserRequest,
+    SecurityPolicy, SessionInfo, UpdateUserRequest, UpsertGroupRequest, UpsertResourcePoolRequest,
 };
 use cero_core::backup::{
     add_schedule, backups_dir_for, create_ct_backup_in, create_vm_backup_opts, delete_backup_in,
     delete_schedule, encrypt_backup_in, extract_backup_file, get_remote_backup_config,
     inspect_backup_config, list_backup_files, list_backups_in, list_schedules, restore_backup_opts,
-    save_remote_backup_config, set_backup_protection_in, sync_backup_to_remote,
+    run_schedule_now, save_remote_backup_config, set_backup_protection_in, sync_backup_to_remote,
     AddScheduleRequest, RemoteBackupConfig, RestoreOptions,
 };
 use cero_core::cluster::{
@@ -52,11 +52,11 @@ use cero_core::enterprise::{
     quorum_status, renew_acme_cert, save_acme_config, AcmeConfig, AddRealmRequest,
 };
 use cero_core::firewall::{
-    add_alias, add_ipset, add_rule, add_security_group, apply_nftables, delete_alias, delete_ipset,
-    delete_rule, delete_security_group, get_fw_options, get_guest_fw_options, get_rule_scope,
-    list_aliases, list_ipsets, list_rules, list_security_groups, read_firewall_log,
-    save_fw_options, save_guest_fw_options, update_rule, AddFirewallRuleRequest, FwOptions,
-    GuestFwOptions, UpdateFirewallRuleRequest,
+    add_alias, add_ipset, add_rule, add_security_group_v2, apply_nftables, delete_alias,
+    delete_ipset, delete_rule, delete_security_group, get_fw_options, get_guest_fw_options,
+    get_rule_scope, list_aliases, list_ipsets, list_rules, list_security_groups, read_firewall_log,
+    save_fw_options, save_guest_fw_options, update_rule, AddFirewallRuleRequest, FwGroupRule,
+    FwOptions, GuestFwOptions, UpdateFirewallRuleRequest,
 };
 use cero_core::kvm::{
     add_vm_disk_opts, change_vm_cdrom, clone_vm_full_opts, convert_to_template, create_snapshot,
@@ -73,9 +73,9 @@ use cero_core::lxc::{
     clone_container_opts, container_action, convert_ct_to_template, create_container,
     create_ct_snapshot_named, delete_ct_snapshot, delete_lxc_template_in,
     download_lxc_template_in, download_lxc_template_url_in, list_containers, list_ct_snapshots,
-    list_local_lxc_templates_in, list_lxc_templates, move_ct_volume_opts, read_ct_extended_meta,
-    resize_ct_volume_opts, rollback_ct_snapshot, templates_cache_dir_for, update_container,
-    CreateContainerRequest, UpdateContainerRequest,
+    list_local_lxc_templates_in, list_lxc_templates, move_ct_volume_opts, pull_oci_template_in,
+    read_ct_extended_meta, resize_ct_volume_opts, rollback_ct_snapshot, templates_cache_dir_for,
+    update_container, CreateContainerRequest, UpdateContainerRequest,
 };
 use cero_core::network::{
     add_bond, add_bridge, add_vlan, apply_network, delete_interface, get_network_pending_diff,
@@ -83,10 +83,10 @@ use cero_core::network::{
     CreateBridgeRequest, CreateVlanRequest, UpdateInterfaceRequest,
 };
 use cero_core::raid::{
-    create_raid_array, format_physical_disk, get_disk_detail, list_disks_detailed,
+    create_raid_array, format_physical_disk, get_disk_detail, init_gpt_disk, list_disks_detailed,
     list_raid_arrays, mount_physical_disk, scan_and_import_raid, set_disk_spindown,
-    sleep_disk_now, CreateRaidRequest, DeviceRequest, FormatDiskRequest, MountDiskRequest,
-    SpindownRequest,
+    sleep_disk_now, wipe_physical_disk, CreateRaidRequest, DeviceRequest, FormatDiskRequest,
+    MountDiskRequest, SpindownRequest,
 };
 use cero_core::sdn::{
     add_replication_job, add_vnet, apply_sdn, delete_replication_job, delete_vnet,
@@ -107,16 +107,17 @@ use cero_core::storage_pools::{
     login_iscsi, logout_iscsi, update_pool, zfs_scrub, AddPoolRequest, UpdatePoolRequest,
 };
 use cero_core::system::{
-    add_apt_repo, apt_upgrade_status, dispatch_notification, get_host_system_info, get_ksm_status,
-    get_notification_config, get_tls_cert_info, list_apt_repos, list_apt_updates, list_notes,
-    list_services, node_power_action, read_syslog, refresh_apt_updates, render_prometheus_metrics,
-    save_note, save_notification_config, service_action, set_host_timezone, set_ksm,
-    toggle_apt_repo, update_host_dns, update_host_hosts, upgrade_apt_packages,
-    upload_custom_tls_cert, NotificationConfig,
+    add_apt_repo, add_apt_repo_preset, apt_upgrade_status, dispatch_notification,
+    get_datacenter_options, get_host_system_info, get_ksm_status, get_notification_config,
+    get_tls_cert_info, list_apt_repos, list_apt_updates, list_notes, list_services,
+    node_power_action, read_syslog, refresh_apt_updates, render_prometheus_metrics,
+    save_datacenter_options, save_note, save_notification_config, service_action,
+    set_host_timezone, set_ksm, toggle_apt_repo, update_host_dns, update_host_hosts,
+    upgrade_apt_packages, upload_custom_tls_cert, DatacenterOptions, NotificationConfig,
 };
 use cero_core::tasks::TaskStore;
 use cero_core::telemetry::{
-    collect_telemetry, load_history_range, NodeTelemetry, TELEMETRY_CACHE_PATH,
+    collect_telemetry, load_history_range, read_guest_rrd, NodeTelemetry, TELEMETRY_CACHE_PATH,
 };
 
 #[derive(Clone)]
@@ -286,9 +287,28 @@ struct FwAliasRequest {
 #[derive(Deserialize)]
 struct FwGroupRequest {
     name: String,
+    #[serde(default = "default_fw_group_proto")]
     protocol: String,
+    #[serde(default)]
     ports: String,
     comment: Option<String>,
+    #[serde(default)]
+    rules: Option<Vec<FwGroupRule>>,
+}
+
+fn default_fw_group_proto() -> String {
+    "tcp".into()
+}
+
+#[derive(Deserialize)]
+struct PullOciRequest {
+    image_ref: String,
+    filename: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AptPresetRequest {
+    preset: String,
 }
 
 #[derive(Deserialize)]
@@ -426,6 +446,8 @@ async fn main() {
         .route("/api/v1/node/updates/upgrade", post(api_upgrade_updates))
         .route("/api/v1/node/apt-repos", get(api_list_apt_repos).post(api_add_apt_repo))
         .route("/api/v1/node/apt-repos/toggle", post(api_toggle_apt_repo))
+        .route("/api/v1/node/apt-repos/preset", post(api_add_apt_repo_preset))
+        .route("/api/v1/datacenter/options", get(api_get_dc_options).put(api_save_dc_options))
         .route("/api/v1/node/certificates", get(api_get_certificates))
         .route("/api/v1/node/certificates/upload", post(api_upload_certificate))
         .route("/api/v1/notes", get(api_list_notes).put(api_save_note))
@@ -486,6 +508,8 @@ async fn main() {
         .route("/api/v1/replication/{id}", delete(api_delete_rep))
         .route("/api/v1/schedules", get(api_list_schedules).post(api_add_schedule))
         .route("/api/v1/schedules/{id}", delete(api_delete_schedule))
+        .route("/api/v1/schedules/{id}/run", post(api_run_schedule_now))
+        .route("/api/v1/access/roles", get(api_list_roles))
         .route("/api/v1/users", get(api_list_users).post(api_create_user))
         .route("/api/v1/users/{username}", put(api_update_user).delete(api_delete_user))
         .route("/api/v1/groups", get(api_list_groups).post(api_upsert_group))
@@ -514,6 +538,8 @@ async fn main() {
         .route("/api/v1/disks/detail", get(api_disk_detail))
         .route("/api/v1/disks/mount", post(api_disk_mount))
         .route("/api/v1/disks/format", post(api_disk_format))
+        .route("/api/v1/disks/wipe", post(api_disk_wipe))
+        .route("/api/v1/disks/init-gpt", post(api_disk_init_gpt))
         .route("/api/v1/disks/spindown", post(api_disk_spindown))
         .route("/api/v1/disks/sleep", post(api_disk_sleep))
         .route("/api/v1/raid", get(api_list_raid))
@@ -527,6 +553,7 @@ async fn main() {
         .route("/api/v1/smb/users/{username}", delete(api_smb_del_user))
         .route("/api/v1/vms/{id}/cloudinit", post(api_vm_cloudinit))
         .route("/api/v1/vms/{id}/vnc", get(ws_vnc_proxy))
+        .route("/api/v1/vms/{id}/rrd", get(api_vm_rrd))
         .route("/api/v1/vms/{id}/backup", post(api_backup_vm))
         .route("/api/v1/vms/{id}/{action}", post(api_vm_action))
         .route("/api/v1/vms/{id}/snapshots", get(api_list_snaps).post(api_create_snap))
@@ -539,6 +566,7 @@ async fn main() {
         .route("/api/v1/containers/{name}/clone", post(api_clone_ct))
         .route("/api/v1/containers/{name}/template", post(api_template_ct))
         .route("/api/v1/containers/{name}/migrate", post(api_migrate_ct))
+        .route("/api/v1/containers/{name}/rrd", get(api_ct_rrd))
         .route("/api/v1/containers/{name}/backup", post(api_backup_ct))
         .route("/api/v1/containers/{name}/snapshots", get(api_list_ct_snaps).post(api_create_ct_snap))
         .route("/api/v1/containers/{name}/snapshots/{snap}", delete(api_delete_ct_snap))
@@ -567,6 +595,7 @@ async fn main() {
         .route("/api/v1/storage/lxc-templates", get(api_list_lxc_templates))
         .route("/api/v1/storage/lxc-templates/download", post(api_download_lxc_template))
         .route("/api/v1/storage/lxc-templates/download-url", post(api_download_lxc_template_url))
+        .route("/api/v1/storage/lxc-templates/oci", post(api_pull_oci_template))
         .route("/api/v1/storage/lxc-templates/upload", post(api_upload_lxc_template).layer(DefaultBodyLimit::disable()))
         .route("/api/v1/storage/lxc-templates/{name}", delete(api_delete_lxc_template))
         .route("/api/v1/storage/isos", get(api_list_isos))
@@ -1023,9 +1052,10 @@ async fn api_update_vm(State(state): State<AppState>, headers: HeaderMap, Path(i
         if req.virtiofs_shares.is_some()
             || req.pci_devices.is_some()
             || req.usb_devices.is_some()
+            || req.hookscript.is_some()
             || iso_bad
         {
-            return (StatusCode::FORBIDDEN, Json(json!({ "error": "PVEAdmin or Administrator required for host device/path/virtiofs assignment" }))).into_response();
+            return (StatusCode::FORBIDDEN, Json(json!({ "error": "PVEAdmin or Administrator required for host device/path/hookscript assignment" }))).into_response();
         }
     }
     match update_vm(id, req) {
@@ -1310,8 +1340,8 @@ async fn api_update_ct(
     if !can_access_object(&info, &format!("/cts/{name}"), true) {
         return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /cts/{name}") }))).into_response();
     }
-    if !info.is_pve_admin() && (req.add_mount.is_some() || req.add_device.is_some()) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": "PVEAdmin or Administrator required for host bind-mounts/devices" }))).into_response();
+    if !info.is_pve_admin() && (req.add_mount.is_some() || req.add_device.is_some() || req.hookscript.is_some()) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "PVEAdmin or Administrator required for host bind-mounts/devices/hookscripts" }))).into_response();
     }
     let res = update_container(&name, req);
     state.tasks.record_instant("ct-config", &name, &res).await;
@@ -1830,6 +1860,32 @@ async fn api_delete_schedule(
     }
 }
 
+async fn api_run_schedule_now(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<u64>,
+) -> impl IntoResponse {
+    let info = match require_pve_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let tid = state.tasks.start("backup-schedule-run", &format!("sched/{id}")).await;
+    match run_schedule_now(id).await {
+        Ok(msg) => {
+            record_audit(&info.username, "backup-schedule-run", &format!("sched/{id}"), true, &msg);
+            state.tasks.finish(&tid, true, msg.clone()).await;
+            Json(json!({ "ok": true, "message": msg })).into_response()
+        }
+        Err(e) => {
+            record_audit(&info.username, "backup-schedule-run", &format!("sched/{id}"), false, &e);
+            state.tasks.finish(&tid, false, e.clone()).await;
+            (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response()
+        }
+    }
+}
+
+async fn api_list_roles(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": list_roles() })).into_response()
+}
+
 async fn api_list_users(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
     Json(json!({ "data": list_users() })).into_response()
@@ -1857,11 +1913,11 @@ async fn api_update_user(
     Json(req): Json<UpdateUserRequest>,
 ) -> impl IntoResponse {
     let info = match require_auth(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
-    let is_self_password_only = info.username == username
+    let is_self_update = info.username == username
         && req.role.is_none()
         && req.enabled.is_none()
-        && req.enable_totp.is_none();
-    if !info.is_admin() && !is_self_password_only {
+        && req.enable_totp != Some(false);
+    if !info.is_admin() && !is_self_update {
         return (StatusCode::FORBIDDEN, Json(json!({ "error": "Administrator role required" }))).into_response();
     }
     let revoke_target = req.enabled == Some(false) || req.password.as_deref().map(|p| !p.is_empty()).unwrap_or(false) || req.role.is_some();
@@ -2273,7 +2329,13 @@ async fn api_list_fw_groups(State(state): State<AppState>, headers: HeaderMap) -
 
 async fn api_add_fw_group(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<FwGroupRequest>) -> impl IntoResponse {
     if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
-    match add_security_group(&req.name, &req.protocol, &req.ports, req.comment.as_deref().unwrap_or("")) {
+    let rules = req.rules.unwrap_or_default();
+    let (proto, ports) = if let Some(first) = rules.first() {
+        (first.protocol.clone(), first.ports.clone())
+    } else {
+        (req.protocol, req.ports)
+    };
+    match add_security_group_v2(&req.name, &proto, &ports, req.comment.as_deref().unwrap_or(""), rules) {
         Ok(list) => (StatusCode::CREATED, Json(json!({ "data": list }))).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
@@ -2435,6 +2497,29 @@ async fn api_download_lxc_template(
     match res {
         Ok(path) => Json(json!({ "ok": true, "path": path })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_pull_oci_template(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<StorageQuery>,
+    Json(req): Json<PullOciRequest>,
+) -> impl IntoResponse {
+    let info = match require_pve_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let tid = state.tasks.start("lxc-template-oci", &req.image_ref).await;
+    let res = pull_oci_template_in(q.storage.as_deref(), &req.image_ref, req.filename.as_deref()).await;
+    match res {
+        Ok(name) => {
+            record_audit(&info.username, "lxc-template-oci", &req.image_ref, true, &name);
+            state.tasks.finish(&tid, true, format!("Pulled {name}")).await;
+            (StatusCode::CREATED, Json(json!({ "ok": true, "name": name }))).into_response()
+        }
+        Err(e) => {
+            record_audit(&info.username, "lxc-template-oci", &req.image_ref, false, &e);
+            state.tasks.finish(&tid, false, e.clone()).await;
+            (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response()
+        }
     }
 }
 
@@ -3007,6 +3092,42 @@ async fn api_disk_sleep(
     }
 }
 
+async fn api_disk_wipe(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<DeviceRequest>,
+) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = wipe_physical_disk(&req.device);
+    record_audit(&info.username, "disk-wipe", &req.device, res.is_ok(), res.as_deref().unwrap_or_else(|e| e));
+    state
+        .tasks
+        .record_instant("disk-wipe", &req.device, &res.as_ref().map(|_| ()).map_err(|e| e.clone()))
+        .await;
+    match res {
+        Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_disk_init_gpt(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<DeviceRequest>,
+) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = init_gpt_disk(&req.device);
+    record_audit(&info.username, "disk-init-gpt", &req.device, res.is_ok(), res.as_deref().unwrap_or_else(|e| e));
+    state
+        .tasks
+        .record_instant("disk-init-gpt", &req.device, &res.as_ref().map(|_| ()).map_err(|e| e.clone()))
+        .await;
+    match res {
+        Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
 async fn api_list_raid(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
     Json(json!({ "data": list_raid_arrays() })).into_response()
@@ -3402,6 +3523,63 @@ async fn api_toggle_apt_repo(
         Ok(repos) => Json(json!({ "data": repos })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
+}
+
+async fn api_add_apt_repo_preset(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AptPresetRequest>,
+) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    match add_apt_repo_preset(&req.preset) {
+        Ok(repos) => {
+            record_audit(&info.username, "apt-repo-preset", &req.preset, true, "enabled DEB822 preset");
+            state.tasks.record_instant("apt-repo-preset", &req.preset, &Ok(())).await;
+            (StatusCode::CREATED, Json(json!({ "data": repos }))).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_get_dc_options(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": get_datacenter_options() })).into_response()
+}
+
+async fn api_save_dc_options(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<DatacenterOptions>,
+) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    match save_datacenter_options(req) {
+        Ok(saved) => {
+            record_audit(&info.username, "datacenter-options", "datacenter", true, &saved.mac_prefix);
+            state.tasks.record_instant("datacenter-options", "datacenter", &Ok(())).await;
+            Json(json!({ "data": saved })).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_vm_rrd(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<u32>) -> impl IntoResponse {
+    let info = match require_auth(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    if !can_access_object(&info, &format!("/vms/{id}"), false) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /vms/{id}") }))).into_response();
+    }
+    Json(json!({ "data": read_guest_rrd(&format!("vm:{id}")) })).into_response()
+}
+
+async fn api_ct_rrd(State(state): State<AppState>, headers: HeaderMap, Path(name): Path<String>) -> impl IntoResponse {
+    let info = match require_auth(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let clean = match sanitize_tag(&name) {
+        Ok(c) => c,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    };
+    if !can_access_object(&info, &format!("/cts/{clean}"), false) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /cts/{clean}") }))).into_response();
+    }
+    Json(json!({ "data": read_guest_rrd(&format!("ct:{clean}")) })).into_response()
 }
 
 async fn api_download_backup_file(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<BackupFileQuery>, Path(name): Path<String>) -> impl IntoResponse {

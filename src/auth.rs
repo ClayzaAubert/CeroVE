@@ -557,7 +557,7 @@ impl AuthStore {
         }
         if r.is_none() || r == Some("pve") || r == Some("pam") {
             for u in load_users() {
-                if u.enabled && u.username == user && verify_password(pass, &u.password) {
+                if u.enabled && u.username != "root" && u.username == user && verify_password(pass, &u.password) {
                     if let Some(ref secret) = u.totp_secret {
                         let Some(code) = totp_code.map(str::trim).filter(|c| !c.is_empty()) else {
                             return Err("totp_required");
@@ -764,6 +764,9 @@ pub fn hash_password(plain: &str) -> Result<String, String> {
 }
 
 pub fn verify_password(plain: &str, stored: &str) -> bool {
+    if stored.is_empty() || stored.starts_with('!') || plain.is_empty() {
+        return false;
+    }
     if stored.starts_with("$argon2") {
         let Ok(parsed) = PasswordHash::new(stored) else {
             return false;
@@ -850,16 +853,61 @@ fn save_users(list: &[UserRecord]) -> Result<(), String> {
     fs::write(USERS_FILE, json).map_err(|e| e.to_string())
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct RoleSpec {
+    pub name: String,
+    pub privileges: Vec<String>,
+    pub description: String,
+}
+
+pub fn list_roles() -> Vec<RoleSpec> {
+    vec![
+        RoleSpec {
+            name: "Administrator".into(),
+            privileges: vec!["Sys.Audit", "Sys.Console", "Sys.Modify", "Sys.PowerMgmt", "Permissions.Modify", "Realm.Allocate", "Datastore.Allocate", "VM.Allocate", "VM.Config.*", "VM.PowerMgmt", "SDN.Allocate"]
+                .into_iter().map(String::from).collect(),
+            description: "Full host, cluster, firewall, storage, and RBAC administration".into(),
+        },
+        RoleSpec {
+            name: "PVEAdmin".into(),
+            privileges: vec!["Sys.Audit", "Sys.Console", "Datastore.Allocate", "Datastore.AllocateSpace", "Pool.Allocate", "VM.Allocate", "VM.Backup", "VM.Clone", "VM.Config.*", "VM.Migrate", "VM.PowerMgmt", "VM.Snapshot"]
+                .into_iter().map(String::from).collect(),
+            description: "Manage VMs, CTs, backups, schedules, and storage pools without user/system modification".into(),
+        },
+        RoleSpec {
+            name: "PVEVMUser".into(),
+            privileges: vec!["VM.Audit", "VM.Console", "VM.PowerMgmt", "VM.Snapshot", "VM.Backup", "VM.Config.CDROM"]
+                .into_iter().map(String::from).collect(),
+            description: "Operate, snapshot, console, and backup guests authorized by ACL path".into(),
+        },
+        RoleSpec {
+            name: "PVEAuditor".into(),
+            privileges: vec!["Sys.Audit", "VM.Audit", "Datastore.Audit", "SDN.Audit"]
+                .into_iter().map(String::from).collect(),
+            description: "Read-only inspection across cluster, nodes, guests, and logs".into(),
+        },
+    ]
+}
+
 pub fn list_users() -> Vec<UserView> {
     let (admin_user, _) = load_admin_credentials();
+    let users = load_users();
+    let root_totp = users
+        .iter()
+        .find(|u| u.username == "root")
+        .and_then(|u| u.totp_secret.as_ref())
+        .is_some();
     let mut out = vec![UserView {
         username: admin_user,
         role: "Administrator".into(),
         enabled: true,
         comment: "Built-in system administrator".into(),
-        totp_enabled: false,
+        totp_enabled: root_totp,
     }];
-    for u in load_users() {
+    for u in users {
+        if u.username == "root" {
+            continue;
+        }
         out.push(UserView {
             username: u.username,
             role: u.role,
@@ -924,30 +972,76 @@ pub struct UpdateUserRequest {
 pub fn update_user(username: &str, req: UpdateUserRequest) -> Result<(UserView, Option<String>), String> {
     let username = sanitize_tag(username)?;
     if username == "root" {
+        if req.password.is_none() && req.enable_totp.is_none() {
+            return Err("Built-in root user only allows password or 2FA update".into());
+        }
         if let Some(ref pass) = req.password {
-            if pass.len() < 4 || pass.contains('\n') || pass.contains('\r') {
+            if !pass.is_empty() {
+                if pass.len() < 4 || pass.contains('\n') || pass.contains('\r') {
+                    return Err("Password must be at least 4 characters and single-line".into());
+                }
+                let hashed = hash_password(pass)?;
+                let _ = fs::create_dir_all("/etc/cero-ve");
+                fs::write(AUTH_FILE, format!("user=root\npass={hashed}\n")).map_err(|e| e.to_string())?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(AUTH_FILE, fs::Permissions::from_mode(0o600));
+                }
+            } else if req.enable_totp.is_none() {
                 return Err("Password must be at least 4 characters and single-line".into());
             }
-            let hashed = hash_password(pass)?;
-            let _ = fs::create_dir_all("/etc/cero-ve");
-            fs::write(AUTH_FILE, format!("user=root\npass={hashed}\n")).map_err(|e| e.to_string())?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(AUTH_FILE, fs::Permissions::from_mode(0o600));
-            }
-            return Ok((
-                UserView {
-                    username: "root".into(),
-                    role: "Administrator".into(),
-                    enabled: true,
-                    comment: "Built-in system administrator".into(),
-                    totp_enabled: false,
-                },
-                None,
-            ));
         }
-        return Err("Built-in root user only allows password update".into());
+        let mut users = load_users();
+        let mut new_totp = None;
+        let mut totp_enabled = users
+            .iter()
+            .find(|u| u.username == "root")
+            .and_then(|u| u.totp_secret.as_ref())
+            .is_some();
+        if let Some(enable_totp) = req.enable_totp {
+            let pos = users.iter().position(|u| u.username == "root");
+            if enable_totp {
+                let sec = match pos.and_then(|i| users[i].totp_secret.clone()) {
+                    Some(existing) => existing,
+                    None => {
+                        let s = base32_encode(&random_bytes(20));
+                        new_totp = Some(s.clone());
+                        s
+                    }
+                };
+                totp_enabled = true;
+                if let Some(i) = pos {
+                    users[i].password = "!root-admin-conf!".into();
+                    users[i].totp_secret = Some(sec);
+                } else {
+                    users.push(UserRecord {
+                        username: "root".into(),
+                        password: "!root-admin-conf!".into(),
+                        role: "Administrator".into(),
+                        enabled: true,
+                        comment: "Built-in system administrator".into(),
+                        totp_secret: Some(sec),
+                    });
+                }
+            } else {
+                totp_enabled = false;
+                if let Some(i) = pos {
+                    users[i].totp_secret = None;
+                }
+            }
+            save_users(&users)?;
+        }
+        return Ok((
+            UserView {
+                username: "root".into(),
+                role: "Administrator".into(),
+                enabled: true,
+                comment: "Built-in system administrator".into(),
+                totp_enabled,
+            },
+            new_totp,
+        ));
     }
     let mut list = load_users();
     let rec = list
@@ -1297,5 +1391,8 @@ mod tests {
         assert!(!can_access_object(&vm_user, "/vms/100", false));
         assert!(constant_time_eq("abc123", "abc123"));
         assert!(!constant_time_eq("abc123", "abc124"));
+        assert!(!verify_password("", ""));
+        assert!(!verify_password("!root-admin-conf!", "!root-admin-conf!"));
+        assert_eq!(list_roles().len(), 4);
     }
 }

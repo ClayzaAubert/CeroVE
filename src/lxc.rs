@@ -78,6 +78,7 @@ pub struct ContainerView {
     pub io_mbps: u64,
     pub config_ipv4: String,
     pub config_ipv6: String,
+    pub hookscript: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -192,6 +193,8 @@ pub struct UpdateContainerRequest {
     pub entrypoint: Option<String>,
     #[serde(default)]
     pub env_vars: Option<Vec<String>>,
+    #[serde(default)]
+    pub hookscript: Option<String>,
 }
 
 pub fn validate_ip_cidr(raw: &str, v6: bool) -> Result<String, String> {
@@ -239,14 +242,20 @@ pub fn validate_ip_addr(raw: &str, v6: bool) -> Result<String, String> {
     Ok(s.to_string())
 }
 
-fn read_ct_view_extras(name: &str) -> (String, u64, String, String) {
+fn read_ct_view_extras(name: &str) -> (String, u64, String, String, String) {
     let mut hostname = name.to_string();
     let mut io_mbps = 0u64;
     let mut config_ipv4 = String::new();
     let mut config_ipv6 = String::new();
+    let mut hookscript = String::new();
     if let Ok(cfg) = fs::read_to_string(format!("/var/lib/lxc/{name}/config")) {
         for line in cfg.lines() {
-            let Some((k, v)) = line.trim().split_once('=') else { continue };
+            let trimmed = line.trim();
+            if let Some(hs) = trimmed.strip_prefix("# cero-hookscript:") {
+                hookscript = hs.trim().to_string();
+                continue;
+            }
+            let Some((k, v)) = trimmed.split_once('=') else { continue };
             let k = k.trim();
             let v = v.trim();
             match k {
@@ -266,7 +275,7 @@ fn read_ct_view_extras(name: &str) -> (String, u64, String, String) {
             }
         }
     }
-    (hostname, io_mbps, config_ipv4, config_ipv6)
+    (hostname, io_mbps, config_ipv4, config_ipv6, hookscript)
 }
 
 fn build_container_view(
@@ -324,7 +333,7 @@ fn build_container_view(
     let (gw4, gw6, searchdomain, cpu_limit, cpu_units, mp_volumes) =
         read_ct_pve_meta(&name, &mounts);
     let (tty, entrypoint, env_vars) = read_ct_pve9_opts(&name);
-    let (hostname, io_mbps, config_ipv4, config_ipv6) = read_ct_view_extras(&name);
+    let (hostname, io_mbps, config_ipv4, config_ipv6, hookscript) = read_ct_view_extras(&name);
     ContainerView {
         ctid,
         name,
@@ -376,6 +385,7 @@ fn build_container_view(
         io_mbps,
         config_ipv4,
         config_ipv6,
+        hookscript,
     }
 }
 
@@ -1890,7 +1900,45 @@ pub fn update_container(name: &str, req: UpdateContainerRequest) -> Result<(), S
             lines.retain(|l| l.trim() != "lxc.cgroup2.devices.allow = c 226:* rwm");
         }
     }
+    if let Some(ref hs) = req.hookscript {
+        let valid_hs = crate::kvm::validate_hookscript(hs)?;
+        lines.retain(|l| !l.trim().starts_with("# cero-hookscript:"));
+        if !valid_hs.is_empty() {
+            lines.push(format!("# cero-hookscript: {valid_hs}"));
+        }
+    }
     fs::write(&cfg_path, format!("{}\n", lines.join("\n"))).map_err(|e| e.to_string())?;
+
+    // Live cgroup2 hot-apply when container is running (1:1 Proxmox online memory/cpu resize)
+    if find_ct_pid(&clean).is_some() {
+        let cg_dir = [
+            format!("/sys/fs/cgroup/lxc.payload.{clean}"),
+            format!("/sys/fs/cgroup/lxc/{clean}"),
+        ]
+        .into_iter()
+        .find(|p| Path::new(p).is_dir());
+        if let Some(cg) = cg_dir {
+            for (k, v) in &updates {
+                match *k {
+                    "lxc.cgroup2.memory.max" => {
+                        let mb = v.trim_end_matches('M').parse::<u64>().unwrap_or(128);
+                        let _ = fs::write(format!("{cg}/memory.max"), format!("{}", mb.saturating_mul(1024 * 1024)));
+                    }
+                    "lxc.cgroup2.memory.swap.max" => {
+                        let mb = v.trim_end_matches('M').parse::<u64>().unwrap_or(0);
+                        let _ = fs::write(format!("{cg}/memory.swap.max"), format!("{}", mb.saturating_mul(1024 * 1024)));
+                    }
+                    "lxc.cgroup2.cpu.max" => {
+                        let _ = fs::write(format!("{cg}/cpu.max"), v);
+                    }
+                    "lxc.cgroup2.cpu.weight" => {
+                        let _ = fs::write(format!("{cg}/cpu.weight"), v);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
 
     if req.ip_cidr.is_some()
         || req.gateway.is_some()
@@ -2711,12 +2759,14 @@ pub fn container_action(name: &str, action: &str) -> Result<(), String> {
         return Err(format!("CT '{clean}' is protected — disable Protection in Options before removing"));
     }
     let mut applied_cpuset = false;
+    let hook = read_ct_view_extras(&clean).4;
     if action == "start" {
         if let Ok(raw_cfg) = fs::read_to_string(format!("/var/lib/lxc/{clean}/config")) {
             if raw_cfg.lines().any(|l| l.trim() == "# cero-template") {
                 return Err(format!("CT '{clean}' is a template; clone it before starting"));
             }
         }
+        crate::kvm::run_guest_hookscript(&hook, &clean, "pre-start")?;
         // Ensure lxcfs is active so /proc/meminfo, /proc/cpuinfo, /proc/stat & /sys cpu reflect CT quotas (1:1 Proxmox)
         if Path::new("/usr/bin/lxcfs").exists() && !Path::new("/var/lib/lxcfs/proc/meminfo").exists() {
             let _ = Command::new("systemctl").args(["start", "lxcfs.service"]).status();
@@ -2802,6 +2852,10 @@ pub fn container_action(name: &str, action: &str) -> Result<(), String> {
         Vec::new()
     };
 
+    if action == "stop" || action == "kill" {
+        let _ = crate::kvm::run_guest_hookscript(&hook, &clean, "pre-stop");
+    }
+
     let mut out = Command::new(bin)
         .args(&args)
         .output()
@@ -2824,7 +2878,11 @@ pub fn container_action(name: &str, action: &str) -> Result<(), String> {
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
+    if action == "stop" || action == "kill" {
+        let _ = crate::kvm::run_guest_hookscript(&hook, &clean, "post-stop");
+    }
     if action == "start" {
+        let _ = crate::kvm::run_guest_hookscript(&hook, &clean, "post-start");
         let (ctid_opt, _, _, _, bridge, _, _, _, _, _, _, _, _, _) = read_ct_config_meta(&clean);
         let (vlan, rate_mbps, _) = read_ct_net_extras(&clean);
         let veth = format!("veth{}i0", ctid_opt.unwrap_or(100));
@@ -3009,6 +3067,136 @@ pub async fn download_lxc_template_url_in(storage: Option<&str>, url: &str, file
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
     Ok(clean)
+}
+
+pub fn validate_oci_ref(raw: &str) -> Result<String, String> {
+    let t = raw.trim();
+    if t.is_empty()
+        || t.len() > 200
+        || t.starts_with('-')
+        || t.contains("..")
+        || !t.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '@' | '-'))
+    {
+        return Err("Invalid OCI image reference (e.g. docker.io/library/alpine:latest)".into());
+    }
+    Ok(t.to_string())
+}
+
+pub async fn pull_oci_template_in(
+    storage: Option<&str>,
+    image_ref: &str,
+    filename: Option<&str>,
+) -> Result<String, String> {
+    let clean_ref = validate_oci_ref(image_ref)?;
+    let default_fname = {
+        let stem = clean_ref
+            .rsplit('/')
+            .next()
+            .unwrap_or("oci-image")
+            .split('@')
+            .next()
+            .unwrap_or("oci-image")
+            .replace(':', "-");
+        let safe_stem: String = stem
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '-' })
+            .collect();
+        format!("oci-{safe_stem}.tar.gz")
+    };
+    let fname = filename
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(crate::storage::sanitize_filename)
+        .transpose()?
+        .unwrap_or(default_fname);
+    let cache_dir = templates_cache_dir_for(storage);
+    fs::create_dir_all(&cache_dir).map_err(|e| e.to_string())?;
+    let dest = cache_dir.join(&fname);
+
+    let has_crane = Command::new("crane").arg("version").output().map(|o| o.status.success()).unwrap_or(false);
+    let has_skopeo = Command::new("skopeo").arg("--version").output().map(|o| o.status.success()).unwrap_or(false);
+    let has_umoci = Command::new("umoci").arg("--version").output().map(|o| o.status.success()).unwrap_or(false);
+
+    if has_crane {
+        let tmp_tar = Path::new("/tmp").join(format!("cero-oci-{}.tar", std::process::id()));
+        let exp = tokio::process::Command::new("crane")
+            .args(["export", &clean_ref, &tmp_tar.to_string_lossy()])
+            .output()
+            .await
+            .map_err(|e| format!("crane export failed: {e}"))?;
+        if !exp.status.success() {
+            let _ = fs::remove_file(&tmp_tar);
+            return Err(String::from_utf8_lossy(&exp.stderr).trim().to_string());
+        }
+        let gz = tokio::process::Command::new("gzip")
+            .args(["-c", &tmp_tar.to_string_lossy()])
+            .output()
+            .await
+            .map_err(|e| format!("gzip failed: {e}"))?;
+        let _ = fs::remove_file(&tmp_tar);
+        if !gz.status.success() {
+            return Err(String::from_utf8_lossy(&gz.stderr).trim().to_string());
+        }
+        fs::write(&dest, gz.stdout).map_err(|e| e.to_string())?;
+        return Ok(fname);
+    }
+
+    if has_skopeo && has_umoci {
+        let work = Path::new("/tmp").join(format!("cero-oci-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&work);
+        fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+        let oci_dir = work.join("img");
+        let bundle_dir = work.join("bundle");
+        let cp = tokio::process::Command::new("skopeo")
+            .args([
+                "copy",
+                &format!("docker://{clean_ref}"),
+                &format!("oci:{}:latest", oci_dir.display()),
+            ])
+            .output()
+            .await
+            .map_err(|e| format!("skopeo copy failed: {e}"))?;
+        if !cp.status.success() {
+            let _ = fs::remove_dir_all(&work);
+            return Err(String::from_utf8_lossy(&cp.stderr).trim().to_string());
+        }
+        let unpack = tokio::process::Command::new("umoci")
+            .args([
+                "unpack",
+                "--rootless",
+                "--image",
+                &format!("{}:latest", oci_dir.display()),
+                &bundle_dir.to_string_lossy(),
+            ])
+            .output()
+            .await
+            .map_err(|e| format!("umoci unpack failed: {e}"))?;
+        if !unpack.status.success() {
+            let _ = fs::remove_dir_all(&work);
+            return Err(String::from_utf8_lossy(&unpack.stderr).trim().to_string());
+        }
+        let zflag = if fname.ends_with(".zst") { "--zstd" } else { "-z" };
+        let tar = tokio::process::Command::new("tar")
+            .args([
+                zflag,
+                "-cf",
+                &dest.to_string_lossy(),
+                "-C",
+                &bundle_dir.join("rootfs").to_string_lossy(),
+                ".",
+            ])
+            .output()
+            .await
+            .map_err(|e| format!("tar pack failed: {e}"))?;
+        let _ = fs::remove_dir_all(&work);
+        if !tar.status.success() {
+            let _ = fs::remove_file(&dest);
+            return Err(String::from_utf8_lossy(&tar.stderr).trim().to_string());
+        }
+        return Ok(fname);
+    }
+
+    Err("OCI pull requires 'crane' or 'skopeo' + 'umoci' installed on host (apt install skopeo umoci)".into())
 }
 
 pub async fn download_lxc_template(dist: &str, release: &str) -> Result<String, String> {

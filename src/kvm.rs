@@ -271,6 +271,8 @@ pub struct VmConfig {
     pub localtime: bool,
     #[serde(default)]
     pub extra_disk_meta: Vec<ExtraDiskMeta>,
+    #[serde(default)]
+    pub hookscript: String,
 }
 
 fn default_nic_model() -> String {
@@ -278,10 +280,88 @@ fn default_nic_model() -> String {
 }
 
 pub fn default_mac_for_id(id: u32, idx: u8) -> String {
+    let raw_prefix = crate::system::get_datacenter_options().mac_prefix;
+    let pfx = crate::system::normalize_mac_prefix(&raw_prefix).unwrap_or_else(|_| "52:54:00".into());
     let b1 = ((id >> 16) & 0xff) as u8;
     let b2 = ((id >> 8) & 0xff) as u8;
     let b3 = (id & 0xff) as u8;
-    format!("52:54:00:{b1:02X}:{b2:02X}:{:02X}", b3.wrapping_add(idx))
+    format!("{pfx}:{b1:02X}:{b2:02X}:{:02X}", b3.wrapping_add(idx))
+}
+
+pub fn validate_hookscript(raw: &str) -> Result<String, String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return Ok(String::new());
+    }
+    if let Some((st, fname)) = t.split_once(':') {
+        let s = sanitize_tag(st)?;
+        let f = crate::storage::sanitize_filename(fname)?;
+        Ok(format!("{s}:{f}"))
+    } else {
+        let f = crate::storage::sanitize_filename(t)?;
+        Ok(format!("local:{f}"))
+    }
+}
+
+pub fn run_guest_hookscript(hookscript: &str, guest_id: &str, phase: &str) -> Result<(), String> {
+    let clean = validate_hookscript(hookscript)?;
+    if clean.is_empty() {
+        return Ok(());
+    }
+    let (st, fname) = clean.split_once(':').unwrap_or(("local", clean.as_str()));
+    let dir = crate::storage::snippets_dir_for(Some(st));
+    let raw_path = dir.join(fname);
+    let canon_dir = fs::canonicalize(&dir)
+        .map_err(|_| format!("Hookscript snippets directory for '{st}' not found"))?;
+    let canon_script = fs::canonicalize(&raw_path)
+        .map_err(|_| format!("Hookscript '{clean}' not found in snippets"))?;
+    if !canon_script.starts_with(&canon_dir) || !canon_script.is_file() {
+        return Err("Hookscript path must stay inside snippets directory".into());
+    }
+    #[cfg(unix)]
+    let is_exec = {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(&canon_script)
+            .map(|m| (m.permissions().mode() & 0o111) != 0)
+            .unwrap_or(false)
+    };
+    #[cfg(not(unix))]
+    let is_exec = false;
+
+    let mut cmd = if is_exec {
+        Command::new(&canon_script)
+    } else {
+        let mut c = Command::new("/bin/sh");
+        c.arg(&canon_script);
+        c
+    };
+    let mut child = cmd
+        .args([guest_id, phase])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to start hookscript '{clean}': {e}"))?;
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        if let Some(status) = child.try_wait().map_err(|e| format!("Hookscript wait failed: {e}"))? {
+            if status.success() {
+                return Ok(());
+            }
+            let mut err_txt = String::new();
+            if let Some(mut se) = child.stderr.take() {
+                use std::io::Read;
+                let _ = se.read_to_string(&mut err_txt);
+            }
+            return Err(format!("Hookscript '{clean}' ({phase}) exited {status}: {}", err_txt.trim()));
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("Hookscript '{clean}' ({phase}) timed out after 15s"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }
 
 fn default_true() -> bool {
@@ -368,9 +448,12 @@ pub struct CreateVmRequest {
     pub os_type: Option<String>,
     pub secure_boot: Option<bool>,
     pub protection: Option<bool>,
+    #[serde(default)]
     pub rng: Option<bool>,
     pub tablet: Option<bool>,
     pub localtime: Option<bool>,
+    #[serde(default)]
+    pub hookscript: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -414,9 +497,12 @@ pub struct UpdateVmRequest {
     pub os_type: Option<String>,
     pub secure_boot: Option<bool>,
     pub protection: Option<bool>,
+    #[serde(default)]
     pub rng: Option<bool>,
     pub tablet: Option<bool>,
     pub localtime: Option<bool>,
+    #[serde(default)]
+    pub hookscript: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1377,20 +1463,30 @@ pub fn guest_id_in_use(id: u32) -> Option<String> {
 }
 
 pub fn next_vm_id(existing: &[VmView]) -> u32 {
-    let mut max_id = existing.iter().map(|v| v.config.id).max().unwrap_or(99);
+    let opts = crate::system::get_datacenter_options();
+    let mut used = std::collections::HashSet::new();
+    let mut max_id = 99u32;
+    for v in existing {
+        used.insert(v.config.id);
+        max_id = max_id.max(v.config.id);
+    }
     if let Ok(cts) = crate::lxc::list_containers() {
         for c in cts {
+            used.insert(c.ctid);
             max_id = max_id.max(c.ctid);
         }
     }
     if let Ok(raw) = fs::read_to_string(Path::new(DATA_ROOT).join("cluster-guests.json")) {
         if let Ok(ids) = serde_json::from_str::<Vec<u32>>(&raw) {
             for cid in ids {
+                used.insert(cid);
                 max_id = max_id.max(cid);
             }
         }
     }
-    max_id.max(99) + 1
+    (opts.next_id_min.max(100)..=opts.next_id_max.max(100))
+        .find(|cand| !used.contains(cand))
+        .unwrap_or_else(|| max_id.max(99) + 1)
 }
 
 fn allocate_vnc_port(id: u32) -> u16 {
@@ -1517,6 +1613,7 @@ pub fn create_vm(req: CreateVmRequest) -> Result<VmView, String> {
         tablet: req.tablet.unwrap_or(true),
         localtime: req.localtime.unwrap_or(false),
         extra_disk_meta: Vec::new(),
+        hookscript: String::new(),
     };
 
     let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
@@ -1698,6 +1795,9 @@ pub fn update_vm(id: u32, req: UpdateVmRequest) -> Result<VmConfig, String> {
     if let Some(lt) = req.localtime {
         cfg.localtime = lt;
     }
+    if let Some(ref hs) = req.hookscript {
+        cfg.hookscript = validate_hookscript(hs)?;
+    }
     if let Some(rm_fs) = req.remove_virtiofs_idx {
         if rm_fs < cfg.virtiofs_shares.len() {
             cfg.virtiofs_shares.remove(rm_fs);
@@ -1733,6 +1833,7 @@ pub fn start_vm_with_incoming(id: u32, incoming_port: Option<u16>) -> Result<(),
     if cfg.is_template {
         return Err(format!("VM {id} is a template; clone it before starting"));
     }
+    run_guest_hookscript(&cfg.hookscript, &id.to_string(), "pre-start")?;
     if !cfg.pending.is_empty() {
         cfg.pending.clear();
         let _ = fs::write(vm_config_path(id), serde_json::to_string_pretty(&cfg).unwrap_or_default());
@@ -1829,7 +1930,21 @@ pub fn start_vm_with_incoming(id: u32, incoming_port: Option<u16>) -> Result<(),
         };
         cmd.args(["-enable-kvm", "-cpu", &cpu_flag]);
     }
-    if cfg.numa {
+    let virtiofsd_bin = if cfg.virtiofs_shares.is_empty() {
+        None
+    } else {
+        ["/usr/libexec/virtiofsd", "/usr/lib/qemu/virtiofsd", "/usr/bin/virtiofsd"]
+            .into_iter()
+            .find(|p| Path::new(p).exists())
+    };
+    if virtiofsd_bin.is_some() {
+        cmd.args([
+            "-object",
+            &format!("memory-backend-memfd,id=mem0,size={}M,share=on", cfg.memory_mb),
+            "-numa",
+            "node,nodeid=0,memdev=mem0",
+        ]);
+    } else if cfg.numa {
         cmd.args(["-numa", "node,nodeid=0"]);
     }
     if cfg.hibernated {
@@ -2083,10 +2198,45 @@ pub fn start_vm_with_incoming(id: u32, incoming_port: Option<u16>) -> Result<(),
     }
     for (idx, path) in cfg.virtiofs_shares.iter().enumerate() {
         if Path::new(path).exists() {
-            cmd.args([
-                "-virtfs",
-                &format!("local,path={path},mount_tag=cero_share_{idx},security_model=mapped-xattr"),
-            ]);
+            if let Some(vfs_bin) = virtiofsd_bin {
+                let sock = Path::new(RUN_ROOT).join(format!("vm-{id}-fs{idx}.sock"));
+                let pid_file = Path::new(RUN_ROOT).join(format!("vm-{id}-fs{idx}.pid"));
+                let _ = fs::remove_file(&sock);
+                let mut child = Command::new(vfs_bin)
+                    .args([
+                        &format!("--socket-path={}", sock.display()),
+                        &format!("--shared-dir={path}"),
+                        "--cache=auto",
+                    ])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .map_err(|e| format!("Failed to spawn virtiofsd for {path}: {e}"))?;
+                let _ = fs::write(&pid_file, child.id().to_string());
+                for _ in 0..20 {
+                    if sock.exists() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                if !sock.exists() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    cleanup_vm_runtime(id);
+                    return Err(format!("virtiofsd socket {} did not appear", sock.display()));
+                }
+                cmd.args([
+                    "-chardev",
+                    &format!("socket,id=vfs{idx},path={}", sock.display()),
+                    "-device",
+                    &format!("vhost-user-fs-pci,chardev=vfs{idx},tag=cero_share_{idx}"),
+                ]);
+            } else {
+                cmd.args([
+                    "-virtfs",
+                    &format!("local,path={path},mount_tag=cero_share_{idx},security_model=mapped-xattr"),
+                ]);
+            }
         }
     }
 
@@ -2096,9 +2246,11 @@ pub fn start_vm_with_incoming(id: u32, incoming_port: Option<u16>) -> Result<(),
         .output()
         .map_err(|e| format!("Failed to launch qemu-system-x86_64: {e}"))?;
     if !out.status.success() {
+        cleanup_vm_runtime(id);
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
     apply_vm_cgroup_and_balloon(id, &cfg);
+    let _ = run_guest_hookscript(&cfg.hookscript, &id.to_string(), "post-start");
     if cfg.hibernated {
         cfg.hibernated = false;
         let _ = fs::write(vm_config_path(id), serde_json::to_string_pretty(&cfg).unwrap_or_default());
@@ -2163,20 +2315,39 @@ fn cleanup_vm_runtime(id: u32) {
     }
     let _ = fs::remove_file(&tpm_pid);
     let _ = fs::remove_file(vm_tpm_sock_path(id));
+    let vfs_prefix = format!("vm-{id}-fs");
+    if let Ok(entries) = fs::read_dir(RUN_ROOT) {
+        for e in entries.flatten() {
+            let fname = e.file_name().to_string_lossy().to_string();
+            if fname.starts_with(&vfs_prefix) && fname.ends_with(".pid") {
+                if let Ok(raw) = fs::read_to_string(e.path()) {
+                    if let Ok(pid) = raw.trim().parse::<u32>() {
+                        let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+                    }
+                }
+                let _ = fs::remove_file(e.path());
+            } else if fname.starts_with(&vfs_prefix) && fname.ends_with(".sock") {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+    }
     let _ = fs::remove_dir(format!("/sys/fs/cgroup/cero-vm-{id}"));
     cleanup_vm_taps(id);
 }
 
 pub fn stop_vm(id: u32, force: bool) -> Result<(), String> {
+    let hook = get_vm_config(id).map(|c| c.hookscript).unwrap_or_default();
     let Some(pid) = read_running_pid(id) else {
         cleanup_vm_runtime(id);
         return Ok(());
     };
+    let _ = run_guest_hookscript(&hook, &id.to_string(), "pre-stop");
     let sig = if force { "-9" } else { "-15" };
     let _ = Command::new("kill").args([sig, &pid.to_string()]).status();
     if force {
         let _ = fs::remove_file(vm_pid_path(id));
         cleanup_vm_runtime(id);
+        let _ = run_guest_hookscript(&hook, &id.to_string(), "post-stop");
     }
     Ok(())
 }
@@ -2806,6 +2977,37 @@ pub fn resize_vm_disk_idx(id: u32, add_gb: u64, disk_idx: usize) -> Result<VmCon
     let add = add_gb.clamp(1, 10240);
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut cfg = get_vm_config(id)?;
+    if disk_idx == 0 && !cfg.volume_uri.is_empty() {
+        let new_total_gb = cfg.disk_gb.saturating_add(add);
+        crate::storage_pools::resize_block_volume(&cfg.volume_uri, new_total_gb)?;
+        if read_running_pid(id).is_some() {
+            let dev = match cfg.disk_bus.as_str() {
+                "scsi" => "drive-scsi0",
+                "sata" => "drive-sata0",
+                _ => "drive-virtio0",
+            };
+            let new_bytes = new_total_gb.saturating_mul(1024 * 1024 * 1024);
+            #[cfg(unix)]
+            {
+                use std::io::Write;
+                use std::os::unix::net::UnixStream as StdUnixStream;
+                use std::time::Duration;
+                if let Ok(mut s) = StdUnixStream::connect(vm_qmp_path(id)) {
+                    let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
+                    let cmd = format!(
+                        "{{\"execute\":\"qmp_capabilities\"}}\n{{\"execute\":\"block_resize\",\"arguments\":{{\"device\":\"{dev}\",\"size\":{new_bytes}}}}}\n"
+                    );
+                    let _ = s.write_all(cmd.as_bytes());
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = (dev, new_bytes);
+        }
+        cfg.disk_gb = new_total_gb;
+        let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
+        fs::write(vm_config_path(id), json).map_err(|e| e.to_string())?;
+        return Ok(cfg);
+    }
     let (disk, drive_id, new_total_gb) = if disk_idx == 0 {
         let node = match cfg.disk_bus.as_str() {
             "scsi" => "drive-scsi0".to_string(),

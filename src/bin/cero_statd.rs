@@ -4,8 +4,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cero_core::kvm::{DATA_ROOT, RUN_ROOT};
 use cero_core::telemetry::{
-    collect_telemetry, read_net_totals, HistoryPoint, HISTORY_CACHE_PATH, PERSISTENT_HISTORY_PATH,
-    TELEMETRY_CACHE_PATH,
+    collect_telemetry, read_net_totals, record_guest_rrd_samples, HistoryPoint, HISTORY_CACHE_PATH,
+    PERSISTENT_HISTORY_PATH, TELEMETRY_CACHE_PATH,
 };
 
 #[tokio::main]
@@ -83,6 +83,9 @@ async fn main() {
             if fs::write(&tmp, hjson).is_ok() {
                 let _ = fs::rename(&tmp, HISTORY_CACHE_PATH);
             }
+        }
+        if ts % 10 == 0 {
+            record_guest_rrd_samples();
         }
     }
 }

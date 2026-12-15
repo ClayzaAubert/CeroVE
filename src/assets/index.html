@@ -383,7 +383,18 @@
         <div class="modal-header">
           <h2 id="vnc-modal-title">VM Console</h2>
           <div class="action-row">
+            <select id="vnc-keys-sel" aria-label="Send Keys" style="min-height:28px;padding:0 6px;border:1px solid var(--border);border-radius:4px;background:var(--bg);color:var(--text);">
+              <option value="">Send Keys...</option>
+              <option value="alt-tab">Alt+Tab</option>
+              <option value="ctrl-alt-f1">Ctrl+Alt+F1</option>
+              <option value="ctrl-alt-f2">Ctrl+Alt+F2</option>
+              <option value="ctrl-alt-bs">Ctrl+Alt+Backspace</option>
+              <option value="printscreen">PrintScreen</option>
+            </select>
             <button type="button" class="btn-secondary btn-sm" id="vnc-cad-btn">Ctrl+Alt+Del</button>
+            <button type="button" class="btn-secondary btn-sm" id="vnc-clip-btn">Clipboard</button>
+            <button type="button" class="btn-secondary btn-sm" id="vnc-scale-btn">Scale</button>
+            <button type="button" class="btn-secondary btn-sm" id="vnc-fs-btn">Fullscreen</button>
             <button type="button" class="icon-btn" id="vnc-close-btn" aria-label="Close">&times;</button>
           </div>
         </div>
@@ -563,6 +574,7 @@
           <div class="field-group"><label for="fwem-port">Port(s)</label><input id="fwem-port" name="port" placeholder="80,443 or any" /></div>
         </div>
         <div class="field-row">
+          <div class="field-group"><label for="fwem-macro">Macro (opt.)</label><select id="fwem-macro" name="macro_name"><option value="">None (Manual)</option><option value="SSH">SSH (22/tcp)</option><option value="HTTP">HTTP (80/tcp)</option><option value="HTTPS">HTTPS (443/tcp)</option><option value="HTTP_HTTPS">HTTP+HTTPS</option><option value="Ping">Ping (ICMP/v6)</option><option value="DNS">DNS (53/tcp+udp)</option><option value="CeroVE">Cero VE (8006/tcp)</option><option value="SMB">SMB (445/tcp)</option><option value="NFS">NFS (2049/tcp)</option><option value="NTP">NTP (123/udp)</option><option value="SMTP">SMTP (25,465,587)</option></select></div>
           <div class="field-group"><label for="fwem-sg">Security Group (opt.)</label><select id="fwem-sg" name="security_group"><option value="">Manual Proto/Port</option></select></div>
           <div class="field-group"><label for="fwem-cmt">Comment</label><input id="fwem-cmt" name="comment" /></div>
         </div>

@@ -1702,6 +1702,137 @@ pub fn schedule_is_due(now: u64, last_run: u64, interval_hours: u64, start_time:
     now.saturating_sub(last_run) >= interval_secs
 }
 
+async fn execute_schedule(sched: &BackupSchedule, rcfg: &RemoteBackupConfig) -> Result<String, String> {
+    let st = Some(sched.target_storage.as_str());
+    let mut errors: Vec<String> = Vec::new();
+    let mut created_files: Vec<String> = Vec::new();
+    if sched.target_type == "ct" || sched.target_type == "all" {
+        let ct_targets: Vec<String> = match &sched.ct_name {
+            Some(n) => vec![n.clone()],
+            None => crate::lxc::list_containers()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|c| c.name)
+                .collect(),
+        };
+        for ct in ct_targets {
+            let was_running = (sched.mode == "stop" || sched.mode == "suspend")
+                && crate::lxc::list_containers()
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|c| c.name == ct && c.state == "running");
+            if was_running && sched.mode == "stop" {
+                let _ = crate::lxc::container_action(&ct, "stop");
+            } else if was_running && sched.mode == "suspend" {
+                let _ = std::process::Command::new("lxc-freeze").args(["-n", &ct]).status();
+            }
+            match create_ct_backup_in(&ct, st, &sched.compression).await {
+                Ok(fname) => created_files.push(fname),
+                Err(e) => errors.push(format!("CT {ct}: {e}")),
+            }
+            if was_running && sched.mode == "stop" {
+                let _ = crate::lxc::container_action(&ct, "start");
+            } else if was_running && sched.mode == "suspend" {
+                let _ = std::process::Command::new("lxc-unfreeze").args(["-n", &ct]).status();
+            }
+            if let Ok(all) = list_backups_in(st) {
+                let p_vzdump = format!("vzdump-lxc-{ct}-");
+                let p_cero = format!("cero-backup-ct-{ct}-");
+                let matching: Vec<_> = all
+                    .into_iter()
+                    .filter(|b| b.name.starts_with(&p_vzdump) || b.name.starts_with(&p_cero))
+                    .collect();
+                let to_del = select_gfs_to_delete(
+                    &matching,
+                    sched.keep_last,
+                    sched.keep_daily,
+                    sched.keep_weekly,
+                    sched.keep_monthly,
+                );
+                for old_name in to_del {
+                    let _ = delete_backup_in(st, &old_name);
+                }
+            }
+        }
+    }
+    if sched.target_type != "ct" {
+        let targets: Vec<u32> = match sched.vmid {
+            Some(id) => vec![id],
+            None => list_vms()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|v| v.config.id)
+                .collect(),
+        };
+        for vmid in targets {
+            match create_vm_backup_opts(vmid, st, &sched.compression, &sched.mode).await {
+                Ok(fname) => created_files.push(fname),
+                Err(e) => errors.push(format!("VM {vmid}: {e}")),
+            }
+            if let Ok(all) = list_backups_in(st) {
+                let prefix = format!("cero-backup-vm-{vmid}-");
+                let matching: Vec<_> = all
+                    .into_iter()
+                    .filter(|b| b.name.starts_with(&prefix))
+                    .collect();
+                let to_del = select_gfs_to_delete(
+                    &matching,
+                    sched.keep_last,
+                    sched.keep_daily,
+                    sched.keep_weekly,
+                    sched.keep_monthly,
+                );
+                for old_name in to_del {
+                    let _ = delete_backup_in(st, &old_name);
+                }
+            }
+        }
+    }
+    let count = created_files.len();
+    for mut f in created_files {
+        if rcfg.auto_encrypt && !rcfg.encryption_key.trim().is_empty() {
+            if let Ok(enc) = encrypt_backup_in(st, &f).await {
+                f = enc;
+            }
+        }
+        if rcfg.auto_sync {
+            let _ = sync_backup_to_remote(st, &f).await;
+        }
+    }
+    if crate::system::get_notification_config().notify_on_backup {
+        let (title, body) = if errors.is_empty() {
+            (
+                "Scheduled Backup Completed",
+                format!("Backup job #{} ({}) finished on storage '{}'", sched.id, sched.mode, sched.target_storage),
+            )
+        } else {
+            (
+                "Scheduled Backup Failed",
+                format!("Backup job #{} had {} error(s): {}", sched.id, errors.len(), errors.join("; ")),
+            )
+        };
+        let _ = crate::system::dispatch_notification(title, &body).await;
+    }
+    if errors.is_empty() {
+        Ok(format!("Backup job #{} completed ({count} archive(s))", sched.id))
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+pub async fn run_schedule_now(id: u64) -> Result<String, String> {
+    let mut list = list_schedules();
+    let idx = list
+        .iter()
+        .position(|s| s.id == id)
+        .ok_or_else(|| format!("Schedule #{id} not found"))?;
+    let rcfg = get_remote_backup_config();
+    let res = execute_schedule(&list[idx], &rcfg).await;
+    list[idx].last_run = now_secs();
+    let _ = save_schedules(&list);
+    res
+}
+
 pub async fn run_due_schedules() {
     let mut list = list_schedules();
     let now = now_secs();
@@ -1714,115 +1845,7 @@ pub async fn run_due_schedules() {
         if !schedule_is_due(now, sched.last_run, sched.interval_hours, &sched.start_time) {
             continue;
         }
-        let st = Some(sched.target_storage.as_str());
-        let mut errors: Vec<String> = Vec::new();
-        let mut created_files: Vec<String> = Vec::new();
-        if sched.target_type == "ct" || sched.target_type == "all" {
-            let ct_targets: Vec<String> = match &sched.ct_name {
-                Some(n) => vec![n.clone()],
-                None => crate::lxc::list_containers()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|c| c.name)
-                    .collect(),
-            };
-            for ct in ct_targets {
-                let was_running = (sched.mode == "stop" || sched.mode == "suspend")
-                    && crate::lxc::list_containers()
-                        .unwrap_or_default()
-                        .iter()
-                        .any(|c| c.name == ct && c.state == "running");
-                if was_running && sched.mode == "stop" {
-                    let _ = crate::lxc::container_action(&ct, "stop");
-                } else if was_running && sched.mode == "suspend" {
-                    let _ = std::process::Command::new("lxc-freeze").args(["-n", &ct]).status();
-                }
-                match create_ct_backup_in(&ct, st, &sched.compression).await {
-                    Ok(fname) => created_files.push(fname),
-                    Err(e) => errors.push(format!("CT {ct}: {e}")),
-                }
-                if was_running && sched.mode == "stop" {
-                    let _ = crate::lxc::container_action(&ct, "start");
-                } else if was_running && sched.mode == "suspend" {
-                    let _ = std::process::Command::new("lxc-unfreeze").args(["-n", &ct]).status();
-                }
-                if let Ok(all) = list_backups_in(st) {
-                    let p_vzdump = format!("vzdump-lxc-{ct}-");
-                    let p_cero = format!("cero-backup-ct-{ct}-");
-                    let matching: Vec<_> = all
-                        .into_iter()
-                        .filter(|b| b.name.starts_with(&p_vzdump) || b.name.starts_with(&p_cero))
-                        .collect();
-                    let to_del = select_gfs_to_delete(
-                        &matching,
-                        sched.keep_last,
-                        sched.keep_daily,
-                        sched.keep_weekly,
-                        sched.keep_monthly,
-                    );
-                    for old_name in to_del {
-                        let _ = delete_backup_in(st, &old_name);
-                    }
-                }
-            }
-        }
-        if sched.target_type != "ct" {
-            let targets: Vec<u32> = match sched.vmid {
-                Some(id) => vec![id],
-                None => list_vms()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|v| v.config.id)
-                    .collect(),
-            };
-            for vmid in targets {
-                match create_vm_backup_opts(vmid, st, &sched.compression, &sched.mode).await {
-                    Ok(fname) => created_files.push(fname),
-                    Err(e) => errors.push(format!("VM {vmid}: {e}")),
-                }
-                if let Ok(all) = list_backups_in(st) {
-                    let prefix = format!("cero-backup-vm-{vmid}-");
-                    let matching: Vec<_> = all
-                        .into_iter()
-                        .filter(|b| b.name.starts_with(&prefix))
-                        .collect();
-                    let to_del = select_gfs_to_delete(
-                        &matching,
-                        sched.keep_last,
-                        sched.keep_daily,
-                        sched.keep_weekly,
-                        sched.keep_monthly,
-                    );
-                    for old_name in to_del {
-                        let _ = delete_backup_in(st, &old_name);
-                    }
-                }
-            }
-        }
-        for mut f in created_files {
-            if rcfg.auto_encrypt && !rcfg.encryption_key.trim().is_empty() {
-                if let Ok(enc) = encrypt_backup_in(st, &f).await {
-                    f = enc;
-                }
-            }
-            if rcfg.auto_sync {
-                let _ = sync_backup_to_remote(st, &f).await;
-            }
-        }
-        if crate::system::get_notification_config().notify_on_backup {
-            let (title, body) = if errors.is_empty() {
-                (
-                    "Scheduled Backup Completed",
-                    format!("Backup job #{} ({}) finished on storage '{}'", sched.id, sched.mode, sched.target_storage),
-                )
-            } else {
-                (
-                    "Scheduled Backup Failed",
-                    format!("Backup job #{} had {} error(s): {}", sched.id, errors.len(), errors.join("; ")),
-                )
-            };
-            let _ = crate::system::dispatch_notification(title, &body).await;
-        }
+        let _ = execute_schedule(sched, &rcfg).await;
         sched.last_run = now;
         changed = true;
     }
@@ -2134,6 +2157,7 @@ fn parse_vma_qemu_conf(vmid: u32, filename: &str, conf: &str, disk_bytes: u64) -
         tablet: true,
         localtime: false,
         extra_disk_meta: Vec::new(),
+        hookscript: String::new(),
     }
 }
 

@@ -7,6 +7,100 @@ use std::sync::{Mutex, OnceLock};
 pub const TELEMETRY_CACHE_PATH: &str = "/run/cero-ve/telemetry.json";
 pub const HISTORY_CACHE_PATH: &str = "/run/cero-ve/history.json";
 pub const PERSISTENT_HISTORY_PATH: &str = "/var/lib/cero-ve/metrics-history.json";
+pub const GUEST_RRD_PATH: &str = "/var/lib/cero-ve/rrd-guests.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GuestRrdSample {
+    pub ts: u64,
+    pub cpu_usage_usec: u64,
+    pub mem_used_bytes: u64,
+    pub mem_total_bytes: u64,
+    pub disk_io_bytes: u64,
+    pub net_bytes: u64,
+}
+
+type GuestRrdMap = std::collections::BTreeMap<String, Vec<GuestRrdSample>>;
+
+fn load_guest_rrd_map(path: &Path) -> GuestRrdMap {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn push_guest_rrd_sample(map: &mut GuestRrdMap, key: &str, sample: GuestRrdSample) {
+    let series = map.entry(key.to_string()).or_default();
+    if series.len() >= 120 {
+        let excess = series.len() + 1 - 120;
+        series.drain(0..excess);
+    }
+    series.push(sample);
+}
+
+pub fn record_guest_rrd_samples() {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let path = Path::new(GUEST_RRD_PATH);
+    let mut map = load_guest_rrd_map(path);
+    let mut active_keys = std::collections::HashSet::new();
+    if let Ok(vms) = crate::kvm::list_vms() {
+        for v in vms {
+            let key = format!("vm:{}", v.config.id);
+            active_keys.insert(key.clone());
+            if v.status == "running" {
+                push_guest_rrd_sample(
+                    &mut map,
+                    &key,
+                    GuestRrdSample {
+                        ts,
+                        cpu_usage_usec: v.cpu_usage_usec,
+                        mem_used_bytes: v.mem_used_bytes,
+                        mem_total_bytes: v.config.memory_mb.saturating_mul(1024 * 1024),
+                        disk_io_bytes: v.disk_io_bytes,
+                        net_bytes: v.net_bytes,
+                    },
+                );
+            }
+        }
+    }
+    if let Ok(cts) = crate::lxc::list_containers() {
+        for c in cts {
+            let key = format!("ct:{}", c.name);
+            active_keys.insert(key.clone());
+            if c.state == "running" {
+                push_guest_rrd_sample(
+                    &mut map,
+                    &key,
+                    GuestRrdSample {
+                        ts,
+                        cpu_usage_usec: c.cpu_usage_usec,
+                        mem_used_bytes: c.memory_used_bytes,
+                        mem_total_bytes: c.memory_max_mb.saturating_mul(1024 * 1024),
+                        disk_io_bytes: c.disk_io_bytes,
+                        net_bytes: c.net_bytes,
+                    },
+                );
+            }
+        }
+    }
+    if !active_keys.is_empty() {
+        map.retain(|k, _| active_keys.contains(k));
+    }
+    if let Ok(json) = serde_json::to_string(&map) {
+        let tmp = format!("{GUEST_RRD_PATH}.tmp");
+        if fs::write(&tmp, json).is_ok() {
+            let _ = fs::rename(&tmp, path);
+        }
+    }
+}
+
+pub fn read_guest_rrd(key: &str) -> Vec<GuestRrdSample> {
+    load_guest_rrd_map(Path::new(GUEST_RRD_PATH))
+        .remove(key)
+        .unwrap_or_default()
+}
 
 static PREV_PROC_STAT: OnceLock<Mutex<Option<(u64, u64, u64)>>> = OnceLock::new();
 
@@ -374,5 +468,28 @@ mod tests {
         assert_eq!(b, 150);
         assert_eq!(io, 50);
         assert_eq!(t, 1000);
+    }
+
+    #[test]
+    fn caps_guest_rrd_ring_buffer_at_120() {
+        let mut map = GuestRrdMap::new();
+        for i in 0..135u64 {
+            push_guest_rrd_sample(
+                &mut map,
+                "vm:100",
+                GuestRrdSample {
+                    ts: i,
+                    cpu_usage_usec: i * 1000,
+                    mem_used_bytes: 512,
+                    mem_total_bytes: 1024,
+                    disk_io_bytes: 0,
+                    net_bytes: 0,
+                },
+            );
+        }
+        let s = map.get("vm:100").unwrap();
+        assert_eq!(s.len(), 120);
+        assert_eq!(s.first().unwrap().ts, 15);
+        assert_eq!(s.last().unwrap().ts, 134);
     }
 }

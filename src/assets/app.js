@@ -110,7 +110,88 @@ const state = {
   uploading: false,
   refreshing: false,
   ctResizing: false,
+  dcOptions: null,
+  roles: [],
+  sdnSubTab: "zones",
+  searchTag: "",
+  vmBakStorage: "local",
+  ctBakStorage: "local",
+  editingCtMpIdx: null,
+  editingCtNicIdx: null,
+  pruneSim: { keep_last: 5, keep_daily: 0, keep_weekly: 0, keep_monthly: 0 },
 };
+
+const FW_MACROS = [
+  ["", "None (Manual)"],
+  ["SSH", "SSH (22/tcp)"],
+  ["HTTP", "HTTP (80/tcp)"],
+  ["HTTPS", "HTTPS (443/tcp)"],
+  ["HTTP_HTTPS", "HTTP+HTTPS (80,443)"],
+  ["Ping", "Ping (ICMP/v6)"],
+  ["DNS", "DNS (53/tcp+udp)"],
+  ["CeroVE", "Cero VE (8006/tcp)"],
+  ["SMB", "SMB (445/tcp)"],
+  ["NFS", "NFS (2049/tcp)"],
+  ["NTP", "NTP (123/udp)"],
+  ["SMTP", "SMTP (25,465,587)"],
+];
+
+function hydrateGuestRrd(targetHist, rows, cores) {
+  if (!Array.isArray(rows) || rows.length < 2 || targetHist.cpu.length >= 4) return;
+  const cpu = [], mem = [], net = [], io = [];
+  const c = Math.max(1, cores || 1);
+  for (let i = 1; i < rows.length; i += 1) {
+    const p = rows[i - 1], n = rows[i];
+    const dt = Math.max(1, (n.ts || 0) - (p.ts || 0));
+    const dCpu = n.cpu_usage_usec >= p.cpu_usage_usec ? n.cpu_usage_usec - p.cpu_usage_usec : 0;
+    const dNet = n.net_bytes >= p.net_bytes ? n.net_bytes - p.net_bytes : 0;
+    const dIo = n.disk_io_bytes >= p.disk_io_bytes ? n.disk_io_bytes - p.disk_io_bytes : 0;
+    cpu.push(Math.min(100, Number(((dCpu / (dt * 10000 * c)) * 1).toFixed(1))));
+    mem.push(n.mem_total_bytes > 0 ? Math.min(100, Math.round((n.mem_used_bytes / n.mem_total_bytes) * 100)) : 0);
+    net.push(Number(((dNet / dt) / 1024).toFixed(1)));
+    io.push(Number(((dIo / dt) / 1024).toFixed(1)));
+  }
+  targetHist.cpu = cpu.slice(-40);
+  targetHist.mem = mem.slice(-40);
+  targetHist.net = net.slice(-40);
+  targetHist.io = io.slice(-40);
+  targetHist.cpuPct = targetHist.cpu[targetHist.cpu.length - 1] || 0;
+}
+
+function sendRfbCombo(rfb, combo) {
+  if (!rfb || !combo) return;
+  const combos = {
+    "alt-tab": [[0xffe9, "AltLeft"], [0xff09, "Tab"]],
+    "ctrl-alt-f1": [[0xffe3, "ControlLeft"], [0xffe9, "AltLeft"], [0xffbe, "F1"]],
+    "ctrl-alt-f2": [[0xffe3, "ControlLeft"], [0xffe9, "AltLeft"], [0xffbf, "F2"]],
+    "ctrl-alt-bs": [[0xffe3, "ControlLeft"], [0xffe9, "AltLeft"], [0xff08, "Backspace"]],
+    "printscreen": [[0xff61, "PrintScreen"]],
+  };
+  const seq = combos[combo];
+  if (!seq) return;
+  for (const [ks, code] of seq) rfb.sendKey(ks, code, true);
+  for (const [ks, code] of [...seq].reverse()) rfb.sendKey(ks, code, false);
+}
+
+function computePruneSim(sim) {
+  const real = (state.backups || []).filter((b) => !b.protected).map((b) => ({ name: b.name, ts: b.modified_at || Math.floor(Date.now() / 1000) }));
+  const now = Math.floor(Date.now() / 1000);
+  const items = real.length ? real : Array.from({ length: 14 }, (_, i) => ({ name: `sim-backup-day-${i}.tar.zst`, ts: now - i * 86400 }));
+  const sorted = [...items].sort((a, b) => b.ts - a.ts);
+  const keep = new Set();
+  for (const b of sorted.slice(0, Math.max(0, sim.keep_last || 0))) keep.add(b.name);
+  const days = new Set(), weeks = new Set(), months = new Set();
+  for (const b of sorted) {
+    const d = Math.floor(b.ts / 86400);
+    if ((sim.keep_daily || 0) > 0 && days.size < sim.keep_daily && !days.has(d)) { days.add(d); keep.add(b.name); }
+    const w = Math.floor((d + 3) / 7);
+    if ((sim.keep_weekly || 0) > 0 && weeks.size < sim.keep_weekly && !weeks.has(w)) { weeks.add(w); keep.add(b.name); }
+    const dt = new Date(b.ts * 1000);
+    const ym = `${dt.getUTCFullYear()}-${dt.getUTCMonth()}`;
+    if ((sim.keep_monthly || 0) > 0 && months.size < sim.keep_monthly && !months.has(ym)) { months.add(ym); keep.add(b.name); }
+  }
+  return sorted.map((b) => ({ ...b, action: keep.has(b.name) ? "keep" : "prune" }));
+}
 
 let activeRfb = null;
 let inlineRfb = null;
@@ -295,18 +376,37 @@ async function refreshAll(silent = false) {
     const tb = state.tab;
     const lazy = [];
     if (tb === "summary") lazy.push(api("/notes").then((r) => { state.notes = r.data || {}; }).catch(() => {}));
-    if ((sc === "vm" || sc === "ct") && tb === "summary") lazy.push(api("/ha").then((r) => { state.ha = r.data || []; }).catch(() => {}));
+    if ((sc === "vm" || sc === "ct") && tb === "summary") {
+      lazy.push(api("/ha").then((r) => { state.ha = r.data || []; }).catch(() => {}));
+      if (sc === "vm") {
+        const vm = state.vms.find((v) => String(v.id) === String(state.scopeId));
+        lazy.push(api(`/vms/${state.scopeId}/rrd`).then((r) => {
+          const h = (state.vmHistory[state.scopeId] ||= { cpu: [], mem: [], net: [], io: [], lastCpu: null, lastIo: null, lastNet: null, lastMs: 0, cpuPct: 0 });
+          hydrateGuestRrd(h, r.data || [], (vm?.sockets || 1) * (vm?.cores || 1));
+        }).catch(() => {}));
+      } else {
+        const ct = state.containers.find((c) => c.name === state.scopeId);
+        lazy.push(api(`/containers/${encodeURIComponent(state.scopeId)}/rrd`).then((r) => {
+          const h = (state.ctHistory[state.scopeId] ||= { cpu: [], mem: [], net: [], io: [], lastCpu: null, lastIo: null, lastNet: null, lastMs: 0, cpuPct: 0 });
+          hydrateGuestRrd(h, r.data || [], ct?.cores || 1);
+        }).catch(() => {}));
+      }
+    }
+    if (sc === "datacenter" && tb === "options") lazy.push(api("/datacenter/options").then((r) => { state.dcOptions = r.data || state.dcOptions; }).catch(() => {}));
     if (sc === "datacenter" && (tb === "summary" || tb === "cluster")) {
       lazy.push(api("/cluster").then((r) => { state.cluster = r.data || null; }).catch(() => {}));
       lazy.push(api("/cluster/peers").then((r) => { state.clusterPeers = r.data || []; }).catch(() => {}));
-      if (tb === "cluster") lazy.push(api("/cluster/quorum").then((r) => { state.quorum = r.data || null; }).catch(() => {}));
+      if (tb === "cluster") {
+        lazy.push(api("/cluster/quorum").then((r) => { state.quorum = r.data || null; }).catch(() => {}));
+        lazy.push(api("/node/certificates").then((r) => { state.tlsCert = r.data || null; }).catch(() => {}));
+      }
     }
     if (sc === "datacenter" && tb === "ha") {
       lazy.push(api("/ha").then((r) => { state.ha = r.data || []; }).catch(() => {}));
       lazy.push(api("/ha/groups").then((r) => { state.haGroups = r.data || []; }).catch(() => {}));
       lazy.push(api("/ha/affinity").then((r) => { state.haAffinity = r.data || []; }).catch(() => {}));
     }
-    if (sc === "datacenter" && tb === "firewall") {
+    if ((sc === "datacenter" || sc === "node") && tb === "firewall") {
       lazy.push(api("/firewall").then((r) => { state.firewall = r.data || []; }).catch(() => {}));
       lazy.push(api("/firewall/aliases").then((r) => { state.fwAliases = r.data || []; }).catch(() => {}));
       lazy.push(api("/firewall/groups").then((r) => { state.fwGroups = r.data || []; }).catch(() => {}));
@@ -326,13 +426,14 @@ async function refreshAll(silent = false) {
       lazy.push(api("/schedules").then((r) => { state.schedules = r.data || []; }).catch(() => {}));
       lazy.push(api("/backups/remote-config").then((r) => { state.remoteBackup = r.data || {}; }).catch(() => {}));
     }
-    if (sc === "datacenter" && tb === "replication") lazy.push(api("/replication").then((r) => { state.replications = r.data || []; }).catch(() => {}));
+    if ((sc === "datacenter" || sc === "node") && tb === "replication") lazy.push(api("/replication").then((r) => { state.replications = r.data || []; }).catch(() => {}));
     if (sc === "datacenter" && (tb === "summary" || tb === "sdn")) {
       lazy.push(api("/sdn").then((r) => { state.sdn = r.data || []; }).catch(() => {}));
       if (tb === "sdn") lazy.push(api("/sdn/ipam").then((r) => { state.sdnIpam = r.data || []; }).catch(() => {}));
     }
     if (sc === "datacenter" && tb === "permissions") {
       lazy.push(api("/users").then((r) => { state.users = r.data || []; }).catch(() => {}));
+      lazy.push(api("/access/roles").then((r) => { state.roles = r.data || []; }).catch(() => {}));
       lazy.push(api("/groups").then((r) => { state.groups = r.data || []; }).catch(() => {}));
       lazy.push(api("/tokens").then((r) => { state.tokens = r.data || []; }).catch(() => {}));
       lazy.push(api("/realms").then((r) => { state.realms = r.data || []; }).catch(() => {}));
@@ -376,9 +477,11 @@ async function refreshAll(silent = false) {
       lazy.push(api("/ceph/status").then((r) => { state.ceph = r.data || null; }).catch(() => {}));
       lazy.push(api("/ceph/pools").then((r) => { state.cephPools = r.data || []; }).catch(() => {}));
     }
+    if (sc === "node" && tb === "certificates") lazy.push(api("/node/certificates").then((r) => { state.tlsCert = r.data || null; }).catch(() => {}));
     if (sc === "vm" && tb === "hardware") {
       lazy.push(api("/storage/isos").then((r) => { state.isos = r.data || []; }).catch(() => {}));
       lazy.push(api("/node/usb").then((r) => { state.usbDevices = r.data || []; }).catch(() => {}));
+      lazy.push(api("/mappings").then((r) => { state.mappings = r.data || []; }).catch(() => {}));
     }
     if (sc === "peernode" && tb !== "summary") {
       const peerMap = { services: "/api/v1/node/services", network: "/api/v1/network", updates: "/api/v1/node/updates", disks: "/api/v1/disks/detailed", tasks: "/api/v1/tasks" };
@@ -397,7 +500,10 @@ async function refreshAll(silent = false) {
     }
     if (sc === "vm" && tb === "snapshots") lazy.push(api(`/vms/${state.scopeId}/snapshots`).then((r) => { state.snapshots = r.data || []; }).catch(() => {}));
     if (sc === "ct" && tb === "snapshots") lazy.push(api(`/containers/${encodeURIComponent(state.scopeId)}/snapshots`).then((r) => { state.ctSnapshots = r.data || []; }).catch(() => {}));
-    if ((sc === "vm" || sc === "ct") && tb === "backup") lazy.push(api("/backups").then((r) => { state.backups = r.data || []; }).catch(() => {}));
+    if ((sc === "vm" || sc === "ct") && tb === "backup") {
+      const bst = sc === "vm" ? (state.vmBakStorage || "local") : (state.ctBakStorage || "local");
+      lazy.push(api(`/backups?storage=${encodeURIComponent(bst)}`).then((r) => { state.backups = r.data || []; }).catch(() => {}));
+    }
     if (sc === "storage" && (tb === "vmdisks" || tb === "ctvolumes")) lazy.push(api(`/storage/volumes${storageQS()}`).then((r) => { state.poolVolumes = r.data || []; }).catch(() => {}));
     if (sc === "storage" && tb === "snippets") lazy.push(api(`/storage/snippets${storageQS()}`).then((r) => { state.snippets = r.data || []; }).catch(() => {}));
     if (sc === "storage" && tb === "isos") lazy.push(api(`/storage/isos${storageQS()}`).then((r) => { state.isos = r.data || []; }).catch(() => {}));
@@ -479,6 +585,7 @@ const ICONS = {
   options: '<path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/>',
   ceph: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4"/><path d="M12 3v5M12 16v5M3 12h5M16 12h5"/>',
   acme: '<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
+  certificates: '<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
   smb: '<path d="M4 12h16M4 6h16M4 18h10"/><circle cx="18" cy="18" r="2.5"/>',
   resources: '<rect x="6" y="6" width="12" height="12" rx="1"/><path d="M9 3v3M15 3v3M9 18v3M15 18v3M3 9h3M3 15h3M18 9h3M18 15h3"/>',
   dns: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18"/>',
@@ -661,6 +768,7 @@ function getContextTabs() {
   if (state.scopeType === "datacenter") {
     return [
       ["summary", "Summary"],
+      ["options", "Options"],
       ["search", "Search"],
       ["cluster", "Cluster"],
       ["ha", "HA"],
@@ -681,6 +789,9 @@ function getContextTabs() {
       ["shell", "Shell"],
       ["services", "System / Services"],
       ["network", "Network"],
+      ["certificates", "Certificates"],
+      ["firewall", "Firewall"],
+      ["replication", "Replication"],
       ["syslog", "System Log"],
       ["updates", "Updates"],
       ["tasks", "Task History"],
@@ -817,7 +928,28 @@ function renderMain() {
 
   if (state.scopeType === "datacenter") {
     heading = `Datacenter - ${state.tab[0].toUpperCase() + state.tab.slice(1)}`;
-    if (state.tab === "summary") {
+    if (state.tab === "options") {
+      const o = state.dcOptions || { keyboard: "en-us", language: "en", console: "novnc", migration_type: "secure", migration_network: "", mac_prefix: "52:54:00", max_workers: 4, next_id_min: 100, next_id_max: 999999 };
+      html = `<section class="panel"><div class="panel-head"><h2>Datacenter Options</h2></div>
+        <form id="dc-options-form" class="field-row" style="align-items:end;">
+          <div class="field-group" style="margin:0;"><label>Keyboard Layout</label><select name="keyboard">${["en-us","de","fr","es","it","ja","pt-br"].map((k) => `<option value="${k}" ${o.keyboard === k ? "selected" : ""}>${k}</option>`).join("")}</select></div>
+          <div class="field-group" style="margin:0;"><label>Language</label><select name="language">${[["en","English"],["id","Bahasa Indonesia"],["de","Deutsch"],["fr","Français"],["ja","日本語"]].map(([k, l]) => `<option value="${k}" ${o.language === k ? "selected" : ""}>${l}</option>`).join("")}</select></div>
+          <div class="field-group" style="margin:0;"><label>Console Viewer</label><select name="console"><option value="novnc" ${o.console !== "xtermjs" ? "selected" : ""}>noVNC</option><option value="xtermjs" ${o.console === "xtermjs" ? "selected" : ""}>xterm.js</option></select></div>
+          <div class="field-group" style="margin:0;"><label>Migration Mode</label><select name="migration_type"><option value="secure" ${o.migration_type !== "insecure" ? "selected" : ""}>secure (SSH/TLS)</option><option value="insecure" ${o.migration_type === "insecure" ? "selected" : ""}>insecure (fast LAN)</option></select></div>
+          <div class="field-group" style="margin:0;"><label>Migration Network (CIDR)</label><input name="migration_network" value="${esc(o.migration_network || "")}" placeholder="10.10.0.0/24" /></div>
+          <div class="field-group" style="margin:0;"><label>MAC Prefix (3 octets)</label><input name="mac_prefix" value="${esc(o.mac_prefix || "52:54:00")}" placeholder="52:54:00" /></div>
+          <div class="field-group" style="margin:0;"><label>Max Workers</label><input name="max_workers" type="number" min="1" max="32" value="${o.max_workers || 4}" style="width:82px;" /></div>
+          <div class="field-group" style="margin:0;"><label>Next-ID Min</label><input name="next_id_min" type="number" min="100" max="999999" value="${o.next_id_min || 100}" style="width:94px;" /></div>
+          <div class="field-group" style="margin:0;"><label>Next-ID Max</label><input name="next_id_max" type="number" min="100" max="999999" value="${o.next_id_max || 999999}" style="width:104px;" /></div>
+          <button type="submit" class="btn-primary">Save Options</button>
+        </form>
+        <div class="table-wrap" style="margin-top:12px;"><table class="kv-table"><tbody>
+          <tr><td>Console / Keyboard / Language</td><td><code>${esc(o.console)}</code> · <code>${esc(o.keyboard)}</code> · <code>${esc(o.language)}</code></td></tr>
+          <tr><td>Migration</td><td><code>${esc(o.migration_type)}</code>${o.migration_network ? ` via <code>${esc(o.migration_network)}</code>` : " (default cluster network)"}</td></tr>
+          <tr><td>Generated MAC Prefix</td><td><code>${esc(o.mac_prefix)}:XX:XX:XX</code></td></tr>
+          <tr><td>Next Guest ID Range</td><td><code>${o.next_id_min} .. ${o.next_id_max}</code> · Max Workers: <code>${o.max_workers}</code></td></tr>
+        </tbody></table></div></section>`;
+    } else if (state.tab === "summary") {
       const onlinePeers = (state.clusterPeers || []).filter((p) => p.online && p.telemetry);
       const totalCores = (t?.cpu_cores || 0) + onlinePeers.reduce((a, p) => a + (p.telemetry?.cpu_cores || 0), 0);
       const weightedCpu = totalCores > 0
@@ -872,21 +1004,26 @@ function renderMain() {
     } else if (state.tab === "search") {
       const sq = (state.dcSearch || "").toLowerCase();
       const sk = state.dcSearchKind || "";
+      const stg = state.searchTag || "";
+      const allTags = [...new Set([...state.vms.flatMap((v) => v.tags || []), ...state.containers.flatMap((c) => c.tags || [])])].sort();
       const items = [
         { type: "node", id: host, name: host, status: "online", node: host, info: `${t?.cpu_cores || 0} cores, ${formatBytes(t?.mem_total_bytes)} RAM`, scope: "node", scopeId: host, tags: [] },
         ...state.vms.map((v) => ({ type: "qemu", id: String(v.id), name: v.name, status: v.status, node: host, info: `${v.cores}C / ${v.memory_mb}MiB / ${v.disk_gb}G`, scope: "vm", scopeId: String(v.id), tags: v.tags || [] })),
         ...state.containers.map((c) => ({ type: "lxc", id: String(c.ctid || 100), name: c.name, status: c.state, node: host, info: `${c.cores}C / ${c.memory_max_mb}MiB / ${c.ipv4 || "DHCP"}`, scope: "ct", scopeId: c.name, tags: c.tags || [] })),
         ...state.pools.map((p) => ({ type: "storage", id: p.id, name: p.id, status: p.enabled === false ? "disabled" : "available", node: host, info: `${p.kind}: ${p.mountpoint}`, scope: "storage", scopeId: p.id, tags: [] })),
-      ].filter((it) => (!sk || it.type === sk) && (!sq || it.name.toLowerCase().includes(sq) || it.id.includes(sq) || it.tags.join(",").toLowerCase().includes(sq)));
+      ].filter((it) => (!sk || it.type === sk) && (!stg || it.tags.includes(stg)) && (!sq || it.name.toLowerCase().includes(sq) || it.id.includes(sq) || it.tags.join(",").toLowerCase().includes(sq)));
       html = `<section class="panel"><div class="panel-head"><h2>Datacenter Search (${items.length} resources)</h2></div>
-        <div class="field-row" style="margin-bottom:10px;align-items:end;">
+        <div class="field-row" style="margin-bottom:8px;align-items:end;">
           <div class="field-group" style="margin:0;flex:1;"><label>Filter by Name, ID, or Tag</label><input id="dc-search-input" value="${esc(state.dcSearch || "")}" placeholder="Search VM, CT, storage, node, or tag..." /></div>
           <div class="field-group" style="margin:0;"><label>Type</label><select id="dc-search-kind"><option value="">All Types</option><option value="qemu" ${sk === "qemu" ? "selected" : ""}>VM (qemu)</option><option value="lxc" ${sk === "lxc" ? "selected" : ""}>CT (lxc)</option><option value="node" ${sk === "node" ? "selected" : ""}>Node</option><option value="storage" ${sk === "storage" ? "selected" : ""}>Storage</option></select></div>
         </div>
+        ${allTags.length ? `<div class="action-row" style="margin-bottom:10px;flex-wrap:wrap;"><span class="helper-text" style="margin:0;">Tag Filter:</span><button type="button" class="${!stg ? "btn-primary" : "btn-secondary"} btn-xs" data-search-tag="">All</button>${allTags.map((tg) => `<button type="button" class="${stg === tg ? "btn-primary" : "btn-secondary"} btn-xs" data-search-tag="${esc(tg)}">${esc(tg)}</button>`).join("")}</div>` : ""}
         <div class="table-wrap"><table><thead><tr><th>Type</th><th>ID</th><th>Name</th><th>Node</th><th>Status</th><th>Tags</th><th>Details</th></tr></thead>
         <tbody>${items.map((it) => `<tr data-scope="${esc(it.scope)}" data-id="${esc(it.scopeId)}" style="cursor:pointer;"><td><code>${esc(it.type)}</code></td><td><code>${esc(it.id)}</code></td><td><strong>${esc(it.name)}</strong></td><td>${esc(it.node)}</td><td><span class="status-tag status-${it.status === "running" || it.status === "online" || it.status === "available" ? "running" : (it.status === "paused" ? "paused" : "stopped")}">${esc(it.status)}</span></td><td>${renderTagPills(it.tags)}</td><td><code>${esc(it.info)}</code></td></tr>`).join("") || `<tr><td colspan="7">No matching resources.</td></tr>`}</tbody></table></div></section>`;
     } else if (state.tab === "cluster") {
       const c = state.cluster;
+      const fp = state.tlsCert?.fingerprint || "-";
+      const joinEndpoint = `${window.location.protocol}//${window.location.hostname}:${window.location.port || "8006"}`;
       html = `
         <section class="panel">
           <div class="panel-head">
@@ -897,12 +1034,21 @@ function renderMain() {
                      <input name="cluster_name" required placeholder="Cluster name (e.g. cero-prod)" style="min-height:30px;padding:0 8px;border:1px solid var(--border);border-radius:4px;background:var(--bg);" />
                      <button type="submit" class="btn-primary btn-sm">Create Cluster</button>
                    </form>`
-                : `<div class="action-row"><span class="helper-text" style="margin:0;">Join Token: <code>${esc(c.join_token)}</code></span><button type="button" class="btn-secondary btn-sm" id="sync-cluster-btn">Sync Configs</button><button type="button" class="btn-secondary btn-sm" id="corosync-init-btn">Init Corosync</button></div>`
+                : `<div class="action-row"><span class="helper-text" style="margin:0;">Quorum: ${state.quorum ? (state.quorum.corosync_active ? "Corosync Active" : `${c.nodes.length} node(s)`) : `${c.nodes.length} node(s)`}</span><button type="button" class="btn-secondary btn-sm" id="sync-cluster-btn">Sync Configs</button><button type="button" class="btn-secondary btn-sm" id="corosync-init-btn">Init Corosync</button></div>`
             }
           </div>
           ${
             c
-              ? `<form id="join-node-form" class="field-row" style="margin-bottom:12px;align-items:end;">
+              ? `<div class="notice" style="margin-bottom:12px;">
+                   <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                     <strong>Join Information (${esc(c.cluster_name)})</strong>
+                     <button type="button" class="btn-secondary btn-xs" id="copy-join-info-btn">Copy Join Info</button>
+                   </div>
+                   <div style="margin-top:6px;font-family:var(--font-mono);font-size:0.78rem;">
+                     Endpoint: <code>${esc(joinEndpoint)}</code> · TLS Fingerprint: <code>${esc(fp)}</code>${c.join_token ? ` · Token: <code>${esc(c.join_token)}</code>` : " · Token: <em>(Administrator only)</em>"}
+                   </div>
+                 </div>
+                 <form id="join-node-form" class="field-row" style="margin-bottom:12px;align-items:end;">
                    <div class="field-group" style="margin:0;"><label>Peer Node Name</label><input name="name" required placeholder="cerove-02" /></div>
                    <div class="field-group" style="margin:0;"><label>Peer Endpoint</label><input name="endpoint" required placeholder="http://192.168.1.51:8006" /></div>
                    <button type="submit" class="btn-primary">Add Peer Node</button>
@@ -959,7 +1105,8 @@ function renderMain() {
         </section>`;
     } else if (state.tab === "firewall") {
       const fsub = state.fwSubTab || "rules";
-      const fopt = state.fwOptions || { enabled: true, policy_in: "ACCEPT", policy_out: "ACCEPT" };
+      const fopt = state.fwOptions || { enabled: true, policy_in: "ACCEPT", policy_out: "ACCEPT", log_level: "nolog" };
+      const macroOpts = FW_MACROS.map(([v, l]) => `<option value="${esc(v)}">${esc(l)}</option>`).join("");
       html = `
         <div class="sub-tabs">
           <button type="button" class="sub-tab ${fsub === "rules" ? "active" : ""}" data-fw-sub="rules">Rules</button>
@@ -970,20 +1117,21 @@ function renderMain() {
           <button type="button" class="sub-tab ${fsub === "log" ? "active" : ""}" data-fw-sub="log">Firewall Log</button>
         </div>
         ${fsub === "rules" ? `<section class="panel">
-          <div class="panel-head"><h2>Datacenter Firewall Rules (Compiled nftables IPv4/IPv6 + IPSet + Aliases + Groups)</h2><button type="button" class="btn-primary btn-sm" id="apply-fw-btn">Apply to nftables</button></div>
+          <div class="panel-head"><h2>Datacenter Firewall Rules (Compiled nftables IPv4/IPv6 + Macros + IPSet + Aliases + Groups)</h2><button type="button" class="btn-primary btn-sm" id="apply-fw-btn">Apply to nftables</button></div>
           <p class="helper-text">Ports 22 (SSH) and 8006 (Cero VE UI) are protected. Source IP accepts CIDR, Alias, or <code>+ipset_name</code>.</p>
           <form id="fw-form" class="field-row" style="margin-bottom:12px;align-items:end;">
             <div class="field-group" style="margin:0;"><label>Direction</label><select name="direction"><option value="IN">IN</option><option value="OUT">OUT</option></select></div>
             <div class="field-group" style="margin:0;"><label>Action</label><select name="action"><option value="ACCEPT">ACCEPT</option><option value="DROP">DROP</option><option value="REJECT">REJECT</option></select></div>
-            <div class="field-group" style="margin:0;"><label>Security Group (opt.)</label><select name="security_group"><option value="">Manual Proto/Port</option>${state.fwGroups.map((g) => `<option value="${esc(g.name)}">${esc(g.name)} (${esc(g.protocol)}:${esc(g.ports)})</option>`).join("")}</select></div>
+            <div class="field-group" style="margin:0;"><label>Macro (opt.)</label><select name="macro_name">${macroOpts}</select></div>
+            <div class="field-group" style="margin:0;"><label>Security Group (opt.)</label><select name="security_group"><option value="">Manual Proto/Port</option>${state.fwGroups.map((g) => `<option value="${esc(g.name)}">${esc(g.name)} (${(g.rules && g.rules.length) ? `${g.rules.length} rules` : `${esc(g.protocol)}:${esc(g.ports)}`})</option>`).join("")}</select></div>
             <div class="field-group" style="margin:0;"><label>Source IP / Alias / +IPSet</label><input name="target_ip" placeholder="any, lan_net, or +mgmt" /></div>
             <div class="field-group" style="margin:0;"><label>Protocol</label><select name="protocol"><option value="tcp">TCP</option><option value="udp">UDP</option><option value="icmp">ICMP</option><option value="icmpv6">ICMPv6</option></select></div>
             <div class="field-group" style="margin:0;"><label>Port</label><input name="port" placeholder="80,443" /></div>
             <div class="field-group" style="margin:0;"><label>Comment</label><input name="comment" placeholder="Optional note" /></div>
             <button type="submit" class="btn-primary">Add Rule</button>
           </form>
-          <div class="table-wrap"><table><thead><tr><th>On</th><th>Order</th><th>#</th><th>Dir</th><th>Action</th><th>Source / Alias / IPSet</th><th>Group / Proto</th><th>Port</th><th>Comment</th><th>Actions</th></tr></thead>
-          <tbody>${state.firewall.filter((r) => !r.scope || r.scope === "datacenter").map((r) => `<tr><td><input type="checkbox" data-fw-toggle="${r.id}" ${r.enabled !== false ? "checked" : ""} /></td><td><button type="button" class="btn-secondary btn-xs" data-fw-move="${r.id}|up" title="Move Up">&uarr;</button> <button type="button" class="btn-secondary btn-xs" data-fw-move="${r.id}|down" title="Move Down">&darr;</button></td><td>${r.id}</td><td>${esc(r.direction)}</td><td><strong>${esc(r.action)}</strong></td><td><code>${esc(r.target_ip || "any")}</code></td><td>${r.security_group ? `<span class="tag-pill">${esc(r.security_group)}</span>` : esc(r.protocol)}</td><td>${esc(r.port)}</td><td>${esc(r.comment || "-")}</td><td><button type="button" class="btn-secondary btn-xs" data-fw-edit="${r.id}">Edit</button> <button type="button" class="btn-danger btn-xs" data-fw-del="${r.id}">Delete</button></td></tr>`).join("") || `<tr><td colspan="10">No firewall rules configured.</td></tr>`}</tbody></table></div>
+          <div class="table-wrap"><table><thead><tr><th>On</th><th>Order</th><th>#</th><th>Dir</th><th>Action</th><th>Source / Alias / IPSet</th><th>Macro / Group / Proto</th><th>Port</th><th>Comment</th><th>Actions</th></tr></thead>
+          <tbody>${state.firewall.filter((r) => !r.scope || r.scope === "datacenter").map((r) => `<tr><td><input type="checkbox" data-fw-toggle="${r.id}" ${r.enabled !== false ? "checked" : ""} /></td><td><button type="button" class="btn-secondary btn-xs" data-fw-move="${r.id}|up" title="Move Up">&uarr;</button> <button type="button" class="btn-secondary btn-xs" data-fw-move="${r.id}|down" title="Move Down">&darr;</button></td><td>${r.id}</td><td>${esc(r.direction)}</td><td><strong>${esc(r.action)}</strong></td><td><code>${esc(r.target_ip || "any")}</code></td><td>${r.security_group ? `<span class="tag-pill">${esc(r.security_group)}</span>` : (r.macro_name ? `<span class="tag-pill t1">${esc(r.macro_name)}</span>` : esc(r.protocol))}</td><td>${r.macro_name ? "macro" : esc(r.port)}</td><td>${esc(r.comment || "-")}</td><td><button type="button" class="btn-secondary btn-xs" data-fw-edit="${r.id}">Edit</button> <button type="button" class="btn-danger btn-xs" data-fw-del="${r.id}">Delete</button></td></tr>`).join("") || `<tr><td colspan="10">No firewall rules configured.</td></tr>`}</tbody></table></div>
         </section>` : ""}
         ${fsub === "ipsets" ? `<section class="panel"><div class="panel-head"><h2>Firewall IPSets (Reference in rules as <code>+name</code>)</h2></div>
           <form id="fw-ipset-form" class="field-row" style="margin-bottom:10px;align-items:end;">
@@ -1000,6 +1148,7 @@ function renderMain() {
             <label class="check-row" style="margin-bottom:8px;"><input type="checkbox" name="enabled" value="1" ${fopt.enabled !== false ? "checked" : ""} /> Firewall Enabled</label>
             <div class="field-group" style="margin:0;"><label>Input Policy</label><select name="policy_in"><option value="ACCEPT" ${fopt.policy_in === "ACCEPT" ? "selected" : ""}>ACCEPT</option><option value="DROP" ${fopt.policy_in === "DROP" ? "selected" : ""}>DROP</option><option value="REJECT" ${fopt.policy_in === "REJECT" ? "selected" : ""}>REJECT</option></select></div>
             <div class="field-group" style="margin:0;"><label>Output Policy</label><select name="policy_out"><option value="ACCEPT" ${fopt.policy_out === "ACCEPT" ? "selected" : ""}>ACCEPT</option><option value="DROP" ${fopt.policy_out === "DROP" ? "selected" : ""}>DROP</option><option value="REJECT" ${fopt.policy_out === "REJECT" ? "selected" : ""}>REJECT</option></select></div>
+            <div class="field-group" style="margin:0;"><label>Log Level</label><select name="log_level">${["nolog","info","warning","err","debug"].map((lv) => `<option value="${lv}" ${(fopt.log_level || "nolog") === lv ? "selected" : ""}>${lv}</option>`).join("")}</select></div>
             <button type="submit" class="btn-primary">Save Options</button>
           </form></section>` : ""}
         ${fsub === "aliases" ? `<section class="panel"><div class="panel-head"><h2>Firewall Aliases (IP / CIDR / IPv6)</h2></div>
@@ -1011,18 +1160,20 @@ function renderMain() {
           </form>
           <div class="table-wrap"><table><thead><tr><th>Alias</th><th>CIDR</th><th>Comment</th><th>Action</th></tr></thead>
           <tbody>${state.fwAliases.map((a) => `<tr><td><strong>${esc(a.name)}</strong></td><td><code>${esc(a.cidr)}</code></td><td>${esc(a.comment || "-")}</td><td><button type="button" class="btn-danger btn-xs" data-fwalias-del="${esc(a.name)}">Delete</button></td></tr>`).join("") || `<tr><td colspan="4">No aliases.</td></tr>`}</tbody></table></div></section>` : ""}
-        ${fsub === "groups" ? `<section class="panel"><div class="panel-head"><h2>Security Groups (Reusable Rule Profiles)</h2></div>
+        ${fsub === "groups" ? `<section class="panel"><div class="panel-head"><h2>Security Groups (Multi-Rule Profiles)</h2></div>
           <form id="fw-group-form" class="field-row" style="margin-bottom:10px;align-items:end;">
             <div class="field-group" style="margin:0;"><label>Security Group</label><input name="name" required placeholder="web-server" /></div>
-            <div class="field-group" style="margin:0;"><label>Protocol</label><select name="protocol"><option value="tcp">TCP</option><option value="udp">UDP</option></select></div>
-            <div class="field-group" style="margin:0;"><label>Ports</label><input name="ports" required placeholder="80,443" /></div>
+            <div class="field-group" style="margin:0;"><label>Protocol</label><select name="protocol"><option value="tcp">TCP</option><option value="udp">UDP</option><option value="icmp">ICMP</option><option value="icmpv6">ICMPv6</option></select></div>
+            <div class="field-group" style="margin:0;"><label>Ports</label><input name="ports" placeholder="80,443" /></div>
+            <div class="field-group" style="margin:0;flex:1;"><label>Multi-Rule Specs (opt., e.g. tcp:80,443; udp:443)</label><input name="multi_rules" placeholder="tcp:80,443; udp:443" /></div>
             <button type="submit" class="btn-primary">Add Group</button>
           </form>
-          <div class="table-wrap"><table><thead><tr><th>Group</th><th>Protocol</th><th>Ports</th><th>Action</th></tr></thead>
-          <tbody>${state.fwGroups.map((g) => `<tr><td><strong>${esc(g.name)}</strong></td><td><code>${esc(g.protocol)}</code></td><td><code>${esc(g.ports)}</code></td><td><button type="button" class="btn-danger btn-xs" data-fwgroup-del="${esc(g.name)}">Delete</button></td></tr>`).join("") || `<tr><td colspan="4">No security groups.</td></tr>`}</tbody></table></div></section>` : ""}
+          <div class="table-wrap"><table><thead><tr><th>Group</th><th>Rules</th><th>Action</th></tr></thead>
+          <tbody>${state.fwGroups.map((g) => `<tr><td><strong>${esc(g.name)}</strong></td><td><code>${(g.rules && g.rules.length) ? esc(g.rules.map((gr) => `${gr.action} ${gr.protocol}:${gr.ports}`).join(", ")) : `${esc(g.protocol)}:${esc(g.ports)}`}</code></td><td><button type="button" class="btn-danger btn-xs" data-fwgroup-del="${esc(g.name)}">Delete</button></td></tr>`).join("") || `<tr><td colspan="3">No security groups.</td></tr>`}</tbody></table></div></section>` : ""}
         ${fsub === "log" ? `<section class="panel"><div class="panel-head"><h2>Firewall Log (kernel / nftables)</h2></div>
           <div class="shell-box" style="height:240px;">${esc((state.fwLog || []).join("\n") || "No kernel firewall drop logs recorded.")}</div></section>` : ""}`;
     } else if (state.tab === "backup") {
+      const simRows = computePruneSim(state.pruneSim || {});
       html = `
         <section class="panel">
           <div class="panel-head"><h2>Scheduled Backup Jobs (VM &amp; CT)</h2></div>
@@ -1039,12 +1190,22 @@ function renderMain() {
             <div class="field-group" style="margin:0;"><label>Daily</label><input name="keep_daily" type="number" min="0" max="365" value="0" style="width:68px;" /></div>
             <div class="field-group" style="margin:0;"><label>Weekly</label><input name="keep_weekly" type="number" min="0" max="52" value="0" style="width:68px;" /></div>
             <div class="field-group" style="margin:0;"><label>Monthly</label><input name="keep_monthly" type="number" min="0" max="24" value="0" style="width:68px;" /></div>
-            <label class="check-row" style="margin-bottom:8px;"><input type="checkbox" name="auto_encrypt" value="1" /> Auto-encrypt</label>
-            <label class="check-row" style="margin-bottom:8px;"><input type="checkbox" name="auto_sync" value="1" /> Auto-sync</label>
             <button type="submit" class="btn-primary">Add Schedule</button>
           </form>
-          <div class="table-wrap"><table><thead><tr><th>ID</th><th>Target</th><th>Pool / Comp / Mode</th><th>Schedule</th><th>Retention (GFS)</th><th>Last Run</th><th>Remove</th></tr></thead>
-          <tbody>${state.schedules.map((s) => `<tr><td>${s.id}</td><td>${esc(s.target_type || "vm")}: ${s.vmid ? `VM ${s.vmid}` : (s.ct_name ? `CT ${esc(s.ct_name)}` : "All")}</td><td><code>${esc(s.target_storage || "local")}</code> (${esc(s.compression || "zstd")}, ${esc(s.mode || "snapshot")})</td><td>Every ${s.interval_hours}h${s.start_time ? ` @ ${esc(s.start_time)}` : ""}</td><td>last=${s.keep_last || 5}${s.keep_daily ? ` d=${s.keep_daily}` : ""}${s.keep_weekly ? ` w=${s.keep_weekly}` : ""}${s.keep_monthly ? ` m=${s.keep_monthly}` : ""}</td><td>${s.last_run ? formatTime(s.last_run) : "Pending"}</td><td><button type="button" class="btn-danger btn-xs" data-sched-del="${s.id}">Delete</button></td></tr>`).join("") || `<tr><td colspan="7">No backup schedules configured.</td></tr>`}</tbody></table></div>
+          <div class="table-wrap"><table><thead><tr><th>ID</th><th>Target</th><th>Pool / Comp / Mode</th><th>Schedule</th><th>Retention (GFS)</th><th>Last Run</th><th>Actions</th></tr></thead>
+          <tbody>${state.schedules.map((s) => `<tr><td>${s.id}</td><td>${esc(s.target_type || "vm")}: ${s.vmid ? `VM ${s.vmid}` : (s.ct_name ? `CT ${esc(s.ct_name)}` : "All")}</td><td><code>${esc(s.target_storage || "local")}</code> (${esc(s.compression || "zstd")}, ${esc(s.mode || "snapshot")})</td><td>Every ${s.interval_hours}h${s.start_time ? ` @ ${esc(s.start_time)}` : ""}</td><td>last=${s.keep_last || 5}${s.keep_daily ? ` d=${s.keep_daily}` : ""}${s.keep_weekly ? ` w=${s.keep_weekly}` : ""}${s.keep_monthly ? ` m=${s.keep_monthly}` : ""}</td><td>${s.last_run ? formatTime(s.last_run) : "Pending"}</td><td><div class="action-row"><button type="button" class="btn-secondary btn-xs" data-sched-run="${s.id}">Run Now</button><button type="button" class="btn-danger btn-xs" data-sched-del="${s.id}">Delete</button></div></td></tr>`).join("") || `<tr><td colspan="7">No backup schedules configured.</td></tr>`}</tbody></table></div>
+        </section>
+        <section class="panel">
+          <div class="panel-head"><h2>GFS Prune Simulator</h2><span class="helper-text" style="margin:0;">Preview which backups are kept vs pruned</span></div>
+          <form id="prune-sim-form" class="field-row" style="margin-bottom:10px;align-items:end;">
+            <div class="field-group" style="margin:0;"><label>Keep Last</label><input name="keep_last" type="number" min="0" max="100" value="${state.pruneSim?.keep_last ?? 5}" style="width:76px;" /></div>
+            <div class="field-group" style="margin:0;"><label>Keep Daily</label><input name="keep_daily" type="number" min="0" max="365" value="${state.pruneSim?.keep_daily ?? 0}" style="width:76px;" /></div>
+            <div class="field-group" style="margin:0;"><label>Keep Weekly</label><input name="keep_weekly" type="number" min="0" max="52" value="${state.pruneSim?.keep_weekly ?? 0}" style="width:76px;" /></div>
+            <div class="field-group" style="margin:0;"><label>Keep Monthly</label><input name="keep_monthly" type="number" min="0" max="24" value="${state.pruneSim?.keep_monthly ?? 0}" style="width:76px;" /></div>
+            <button type="submit" class="btn-secondary">Simulate</button>
+          </form>
+          <div class="table-wrap" style="max-height:190px;overflow-y:auto;"><table><thead><tr><th>Archive</th><th>Date</th><th>GFS Decision</th></tr></thead>
+          <tbody>${simRows.slice(0, 20).map((r) => `<tr><td><code>${esc(r.name)}</code></td><td>${formatDateTime(r.ts)}</td><td><span class="status-tag status-${r.action === "keep" ? "running" : "stopped"}">${esc(r.action)}</span></td></tr>`).join("")}</tbody></table></div>
         </section>
         <section class="panel">
           <div class="panel-head"><h2>Remote Backup Target (S3 / rclone / SSH) &amp; AES-256 Encryption</h2></div>
@@ -1075,9 +1236,22 @@ function renderMain() {
           <tbody>${state.replications.map((r) => `<tr><td>${r.id}</td><td><code>${esc(r.dataset)}</code></td><td><code>${esc(r.target_host)}:${esc(r.target_dataset)}</code></td><td>${r.interval_mins}m</td><td>${esc(r.last_status || "pending")}</td><td><button type="button" class="btn-danger btn-xs" data-rep-del="${r.id}">Delete</button></td></tr>`).join("") || `<tr><td colspan="6">No ZFS replication jobs configured.</td></tr>`}</tbody></table></div>
         </section>`;
     } else if (state.tab === "sdn") {
+      const ssub = state.sdnSubTab || "zones";
       html = `
-        <section class="panel">
-          <div class="panel-head"><h2>SDN Zones &amp; VNets (Persistent across Reboot — VXLAN / Simple NAT+DHCP / VLAN / QinQ)</h2><button type="button" class="btn-primary btn-sm" id="apply-sdn-btn">Apply SDN</button></div>
+        <div class="sub-tabs">
+          <button type="button" class="sub-tab ${ssub === "zones" ? "active" : ""}" data-sdn-sub="zones">Zones</button>
+          <button type="button" class="sub-tab ${ssub === "vnets" ? "active" : ""}" data-sdn-sub="vnets">VNets &amp; Subnets (${state.sdn.length})</button>
+          <button type="button" class="sub-tab ${ssub === "ipam" ? "active" : ""}" data-sdn-sub="ipam">IPAM / Apply (${(state.sdnIpam || []).length})</button>
+        </div>
+        ${ssub === "zones" ? `<section class="panel"><div class="panel-head"><h2>SDN Zone Drivers (Persistent Network Fabrics)</h2><button type="button" class="btn-primary btn-sm" id="apply-sdn-btn">Apply SDN</button></div>
+          <div class="table-wrap"><table><thead><tr><th>Zone Type</th><th>Isolation / Encap</th><th>SNAT / DHCP</th><th>Configured VNets</th></tr></thead><tbody>
+            <tr><td><code>vxlan</code></td><td>UDP VXLAN Mesh (VNI 1-16M)</td><td>Optional Subnet GW</td><td>${state.sdn.filter((v) => (v.zone_kind || v.zone) === "vxlan").length}</td></tr>
+            <tr><td><code>simple</code></td><td>Host NAT Bridge + dnsmasq</td><td>Built-in DHCP + SNAT</td><td>${state.sdn.filter((v) => (v.zone_kind || v.zone) === "simple").length}</td></tr>
+            <tr><td><code>vlan</code></td><td>802.1Q Trunked Bridge</td><td>Parent Bridge Tag</td><td>${state.sdn.filter((v) => (v.zone_kind || v.zone) === "vlan").length}</td></tr>
+            <tr><td><code>qinq</code></td><td>802.1ad S-VLAN + 802.1Q C-VLAN</td><td>Double-Tagged Service</td><td>${state.sdn.filter((v) => (v.zone_kind || v.zone) === "qinq").length}</td></tr>
+          </tbody></table></div></section>` : ""}
+        ${ssub === "vnets" ? `<section class="panel">
+          <div class="panel-head"><h2>SDN VNets &amp; Subnets</h2><button type="button" class="btn-primary btn-sm" id="apply-sdn-btn">Apply SDN</button></div>
           <form id="sdn-form" class="field-row" style="margin-bottom:12px;align-items:end;">
             <div class="field-group" style="margin:0;"><label>VNet Name</label><input name="name" required placeholder="vnet100" /></div>
             <div class="field-group" style="margin:0;"><label>Zone Type</label><select name="zone_kind"><option value="vxlan">VXLAN Overlay</option><option value="simple">Simple (Isolated NAT + DHCP)</option><option value="vlan">802.1Q VLAN</option><option value="qinq">QinQ (802.1ad + 802.1Q)</option></select></div>
@@ -1091,12 +1265,12 @@ function renderMain() {
           </form>
           <div class="table-wrap"><table><thead><tr><th>VNet</th><th>Zone Type</th><th>VNI / Tag</th><th>Peers / Dev</th><th>CIDR / DHCP</th><th>Action</th></tr></thead>
           <tbody>${state.sdn.map((v) => `<tr><td><strong>${esc(v.name)}</strong></td><td><code>${esc(v.zone_kind || v.zone)}</code></td><td><code>${v.zone_kind === "qinq" ? `S:${v.s_vlan}/C:${v.vni}` : v.vni}</code></td><td><code>${esc(v.peers || "-")}</code></td><td><code>${esc(v.cidr || "-")}${v.dhcp_range ? ` (DHCP ${esc(v.dhcp_range)})` : ""}${v.snat ? " [SNAT]" : ""}</code></td><td><button type="button" class="btn-danger btn-xs" data-sdn-del="${esc(v.name)}">Delete</button></td></tr>`).join("") || `<tr><td colspan="6">No SDN VNets configured.</td></tr>`}</tbody></table></div>
-        </section>
-        <section class="panel">
-          <div class="panel-head"><h2>SDN IPAM (Live DHCP Leases &amp; Guest IP Allocations)</h2></div>
+        </section>` : ""}
+        ${ssub === "ipam" ? `<section class="panel">
+          <div class="panel-head"><h2>SDN IPAM (Live DHCP Leases &amp; Guest IP Allocations)</h2><button type="button" class="btn-primary btn-sm" id="apply-sdn-btn">Apply SDN</button></div>
           <div class="table-wrap"><table><thead><tr><th>VNet / Bridge</th><th>IP Address</th><th>MAC Address</th><th>Guest</th><th>Source</th></tr></thead>
           <tbody>${(state.sdnIpam || []).map((ip) => `<tr><td><code>${esc(ip.vnet)}</code></td><td><strong><code>${esc(ip.ip)}</code></strong></td><td><code>${esc(ip.mac || "-")}</code></td><td>${esc(ip.guest)}</td><td><span class="tag-pill">${esc(ip.source)}</span></td></tr>`).join("") || `<tr><td colspan="5">No IPAM allocations recorded.</td></tr>`}</tbody></table></div>
-        </section>`;
+        </section>` : ""}`;
     } else if (state.tab === "permissions") {
       const psub = state.permSubTab || "users";
       html = `
@@ -1105,10 +1279,19 @@ function renderMain() {
           <button type="button" class="sub-tab ${psub === "groups" ? "active" : ""}" data-perm-sub="groups">Groups (${(state.groups || []).length})</button>
           <button type="button" class="sub-tab ${psub === "tokens" ? "active" : ""}" data-perm-sub="tokens">API Tokens (${state.tokens.length})</button>
           <button type="button" class="sub-tab ${psub === "realms" ? "active" : ""}" data-perm-sub="realms">Realms (${state.realms.length + 1})</button>
+          <button type="button" class="sub-tab ${psub === "roles" ? "active" : ""}" data-perm-sub="roles">Roles (${(state.roles || []).length})</button>
+          <button type="button" class="sub-tab ${psub === "tfa" ? "active" : ""}" data-perm-sub="tfa">Two-Factor (TFA)</button>
           <button type="button" class="sub-tab ${psub === "acls" ? "active" : ""}" data-perm-sub="acls">Permissions / ACLs (${state.acls.length})</button>
           <button type="button" class="sub-tab ${psub === "pools" ? "active" : ""}" data-perm-sub="pools">Pools (${state.rpools.length})</button>
           <button type="button" class="sub-tab ${psub === "audit" ? "active" : ""}" data-perm-sub="audit">2FA &amp; Audit</button>
         </div>
+        ${psub === "roles" ? `<section class="panel"><div class="panel-head"><h2>RBAC Roles &amp; Privileges (Proxmox VE Compatible)</h2></div>
+          <div class="table-wrap"><table><thead><tr><th>Role</th><th>Privileges</th><th>Description</th></tr></thead>
+          <tbody>${(state.roles || []).map((rl) => `<tr><td><strong>${esc(rl.name)}</strong></td><td><code>${esc((rl.privileges || []).join(", "))}</code></td><td>${esc(rl.description || "-")}</td></tr>`).join("") || `<tr><td colspan="3">Loading roles...</td></tr>`}</tbody></table></div></section>` : ""}
+        ${psub === "tfa" ? `<section class="panel"><div class="panel-head"><h2>Two-Factor Authentication (TOTP / Authenticator App)</h2></div>
+          ${state.lastTotpSecret ? `<div class="notice" style="margin-bottom:10px;">Save 2FA TOTP Base32 Secret now: <code>${esc(state.lastTotpSecret)}</code><br/><span style="font-size:0.75rem;">URI: <code>otpauth://totp/CeroVE:${encodeURIComponent(state.lastTotpUser || "user")}?secret=${encodeURIComponent(state.lastTotpSecret)}&amp;issuer=CeroVE</code></span></div>` : ""}
+          <div class="table-wrap"><table><thead><tr><th>User</th><th>Role</th><th>2FA Status</th><th>Action</th></tr></thead>
+          <tbody>${state.users.map((u) => `<tr><td><strong>${esc(u.username)}</strong></td><td><code>${esc(u.role)}</code></td><td><span class="status-tag status-${u.totp_enabled ? "running" : "stopped"}">${u.totp_enabled ? "TOTP Enabled" : "Disabled"}</span></td><td><button type="button" class="btn-${u.totp_enabled ? "danger" : "primary"} btn-xs" data-user-tfa="${esc(u.username)}|${u.totp_enabled ? "0" : "1"}">${u.totp_enabled ? "Disable TOTP" : "Enable TOTP"}</button></td></tr>`).join("")}</tbody></table></div></section>` : ""}
         ${psub === "groups" ? `<section class="panel">
           <div class="panel-head"><h2>User Groups (Use <code>@groupname</code> in Object ACLs)</h2></div>
           <form id="group-form" class="field-row" style="margin-bottom:12px;align-items:end;">
@@ -1400,6 +1583,60 @@ function renderMain() {
           <div class="metric-block"><div class="metric-label"><span>DNS (/etc/resolv.conf)</span></div><pre style="margin:0;font-family:var(--font-mono);font-size:0.78rem;white-space:pre-wrap;">${esc(state.sysInfo?.dns || "-")}</pre></div>
           <div class="metric-block"><div class="metric-label"><span>Hosts (/etc/hosts)</span></div><pre style="margin:0;font-family:var(--font-mono);font-size:0.78rem;white-space:pre-wrap;">${esc(state.sysInfo?.hosts || "-")}</pre></div>
         </div></section>`;
+    } else if (state.tab === "certificates") {
+      const tc = state.tlsCert || {};
+      html = `<section class="panel"><div class="panel-head"><h2>Node TLS Certificates</h2></div>
+        <table class="kv-table" style="margin-bottom:12px;"><tbody>
+          <tr><td>Subject</td><td><code>${esc(tc.subject || "-")}</code></td></tr>
+          <tr><td>Issuer</td><td><code>${esc(tc.issuer || "-")}</code></td></tr>
+          <tr><td>Valid Until</td><td><code>${esc(tc.not_after || "-")}</code></td></tr>
+          <tr><td>SHA-256 Fingerprint</td><td><code>${esc(tc.fingerprint || "-")}</code></td></tr>
+        </tbody></table>
+        <form id="node-cert-upload-form">
+          <div class="field-row">
+            <div class="field-group"><label>Certificate Chain (PEM)</label><textarea name="cert_pem" rows="4" required style="width:100%;font-family:var(--font-mono);font-size:0.78rem;" placeholder="-----BEGIN CERTIFICATE-----"></textarea></div>
+            <div class="field-group"><label>Private Key (PEM)</label><textarea name="key_pem" rows="4" required style="width:100%;font-family:var(--font-mono);font-size:0.78rem;" placeholder="-----BEGIN PRIVATE KEY-----"></textarea></div>
+          </div>
+          <button type="submit" class="btn-primary">Upload Custom Certificate</button>
+        </form></section>`;
+    } else if (state.tab === "firewall") {
+      const fopt = state.fwOptions || { enabled: true, policy_in: "ACCEPT", policy_out: "ACCEPT", log_level: "nolog" };
+      const macroOpts = FW_MACROS.map(([v, l]) => `<option value="${esc(v)}">${esc(l)}</option>`).join("");
+      const nodeRules = state.firewall.filter((r) => r.scope === "node");
+      html = `<section class="panel"><div class="panel-head"><h2>Node '${esc(host)}' Firewall (nftables)</h2><button type="button" class="btn-primary btn-sm" id="apply-fw-btn">Apply to nftables</button></div>
+        <form id="fw-options-form" class="field-row" style="margin-bottom:12px;padding-bottom:10px;border-bottom:1px solid var(--border);align-items:end;">
+          <label class="check-row" style="margin-bottom:8px;"><input type="checkbox" name="enabled" value="1" ${fopt.enabled !== false ? "checked" : ""} /> Firewall Enabled</label>
+          <div class="field-group" style="margin:0;"><label>Input Policy</label><select name="policy_in"><option value="ACCEPT" ${fopt.policy_in === "ACCEPT" ? "selected" : ""}>ACCEPT</option><option value="DROP" ${fopt.policy_in === "DROP" ? "selected" : ""}>DROP</option><option value="REJECT" ${fopt.policy_in === "REJECT" ? "selected" : ""}>REJECT</option></select></div>
+          <div class="field-group" style="margin:0;"><label>Output Policy</label><select name="policy_out"><option value="ACCEPT" ${fopt.policy_out === "ACCEPT" ? "selected" : ""}>ACCEPT</option><option value="DROP" ${fopt.policy_out === "DROP" ? "selected" : ""}>DROP</option><option value="REJECT" ${fopt.policy_out === "REJECT" ? "selected" : ""}>REJECT</option></select></div>
+          <div class="field-group" style="margin:0;"><label>Log Level</label><select name="log_level">${["nolog","info","warning","err","debug"].map((lv) => `<option value="${lv}" ${(fopt.log_level || "nolog") === lv ? "selected" : ""}>${lv}</option>`).join("")}</select></div>
+          <button type="submit" class="btn-secondary btn-sm">Save Host Policy</button>
+        </form>
+        <form id="fw-form" class="field-row" style="margin-bottom:12px;align-items:end;">
+          <input type="hidden" name="scope" value="node" />
+          <div class="field-group" style="margin:0;"><label>Dir</label><select name="direction"><option value="IN">IN</option><option value="OUT">OUT</option></select></div>
+          <div class="field-group" style="margin:0;"><label>Action</label><select name="action"><option value="ACCEPT">ACCEPT</option><option value="DROP">DROP</option><option value="REJECT">REJECT</option></select></div>
+          <div class="field-group" style="margin:0;"><label>Macro</label><select name="macro_name">${macroOpts}</select></div>
+          <div class="field-group" style="margin:0;"><label>Security Group</label><select name="security_group"><option value="">Manual</option>${state.fwGroups.map((g) => `<option value="${esc(g.name)}">${esc(g.name)}</option>`).join("")}</select></div>
+          <div class="field-group" style="margin:0;"><label>Remote IP / Alias</label><input name="target_ip" placeholder="any, lan_net, +mgmt" /></div>
+          <div class="field-group" style="margin:0;"><label>Proto</label><select name="protocol"><option value="tcp">TCP</option><option value="udp">UDP</option><option value="icmp">ICMP</option><option value="icmpv6">ICMPv6</option></select></div>
+          <div class="field-group" style="margin:0;"><label>Port</label><input name="port" placeholder="80,443" /></div>
+          <div class="field-group" style="margin:0;"><label>Comment</label><input name="comment" placeholder="Note" /></div>
+          <button type="submit" class="btn-primary">Add Rule</button>
+        </form>
+        <div class="table-wrap"><table><thead><tr><th>On</th><th>Order</th><th>#</th><th>Dir</th><th>Action</th><th>Source</th><th>Macro / Group / Proto</th><th>Port</th><th>Comment</th><th>Actions</th></tr></thead>
+        <tbody>${nodeRules.map((r) => `<tr><td><input type="checkbox" data-fw-toggle="${r.id}" ${r.enabled !== false ? "checked" : ""} /></td><td><button type="button" class="btn-secondary btn-xs" data-fw-move="${r.id}|up">&uarr;</button> <button type="button" class="btn-secondary btn-xs" data-fw-move="${r.id}|down">&darr;</button></td><td>${r.id}</td><td>${esc(r.direction)}</td><td><strong>${esc(r.action)}</strong></td><td><code>${esc(r.target_ip || "any")}</code></td><td>${r.security_group ? `<span class="tag-pill">${esc(r.security_group)}</span>` : (r.macro_name ? `<span class="tag-pill t1">${esc(r.macro_name)}</span>` : esc(r.protocol))}</td><td>${r.macro_name ? "macro" : esc(r.port)}</td><td>${esc(r.comment || "-")}</td><td><button type="button" class="btn-secondary btn-xs" data-fw-edit="${r.id}">Edit</button> <button type="button" class="btn-danger btn-xs" data-fw-del="${r.id}">Delete</button></td></tr>`).join("") || `<tr><td colspan="10">No node-specific firewall rules yet.</td></tr>`}</tbody></table></div>
+        <div style="margin-top:12px;"><div class="metric-label"><span>Firewall Log (journalctl)</span></div><div class="shell-box" style="height:160px;">${esc((state.fwLog || []).slice(0, 20).join("\n") || "No kernel firewall drop logs recorded.")}</div></div></section>`;
+    } else if (state.tab === "replication") {
+      html = `<section class="panel"><div class="panel-head"><h2>Node '${esc(host)}' ZFS Replication Jobs</h2></div>
+        <form id="rep-form" class="field-row" style="margin-bottom:12px;align-items:end;">
+          <div class="field-group" style="margin:0;"><label>Source ZFS Dataset</label><input name="dataset" required placeholder="rpool/data" /></div>
+          <div class="field-group" style="margin:0;"><label>Target Host</label><input name="target_host" required placeholder="root@192.168.1.51" /></div>
+          <div class="field-group" style="margin:0;"><label>Target Dataset</label><input name="target_dataset" required placeholder="rpool/replica" /></div>
+          <div class="field-group" style="margin:0;"><label>Interval (min)</label><input name="interval_mins" type="number" min="5" value="15" /></div>
+          <button type="submit" class="btn-primary">Add Job</button>
+        </form>
+        <div class="table-wrap"><table><thead><tr><th>ID</th><th>Source</th><th>Target</th><th>Interval</th><th>Status</th><th>Action</th></tr></thead>
+        <tbody>${state.replications.map((r) => `<tr><td>${r.id}</td><td><code>${esc(r.dataset)}</code></td><td><code>${esc(r.target_host)}:${esc(r.target_dataset)}</code></td><td>${r.interval_mins}m</td><td>${esc(r.last_status || "pending")}</td><td><button type="button" class="btn-danger btn-xs" data-rep-del="${r.id}">Delete</button></td></tr>`).join("") || `<tr><td colspan="6">No ZFS replication jobs configured.</td></tr>`}</tbody></table></div></section>`;
     } else if (state.tab === "syslog") {
       html = `<section class="panel"><div class="panel-head"><h2>System Log (journalctl)</h2><button type="button" class="btn-secondary btn-sm" id="refresh-syslog-btn">Refresh</button></div>
         <div class="shell-box" style="height:420px;">${esc((state.syslog || []).join("\n") || "Click Refresh to load journalctl entries.")}</div></section>`;
@@ -1410,14 +1647,19 @@ function renderMain() {
         <div class="table-wrap"><table><thead><tr><th>Upgradable Packages (${state.updates.length})</th></tr></thead>
         <tbody>${state.updates.map((u) => `<tr><td><code>${esc(u)}</code></td></tr>`).join("") || `<tr><td>System is up to date.</td></tr>`}</tbody></table></div>
         ${state.upgrading || state.upgradeLog.length ? `<div style="margin-top:12px;"><div class="metric-label"><span>Live Upgrade Log (systemd-run)</span><span>${state.upgrading ? "Running" : "Last Run"}</span></div><div class="shell-box" style="height:200px;">${esc(state.upgradeLog.join("\n") || "Starting apt-get upgrade...")}</div></div>` : ""}</section>
-        <section class="panel"><div class="panel-head"><h2>APT Repositories (<code>/etc/apt/sources.list*</code>)</h2></div>
+        <section class="panel"><div class="panel-head"><h2>APT Repositories (<code>/etc/apt/sources.list*</code>)</h2>
+          <div class="action-row">
+            <button type="button" class="btn-secondary btn-xs" data-apt-preset="debian-security">+ Security (DEB822)</button>
+            <button type="button" class="btn-secondary btn-xs" data-apt-preset="debian-updates">+ Updates (DEB822)</button>
+            <button type="button" class="btn-secondary btn-xs" data-apt-preset="debian-backports">+ Backports (DEB822)</button>
+          </div></div>
           <form id="apt-repo-form" class="field-row" style="margin-bottom:10px;align-items:end;">
             <div class="field-group" style="margin:0;flex:1;"><label>APT Line (deb ...)</label><input name="line" required placeholder="deb http://deb.debian.org/debian trixie main contrib non-free-firmware" /></div>
             <div class="field-group" style="margin:0;"><label>List File Name</label><input name="filename" placeholder="cero-custom" /></div>
             <button type="submit" class="btn-secondary">Add Repository</button>
           </form>
           <div class="table-wrap"><table><thead><tr><th>Enabled</th><th>Type</th><th>URI</th><th>Suites</th><th>Components</th><th>File</th><th>Toggle</th></tr></thead>
-          <tbody>${(state.aptRepos || []).map((r) => `<tr><td><span class="status-tag status-${r.enabled ? "running" : "stopped"}">${r.enabled ? "Enabled" : "Disabled"}</span></td><td><code>${esc(r.kind)}</code></td><td><code>${esc(r.uri)}</code></td><td><code>${esc(r.suites)}</code></td><td><code>${esc(r.components)}</code></td><td><code>${esc(r.file)}</code></td><td><button type="button" class="btn-secondary btn-xs" data-repo-toggle="${r.index}|${esc(r.file)}|${r.enabled ? "0" : "1"}">${r.enabled ? "Disable" : "Enable"}</button></td></tr>`).join("") || `<tr><td colspan="7">No .list APT repositories found.</td></tr>`}</tbody></table></div></section>`;
+          <tbody>${(state.aptRepos || []).map((r) => `<tr><td><span class="status-tag status-${r.enabled ? "running" : "stopped"}">${r.enabled ? "Enabled" : "Disabled"}</span></td><td><code>${esc(r.kind)}</code>${String(r.file || "").endsWith(".sources") ? ` <span class="tag-pill">DEB822</span>` : ""}</td><td><code>${esc(r.uri)}</code></td><td><code>${esc(r.suites)}</code></td><td><code>${esc(r.components)}</code></td><td><code>${esc(r.file)}</code></td><td><button type="button" class="btn-secondary btn-xs" data-repo-toggle="${r.index}|${esc(r.file)}|${r.enabled ? "0" : "1"}">${r.enabled ? "Disable" : "Enable"}</button></td></tr>`).join("") || `<tr><td colspan="7">No APT repositories found.</td></tr>`}</tbody></table></div></section>`;
     } else if (state.tab === "tasks") {
       html = `<section class="panel"><div class="panel-head"><h2>Node Task History (Click row to inspect UPID log)</h2></div>
         <div class="table-wrap"><table><thead><tr><th>Time</th><th>UPID / Action</th><th>Target</th><th>Status</th><th>Message</th></tr></thead><tbody>
@@ -1518,6 +1760,7 @@ function renderMain() {
                  <td><div class="action-row">
                    ${d.kind === "disk" ? `<button type="button" class="btn-secondary btn-xs" data-disk-detail="${esc(d.path)}">Detail / SMART</button>` : ""}
                    ${d.mountpoint === "-" && d.fstype !== "-" ? `<button type="button" class="btn-primary btn-xs" data-disk-mount="${esc(d.path)}|${esc(d.name)}">Import &amp; Mount</button>` : ""}
+                   ${d.mountpoint === "-" && d.kind === "disk" ? `<button type="button" class="btn-secondary btn-xs" data-disk-gpt="${esc(d.path)}">Init GPT</button><button type="button" class="btn-danger btn-xs" data-disk-wipe="${esc(d.path)}">Wipe</button>` : ""}
                    ${d.mountpoint === "-" ? `<button type="button" class="btn-danger btn-xs" data-disk-fmt="${esc(d.path)}">Format</button>` : ""}
                  </div></td></tr>`).join("") || `<tr><td colspan="7">No block disks detected (${unmounted.length}).</td></tr>`}</tbody></table></div>`
         }
@@ -1590,7 +1833,18 @@ function renderMain() {
           <div class="action-row">
             <button type="button" class="btn-primary btn-sm" data-inline-vnc="${vm.id}">Connect noVNC</button>
             <button type="button" class="btn-secondary btn-sm" data-vm-serial="${vm.id}">Serial0 (xterm.js)</button>
+            <select id="inline-vnc-keys" aria-label="Send Keys" style="min-height:28px;padding:0 6px;border:1px solid var(--border);border-radius:4px;background:var(--bg);color:var(--text);">
+              <option value="">Send Keys...</option>
+              <option value="alt-tab">Alt+Tab</option>
+              <option value="ctrl-alt-f1">Ctrl+Alt+F1</option>
+              <option value="ctrl-alt-f2">Ctrl+Alt+F2</option>
+              <option value="ctrl-alt-bs">Ctrl+Alt+Backspace</option>
+              <option value="printscreen">PrintScreen</option>
+            </select>
             <button type="button" class="btn-secondary btn-sm" id="inline-vnc-cad">Ctrl+Alt+Del</button>
+            <button type="button" class="btn-secondary btn-sm" id="inline-vnc-clip">Clipboard</button>
+            <button type="button" class="btn-secondary btn-sm" id="inline-vnc-scale">Scale</button>
+            <button type="button" class="btn-secondary btn-sm" id="inline-vnc-fs">Fullscreen</button>
             <button type="button" class="btn-secondary btn-sm" data-vm-vnc="${vm.id}" data-vm-name="${esc(vm.name)}">Pop-out Modal</button>
           </div></div>
           ${state.shellTarget === `serial:${vm.id}` ? renderShellPane(`serial:${vm.id}`) : `<div id="inline-vnc-screen" class="vnc-screen" style="height:460px;"></div>`}
@@ -1622,6 +1876,7 @@ function renderMain() {
             <div class="field-group" style="margin:0;"><label>Start at Boot</label><select name="onboot"><option value="1" ${vm.onboot ? "selected" : ""}>Yes</option><option value="0" ${!vm.onboot ? "selected" : ""}>No</option></select></div>
             <div class="field-group" style="margin:0;"><label>Start Order</label><input name="startup_order" type="number" min="0" value="${vm.startup_order || 0}" /></div>
             <div class="field-group" style="margin:0;"><label>Delay (s)</label><input name="startup_delay" type="number" min="0" value="${vm.startup_delay || 0}" /></div>
+            <div class="field-group" style="margin:0;"><label>Hookscript (snippet)</label><input name="hookscript" value="${esc(vm.hookscript || "")}" placeholder="local:vm-hook.sh" /></div>
             <div class="field-group" style="margin:0;"><label>Tags (comma)</label><input name="tags" value="${esc((vm.tags || []).join(","))}" placeholder="prod,linux" /></div>
             <button type="submit" class="btn-primary">Save</button>
           </form>` : ""}
@@ -1631,6 +1886,7 @@ function renderMain() {
             <tr><td>Protection</td><td>${vm.protection ? "Yes (Locked)" : "No"}</td></tr>
             <tr><td>Start at boot</td><td>${vm.onboot ? "Yes" : "No"}</td></tr>
             <tr><td>Start/Shutdown order</td><td><code>order=${vm.startup_order || "any"},up=${vm.startup_delay || 0}s</code></td></tr>
+            <tr><td>Hookscript</td><td><code>${esc(vm.hookscript || "-")}</code></td></tr>
             <tr><td>Tags</td><td>${(vm.tags && vm.tags.length) ? renderTagPills(vm.tags) : "-"}</td></tr>
             <tr><td>Boot Order</td><td><code>${esc(vm.boot_order || "dc")}</code></td></tr>
             <tr><td>Use tablet / RTC localtime</td><td>Tablet: ${vm.tablet !== false ? "Yes" : "No"} · RTC: ${vm.localtime || vm.os_type === "windows" ? "Localtime" : "UTC"}</td></tr>
@@ -1683,8 +1939,10 @@ function renderMain() {
             <div class="field-group" style="margin:0;"><label>net0 MAC</label><input name="mac_addr" value="${esc(vm.mac_addr || "")}" placeholder="auto" /></div>
             <div class="field-group" style="margin:0;"><label>CD/DVD (ISO)</label><select name="iso"><option value="">None</option>${state.isos.map((i) => `<option value="${esc(i.name)}" ${vm.iso === i.name ? "selected" : ""}>${esc(i.name)}</option>`).join("")}</select></div>
             <div class="field-group" style="margin:0;"><label>Extra NICs (comma)</label><input name="extra_nics" value="${esc((vm.extra_nics || []).join(","))}" placeholder="vmbr1,vnet100" /></div>
-            <div class="field-group" style="margin:0;"><label>PCIe BDF (comma)</label><input name="pci_devices" value="${esc((vm.pci_devices || []).join(","))}" placeholder="0000:01:00.0" /></div>
+            <div class="field-group" style="margin:0;"><label>PCIe BDF (comma)</label><input id="vm-pci-input" name="pci_devices" value="${esc((vm.pci_devices || []).join(","))}" placeholder="0000:01:00.0" /></div>
+            ${(state.mappings || []).some((m) => m.kind === "pci") ? `<div class="field-group" style="margin:0;"><label>PCI Mapping Add</label><select id="vm-pci-map-pick"><option value="">+ Add Mapped PCI...</option>${(state.mappings || []).filter((m) => m.kind === "pci").map((m) => `<option value="${esc(m.device_id)}">${esc(m.id)} (${esc(m.device_id)})</option>`).join("")}</select></div>` : ""}
             <div class="field-group" style="margin:0;"><label>USB Passthrough (vid:pid)</label><input id="vm-usb-input" name="usb_devices" value="${esc((vm.usb_devices || []).join(","))}" placeholder="046d:c52b" /></div>
+            ${(state.mappings || []).some((m) => m.kind === "usb") ? `<div class="field-group" style="margin:0;"><label>USB Mapping Add</label><select id="vm-usb-map-pick"><option value="">+ Add Mapped USB...</option>${(state.mappings || []).filter((m) => m.kind === "usb").map((m) => `<option value="${esc(m.device_id)}">${esc(m.id)} (${esc(m.device_id)})</option>`).join("")}</select></div>` : ""}
             ${state.usbDevices.length ? `<div class="field-group" style="margin:0;"><label>Host USB Add</label><select id="vm-usb-pick"><option value="">+ Add Host USB...</option>${state.usbDevices.map((u) => `<option value="${esc(u.vid_pid)}">${esc(u.vid_pid)} ${esc(u.description)}</option>`).join("")}</select></div>` : ""}
             <div class="field-group" style="margin:0;"><label>VirtIO-FS Host Paths</label><input name="virtiofs_shares" value="${esc((vm.virtiofs_shares || []).join(","))}" placeholder="/mnt/cero-disks/naspool" /></div>
             <div class="field-group" style="margin:0;"><label>Disk TRIM/Discard</label><select name="discard"><option value="1" ${vm.discard !== false ? "selected" : ""}>Enabled (unmap)</option><option value="0" ${vm.discard === false ? "selected" : ""}>Disabled</option></select></div>
@@ -1785,6 +2043,7 @@ function renderMain() {
             <input type="hidden" name="scope" value="${fwScope}" />
             <input type="hidden" name="iface" value="" />
             <div class="field-group" style="margin:0;"><label>Remote IP / Alias / +IPSet</label><input name="target_ip" placeholder="10.0.2.50, alias, or +ipset" /></div>
+            <div class="field-group" style="margin:0;"><label>Macro</label><select name="macro_name">${FW_MACROS.map(([v, l]) => `<option value="${esc(v)}">${esc(l)}</option>`).join("")}</select></div>
             <div class="field-group" style="margin:0;"><label>Security Group</label><select name="security_group"><option value="">Manual Proto/Port</option>${state.fwGroups.map((g) => `<option value="${esc(g.name)}">${esc(g.name)}</option>`).join("")}</select></div>
             <div class="field-group" style="margin:0;"><label>Dir</label><select name="direction"><option value="IN">IN</option><option value="OUT">OUT</option></select></div>
             <div class="field-group" style="margin:0;"><label>Action</label><select name="action"><option value="ACCEPT">ACCEPT</option><option value="DROP">DROP</option><option value="REJECT">REJECT</option></select></div>
@@ -1793,8 +2052,8 @@ function renderMain() {
             <div class="field-group" style="margin:0;"><label>Comment</label><input name="comment" placeholder="Note" /></div>
             <button type="submit" class="btn-secondary">Add Rule</button>
           </form>
-          <div class="table-wrap"><table><thead><tr><th>On</th><th>Order</th><th>#</th><th>Remote IP / Alias</th><th>Dir</th><th>Action</th><th>Group / Proto</th><th>Port</th><th>Comment</th><th>Actions</th></tr></thead>
-          <tbody>${vmRules.map((r) => `<tr><td><input type="checkbox" data-fw-toggle="${r.id}" ${r.enabled !== false ? "checked" : ""} /></td><td><button type="button" class="btn-secondary btn-xs" data-fw-move="${r.id}|up" title="Move Up">&uarr;</button> <button type="button" class="btn-secondary btn-xs" data-fw-move="${r.id}|down" title="Move Down">&darr;</button></td><td>${r.id}</td><td><code>${esc(r.target_ip || "any")}</code></td><td>${esc(r.direction)}</td><td><strong>${esc(r.action)}</strong></td><td>${r.security_group ? `<span class="tag-pill">${esc(r.security_group)}</span>` : esc(r.protocol)}</td><td>${esc(r.port)}</td><td>${esc(r.comment || "-")}</td><td><button type="button" class="btn-secondary btn-xs" data-fw-edit="${r.id}">Edit</button> <button type="button" class="btn-danger btn-xs" data-fw-del="${r.id}">Delete</button></td></tr>`).join("") || `<tr><td colspan="10">No VM-specific firewall rules yet.</td></tr>`}</tbody></table></div></section>`;
+          <div class="table-wrap"><table><thead><tr><th>On</th><th>Order</th><th>#</th><th>Remote IP / Alias</th><th>Dir</th><th>Action</th><th>Macro / Group / Proto</th><th>Port</th><th>Comment</th><th>Actions</th></tr></thead>
+          <tbody>${vmRules.map((r) => `<tr><td><input type="checkbox" data-fw-toggle="${r.id}" ${r.enabled !== false ? "checked" : ""} /></td><td><button type="button" class="btn-secondary btn-xs" data-fw-move="${r.id}|up" title="Move Up">&uarr;</button> <button type="button" class="btn-secondary btn-xs" data-fw-move="${r.id}|down" title="Move Down">&darr;</button></td><td>${r.id}</td><td><code>${esc(r.target_ip || "any")}</code></td><td>${esc(r.direction)}</td><td><strong>${esc(r.action)}</strong></td><td>${r.security_group ? `<span class="tag-pill">${esc(r.security_group)}</span>` : (r.macro_name ? `<span class="tag-pill t1">${esc(r.macro_name)}</span>` : esc(r.protocol))}</td><td>${r.macro_name ? "macro" : esc(r.port)}</td><td>${esc(r.comment || "-")}</td><td><button type="button" class="btn-secondary btn-xs" data-fw-edit="${r.id}">Edit</button> <button type="button" class="btn-danger btn-xs" data-fw-del="${r.id}">Delete</button></td></tr>`).join("") || `<tr><td colspan="10">No VM-specific firewall rules yet.</td></tr>`}</tbody></table></div></section>`;
       } else if (state.tab === "snapshots") {
         html = `<section class="panel"><div class="panel-head"><h2>Snapshot Hierarchy Tree</h2>
           <form id="snap-form" class="action-row">
@@ -1809,13 +2068,16 @@ function renderMain() {
             <tr><td style="padding-left:${12 + state.snapshots.length * 18}px;">${state.snapshots.length ? "└─ " : ""}<span class="status-tag status-running">NOW (You are here!)</span></td><td>-</td><td>current</td><td>Running/current state</td><td>-</td></tr>
           </tbody></table></div></section>`;
       } else {
+        const bakPools = state.pools.length ? state.pools : [{ id: "local", kind: "dir" }];
+        const curSt = state.vmBakStorage || "local";
         html = `<section class="panel"><div class="panel-head"><h2>VM Backups (Live QMP Fleecing / Suspend / Stop)</h2>
           <div class="action-row">
-            <select id="vm-bak-mode" style="min-height:30px;padding:0 8px;border:1px solid var(--border);border-radius:4px;background:var(--bg);"><option value="snapshot">Mode: Snapshot (Live QMP drive-backup)</option><option value="suspend">Mode: Suspend</option><option value="stop">Mode: Stop</option></select>
+            <select id="vm-bak-storage" style="min-height:30px;padding:0 8px;border:1px solid var(--border);border-radius:4px;background:var(--bg);color:var(--text);">${bakPools.map((p) => `<option value="${esc(p.id)}" ${p.id === curSt ? "selected" : ""}>Storage: ${esc(p.id)}</option>`).join("")}</select>
+            <select id="vm-bak-mode" style="min-height:30px;padding:0 8px;border:1px solid var(--border);border-radius:4px;background:var(--bg);color:var(--text);"><option value="snapshot">Mode: Snapshot (Live QMP drive-backup)</option><option value="suspend">Mode: Suspend</option><option value="stop">Mode: Stop</option></select>
             <button type="button" class="btn-primary btn-sm" data-vm-backup="${vm.id}">Backup Now</button>
           </div></div>
           <div class="table-wrap"><table><thead><tr><th>Archive</th><th>Size</th><th>Notes</th><th>Actions</th></tr></thead>
-          <tbody>${state.backups.filter((b) => b.name.includes(`vm-${vm.id}-`)).map((b) => `<tr><td>${b.protected ? "&#128274; " : ""}<code>${esc(b.name)}</code></td><td>${formatBytes(b.size_bytes)}</td><td>${esc(b.notes || "-")}</td><td><div class="action-row"><button type="button" class="btn-primary btn-xs" data-bak-restore="${esc(b.name)}">Restore</button><button type="button" class="btn-secondary btn-xs" data-bak-config="${esc(b.name)}">Show Config</button><a class="btn-secondary btn-xs" href="/api/v1/backups/${encodeURIComponent(b.name)}/download" download>Download</a><button type="button" class="btn-secondary btn-xs" data-bak-lock="${esc(b.name)}|${b.protected ? "0" : "1"}">${b.protected ? "Unlock" : "Lock"}</button><button type="button" class="btn-secondary btn-xs" data-bak-note="${esc(b.name)}">Note</button></div></td></tr>`).join("") || `<tr><td colspan="4">No backups for VM ${vm.id}.</td></tr>`}</tbody></table></div></section>`;
+          <tbody>${state.backups.filter((b) => b.name.includes(`vm-${vm.id}-`)).map((b) => `<tr><td>${b.protected ? "&#128274; " : ""}<code>${esc(b.name)}</code></td><td>${formatBytes(b.size_bytes)}</td><td>${esc(b.notes || "-")}</td><td><div class="action-row"><button type="button" class="btn-primary btn-xs" data-bak-restore="${esc(b.name)}">Restore</button><button type="button" class="btn-secondary btn-xs" data-bak-config="${esc(b.name)}">Show Config</button><a class="btn-secondary btn-xs" href="/api/v1/backups/${encodeURIComponent(b.name)}/download?storage=${encodeURIComponent(curSt)}" download>Download</a><button type="button" class="btn-secondary btn-xs" data-bak-lock="${esc(b.name)}|${b.protected ? "0" : "1"}">${b.protected ? "Unlock" : "Lock"}</button><button type="button" class="btn-secondary btn-xs" data-bak-note="${esc(b.name)}">Note</button></div></td></tr>`).join("") || `<tr><td colspan="4">No backups for VM ${vm.id} on '${esc(curSt)}'.</td></tr>`}</tbody></table></div></section>`;
       }
     }
   } else if (state.scopeType === "ct") {
@@ -1868,9 +2130,10 @@ function renderMain() {
           <button type="submit" class="btn-primary">Create Volume MP</button>
         </form>
         <form id="ct-edit-form" class="drawer-form field-row" style="align-items:end;">
-          <div class="field-group" style="margin:0;"><label>Bind Mount (host:ct_path)</label><input name="add_mount" placeholder="/mnt/cero-disks/naspool:mnt/nas" /></div>
+          ${state.editingCtMpIdx !== null ? `<input type="hidden" name="replace_mount_idx" value="${state.editingCtMpIdx}" />` : ""}
+          <div class="field-group" style="margin:0;"><label>${state.editingCtMpIdx !== null ? `Replace Bind Mount mp${state.editingCtMpIdx}` : "Bind Mount"} (host:ct_path)</label><input id="ct-mp-input" name="add_mount" placeholder="/mnt/cero-disks/naspool:mnt/nas" /></div>
           <div class="field-group" style="margin:0;"><label>Device Passthrough</label><input name="add_device" placeholder="/dev/dri (iGPU)" /></div>
-          <button type="submit" class="btn-secondary">Attach Bind/Dev</button>
+          <button type="submit" class="btn-secondary">${state.editingCtMpIdx !== null ? "Update Mount" : "Attach Bind/Dev"}</button>
         </form>` : ""}
         ${state.openDrawer === "ct-move-vol" ? `<form id="ct-move-vol-form" class="drawer-form field-row" style="align-items:end;">
           <div class="field-group" style="margin:0;"><label>Volume</label><select name="volume"><option value="rootfs">rootfs (${ct?.disk_gb || "?"} GiB)</option>${(ct?.mp_volumes || []).map((r) => { const [id, , mp, gb] = r.split("|"); return `<option value="${esc(id)}">${esc(id)}: /${esc(mp)} (${gb} GiB)</option>`; }).join("")}</select></div>
@@ -1889,7 +2152,7 @@ function renderMain() {
           <tr><td>Swap</td><td>${swapMax} MiB</td></tr>
           <tr><td>Cores</td><td><strong>${cores}</strong>${ct?.cpu_limit ? ` (limit=${ct.cpu_limit})` : ""} · units=${ct?.cpu_units || 1024}</td></tr>
           <tr><td>Root Disk</td><td><code>${esc(ct?.rootfs_path || `/var/lib/lxc/${state.scopeId}/rootfs`)}</code>${ct?.disk_gb ? ` (${ct.disk_gb} GiB)` : ""}</td></tr>
-          ${(ct?.mounts || []).map((m, i) => `<tr><td>Mount Point (mp${i})</td><td><code>${esc(m)}</code> <button type="button" class="btn-danger btn-xs" data-ct-rm-mp="${i}">Detach</button></td></tr>`).join("")}
+          ${(ct?.mounts || []).map((m, i) => `<tr><td>Mount Point (mp${i})</td><td><code>${esc(m)}</code> <button type="button" class="btn-secondary btn-xs" data-ct-edit-mp="${i}">Edit</button> <button type="button" class="btn-danger btn-xs" data-ct-rm-mp="${i}">Detach</button></td></tr>`).join("")}
           ${(ct?.devices || []).map((d, i) => `<tr><td>Device Passthrough (dev${i})</td><td><code>${esc(d)}</code> <button type="button" class="btn-danger btn-xs" data-ct-rm-dev="${i}">Detach</button></td></tr>`).join("")}
         </tbody></table></div></section>`;
     } else if (state.tab === "network") {
@@ -1899,24 +2162,29 @@ function renderMain() {
         const idxNum = Number(String(nid || "").replace("net", ""));
         const ipTxt = `${ip4 || "DHCP"}${gw4 ? ` gw ${gw4}` : ""}${ip6 ? ` · ${ip6}` : ""}${gw6 ? ` gw6 ${gw6}` : ""}`;
         const rateTxt = Number(rate || 0) > 0 ? `${rate} MB/s` : "unlimited";
-        return `<tr><td><code>${esc(nid)}</code></td><td><code>${esc(iface)}</code></td><td><code>${esc(br)}${vl ? ` (VLAN ${esc(vl)})` : ""}</code></td><td><code>${esc(mac || "auto")}</code></td><td><code>${esc(ipTxt)}</code></td><td><code>${esc(rateTxt)}</code></td><td><button type="button" class="btn-danger btn-xs" data-ct-rm-nic="${idxNum}">Remove</button></td></tr>`;
+        return `<tr><td><code>${esc(nid)}</code></td><td><code>${esc(iface)}</code></td><td><code>${esc(br)}${vl ? ` (VLAN ${esc(vl)})` : ""}</code></td><td><code>${esc(mac || "auto")}</code></td><td><code>${esc(ipTxt)}</code></td><td><code>${esc(rateTxt)}</code></td><td><div class="action-row"><button type="button" class="btn-secondary btn-xs" data-ct-edit-nic="${idxNum}">Edit</button><button type="button" class="btn-danger btn-xs" data-ct-rm-nic="${idxNum}">Remove</button></div></td></tr>`;
       }).join("");
       html = `<section class="panel"><div class="panel-head"><h2>Container Network</h2>
         <div class="action-row">
           <button type="button" class="btn-secondary btn-sm" data-toggle-drawer="ct-net">Edit net0</button>
           <button type="button" class="btn-secondary btn-sm" data-toggle-drawer="ct-add-nic">Add Network (netN)</button>
         </div></div>
-        ${state.openDrawer === "ct-add-nic" ? `<form id="ct-add-nic-form" class="drawer-form field-row" style="align-items:end;">
-          <div class="field-group" style="margin:0;"><label>Bridge</label><select name="bridge">${bridges.map((b) => `<option value="${esc(b)}">${esc(b)}</option>`).join("")}</select></div>
-          <div class="field-group" style="margin:0;"><label>IPv4 / CIDR</label><input name="ip_cidr" placeholder="10.10.0.10/24 (opt.)" /></div>
-          <div class="field-group" style="margin:0;"><label>Gateway</label><input name="gateway" placeholder="10.10.0.1" /></div>
-          <div class="field-group" style="margin:0;"><label>IPv6 / CIDR (opt.)</label><input name="ipv6_cidr" placeholder="fd00::10/64" /></div>
-          <div class="field-group" style="margin:0;"><label>Gateway IPv6</label><input name="ipv6_gateway" placeholder="fd00::1" /></div>
-          <div class="field-group" style="margin:0;"><label>VLAN Tag</label><input name="vlan" type="number" min="1" max="4094" placeholder="none" /></div>
-          <div class="field-group" style="margin:0;"><label>Rate (MB/s)</label><input name="rate_mbps" type="number" min="0" value="0" style="width:82px;" /></div>
-          <div class="field-group" style="margin:0;"><label>MAC Address</label><input name="mac_addr" placeholder="auto" /></div>
-          <button type="submit" class="btn-primary">Add NIC</button>
-        </form>` : ""}
+        ${state.openDrawer === "ct-add-nic" ? (() => {
+          const editRow = state.editingCtNicIdx !== null ? (ct?.extra_nics || []).find((s) => Number(String(s.split("|")[0] || "").replace("net", "")) === state.editingCtNicIdx) : null;
+          const ec = editRow ? editRow.split("|") : [];
+          return `<form id="ct-add-nic-form" class="drawer-form field-row" style="align-items:end;">
+          ${state.editingCtNicIdx !== null ? `<input type="hidden" name="replace_nic_idx" value="${state.editingCtNicIdx}" />` : ""}
+          <div class="field-group" style="margin:0;"><label>${state.editingCtNicIdx !== null ? `Edit net${state.editingCtNicIdx} Bridge` : "Bridge"}</label><select name="bridge">${bridges.map((b) => `<option value="${esc(b)}" ${(ec[2] || "vmbr0") === b ? "selected" : ""}>${esc(b)}</option>`).join("")}</select></div>
+          <div class="field-group" style="margin:0;"><label>IPv4 / CIDR</label><input name="ip_cidr" value="${esc(ec[3] || "")}" placeholder="10.10.0.10/24 (opt.)" /></div>
+          <div class="field-group" style="margin:0;"><label>Gateway</label><input name="gateway" value="${esc(ec[4] || "")}" placeholder="10.10.0.1" /></div>
+          <div class="field-group" style="margin:0;"><label>IPv6 / CIDR (opt.)</label><input name="ipv6_cidr" value="${esc(ec[7] || "")}" placeholder="fd00::10/64" /></div>
+          <div class="field-group" style="margin:0;"><label>Gateway IPv6</label><input name="ipv6_gateway" value="${esc(ec[8] || "")}" placeholder="fd00::1" /></div>
+          <div class="field-group" style="margin:0;"><label>VLAN Tag</label><input name="vlan" type="number" min="1" max="4094" value="${esc(ec[5] || "")}" placeholder="none" /></div>
+          <div class="field-group" style="margin:0;"><label>Rate (MB/s)</label><input name="rate_mbps" type="number" min="0" value="${Number(ec[9] || 0)}" style="width:82px;" /></div>
+          <div class="field-group" style="margin:0;"><label>MAC Address</label><input name="mac_addr" value="${esc(ec[6] || "")}" placeholder="auto" /></div>
+          <button type="submit" class="btn-primary">${state.editingCtNicIdx !== null ? "Save NIC" : "Add NIC"}</button>
+        </form>`;
+        })() : ""}
         ${state.openDrawer === "ct-net" ? `<form id="ct-edit-form" class="drawer-form field-row" style="align-items:end;">
           <div class="field-group" style="margin:0;"><label>Bridge</label><select name="bridge">${bridges.map((b) => `<option value="${esc(b)}" ${(ct?.bridge || "vmbr0") === b ? "selected" : ""}>${esc(b)}</option>`).join("")}</select></div>
           <div class="field-group" style="margin:0;"><label>IPv4 / CIDR (blank = DHCP)</label><input name="ip_cidr" value="${esc(ct?.config_ipv4 || (ct?.ipv4 && ct.ipv4 !== "-" ? ct.ipv4 : ""))}" placeholder="192.168.100.50/24" /></div>
@@ -1957,14 +2225,16 @@ function renderMain() {
           <div class="field-group" style="margin:0;"><label>TTY Count</label><input name="tty" type="number" min="0" max="6" value="${ct?.tty ?? 2}" style="width:72px;" /></div>
           <div class="field-group" style="margin:0;"><label>Entrypoint</label><input name="entrypoint" value="${esc(ct?.entrypoint || "/sbin/init")}" placeholder="/sbin/init" /></div>
           <div class="field-group" style="margin:0;flex:1;"><label>Environment (KEY=VAL, comma)</label><input name="env_vars" value="${esc((ct?.env_vars || []).join(", "))}" placeholder="TZ=UTC,APP_ENV=prod" /></div>
-          <div class="field-group" style="margin:0;"><label>Protection</label><select name="protection"><option value="0" ${!ct?.protection ? "selected" : ""}>No</option><option value="1" ${ct?.protection ? "selected" : ""}>Yes (Prevent Remove)</option></select></div>
-          <div class="field-group" style="margin:0;"><label>Tags (comma)</label><input name="tags" value="${esc((ct?.tags || []).join(","))}" placeholder="prod,docker" /></div>
-          <button type="submit" class="btn-primary">Save</button>
-        </form>` : ""}
-        <table class="kv-table"><tbody>
-          <tr><td>CT ID</td><td><code>${ct?.ctid || 100}</code> (veth: <code>veth${ct?.ctid || 100}i0</code>)</td></tr>
-          <tr><td>Protection</td><td>${ct?.protection ? "Yes (Locked)" : "No"}</td></tr>
-          <tr><td>Start at boot</td><td>${ct?.autostart ? "Yes" : "No"} (order: <code>${ct?.startup_order || "any"}</code>)</td></tr>
+            <div class="field-group" style="margin:0;"><label>Protection</label><select name="protection"><option value="0" ${!ct?.protection ? "selected" : ""}>No</option><option value="1" ${ct?.protection ? "selected" : ""}>Yes (Prevent Remove)</option></select></div>
+            <div class="field-group" style="margin:0;"><label>Hookscript (snippet)</label><input name="hookscript" value="${esc(ct?.hookscript || "")}" placeholder="local:ct-hook.sh" /></div>
+            <div class="field-group" style="margin:0;"><label>Tags (comma)</label><input name="tags" value="${esc((ct?.tags || []).join(","))}" placeholder="prod,docker" /></div>
+            <button type="submit" class="btn-primary">Save</button>
+          </form>` : ""}
+          <table class="kv-table"><tbody>
+            <tr><td>CT ID</td><td><code>${ct?.ctid || 100}</code> (veth: <code>veth${ct?.ctid || 100}i0</code>)</td></tr>
+            <tr><td>Protection</td><td>${ct?.protection ? "Yes (Locked)" : "No"}</td></tr>
+            <tr><td>Start at boot</td><td>${ct?.autostart ? "Yes" : "No"} (order: <code>${ct?.startup_order || "any"}</code>)</td></tr>
+            <tr><td>Hookscript</td><td><code>${esc(ct?.hookscript || "-")}</code></td></tr>
           <tr><td>Tags</td><td>${(ct?.tags && ct.tags.length) ? renderTagPills(ct.tags) : "-"}</td></tr>
           <tr><td>Architecture</td><td><code>${esc(ct?.arch || "amd64")}</code></td></tr>
           <tr><td>Unprivileged container</td><td>${ct?.unprivileged ? "Yes" : "No"}</td></tr>
@@ -1998,6 +2268,7 @@ function renderMain() {
           <input type="hidden" name="scope" value="${esc(fwScope)}" />
           <input type="hidden" name="iface" value="" />
           <div class="field-group" style="margin:0;"><label>Remote IP / Alias / +IPSet</label><input name="target_ip" placeholder="10.0.2.60, alias, or +ipset" /></div>
+          <div class="field-group" style="margin:0;"><label>Macro</label><select name="macro_name">${FW_MACROS.map(([v, l]) => `<option value="${esc(v)}">${esc(l)}</option>`).join("")}</select></div>
           <div class="field-group" style="margin:0;"><label>Security Group</label><select name="security_group"><option value="">Manual Proto/Port</option>${state.fwGroups.map((g) => `<option value="${esc(g.name)}">${esc(g.name)}</option>`).join("")}</select></div>
           <div class="field-group" style="margin:0;"><label>Dir</label><select name="direction"><option value="IN">IN</option><option value="OUT">OUT</option></select></div>
           <div class="field-group" style="margin:0;"><label>Action</label><select name="action"><option value="ACCEPT">ACCEPT</option><option value="DROP">DROP</option><option value="REJECT">REJECT</option></select></div>
@@ -2006,8 +2277,8 @@ function renderMain() {
           <div class="field-group" style="margin:0;"><label>Comment</label><input name="comment" placeholder="Note" /></div>
           <button type="submit" class="btn-secondary">Add Rule</button>
         </form>
-        <div class="table-wrap"><table><thead><tr><th>On</th><th>Order</th><th>#</th><th>Remote IP / Alias</th><th>Dir</th><th>Action</th><th>Group / Proto</th><th>Port</th><th>Comment</th><th>Actions</th></tr></thead>
-        <tbody>${ctRules.map((r) => `<tr><td><input type="checkbox" data-fw-toggle="${r.id}" ${r.enabled !== false ? "checked" : ""} /></td><td><button type="button" class="btn-secondary btn-xs" data-fw-move="${r.id}|up" title="Move Up">&uarr;</button> <button type="button" class="btn-secondary btn-xs" data-fw-move="${r.id}|down" title="Move Down">&darr;</button></td><td>${r.id}</td><td><code>${esc(r.target_ip || r.iface || "any")}</code></td><td>${esc(r.direction)}</td><td><strong>${esc(r.action)}</strong></td><td>${r.security_group ? `<span class="tag-pill">${esc(r.security_group)}</span>` : esc(r.protocol)}</td><td>${esc(r.port)}</td><td>${esc(r.comment || "-")}</td><td><button type="button" class="btn-secondary btn-xs" data-fw-edit="${r.id}">Edit</button> <button type="button" class="btn-danger btn-xs" data-fw-del="${r.id}">Delete</button></td></tr>`).join("") || `<tr><td colspan="10">No CT-specific firewall rules yet.</td></tr>`}</tbody></table></div></section>`;
+        <div class="table-wrap"><table><thead><tr><th>On</th><th>Order</th><th>#</th><th>Remote IP / Alias</th><th>Dir</th><th>Action</th><th>Macro / Group / Proto</th><th>Port</th><th>Comment</th><th>Actions</th></tr></thead>
+        <tbody>${ctRules.map((r) => `<tr><td><input type="checkbox" data-fw-toggle="${r.id}" ${r.enabled !== false ? "checked" : ""} /></td><td><button type="button" class="btn-secondary btn-xs" data-fw-move="${r.id}|up" title="Move Up">&uarr;</button> <button type="button" class="btn-secondary btn-xs" data-fw-move="${r.id}|down" title="Move Down">&darr;</button></td><td>${r.id}</td><td><code>${esc(r.target_ip || r.iface || "any")}</code></td><td>${esc(r.direction)}</td><td><strong>${esc(r.action)}</strong></td><td>${r.security_group ? `<span class="tag-pill">${esc(r.security_group)}</span>` : (r.macro_name ? `<span class="tag-pill t1">${esc(r.macro_name)}</span>` : esc(r.protocol))}</td><td>${r.macro_name ? "macro" : esc(r.port)}</td><td>${esc(r.comment || "-")}</td><td><button type="button" class="btn-secondary btn-xs" data-fw-edit="${r.id}">Edit</button> <button type="button" class="btn-danger btn-xs" data-fw-del="${r.id}">Delete</button></td></tr>`).join("") || `<tr><td colspan="10">No CT-specific firewall rules yet.</td></tr>`}</tbody></table></div></section>`;
     } else if (state.tab === "snapshots") {
       html = `<section class="panel"><div class="panel-head"><h2>Container Snapshots</h2>
         <form id="ct-snap-form" class="action-row">
@@ -2017,9 +2288,16 @@ function renderMain() {
         <div class="table-wrap"><table><thead><tr><th>Snapshot Entry</th><th>Actions</th></tr></thead>
         <tbody>${state.ctSnapshots.map((s) => { const sid = s.split(/\s+/)[0]; return `<tr><td><code>${esc(s)}</code></td><td><div class="action-row"><button type="button" class="btn-secondary btn-xs" data-ct-snap-rb="${esc(sid)}">Rollback</button><button type="button" class="btn-danger btn-xs" data-ct-snap-del="${esc(sid)}">Remove</button></div></td></tr>`; }).join("") || `<tr><td colspan="2">No container snapshots.</td></tr>`}</tbody></table></div></section>`;
     } else if (state.tab === "backup") {
-      html = `<section class="panel"><div class="panel-head"><h2>Container Backups</h2><button type="button" class="btn-primary btn-sm" data-ct-backup="${esc(state.scopeId)}">Backup Now (zstd)</button></div>
+      const bakPools = state.pools.length ? state.pools : [{ id: "local", kind: "dir" }];
+      const curSt = state.ctBakStorage || "local";
+      html = `<section class="panel"><div class="panel-head"><h2>Container Backups</h2>
+        <div class="action-row">
+          <select id="ct-bak-storage" style="min-height:30px;padding:0 8px;border:1px solid var(--border);border-radius:4px;background:var(--bg);color:var(--text);">${bakPools.map((p) => `<option value="${esc(p.id)}" ${p.id === curSt ? "selected" : ""}>Storage: ${esc(p.id)}</option>`).join("")}</select>
+          <select id="ct-bak-mode" style="min-height:30px;padding:0 8px;border:1px solid var(--border);border-radius:4px;background:var(--bg);color:var(--text);"><option value="snapshot">Mode: Snapshot (zstd)</option><option value="suspend">Mode: Suspend</option><option value="stop">Mode: Stop</option></select>
+          <button type="button" class="btn-primary btn-sm" data-ct-backup="${esc(state.scopeId)}">Backup Now</button>
+        </div></div>
         <div class="table-wrap"><table><thead><tr><th>Archive</th><th>Size</th><th>Notes</th><th>Actions</th></tr></thead>
-        <tbody>${state.backups.filter((b) => b.name.includes(`ct-${state.scopeId}-`) || b.name.includes(`lxc-${state.scopeId}-`)).map((b) => `<tr><td>${b.protected ? "&#128274; " : ""}<code>${esc(b.name)}</code></td><td>${formatBytes(b.size_bytes)}</td><td>${esc(b.notes || "-")}</td><td><div class="action-row"><button type="button" class="btn-primary btn-xs" data-bak-restore="${esc(b.name)}">Restore</button><button type="button" class="btn-secondary btn-xs" data-bak-config="${esc(b.name)}">Show Config</button><a class="btn-secondary btn-xs" href="/api/v1/backups/${encodeURIComponent(b.name)}/download" download>Download</a><button type="button" class="btn-secondary btn-xs" data-bak-lock="${esc(b.name)}|${b.protected ? "0" : "1"}">${b.protected ? "Unlock" : "Lock"}</button><button type="button" class="btn-secondary btn-xs" data-bak-note="${esc(b.name)}">Note</button></div></td></tr>`).join("") || `<tr><td colspan="4">No backups for CT ${esc(state.scopeId)}.</td></tr>`}</tbody></table></div></section>`;
+        <tbody>${state.backups.filter((b) => b.name.includes(`ct-${state.scopeId}-`) || b.name.includes(`lxc-${state.scopeId}-`)).map((b) => `<tr><td>${b.protected ? "&#128274; " : ""}<code>${esc(b.name)}</code></td><td>${formatBytes(b.size_bytes)}</td><td>${esc(b.notes || "-")}</td><td><div class="action-row"><button type="button" class="btn-primary btn-xs" data-bak-restore="${esc(b.name)}">Restore</button><button type="button" class="btn-secondary btn-xs" data-bak-config="${esc(b.name)}">Show Config</button><a class="btn-secondary btn-xs" href="/api/v1/backups/${encodeURIComponent(b.name)}/download?storage=${encodeURIComponent(curSt)}" download>Download</a><button type="button" class="btn-secondary btn-xs" data-bak-lock="${esc(b.name)}|${b.protected ? "0" : "1"}">${b.protected ? "Unlock" : "Lock"}</button><button type="button" class="btn-secondary btn-xs" data-bak-note="${esc(b.name)}">Note</button></div></td></tr>`).join("") || `<tr><td colspan="4">No backups for CT ${esc(state.scopeId)} on '${esc(curSt)}'.</td></tr>`}</tbody></table></div></section>`;
     } else {
       const memMaxB = (ct?.memory_max_mb || 512) * 1024 * 1024;
       const memUsedB = ct?.memory_used_bytes || 0;
@@ -2268,9 +2546,11 @@ function renderMain() {
           <button type="button" class="btn-primary btn-sm" id="open-ct-tpl-modal">Templates</button>
           <button type="button" class="btn-secondary btn-sm" data-toggle-drawer="tpl-upload">Upload</button>
           <button type="button" class="btn-secondary btn-sm" data-toggle-drawer="tpl-url">Download from URL</button>
+          <button type="button" class="btn-secondary btn-sm" data-toggle-drawer="tpl-oci">Pull OCI Image</button>
         </div></div>
         ${state.openDrawer === "tpl-upload" ? `<form id="upload-tpl-form" class="drawer-form field-row" style="align-items:end;"><div class="field-group" style="margin:0;"><label>Upload CT Template (.tar.xz / .tar.gz / .tar.zst)</label><input id="tpl-file" name="file" type="file" accept=".xz,.gz,.zst,.tar,.tgz" required /></div><button type="submit" class="btn-primary">Upload</button></form>` : ""}
         ${state.openDrawer === "tpl-url" ? `<form id="download-tpl-url-form" class="drawer-form field-row" style="align-items:end;"><div class="field-group" style="margin:0;"><label>Template URL</label><input name="url" type="url" required placeholder="https://..." /></div><div class="field-group" style="margin:0;"><label>Filename</label><input name="filename" required placeholder="debian-13-amd64.tar.xz" /></div><button type="submit" class="btn-primary">Download</button></form>` : ""}
+        ${state.openDrawer === "tpl-oci" ? `<form id="pull-oci-form" class="drawer-form field-row" style="align-items:end;"><div class="field-group" style="margin:0;flex:1;"><label>OCI Image Reference (docker.io / ghcr.io)</label><input name="image_ref" required placeholder="docker.io/library/alpine:latest" /></div><div class="field-group" style="margin:0;"><label>Filename (opt.)</label><input name="filename" placeholder="oci-alpine-latest.tar.gz" /></div><button type="submit" class="btn-primary">Pull OCI Image</button></form>` : ""}
         <div class="table-wrap"><table><thead><tr><th>Name</th><th>Format</th><th>Size</th><th>Action</th></tr></thead>
         <tbody>${state.localTemplates.map((lt) => `<tr><td><code>${esc(lt.name)}</code></td><td><code>${esc(lt.format)}</code></td><td>${formatBytes(lt.size_bytes)}</td><td><button type="button" class="btn-danger btn-xs" data-local-tpl-del="${esc(lt.name)}">Remove</button></td></tr>`).join("") || `<tr><td colspan="4">No CT templates downloaded yet. Click <strong>Templates</strong> to browse &amp; download.</td></tr>`}</tbody></table></div></section>`;
     } else if (state.tab === "backups") {
@@ -2750,6 +3030,23 @@ function bindEvents() {
   $("#vnc-close-btn").addEventListener("click", () => { if (activeRfb) { try { activeRfb.disconnect(); } catch {} activeRfb = null; } $("#vnc-modal").close(); });
   $("#vnc-modal")?.addEventListener("close", () => { if (activeRfb) { try { activeRfb.disconnect(); } catch {} activeRfb = null; } });
   $("#vnc-cad-btn").addEventListener("click", () => { if (activeRfb) activeRfb.sendCtrlAltDel(); });
+  $("#vnc-keys-sel")?.addEventListener("change", (ev) => {
+    if (ev.target.value && activeRfb) sendRfbCombo(activeRfb, ev.target.value);
+    ev.target.value = "";
+  });
+  $("#vnc-clip-btn")?.addEventListener("click", () => {
+    if (!activeRfb) return;
+    const txt = prompt("Send clipboard text to VM:");
+    if (txt !== null) activeRfb.clipboardPasteFrom(txt);
+  });
+  $("#vnc-scale-btn")?.addEventListener("click", () => {
+    if (!activeRfb) return;
+    activeRfb.scaleViewport = !activeRfb.scaleViewport;
+    flash(`VNC scaling: ${activeRfb.scaleViewport ? "On" : "Off"}`);
+  });
+  $("#vnc-fs-btn")?.addEventListener("click", () => {
+    $("#vnc-screen")?.requestFullscreen?.().catch(() => {});
+  });
 
   $("#open-vm-modal-btn").addEventListener("click", openCreateVmModal);
   async function openCreateVmModal() {
@@ -2945,6 +3242,36 @@ function bindEvents() {
         inp.value = cur.join(",");
       }
       e.target.value = "";
+    }
+    if (e.target.id === "vm-pci-map-pick" && e.target.value) {
+      const inp = $("#vm-pci-input");
+      if (inp) {
+        const cur = inp.value.split(",").map((s) => s.trim()).filter(Boolean);
+        if (!cur.includes(e.target.value)) cur.push(e.target.value);
+        inp.value = cur.join(",");
+      }
+      e.target.value = "";
+    }
+    if (e.target.id === "vm-usb-map-pick" && e.target.value) {
+      const inp = $("#vm-usb-input");
+      if (inp) {
+        const cur = inp.value.split(",").map((s) => s.trim()).filter(Boolean);
+        if (!cur.includes(e.target.value)) cur.push(e.target.value);
+        inp.value = cur.join(",");
+      }
+      e.target.value = "";
+    }
+    if (e.target.id === "inline-vnc-keys") {
+      if (e.target.value && inlineRfb) sendRfbCombo(inlineRfb, e.target.value);
+      e.target.value = "";
+    }
+    if (e.target.id === "vm-bak-storage") {
+      state.vmBakStorage = e.target.value || "local";
+      api(`/backups?storage=${encodeURIComponent(state.vmBakStorage)}`).then((r) => { state.backups = r.data || []; renderMain(); }).catch(() => {});
+    }
+    if (e.target.id === "ct-bak-storage") {
+      state.ctBakStorage = e.target.value || "local";
+      api(`/backups?storage=${encodeURIComponent(state.ctBakStorage)}`).then((r) => { state.backups = r.data || []; renderMain(); }).catch(() => {});
     }
     if (e.target.id === "vm-ostype") {
       const verSel = $("#vm-osver");
@@ -3215,6 +3542,66 @@ function bindEvents() {
       renderMain();
       return;
     }
+    const sdnSub = e.target.closest("[data-sdn-sub]");
+    if (sdnSub) {
+      state.sdnSubTab = sdnSub.dataset.sdnSub;
+      renderMain();
+      return;
+    }
+    const sTag = e.target.closest("[data-search-tag]");
+    if (sTag) {
+      state.searchTag = sTag.dataset.searchTag || "";
+      renderMain();
+      return;
+    }
+    if (e.target.id === "copy-join-info-btn" && state.cluster) {
+      const payload = JSON.stringify({
+        cluster_name: state.cluster.cluster_name,
+        endpoint: `${window.location.protocol}//${window.location.hostname}:${window.location.port || "8006"}`,
+        fingerprint: state.tlsCert?.fingerprint || "",
+        join_token: state.cluster.join_token || "",
+      });
+      navigator.clipboard?.writeText(payload).catch(() => {});
+      flash("Cluster Join Information copied.");
+      return;
+    }
+    const tfaBtn = e.target.closest("[data-user-tfa]");
+    if (tfaBtn) {
+      const [uname, enFlag] = tfaBtn.dataset.userTfa.split("|");
+      const enable_totp = enFlag === "1";
+      if (!enable_totp && !confirm(`Disable 2FA TOTP for '${uname}'?`)) return;
+      try {
+        const res = await api(`/users/${encodeURIComponent(uname)}`, "PUT", { enable_totp });
+        if (res.totp_secret) {
+          state.lastTotpSecret = res.totp_secret;
+          state.lastTotpUser = uname;
+        } else if (!enable_totp && state.lastTotpUser === uname) {
+          state.lastTotpSecret = "";
+        }
+        flash(enable_totp ? `TOTP enabled for ${uname}.` : `TOTP disabled for ${uname}.`);
+        await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+    const schedRun = e.target.closest("[data-sched-run]");
+    if (schedRun) {
+      flash(`Running backup schedule #${schedRun.dataset.schedRun}...`);
+      try {
+        const r = await api(`/schedules/${schedRun.dataset.schedRun}/run`, "POST");
+        flash(r.message || "Backup job finished.");
+        await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+    const aptPre = e.target.closest("[data-apt-preset]");
+    if (aptPre) {
+      try {
+        await api("/node/apt-repos/preset", "POST", { preset: aptPre.dataset.aptPreset });
+        flash(`Enabled DEB822 preset '${aptPre.dataset.aptPreset}'. Click Refresh (apt-get update).`);
+        await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
     const hwRow = e.target.closest("[data-hw-row]");
     if (hwRow && !e.target.closest("button,a,input,select")) {
       state.selectedHwRow = hwRow.dataset.hwRow;
@@ -3270,6 +3657,8 @@ function bindEvents() {
       state.scopeId = scopeBtn.dataset.id;
       state.tab = "summary";
       state.openDrawer = "";
+      state.editingCtMpIdx = null;
+      state.editingCtNicIdx = null;
       state.peerDetail = null;
       state.selectedHwRow = "";
       state.monitorLog = "";
@@ -3284,6 +3673,8 @@ function bindEvents() {
       closeActiveConsoles();
       state.tab = tabBtn.dataset.tab;
       state.openDrawer = "";
+      state.editingCtMpIdx = null;
+      state.editingCtNicIdx = null;
       renderAll();
       if (state.tab === "shell") {
         connectShell(state.scopeType === "ct" ? `lxc:${state.scopeId}` : "host");
@@ -3353,11 +3744,49 @@ function bindEvents() {
       catch (err) { state.error = err.message; renderMain(); }
       return;
     }
+    const ctEditMp = e.target.closest("[data-ct-edit-mp]");
+    if (ctEditMp) {
+      const idx = Number(ctEditMp.dataset.ctEditMp);
+      const ct = state.containers.find((c) => c.name === state.scopeId);
+      const raw = ct?.mounts?.[idx] || "";
+      const parts = raw.trim().split(/\s+/);
+      state.editingCtMpIdx = idx;
+      state.openDrawer = "ct-mp";
+      renderMain();
+      const inp = $("#ct-mp-input");
+      if (inp && parts.length >= 2) inp.value = `${parts[0]}:${parts[1]}`;
+      return;
+    }
+    const ctEditNic = e.target.closest("[data-ct-edit-nic]");
+    if (ctEditNic) {
+      state.editingCtNicIdx = Number(ctEditNic.dataset.ctEditNic);
+      state.openDrawer = "ct-add-nic";
+      renderMain();
+      return;
+    }
     if (e.target.id === "inline-vnc-cad") { if (inlineRfb) inlineRfb.sendCtrlAltDel(); return; }
+    if (e.target.id === "inline-vnc-clip") {
+      if (!inlineRfb) return;
+      const txt = prompt("Send clipboard text to VM:");
+      if (txt !== null) inlineRfb.clipboardPasteFrom(txt);
+      return;
+    }
+    if (e.target.id === "inline-vnc-scale") {
+      if (!inlineRfb) return;
+      inlineRfb.scaleViewport = !inlineRfb.scaleViewport;
+      flash(`VNC scaling: ${inlineRfb.scaleViewport ? "On" : "Off"}`);
+      return;
+    }
+    if (e.target.id === "inline-vnc-fs") {
+      $("#inline-vnc-screen")?.requestFullscreen?.().catch(() => {});
+      return;
+    }
 
     const drawerBtn = e.target.closest("[data-toggle-drawer]");
     if (drawerBtn) {
       const name = drawerBtn.dataset.toggleDrawer;
+      state.editingCtMpIdx = null;
+      state.editingCtNicIdx = null;
       state.openDrawer = state.openDrawer === name ? "" : name;
       renderMain();
       return;
@@ -3440,6 +3869,18 @@ function bindEvents() {
       catch (err) { state.error = err.message; renderMain(); }
       return;
     }
+    const dWipe = e.target.closest("[data-disk-wipe]");
+    if (dWipe && confirm(`WARNING: Wipe all partition/filesystem signatures on ${dWipe.dataset.diskWipe}?`)) {
+      try { const r = await api("/disks/wipe", "POST", { device: dWipe.dataset.diskWipe }); flash(r.message || "Disk wiped."); await refreshAll(); }
+      catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+    const dGpt = e.target.closest("[data-disk-gpt]");
+    if (dGpt && confirm(`Initialize fresh GPT partition table on ${dGpt.dataset.diskGpt}? Existing data will be erased.`)) {
+      try { const r = await api("/disks/init-gpt", "POST", { device: dGpt.dataset.diskGpt }); flash(r.message || "GPT initialized."); await refreshAll(); }
+      catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
 
     if (e.target.id === "scan-raid-btn") {
       try { const r = await api("/raid/scan", "POST"); flash(r.message || "RAID scan completed."); await refreshAll(); }
@@ -3496,8 +3937,10 @@ function bindEvents() {
     const vmBak = e.target.closest("[data-vm-backup]");
     if (vmBak) {
       const mode = $("#vm-bak-mode")?.value || "snapshot";
-      flash(`Starting VM ${vmBak.dataset.vmBackup} backup (mode: ${mode})...`);
-      try { await api(`/vms/${vmBak.dataset.vmBackup}/backup?mode=${encodeURIComponent(mode)}`, "POST"); flash(`Backup completed for VM ${vmBak.dataset.vmBackup} (${mode})`); await refreshAll(); }
+      const st = $("#vm-bak-storage")?.value || state.vmBakStorage || "local";
+      state.vmBakStorage = st;
+      flash(`Starting VM ${vmBak.dataset.vmBackup} backup on '${st}' (mode: ${mode})...`);
+      try { await api(`/vms/${vmBak.dataset.vmBackup}/backup?storage=${encodeURIComponent(st)}&mode=${encodeURIComponent(mode)}`, "POST"); flash(`Backup completed for VM ${vmBak.dataset.vmBackup} on '${st}'`); await refreshAll(); }
       catch (err) { state.error = err.message; renderMain(); }
       return;
     }
@@ -3626,6 +4069,7 @@ function bindEvents() {
         $("#fwem-proto").value = rule.protocol || "tcp";
         $("#fwem-ip").value = rule.target_ip || "";
         $("#fwem-port").value = rule.port || "";
+        if ($("#fwem-macro")) $("#fwem-macro").value = rule.macro_name || "";
         const sgSel = $("#fwem-sg");
         if (sgSel) {
           sgSel.innerHTML = `<option value="">Manual Proto/Port</option>${(state.fwGroups || []).map((g) => `<option value="${esc(g.name)}">${esc(g.name)}</option>`).join("")}`;
@@ -3856,8 +4300,11 @@ function bindEvents() {
 
     const ctBak = e.target.closest("[data-ct-backup]");
     if (ctBak) {
-      flash(`Backing up CT ${ctBak.dataset.ctBackup}...`);
-      try { await api(`/containers/${encodeURIComponent(ctBak.dataset.ctBackup)}/backup`, "POST"); flash("CT backup created."); await refreshAll(); }
+      const st = $("#ct-bak-storage")?.value || state.ctBakStorage || "local";
+      const mode = $("#ct-bak-mode")?.value || "snapshot";
+      state.ctBakStorage = st;
+      flash(`Backing up CT ${ctBak.dataset.ctBackup} to '${st}' (${mode})...`);
+      try { await api(`/containers/${encodeURIComponent(ctBak.dataset.ctBackup)}/backup?storage=${encodeURIComponent(st)}&mode=${encodeURIComponent(mode)}`, "POST"); flash(`CT backup created on '${st}'.`); await refreshAll(); }
       catch (err) { state.error = err.message; renderMain(); }
       return;
     }
@@ -4357,6 +4804,7 @@ function bindEvents() {
           enabled: fd.get("enabled") === "1",
           policy_in: String(fd.get("policy_in") || "ACCEPT"),
           policy_out: String(fd.get("policy_out") || "ACCEPT"),
+          log_level: String(fd.get("log_level") || "nolog"),
         });
         flash("Firewall options saved. Click 'Apply to nftables' to enforce."); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
@@ -4465,8 +4913,20 @@ function bindEvents() {
     if (e.target.id === "fw-group-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
+      const multiRaw = String(fd.get("multi_rules") || "").trim();
+      const rules = multiRaw
+        ? multiRaw.split(";").map((s) => s.trim()).filter(Boolean).map((entry) => {
+            const [p, pts] = entry.split(":");
+            return { protocol: (p || "tcp").trim(), ports: (pts || "any").trim(), direction: "IN", action: "ACCEPT" };
+          })
+        : null;
       try {
-        await api("/firewall/groups", "POST", { name: String(fd.get("name")), protocol: String(fd.get("protocol")), ports: String(fd.get("ports")) });
+        await api("/firewall/groups", "POST", {
+          name: String(fd.get("name")),
+          protocol: String(fd.get("protocol") || "tcp"),
+          ports: String(fd.get("ports") || "any"),
+          rules,
+        });
         e.target.reset(); flash("Security group saved."); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
       return;
@@ -4513,6 +4973,7 @@ function bindEvents() {
           target_ip: String(fd.get("target_ip") || ""),
           iface: String(fd.get("iface") || ""),
           security_group: String(fd.get("security_group") || ""),
+          macro_name: String(fd.get("macro_name") || ""),
           direction: String(fd.get("direction")),
           action: String(fd.get("action")),
           protocol: String(fd.get("protocol") || "tcp"),
@@ -4578,11 +5039,54 @@ function bindEvents() {
           keep_daily: Number(fd.get("keep_daily") || 0),
           keep_weekly: Number(fd.get("keep_weekly") || 0),
           keep_monthly: Number(fd.get("keep_monthly") || 0),
-          auto_encrypt: fd.get("auto_encrypt") === "1",
-          auto_sync: fd.get("auto_sync") === "1",
           enabled: true,
         });
         flash("Backup schedule created."); await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+    if (e.target.id === "prune-sim-form") {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      state.pruneSim = {
+        keep_last: Number(fd.get("keep_last") || 0),
+        keep_daily: Number(fd.get("keep_daily") || 0),
+        keep_weekly: Number(fd.get("keep_weekly") || 0),
+        keep_monthly: Number(fd.get("keep_monthly") || 0),
+      };
+      renderMain();
+      return;
+    }
+    if (e.target.id === "dc-options-form") {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      try {
+        const res = await api("/datacenter/options", "PUT", {
+          keyboard: String(fd.get("keyboard") || "en-us"),
+          language: String(fd.get("language") || "en"),
+          console: String(fd.get("console") || "novnc"),
+          migration_type: String(fd.get("migration_type") || "secure"),
+          migration_network: String(fd.get("migration_network") || "").trim(),
+          mac_prefix: String(fd.get("mac_prefix") || "52:54:00").trim(),
+          max_workers: Number(fd.get("max_workers") || 4),
+          next_id_min: Number(fd.get("next_id_min") || 100),
+          next_id_max: Number(fd.get("next_id_max") || 999999),
+        });
+        state.dcOptions = res.data || state.dcOptions;
+        flash("Datacenter options saved."); await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+    if (e.target.id === "node-cert-upload-form") {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      try {
+        const res = await api("/node/certificates/upload", "POST", {
+          cert_pem: String(fd.get("cert_pem") || ""),
+          key_pem: String(fd.get("key_pem") || ""),
+        });
+        state.tlsCert = res.data || null;
+        e.target.reset(); flash("Node TLS certificate installed."); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
@@ -4841,6 +5345,7 @@ function bindEvents() {
           protocol: String(fd.get("protocol") || "tcp"),
           target_ip: rawIp === "any" ? "" : rawIp,
           port: String(fd.get("port") || "any").trim() || "any",
+          macro_name: String(fd.get("macro_name") || "").trim(),
           security_group: String(fd.get("security_group") || "").trim(),
           comment: String(fd.get("comment") || "").trim(),
         });
@@ -5009,7 +5514,11 @@ function bindEvents() {
       const fd = new FormData(e.target);
       const vlan = String(fd.get("vlan") || "").trim();
       const rate = Number(fd.get("rate_mbps") || 0);
+      const repRaw = String(fd.get("replace_nic_idx") || "").trim();
       try {
+        if (repRaw !== "") {
+          await api(`/containers/${encodeURIComponent(state.scopeId)}`, "PUT", { remove_nic_idx: Number(repRaw) });
+        }
         await api(`/containers/${encodeURIComponent(state.scopeId)}`, "PUT", {
           add_nic: {
             bridge: String(fd.get("bridge") || "vmbr0"),
@@ -5022,8 +5531,9 @@ function bindEvents() {
             mac_addr: String(fd.get("mac_addr") || "").trim() || null,
           },
         });
+        state.editingCtNicIdx = null;
         state.openDrawer = "";
-        flash("Container NIC added (restart CT to apply).");
+        flash(repRaw !== "" ? "Container NIC updated." : "Container NIC added (restart CT to apply).");
         await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
       return;
@@ -5159,6 +5669,7 @@ function bindEvents() {
           onboot: String(fd.get("onboot")) === "1",
           startup_order: Number(fd.get("startup_order") || 0),
           startup_delay: Number(fd.get("startup_delay") || 0),
+          hookscript: String(fd.get("hookscript") || "").trim(),
           tags,
         });
         state.openDrawer = "";
@@ -5214,11 +5725,16 @@ function bindEvents() {
       if (fd.has("protection")) body.protection = fd.get("protection") === "1";
       if (fd.has("startup_order")) body.startup_order = Number(fd.get("startup_order") || 0);
       if (fd.has("tags")) body.tags = String(fd.get("tags") || "").split(",").map((s) => s.trim()).filter(Boolean);
-      if (fd.has("add_mount") && String(fd.get("add_mount")).trim()) body.add_mount = String(fd.get("add_mount")).trim();
+      if (fd.has("add_mount") && String(fd.get("add_mount")).trim()) {
+        body.add_mount = String(fd.get("add_mount")).trim();
+        if (fd.has("replace_mount_idx")) body.remove_mount_idx = Number(fd.get("replace_mount_idx"));
+      }
+      if (fd.has("hookscript")) body.hookscript = String(fd.get("hookscript") || "").trim();
       if (fd.has("add_device") && String(fd.get("add_device")).trim()) body.add_device = String(fd.get("add_device")).trim();
       if (fd.has("io_mbps")) body.io_mbps = Number(fd.get("io_mbps") || 0);
       try {
         await api(`/containers/${encodeURIComponent(state.scopeId)}`, "PUT", body);
+        state.editingCtMpIdx = null;
         state.openDrawer = "";
         flash(`Updated CT ${state.scopeId} config (restart CT to apply changes).`);
         await refreshAll();
@@ -5394,6 +5910,19 @@ function bindEvents() {
       try {
         await api(`/storage/lxc-templates/download-url${storageQS()}`, "POST", { url: String(fd.get("url")), filename: String(fd.get("filename")) });
         e.target.reset(); state.openDrawer = ""; flash("CT template downloaded."); await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return;
+    }
+    if (e.target.id === "pull-oci-form") {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      flash("Pulling OCI image as CT rootfs template...");
+      try {
+        const res = await api(`/storage/lxc-templates/oci${storageQS()}`, "POST", {
+          image_ref: String(fd.get("image_ref") || "").trim(),
+          filename: String(fd.get("filename") || "").trim() || null,
+        });
+        e.target.reset(); state.openDrawer = ""; flash(`Pulled OCI template: ${res.name || "ok"}`); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }

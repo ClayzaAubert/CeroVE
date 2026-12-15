@@ -530,6 +530,102 @@ pub fn create_raid_array(req: CreateRaidRequest) -> Result<String, String> {
     }
 }
 
+pub fn is_lsblk_output_safe_to_wipe(raw: &str) -> Result<(), String> {
+    let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+    if lines.is_empty() {
+        return Err("Target block device not found".into());
+    }
+    let first_cols: Vec<&str> = lines[0].split_whitespace().collect();
+    if first_cols.get(1).copied() != Some("disk") {
+        return Err("Only whole physical disks (type=disk) can be wiped or initialized".into());
+    }
+    for line in &lines {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        let name = cols.first().copied().unwrap_or("device");
+        let rest = cols.get(2..).unwrap_or(&[]);
+        for &tok in rest {
+            if matches!(
+                tok,
+                "linux_raid_member" | "zfs_member" | "LVM2_member" | "crypto_LUKS"
+            ) {
+                return Err(format!("Refusing: {name} is an active {tok} member"));
+            }
+            if tok.starts_with('/') || tok == "[SWAP]" {
+                return Err(format!("Refusing: {name} is currently mounted at {tok}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ensure_disk_safe_to_wipe(device: &str) -> Result<String, String> {
+    let dev = validate_dev_path(device)?;
+    let out = Command::new("lsblk")
+        .args(["-rnpo", "NAME,TYPE,MOUNTPOINT,FSTYPE", &dev])
+        .output()
+        .map_err(|e| format!("lsblk failed: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    is_lsblk_output_safe_to_wipe(&String::from_utf8_lossy(&out.stdout))?;
+    let base = dev.trim_start_matches("/dev/");
+    let is_dev_or_part = |cand: &str, root: &str| -> bool {
+        cand == root
+            || cand
+                .strip_prefix(root)
+                .map(|r| r.starts_with('p') || r.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false))
+                .unwrap_or(false)
+    };
+    if let Ok(mounts) = fs::read_to_string("/proc/mounts") {
+        if mounts.lines().any(|l| {
+            l.split_whitespace()
+                .next()
+                .map(|src| is_dev_or_part(src, &dev))
+                .unwrap_or(false)
+        }) {
+            return Err(format!("Refusing: {dev} or a partition is active in /proc/mounts"));
+        }
+    }
+    if let Ok(mdstat) = fs::read_to_string("/proc/mdstat") {
+        if mdstat.split_whitespace().any(|tok| {
+            let member = tok.split('[').next().unwrap_or("");
+            is_dev_or_part(member, base)
+        }) {
+            return Err(format!("Refusing: {dev} is active in /proc/mdstat"));
+        }
+    }
+    Ok(dev)
+}
+
+pub fn wipe_physical_disk(device: &str) -> Result<String, String> {
+    let dev = ensure_disk_safe_to_wipe(device)?;
+    let out = Command::new("wipefs")
+        .args(["-a", &dev])
+        .output()
+        .map_err(|e| format!("wipefs failed: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    let _ = Command::new("partprobe").arg(&dev).status();
+    Ok(format!("Wiped filesystem signatures on {dev}"))
+}
+
+pub fn init_gpt_disk(device: &str) -> Result<String, String> {
+    let dev = ensure_disk_safe_to_wipe(device)?;
+    let out = match Command::new("sgdisk").args(["-Z", "-o", &dev]).output() {
+        Ok(o) if o.status.success() => o,
+        _ => Command::new("parted")
+            .args(["-s", &dev, "mklabel", "gpt"])
+            .output()
+            .map_err(|e| format!("sgdisk/parted failed: {e}"))?,
+    };
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    let _ = Command::new("partprobe").arg(&dev).status();
+    Ok(format!("Initialized GPT partition table on {dev}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -547,5 +643,14 @@ mod tests {
         assert!(validate_dev_path("/dev/sdb1").is_ok());
         assert!(validate_dev_path("/etc/passwd").is_err());
         assert!(validate_dev_path("/dev/sda;rm -rf /").is_err());
+    }
+
+    #[test]
+    fn guards_mounted_and_raid_disks_before_wipe() {
+        assert!(is_lsblk_output_safe_to_wipe("/dev/sdb disk\n").is_ok());
+        assert!(is_lsblk_output_safe_to_wipe("/dev/sda disk\n/dev/sda1 part /boot/efi vfat\n").is_err());
+        assert!(is_lsblk_output_safe_to_wipe("/dev/nvme0n1 disk\n/dev/nvme0n1p2 part  zfs_member\n").is_err());
+        assert!(is_lsblk_output_safe_to_wipe("/dev/sdc disk  linux_raid_member\n").is_err());
+        assert!(is_lsblk_output_safe_to_wipe("/dev/sdb1 part\n").is_err());
     }
 }

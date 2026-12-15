@@ -871,3 +871,173 @@ pub fn add_apt_repo(line: &str, filename: Option<&str>) -> Result<Vec<AptRepoEnt
     fs::write(path, existing).map_err(|e| e.to_string())?;
     Ok(list_apt_repos())
 }
+
+const DC_OPTIONS_FILE: &str = "/var/lib/cero-ve/datacenter.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DatacenterOptions {
+    #[serde(default = "default_dc_keyboard")]
+    pub keyboard: String,
+    #[serde(default = "default_dc_lang")]
+    pub language: String,
+    #[serde(default = "default_dc_console")]
+    pub console: String,
+    #[serde(default = "default_dc_mig_type")]
+    pub migration_type: String,
+    #[serde(default)]
+    pub migration_network: String,
+    #[serde(default = "default_dc_mac_prefix")]
+    pub mac_prefix: String,
+    #[serde(default = "default_dc_workers")]
+    pub max_workers: u32,
+    #[serde(default = "default_dc_id_min")]
+    pub next_id_min: u32,
+    #[serde(default = "default_dc_id_max")]
+    pub next_id_max: u32,
+}
+
+fn default_dc_keyboard() -> String { "en-us".into() }
+fn default_dc_lang() -> String { "en".into() }
+fn default_dc_console() -> String { "novnc".into() }
+fn default_dc_mig_type() -> String { "secure".into() }
+fn default_dc_mac_prefix() -> String { "52:54:00".into() }
+fn default_dc_workers() -> u32 { 4 }
+fn default_dc_id_min() -> u32 { 100 }
+fn default_dc_id_max() -> u32 { 999999 }
+
+impl Default for DatacenterOptions {
+    fn default() -> Self {
+        Self {
+            keyboard: default_dc_keyboard(),
+            language: default_dc_lang(),
+            console: default_dc_console(),
+            migration_type: default_dc_mig_type(),
+            migration_network: String::new(),
+            mac_prefix: default_dc_mac_prefix(),
+            max_workers: default_dc_workers(),
+            next_id_min: default_dc_id_min(),
+            next_id_max: default_dc_id_max(),
+        }
+    }
+}
+
+pub fn normalize_mac_prefix(raw: &str) -> Result<String, String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return Ok("52:54:00".into());
+    }
+    let parts: Vec<&str> = t.split(':').collect();
+    if parts.len() != 3 || parts.iter().any(|p| p.len() != 2 || !p.chars().all(|c| c.is_ascii_hexdigit())) {
+        return Err("MAC prefix must be 3 colon-separated hex octets (e.g. 52:54:00 or BC:24:11)".into());
+    }
+    let first = u8::from_str_radix(parts[0], 16).map_err(|_| "Invalid hex MAC prefix".to_string())?;
+    if first & 0x01 != 0 {
+        return Err("MAC prefix first byte must be unicast (even lowest bit)".into());
+    }
+    Ok(parts.iter().map(|p| p.to_ascii_uppercase()).collect::<Vec<_>>().join(":"))
+}
+
+pub fn validate_datacenter_options(mut opts: DatacenterOptions) -> Result<DatacenterOptions, String> {
+    let kb = opts.keyboard.trim().to_ascii_lowercase();
+    if kb.is_empty() || !kb.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return Err("Invalid keyboard layout".into());
+    }
+    opts.keyboard = kb;
+    let lang = opts.language.trim().to_ascii_lowercase();
+    if lang.is_empty() || !lang.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) {
+        return Err("Invalid language code".into());
+    }
+    opts.language = lang;
+    opts.console = match opts.console.trim().to_ascii_lowercase().as_str() {
+        "novnc" | "" => "novnc".into(),
+        "xtermjs" => "xtermjs".into(),
+        _ => return Err("Console viewer must be novnc or xtermjs".into()),
+    };
+    opts.migration_type = match opts.migration_type.trim().to_ascii_lowercase().as_str() {
+        "secure" | "" => "secure".into(),
+        "insecure" => "insecure".into(),
+        _ => return Err("Migration type must be secure or insecure".into()),
+    };
+    let mn = opts.migration_network.trim().to_string();
+    if !mn.is_empty() {
+        let Some((ip_s, pfx_s)) = mn.split_once('/') else {
+            return Err("Migration network must be CIDR (e.g. 10.10.0.0/24)".into());
+        };
+        if let Ok(_) = ip_s.parse::<std::net::Ipv4Addr>() {
+            if pfx_s.parse::<u8>().map(|n| n > 32).unwrap_or(true) {
+                return Err("Invalid IPv4 migration network prefix".into());
+            }
+        } else if let Ok(_) = ip_s.parse::<std::net::Ipv6Addr>() {
+            if pfx_s.parse::<u8>().map(|n| n > 128).unwrap_or(true) {
+                return Err("Invalid IPv6 migration network prefix".into());
+            }
+        } else {
+            return Err("Invalid migration network IP/CIDR".into());
+        }
+    }
+    opts.migration_network = mn;
+    opts.mac_prefix = normalize_mac_prefix(&opts.mac_prefix)?;
+    opts.max_workers = opts.max_workers.clamp(1, 32);
+    opts.next_id_min = opts.next_id_min.clamp(100, 999_999);
+    opts.next_id_max = opts.next_id_max.clamp(opts.next_id_min, 999_999);
+    Ok(opts)
+}
+
+pub fn get_datacenter_options() -> DatacenterOptions {
+    fs::read_to_string(DC_OPTIONS_FILE)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_datacenter_options(opts: DatacenterOptions) -> Result<DatacenterOptions, String> {
+    let valid = validate_datacenter_options(opts)?;
+    let _ = fs::create_dir_all("/var/lib/cero-ve");
+    fs::write(
+        DC_OPTIONS_FILE,
+        serde_json::to_string_pretty(&valid).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(valid)
+}
+
+pub fn add_apt_repo_preset(preset: &str) -> Result<Vec<AptRepoEntry>, String> {
+    let (fname, body) = match preset.trim() {
+        "debian-security" => (
+            "cero-debian-security.sources",
+            "Types: deb\nURIs: http://security.debian.org/debian-security\nSuites: trixie-security\nComponents: main contrib non-free-firmware\nEnabled: yes\nSigned-By: /usr/share/keyrings/debian-archive-keyring.gpg\n",
+        ),
+        "debian-updates" => (
+            "cero-debian-updates.sources",
+            "Types: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie-updates\nComponents: main contrib non-free-firmware\nEnabled: yes\nSigned-By: /usr/share/keyrings/debian-archive-keyring.gpg\n",
+        ),
+        "debian-backports" => (
+            "cero-debian-backports.sources",
+            "Types: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie-backports\nComponents: main contrib non-free-firmware\nEnabled: yes\nSigned-By: /usr/share/keyrings/debian-archive-keyring.gpg\n",
+        ),
+        _ => return Err("Unknown APT preset (expected debian-security, debian-updates, or debian-backports)".into()),
+    };
+    let _ = fs::create_dir_all("/etc/apt/sources.list.d");
+    fs::write(format!("/etc/apt/sources.list.d/{fname}"), body).map_err(|e| e.to_string())?;
+    Ok(list_apt_repos())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_datacenter_options_and_mac_prefix() {
+        assert_eq!(normalize_mac_prefix("bc:24:11").as_deref(), Ok("BC:24:11"));
+        assert!(normalize_mac_prefix("53:00:00").is_err()); // multicast bit set
+        assert!(normalize_mac_prefix("52:54").is_err());
+        let mut opts = DatacenterOptions::default();
+        opts.next_id_min = 200;
+        opts.next_id_max = 150;
+        opts.migration_network = "10.10.20.0/24".into();
+        let validated = validate_datacenter_options(opts).unwrap();
+        assert_eq!(validated.next_id_min, 200);
+        assert_eq!(validated.next_id_max, 200);
+        assert_eq!(validated.mac_prefix, "52:54:00");
+    }
+}

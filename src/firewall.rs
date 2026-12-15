@@ -15,6 +15,8 @@ pub struct FirewallRule {
     pub iface: String,
     #[serde(default)]
     pub security_group: String,
+    #[serde(default)]
+    pub macro_name: String,
     pub direction: String,
     pub action: String,
     pub protocol: String,
@@ -33,6 +35,8 @@ pub struct AddFirewallRuleRequest {
     pub target_ip: Option<String>,
     pub iface: Option<String>,
     pub security_group: Option<String>,
+    #[serde(default)]
+    pub macro_name: Option<String>,
     pub direction: String,
     pub action: String,
     pub protocol: String,
@@ -94,12 +98,20 @@ pub fn add_rule(req: AddFirewallRuleRequest) -> Result<Vec<FirewallRule>, String
         .as_deref()
         .and_then(|g| crate::kvm::sanitize_tag(g).ok())
         .unwrap_or_default();
+    let macro_name = req
+        .macro_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty() && expand_macro(m).is_some())
+        .unwrap_or("")
+        .to_string();
     rules.push(FirewallRule {
         id: next_id,
         scope,
         target_ip,
         iface,
         security_group,
+        macro_name,
         direction: dir,
         action: act,
         protocol: proto,
@@ -118,6 +130,8 @@ pub struct UpdateFirewallRuleRequest {
     pub target_ip: Option<String>,
     pub iface: Option<String>,
     pub security_group: Option<String>,
+    #[serde(default)]
+    pub macro_name: Option<String>,
     pub direction: Option<String>,
     pub action: Option<String>,
     pub protocol: Option<String>,
@@ -198,6 +212,16 @@ pub fn update_rule(id: u32, req: UpdateFirewallRuleRequest) -> Result<Vec<Firewa
             String::new()
         } else {
             crate::kvm::sanitize_tag(sg)?
+        };
+    }
+    if let Some(ref mn) = req.macro_name {
+        let t = mn.trim();
+        rule.macro_name = if t.is_empty() {
+            String::new()
+        } else if expand_macro(t).is_some() {
+            t.to_string()
+        } else {
+            return Err(format!("Unknown firewall macro '{t}'"));
         };
     }
     if let Some(ref mv) = req.move_dir {
@@ -299,6 +323,23 @@ pub fn render_nftables_ruleset_v2(
     render_nftables_ruleset_v3(rules, aliases, groups, ipsets, opts, &std::collections::BTreeMap::new())
 }
 
+pub fn expand_macro(name: &str) -> Option<&'static [(&'static str, &'static str)]> {
+    match name.trim().to_ascii_uppercase().as_str() {
+        "SSH" => Some(&[("tcp", "22")]),
+        "HTTP" => Some(&[("tcp", "80")]),
+        "HTTPS" => Some(&[("tcp", "443")]),
+        "HTTP_HTTPS" => Some(&[("tcp", "80,443")]),
+        "PING" => Some(&[("icmp", "any"), ("icmpv6", "any")]),
+        "DNS" => Some(&[("tcp", "53"), ("udp", "53")]),
+        "CEROVE" => Some(&[("tcp", "8006")]),
+        "SMB" => Some(&[("tcp", "445")]),
+        "NFS" => Some(&[("tcp", "2049")]),
+        "NTP" => Some(&[("udp", "123")]),
+        "SMTP" => Some(&[("tcp", "25,465,587")]),
+        _ => None,
+    }
+}
+
 pub fn render_nftables_ruleset_v3(
     rules: &[FirewallRule],
     aliases: &[FwAlias],
@@ -330,20 +371,49 @@ pub fn render_nftables_ruleset_v3(
         None
     };
 
-    let expand_rule = |r: &FirewallRule| -> FirewallRule {
-        let mut cloned = r.clone();
-        if cloned.iface.is_empty() {
-            if let Some(pat) = scope_iface_pattern(&cloned.scope) {
-                cloned.iface = pat;
+    let expand_rules = |r: &FirewallRule| -> Vec<FirewallRule> {
+        let mut base = r.clone();
+        if base.iface.is_empty() {
+            if let Some(pat) = scope_iface_pattern(&base.scope) {
+                base.iface = pat;
             }
         }
-        if !cloned.security_group.is_empty() {
-            if let Some(g) = groups.iter().find(|x| x.name == cloned.security_group) {
-                cloned.protocol = g.protocol.clone();
-                cloned.port = g.ports.clone();
+        if !base.security_group.is_empty() {
+            if let Some(g) = groups.iter().find(|x| x.name == base.security_group) {
+                if !g.rules.is_empty() {
+                    return g
+                        .rules
+                        .iter()
+                        .map(|gr| {
+                            let mut sub = base.clone();
+                            sub.protocol = gr.protocol.clone();
+                            sub.port = gr.ports.clone();
+                            if !gr.action.is_empty() {
+                                sub.action = gr.action.clone();
+                            }
+                            sub
+                        })
+                        .collect();
+                }
+                base.protocol = g.protocol.clone();
+                base.port = g.ports.clone();
+                return vec![base];
             }
         }
-        cloned
+        if !base.macro_name.is_empty() {
+            if let Some(entries) = expand_macro(&base.macro_name) {
+                return entries
+                    .iter()
+                    .map(|&(proto, ports)| {
+                        let mut sub = base.clone();
+                        sub.protocol = proto.into();
+                        sub.port = ports.into();
+                        sub
+                    })
+                    .collect();
+            }
+        }
+        vec![base]
     };
 
     let policy_in_base = if opts.policy_in == "DROP" { "drop" } else { "accept" };
@@ -356,11 +426,12 @@ pub fn render_nftables_ruleset_v3(
     let mut out = format!(
         "table inet cero_fw\ndelete table inet cero_fw\ntable bridge cero_fw_bridge\ndelete table bridge cero_fw_bridge\ntable inet cero_fw {{\n  chain input {{\n    type filter hook input priority 0; policy {policy_in_base};\n    iif \"lo\" accept\n    ct state established,related accept\n    tcp dport {{ 22, 8006 }} accept\n"
     );
-    for raw in rules.iter().filter(|r| r.enabled && r.scope == "datacenter" && r.direction == "IN") {
-        let r = expand_rule(raw);
-        for (addr_p, is_v6) in expand_addr_prefixes(&r.target_ip, "saddr", aliases, ipsets) {
-            let any_addr = addr_p.is_empty();
-            out.push_str(&format_nft_rule(&r, &addr_p, any_addr, is_v6, log_drop));
+    for raw in rules.iter().filter(|r| r.enabled && (r.scope == "datacenter" || r.scope == "node") && r.direction == "IN") {
+        for r in expand_rules(raw) {
+            for (addr_p, is_v6) in expand_addr_prefixes(&r.target_ip, "saddr", aliases, ipsets) {
+                let any_addr = addr_p.is_empty();
+                out.push_str(&format_nft_rule(&r, &addr_p, any_addr, is_v6, log_drop));
+            }
         }
     }
     if opts.policy_in == "REJECT" {
@@ -370,28 +441,29 @@ pub fn render_nftables_ruleset_v3(
         out.push_str("    reject\n");
     }
     out.push_str("  }\n  chain forward {\n    type filter hook forward priority 0; policy accept;\n    ct state established,related accept\n");
-    for raw in rules.iter().filter(|r| r.enabled && r.scope != "datacenter") {
+    for raw in rules.iter().filter(|r| r.enabled && r.scope != "datacenter" && r.scope != "node") {
         if let Some(gopt) = guest_opts.get(&raw.scope) {
             if !gopt.enabled {
                 continue;
             }
         }
-        let r = expand_rule(raw);
-        let dir_kw = if r.direction == "IN" { "saddr" } else { "daddr" };
-        let match_if: String = r.iface.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '*')).collect();
-        let chain_if = match_if.replace('*', "all");
-        let is_wild = match_if.contains('*');
-        if !match_if.is_empty() {
-            let dir_tag = if r.direction == "IN" { "in" } else { "out" };
-            let entry = guest_chains.entry((is_wild, match_if, chain_if, dir_tag.to_string())).or_default();
-            for (addr_p, is_v6) in expand_addr_prefixes(&r.target_ip, dir_kw, aliases, ipsets) {
-                let any_addr = addr_p.is_empty();
-                entry.push(format_nft_rule(&r, &addr_p, any_addr, is_v6, log_drop));
-            }
-        } else {
-            for (addr_p, is_v6) in expand_addr_prefixes(&r.target_ip, dir_kw, aliases, ipsets) {
-                let any_addr = addr_p.is_empty();
-                out.push_str(&format_nft_rule(&r, &addr_p, any_addr, is_v6, log_drop));
+        for r in expand_rules(raw) {
+            let dir_kw = if r.direction == "IN" { "saddr" } else { "daddr" };
+            let match_if: String = r.iface.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '*')).collect();
+            let chain_if = match_if.replace('*', "all");
+            let is_wild = match_if.contains('*');
+            if !match_if.is_empty() {
+                let dir_tag = if r.direction == "IN" { "in" } else { "out" };
+                let entry = guest_chains.entry((is_wild, match_if, chain_if, dir_tag.to_string())).or_default();
+                for (addr_p, is_v6) in expand_addr_prefixes(&r.target_ip, dir_kw, aliases, ipsets) {
+                    let any_addr = addr_p.is_empty();
+                    entry.push(format_nft_rule(&r, &addr_p, any_addr, is_v6, log_drop));
+                }
+            } else {
+                for (addr_p, is_v6) in expand_addr_prefixes(&r.target_ip, dir_kw, aliases, ipsets) {
+                    let any_addr = addr_p.is_empty();
+                    out.push_str(&format_nft_rule(&r, &addr_p, any_addr, is_v6, log_drop));
+                }
             }
         }
     }
@@ -480,11 +552,12 @@ pub fn render_nftables_ruleset_v3(
     if opts.policy_out != "ACCEPT" {
         out.push_str("    oif \"lo\" accept\n    ct state established,related accept\n    tcp sport { 22, 8006 } accept\n");
     }
-    for raw in rules.iter().filter(|r| r.enabled && r.scope == "datacenter" && r.direction == "OUT") {
-        let r = expand_rule(raw);
-        for (addr_p, is_v6) in expand_addr_prefixes(&r.target_ip, "daddr", aliases, ipsets) {
-            let any_addr = addr_p.is_empty();
-            out.push_str(&format_nft_rule(&r, &addr_p, any_addr, is_v6, log_drop));
+    for raw in rules.iter().filter(|r| r.enabled && (r.scope == "datacenter" || r.scope == "node") && r.direction == "OUT") {
+        for r in expand_rules(raw) {
+            for (addr_p, is_v6) in expand_addr_prefixes(&r.target_ip, "daddr", aliases, ipsets) {
+                let any_addr = addr_p.is_empty();
+                out.push_str(&format_nft_rule(&r, &addr_p, any_addr, is_v6, log_drop));
+            }
         }
     }
     if opts.policy_out == "REJECT" {
@@ -773,11 +846,35 @@ pub struct FwAlias {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FwGroupRule {
+    #[serde(default = "default_fw_dir_in")]
+    pub direction: String,
+    #[serde(default = "default_fw_accept")]
+    pub action: String,
+    pub protocol: String,
+    pub ports: String,
+    #[serde(default)]
+    pub comment: String,
+}
+
+fn default_fw_dir_in() -> String {
+    "IN".into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FwSecurityGroup {
     pub name: String,
     pub comment: String,
+    #[serde(default)]
     pub ports: String,
+    #[serde(default = "default_tcp")]
     pub protocol: String,
+    #[serde(default)]
+    pub rules: Vec<FwGroupRule>,
+}
+
+fn default_tcp() -> String {
+    "tcp".into()
 }
 
 fn aliases_path() -> PathBuf {
@@ -824,26 +921,54 @@ pub fn list_security_groups() -> Vec<FwSecurityGroup> {
 }
 
 pub fn add_security_group(name: &str, protocol: &str, ports: &str, comment: &str) -> Result<Vec<FwSecurityGroup>, String> {
+    add_security_group_v2(name, protocol, ports, comment, Vec::new())
+}
+
+pub fn add_security_group_v2(
+    name: &str,
+    protocol: &str,
+    ports: &str,
+    comment: &str,
+    rules: Vec<FwGroupRule>,
+) -> Result<Vec<FwSecurityGroup>, String> {
     ensure_dirs()?;
     let n = crate::kvm::sanitize_tag(name)?;
-    let proto = protocol.trim().to_lowercase();
-    if !matches!(proto.as_str(), "tcp" | "udp" | "icmp" | "icmpv6") {
-        return Err("Security group protocol must be tcp, udp, icmp, or icmpv6".into());
-    }
-    let clean_ports: String = ports.chars().filter(|c| !c.is_whitespace()).collect();
-    if clean_ports != "any"
-        && !clean_ports.is_empty()
-        && !clean_ports.chars().all(|c| c.is_ascii_digit() || c == ',' || c == '-')
-    {
-        return Err("Security group ports must be digits, commas, ranges, or 'any'".into());
+    let validate_proto_ports = |p_raw: &str, pts_raw: &str| -> Result<(String, String), String> {
+        let proto = p_raw.trim().to_lowercase();
+        if !matches!(proto.as_str(), "tcp" | "udp" | "icmp" | "icmpv6") {
+            return Err("Security group protocol must be tcp, udp, icmp, or icmpv6".into());
+        }
+        let clean_ports: String = pts_raw.chars().filter(|c| !c.is_whitespace()).collect();
+        if clean_ports != "any"
+            && !clean_ports.is_empty()
+            && !clean_ports.chars().all(|c| c.is_ascii_digit() || c == ',' || c == '-')
+        {
+            return Err("Security group ports must be digits, commas, ranges, or 'any'".into());
+        }
+        Ok((proto, if clean_ports.is_empty() { "any".into() } else { clean_ports }))
+    };
+    let (proto, clean_ports) = validate_proto_ports(protocol, ports)?;
+    let mut valid_rules = Vec::new();
+    for mut gr in rules {
+        let (rp, rpts) = validate_proto_ports(&gr.protocol, &gr.ports)?;
+        gr.protocol = rp;
+        gr.ports = rpts;
+        gr.direction = if gr.direction.eq_ignore_ascii_case("OUT") { "OUT".into() } else { "IN".into() };
+        gr.action = match gr.action.to_uppercase().as_str() {
+            "DROP" => "DROP".into(),
+            "REJECT" => "REJECT".into(),
+            _ => "ACCEPT".into(),
+        };
+        valid_rules.push(gr);
     }
     let mut list = list_security_groups();
     list.retain(|g| g.name != n);
     list.push(FwSecurityGroup {
         name: n,
         protocol: proto,
-        ports: if clean_ports.is_empty() { "any".into() } else { clean_ports },
+        ports: clean_ports,
         comment: comment.trim().into(),
+        rules: valid_rules,
     });
     fs::write(groups_path(), serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     Ok(list)
@@ -883,6 +1008,7 @@ mod tests {
                     target_ip: "".into(),
                     iface: "".into(),
                     security_group: "".into(),
+                    macro_name: "".into(),
                     direction: "IN".into(),
                     action: "DROP".into(),
                     protocol: "tcp".into(),
@@ -896,6 +1022,7 @@ mod tests {
                     target_ip: "lan_net".into(),
                     iface: "veth100i0".into(),
                     security_group: "web".into(),
+                    macro_name: "".into(),
                     direction: "IN".into(),
                     action: "ACCEPT".into(),
                     protocol: "tcp".into(),
@@ -914,6 +1041,7 @@ mod tests {
                 protocol: "tcp".into(),
                 ports: "80,443".into(),
                 comment: "".into(),
+                rules: Vec::new(),
             }],
         );
         assert!(txt.contains("tcp dport { 22, 8006 } accept"));
@@ -933,6 +1061,7 @@ mod tests {
                     target_ip: "+mgmt".into(),
                     iface: "".into(),
                     security_group: "".into(),
+                    macro_name: "".into(),
                     direction: "IN".into(),
                     action: "ACCEPT".into(),
                     protocol: "tcp".into(),
@@ -946,6 +1075,7 @@ mod tests {
                     target_ip: "".into(),
                     iface: "".into(),
                     security_group: "".into(),
+                    macro_name: "".into(),
                     direction: "IN".into(),
                     action: "DROP".into(),
                     protocol: "tcp".into(),
@@ -988,5 +1118,56 @@ mod tests {
             },
         );
         assert!(logged.contains("log prefix \"cero_fw DROP: \""));
+
+        // Node scope + Macro DNS + Multi-rule Security Group expansion
+        let node_macro_txt = render_nftables_ruleset_v2(
+            &[
+                FirewallRule {
+                    id: 10,
+                    scope: "node".into(),
+                    target_ip: "".into(),
+                    iface: "".into(),
+                    security_group: "".into(),
+                    macro_name: "DNS".into(),
+                    direction: "IN".into(),
+                    action: "ACCEPT".into(),
+                    protocol: "tcp".into(),
+                    port: "any".into(),
+                    comment: "dns".into(),
+                    enabled: true,
+                },
+                FirewallRule {
+                    id: 11,
+                    scope: "vm:200".into(),
+                    target_ip: "".into(),
+                    iface: "".into(),
+                    security_group: "multi".into(),
+                    macro_name: "".into(),
+                    direction: "IN".into(),
+                    action: "ACCEPT".into(),
+                    protocol: "tcp".into(),
+                    port: "any".into(),
+                    comment: "".into(),
+                    enabled: true,
+                },
+            ],
+            &[],
+            &[FwSecurityGroup {
+                name: "multi".into(),
+                comment: "".into(),
+                ports: "80".into(),
+                protocol: "tcp".into(),
+                rules: vec![
+                    FwGroupRule { direction: "IN".into(), action: "ACCEPT".into(), protocol: "tcp".into(), ports: "80,443".into(), comment: "".into() },
+                    FwGroupRule { direction: "IN".into(), action: "ACCEPT".into(), protocol: "udp".into(), ports: "443".into(), comment: "".into() },
+                ],
+            }],
+            &[],
+            &FwOptions::default(),
+        );
+        assert!(node_macro_txt.contains("tcp dport { 53 } accept"));
+        assert!(node_macro_txt.contains("udp dport { 53 } accept"));
+        assert!(node_macro_txt.contains("tcp dport { 80,443 } accept"));
+        assert!(node_macro_txt.contains("udp dport { 443 } accept"));
     }
 }
