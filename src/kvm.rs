@@ -864,13 +864,27 @@ pub async fn qmp_simple_action(id: u32, action: &str) -> Result<String, String> 
     {
     if action == "hibernate" {
         let out = qmp_monitor_command(id, "savevm cero-hibernate").await?;
-        if out.to_lowercase().contains("error") {
-            return Err(format!("Hibernate savevm failed: {out}"));
-        }
+        check_hmp_snap_output(&out).map_err(|e| format!("Hibernate savevm failed: {e}"))?;
         let mut reader = qmp_connect_handshake(id).await?;
-        let _ = reader.get_mut().write_all(b"{\"execute\":\"quit\"}\n").await;
+        reader
+            .get_mut()
+            .write_all(b"{\"execute\":\"quit\"}\n")
+            .await
+            .map_err(|e| e.to_string())?;
         let _ = reader.get_mut().flush().await;
-        let _ = fs::remove_file(vm_paused_path(id));
+        let _ = qmp_read_reply(&mut reader, std::time::Duration::from_secs(5)).await;
+        drop(reader);
+        for _ in 0..50 {
+            if read_running_pid(id).is_none() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        if read_running_pid(id).is_some() {
+            let _ = stop_vm(id, true);
+        }
+        let _ = fs::remove_file(vm_pid_path(id));
+        cleanup_vm_runtime(id);
         if let Ok(mut cfg) = get_vm_config(id) {
             cfg.hibernated = true;
             let _ = fs::write(vm_config_path(id), serde_json::to_string_pretty(&cfg).unwrap_or_default());
