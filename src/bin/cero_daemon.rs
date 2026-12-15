@@ -678,6 +678,39 @@ async fn require_pve_admin(
     Ok(info)
 }
 
+fn can_access_storage(info: &SessionInfo, storage: Option<&str>, write: bool) -> bool {
+    info.is_pve_admin()
+        || (!write && info.role == "PVEAuditor")
+        || can_access_object(info, &format!("/storage/{}", storage.unwrap_or("local")), write)
+}
+
+fn is_same_origin_ws(headers: &HeaderMap) -> bool {
+    let Some(orig) = headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return true;
+    };
+    let Some(host) = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let orig_host = orig
+        .strip_prefix("https://")
+        .or_else(|| orig.strip_prefix("http://"))
+        .unwrap_or("")
+        .split('/')
+        .next()
+        .unwrap_or("");
+    !orig_host.is_empty() && orig_host.eq_ignore_ascii_case(host)
+}
+
 async fn api_health() -> impl IntoResponse {
     Json(json!({
         "status": "ok",
@@ -738,13 +771,16 @@ async fn api_auth_me(State(state): State<AppState>, headers: HeaderMap) -> impl 
     }
 }
 
-async fn api_logout(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
-    let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
+async fn api_logout(State(state): State<AppState>, in_headers: HeaderMap) -> impl IntoResponse {
+    let cookie = in_headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
     if let Some(tok) = extract_cookie_token(cookie) {
         state.auth.revoke(&tok).await;
     }
+    let sec = if is_https_request(&in_headers) { "; Secure" } else { "" };
     let mut out_headers = HeaderMap::new();
-    out_headers.insert(header::SET_COOKIE, HeaderValue::from_static("CeroSession=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"));
+    if let Ok(hv) = HeaderValue::from_str(&format!("CeroSession=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax{sec}")) {
+        out_headers.insert(header::SET_COOKIE, hv);
+    }
     (StatusCode::OK, out_headers, Json(json!({ "ok": true })))
 }
 
@@ -800,6 +836,9 @@ async fn ws_vnc_proxy(
     Path(id): Path<u32>,
     ws: WebSocketUpgrade,
 ) -> impl IntoResponse {
+    if !is_same_origin_ws(&headers) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "Cross-origin WebSocket rejected" }))).into_response();
+    }
     let info = match require_auth(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
     if !can_access_object(&info, &format!("/vms/{id}"), true) {
         return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /vms/{id}") }))).into_response();
@@ -852,6 +891,9 @@ async fn ws_shell(
     Query(q): Query<ShellQuery>,
     ws: WebSocketUpgrade,
 ) -> impl IntoResponse {
+    if !is_same_origin_ws(&headers) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "Cross-origin WebSocket rejected" }))).into_response();
+    }
     let info = match require_auth(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
     let target = q.target.unwrap_or_else(|| "host".into());
     if let Some(ct) = target.strip_prefix("lxc:") {
@@ -1191,7 +1233,10 @@ async fn api_delete_snap(State(state): State<AppState>, headers: HeaderMap, Path
 }
 
 async fn api_list_backups(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<StorageQuery>) -> impl IntoResponse {
-    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    let info = match require_auth(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    if !can_access_storage(&info, q.storage.as_deref(), false) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /storage/{}", q.storage.as_deref().unwrap_or("local")) }))).into_response();
+    }
     match list_backups_in(q.storage.as_deref()) {
         Ok(list) => Json(json!({ "data": list })).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
@@ -1228,7 +1273,10 @@ async fn api_upload_backup(
     Query(q): Query<StorageQuery>,
     mut multipart: Multipart,
 ) -> impl IntoResponse {
-    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    if !can_access_storage(&info, q.storage.as_deref(), true) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /storage/{}", q.storage.as_deref().unwrap_or("local")) }))).into_response();
+    }
     let dir = backups_dir_for(q.storage.as_deref());
     let _ = fs::create_dir_all(&dir);
     while let Ok(Some(mut field)) = multipart.next_field().await {
@@ -1455,7 +1503,7 @@ async fn api_list_isos(State(state): State<AppState>, headers: HeaderMap, Query(
 }
 
 async fn api_download_iso(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<StorageQuery>, Json(req): Json<DownloadIsoRequest>) -> impl IntoResponse {
-    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    if let Err(e) = require_pve_admin(&state, &headers).await { return e.into_response(); }
     let fname = req.filename.clone();
     let tid = state.tasks.start("iso-download", &fname).await;
     match download_iso_in(q.storage.as_deref(), req).await {
@@ -1465,7 +1513,10 @@ async fn api_download_iso(State(state): State<AppState>, headers: HeaderMap, Que
 }
 
 async fn api_upload_iso(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<StorageQuery>, mut multipart: Multipart) -> impl IntoResponse {
-    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    if !can_access_storage(&info, q.storage.as_deref(), true) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /storage/{}", q.storage.as_deref().unwrap_or("local")) }))).into_response();
+    }
     let dir = isos_dir_for(q.storage.as_deref());
     let _ = fs::create_dir_all(&dir);
     while let Ok(Some(mut field)) = multipart.next_field().await {
@@ -1887,8 +1938,13 @@ async fn api_list_roles(State(state): State<AppState>, headers: HeaderMap) -> im
 }
 
 async fn api_list_users(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
-    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
-    Json(json!({ "data": list_users() })).into_response()
+    let info = match require_auth(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let users: Vec<_> = if info.is_pve_admin() || info.role == "PVEAuditor" {
+        list_users()
+    } else {
+        list_users().into_iter().filter(|u| u.username == info.username).collect()
+    };
+    Json(json!({ "data": users })).into_response()
 }
 
 async fn api_create_user(
@@ -1978,8 +2034,13 @@ async fn api_delete_acl(
 }
 
 async fn api_list_tokens(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
-    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
-    Json(json!({ "data": list_tokens() })).into_response()
+    let info = match require_auth(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let toks: Vec<_> = if info.is_pve_admin() || info.role == "PVEAuditor" {
+        list_tokens()
+    } else {
+        list_tokens().into_iter().filter(|t| t.user == info.username).collect()
+    };
+    Json(json!({ "data": toks })).into_response()
 }
 
 async fn api_create_token(
@@ -2427,7 +2488,7 @@ async fn api_download_lxc_template_url(
     Query(q): Query<StorageQuery>,
     Json(req): Json<DownloadIsoRequest>,
 ) -> impl IntoResponse {
-    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    if let Err(e) = require_pve_admin(&state, &headers).await { return e.into_response(); }
     let res = download_lxc_template_url_in(q.storage.as_deref(), &req.url, &req.filename).await;
     state
         .tasks
@@ -2445,7 +2506,10 @@ async fn api_upload_lxc_template(
     Query(q): Query<StorageQuery>,
     mut multipart: Multipart,
 ) -> impl IntoResponse {
-    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    if !can_access_storage(&info, q.storage.as_deref(), true) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /storage/{}", q.storage.as_deref().unwrap_or("local")) }))).into_response();
+    }
     let dir = templates_cache_dir_for(q.storage.as_deref());
     let _ = fs::create_dir_all(&dir);
     while let Ok(Some(mut field)) = multipart.next_field().await {
@@ -2475,7 +2539,7 @@ async fn api_delete_lxc_template(
     Query(q): Query<StorageQuery>,
     Path(name): Path<String>,
 ) -> impl IntoResponse {
-    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    if let Err(e) = require_pve_admin(&state, &headers).await { return e.into_response(); }
     match delete_lxc_template_in(q.storage.as_deref(), &name) {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
@@ -2488,7 +2552,10 @@ async fn api_download_lxc_template(
     Query(q): Query<StorageQuery>,
     Json(req): Json<DownloadTemplateRequest>,
 ) -> impl IntoResponse {
-    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    if !can_access_storage(&info, q.storage.as_deref(), true) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /storage/{}", q.storage.as_deref().unwrap_or("local")) }))).into_response();
+    }
     let res = download_lxc_template_in(q.storage.as_deref(), &req.dist, &req.release).await;
     state
         .tasks
@@ -3245,19 +3312,46 @@ async fn api_cluster_peers(State(state): State<AppState>, headers: HeaderMap) ->
 }
 
 async fn api_cluster_proxy(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<PeerProxyRequest>) -> impl IntoResponse {
-    let is_get = req.method.eq_ignore_ascii_case("GET");
+    if let Err(e) = cero_core::cluster::validate_peer_proxy_path(&req.path) {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response();
+    }
+    let method_upper = req.method.to_uppercase();
+    let is_get = method_upper == "GET";
+    let is_post = method_upper == "POST";
     let info = if is_get {
         match require_auth(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() }
     } else {
         match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() }
     };
-    if !info.is_pve_admin() && (!is_get || info.role != "PVEAuditor") {
-        let allowed = if let Some(rest) = req.path.strip_prefix("/api/v1/vms/") {
-            let vid = rest.split('/').next().unwrap_or("");
-            !vid.is_empty() && can_access_object(&info, &format!("/vms/{vid}"), !is_get)
-        } else if let Some(rest) = req.path.strip_prefix("/api/v1/containers/") {
-            let ct = rest.split('/').next().unwrap_or("");
-            !ct.is_empty() && can_access_object(&info, &format!("/cts/{ct}"), !is_get)
+    if !info.is_pve_admin() {
+        let base_path = req.path.split('?').next().unwrap_or(&req.path);
+        let rel = base_path.strip_prefix("/api/v1/").unwrap_or("");
+        let segs: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+        let allowed = if is_get {
+            info.role == "PVEAuditor"
+                || match segs.as_slice() {
+                    ["vms", id] | ["vms", id, "snapshots" | "rrd"] => {
+                        !id.is_empty() && can_access_object(&info, &format!("/vms/{id}"), false)
+                    }
+                    ["containers", ct] | ["containers", ct, "snapshots" | "rrd"] => {
+                        !ct.is_empty() && can_access_object(&info, &format!("/cts/{ct}"), false)
+                    }
+                    _ => false,
+                }
+        } else if is_post {
+            match segs.as_slice() {
+                ["vms", id, action]
+                    if matches!(*action, "start" | "stop" | "shutdown" | "reboot" | "reset" | "pause" | "resume" | "backup") =>
+                {
+                    !id.is_empty() && can_access_object(&info, &format!("/vms/{id}"), true)
+                }
+                ["containers", ct, action]
+                    if matches!(*action, "start" | "stop" | "shutdown" | "reboot" | "reset" | "pause" | "resume" | "backup") =>
+                {
+                    !ct.is_empty() && can_access_object(&info, &format!("/cts/{ct}"), true)
+                }
+                _ => false,
+            }
         } else {
             false
         };
@@ -3375,6 +3469,9 @@ async fn api_save_remote_backup(State(state): State<AppState>, headers: HeaderMa
 
 async fn api_encrypt_backup(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<StorageQuery>, Path(name): Path<String>) -> impl IntoResponse {
     let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    if !can_access_storage(&info, q.storage.as_deref(), true) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /storage/{}", q.storage.as_deref().unwrap_or("local")) }))).into_response();
+    }
     let res = encrypt_backup_in(q.storage.as_deref(), &name).await;
     state.tasks.record_instant("backup-encrypt", &name, &res.as_ref().map(|_| ()).map_err(|e| e.clone())).await;
     record_audit(&info.username, "backup-encrypt", &name, res.is_ok(), "");
@@ -3386,6 +3483,9 @@ async fn api_encrypt_backup(State(state): State<AppState>, headers: HeaderMap, Q
 
 async fn api_sync_backup(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<StorageQuery>, Path(name): Path<String>) -> impl IntoResponse {
     let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    if !can_access_storage(&info, q.storage.as_deref(), true) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /storage/{}", q.storage.as_deref().unwrap_or("local")) }))).into_response();
+    }
     let res = sync_backup_to_remote(q.storage.as_deref(), &name).await;
     state.tasks.record_instant("backup-sync", &name, &res.as_ref().map(|_| ()).map_err(|e| e.clone())).await;
     record_audit(&info.username, "backup-sync", &name, res.is_ok(), "");
@@ -3396,7 +3496,10 @@ async fn api_sync_backup(State(state): State<AppState>, headers: HeaderMap, Quer
 }
 
 async fn api_list_backup_files(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<StorageQuery>, Path(name): Path<String>) -> impl IntoResponse {
-    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    let info = match require_auth(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    if !can_access_storage(&info, q.storage.as_deref(), false) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /storage/{}", q.storage.as_deref().unwrap_or("local")) }))).into_response();
+    }
     match list_backup_files(q.storage.as_deref(), &name).await {
         Ok(files) => Json(json!({ "data": files })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
@@ -3409,7 +3512,10 @@ async fn api_inspect_backup_config(
     Query(q): Query<StorageQuery>,
     Path(name): Path<String>,
 ) -> impl IntoResponse {
-    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    let info = match require_auth(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    if !can_access_storage(&info, q.storage.as_deref(), false) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /storage/{}", q.storage.as_deref().unwrap_or("local")) }))).into_response();
+    }
     match inspect_backup_config(q.storage.as_deref(), &name) {
         Ok(cfg) => Json(json!({ "config": cfg })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
@@ -3678,8 +3784,9 @@ async fn api_oidc_callback(State(state): State<AppState>, headers: HeaderMap, Qu
     let redir = infer_redirect_uri(&headers);
     match state.auth.oidc_complete_callback(&q.code, &q.state, &redir).await {
         Ok((tok, _, _)) => {
+            let sec = if is_https_request(&headers) { "; Secure" } else { "" };
             let mut out = HeaderMap::new();
-            if let Ok(hv) = HeaderValue::from_str(&format!("CeroSession={tok}; Path=/; HttpOnly; SameSite=Lax")) {
+            if let Ok(hv) = HeaderValue::from_str(&format!("CeroSession={tok}; Path=/; HttpOnly; SameSite=Lax{sec}")) {
                 out.insert(header::SET_COOKIE, hv);
             }
             out.insert(header::LOCATION, HeaderValue::from_static("/"));

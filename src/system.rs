@@ -380,9 +380,8 @@ pub fn save_notification_config(cfg: NotificationConfig) -> Result<NotificationC
     {
         return Err("Gotify URL must start with http:// or https://".into());
     }
-    let _ = fs::create_dir_all("/etc/cero-ve");
     let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
-    fs::write(NOTIFY_FILE, json).map_err(|e| e.to_string())?;
+    crate::auth::write_secret_file(Path::new(NOTIFY_FILE), &json)?;
     Ok(cfg)
 }
 

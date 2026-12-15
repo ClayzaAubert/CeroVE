@@ -139,6 +139,34 @@ pub fn load_cluster() -> Option<ClusterState> {
     serde_json::from_str(&raw).ok()
 }
 
+fn save_cluster(state: &ClusterState) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(state).map_err(|e| e.to_string())?;
+    crate::auth::write_secret_file(&cluster_path(), &json)
+}
+
+pub fn curl_cfg_header(name: &str, value: &str) -> Option<String> {
+    if value.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
+        return None;
+    }
+    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+    Some(format!("header = \"{name}: {escaped}\"\n"))
+}
+
+pub fn validate_peer_proxy_path(path: &str) -> Result<(), String> {
+    if !path.starts_with("/api/v1/")
+        || path.contains("..")
+        || path.contains('%')
+        || path.contains('\\')
+        || path.contains('@')
+        || !path
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '.' | '?' | '=' | '&' | ':'))
+    {
+        return Err("Invalid peer proxy path".into());
+    }
+    Ok(())
+}
+
 pub fn create_cluster(req: CreateClusterRequest) -> Result<ClusterState, String> {
     ensure_dirs()?;
     let name = sanitize_tag(&req.cluster_name)?;
@@ -159,8 +187,7 @@ pub fn create_cluster(req: CreateClusterRequest) -> Result<ClusterState, String>
             added_at: now,
         }],
     };
-    let json = serde_json::to_string_pretty(&state).map_err(|e| e.to_string())?;
-    fs::write(cluster_path(), json).map_err(|e| e.to_string())?;
+    save_cluster(&state)?;
     Ok(state)
 }
 
@@ -186,16 +213,14 @@ pub fn add_cluster_node(req: JoinNodeRequest) -> Result<ClusterState, String> {
         status: "joined".into(),
         added_at: now_secs(),
     });
-    let json = serde_json::to_string_pretty(&state).map_err(|e| e.to_string())?;
-    fs::write(cluster_path(), json).map_err(|e| e.to_string())?;
+    save_cluster(&state)?;
     Ok(state)
 }
 
 pub fn remove_cluster_node(name: &str) -> Result<ClusterState, String> {
     let mut state = load_cluster().ok_or_else(|| "No cluster configured".to_string())?;
     state.nodes.retain(|n| n.name != name || n.role == "primary");
-    let json = serde_json::to_string_pretty(&state).map_err(|e| e.to_string())?;
-    fs::write(cluster_path(), json).map_err(|e| e.to_string())?;
+    save_cluster(&state)?;
     Ok(state)
 }
 
@@ -587,14 +612,14 @@ async fn peer_http_get(
 ) -> Option<serde_json::Value> {
     let url = format!("{}{}", endpoint.trim_end_matches('/'), path);
     let mut hdrs = String::new();
-    if let Some(c) = cookie.filter(|s| !s.contains('\n') && !s.contains('\r')) {
-        hdrs.push_str(&format!("header = \"Cookie: {c}\"\n"));
+    if let Some(h) = cookie.and_then(|c| curl_cfg_header("Cookie", c)) {
+        hdrs.push_str(&h);
     }
-    if let Some(a) = auth.filter(|s| !s.contains('\n') && !s.contains('\r')) {
-        hdrs.push_str(&format!("header = \"Authorization: {a}\"\n"));
+    if let Some(h) = auth.and_then(|a| curl_cfg_header("Authorization", a)) {
+        hdrs.push_str(&h);
     }
-    if let Some(t) = cluster_token.filter(|s| !s.is_empty() && !s.contains('\n')) {
-        hdrs.push_str(&format!("header = \"X-Cero-Cluster-Token: {t}\"\n"));
+    if let Some(h) = cluster_token.filter(|s| !s.is_empty()).and_then(|t| curl_cfg_header("X-Cero-Cluster-Token", t)) {
+        hdrs.push_str(&h);
     }
     let mut cmd = tokio::process::Command::new("curl");
     cmd.args(["-skf", "--max-time", "3"]);
@@ -673,9 +698,7 @@ pub async fn proxy_peer_api(
         .iter()
         .find(|n| n.name == node_name)
         .ok_or_else(|| format!("Cluster node '{node_name}' not found"))?;
-    if !api_path.starts_with("/api/v1/") || api_path.contains("..") {
-        return Err("Proxy path must start with /api/v1/".into());
-    }
+    validate_peer_proxy_path(api_path)?;
     let m = match method.to_uppercase().as_str() {
         "GET" => "GET",
         "POST" => "POST",
@@ -685,14 +708,16 @@ pub async fn proxy_peer_api(
     };
     let url = format!("{}{}", peer.endpoint.trim_end_matches('/'), api_path);
     let mut hdrs = String::new();
-    if let Some(c) = cookie.filter(|s| !s.contains('\n') && !s.contains('\r')) {
-        hdrs.push_str(&format!("header = \"Cookie: {c}\"\n"));
+    if let Some(h) = cookie.and_then(|c| curl_cfg_header("Cookie", c)) {
+        hdrs.push_str(&h);
     }
-    if let Some(a) = auth.filter(|s| !s.contains('\n') && !s.contains('\r')) {
-        hdrs.push_str(&format!("header = \"Authorization: {a}\"\n"));
+    if let Some(h) = auth.and_then(|a| curl_cfg_header("Authorization", a)) {
+        hdrs.push_str(&h);
     }
     if !cl.join_token.is_empty() {
-        hdrs.push_str(&format!("header = \"X-Cero-Cluster-Token: {}\"\n", cl.join_token));
+        if let Some(h) = curl_cfg_header("X-Cero-Cluster-Token", &cl.join_token) {
+            hdrs.push_str(&h);
+        }
     }
     let mut cmd = tokio::process::Command::new("curl");
     cmd.args(["-sk", "--max-time", "15", "-X", m, "-H", "Content-Type: application/json"]);
@@ -1090,4 +1115,22 @@ pub async fn sync_cluster_configs() -> Result<usize, String> {
         }
     }
     Ok(synced)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hardens_curl_headers_and_proxy_paths() {
+        assert_eq!(
+            curl_cfg_header("Cookie", "a=\"b\"\\c"),
+            Some("header = \"Cookie: a=\\\"b\\\"\\\\c\"\n".to_string())
+        );
+        assert_eq!(curl_cfg_header("Cookie", "bad\nurl = http://evil"), None);
+        assert!(validate_peer_proxy_path("/api/v1/vms/101/start").is_ok());
+        assert!(validate_peer_proxy_path("/api/v1/vms/101/%2e%2e/%2e%2e/users").is_err());
+        assert!(validate_peer_proxy_path("/api/v1/vms/101/../users").is_err());
+        assert!(validate_peer_proxy_path("/api/v1/vms/101/start evil").is_err());
+    }
 }

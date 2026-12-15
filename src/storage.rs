@@ -71,17 +71,61 @@ pub async fn download_iso(req: DownloadIsoRequest) -> Result<String, String> {
     download_iso_in(None, req).await
 }
 
+pub fn validate_external_http_url(url: &str) -> Result<(), String> {
+    let u = url.trim();
+    let rest = u
+        .strip_prefix("https://")
+        .or_else(|| u.strip_prefix("http://"))
+        .ok_or_else(|| "URL must start with http:// or https://".to_string())?;
+    if u.chars().any(|c| c.is_ascii_control() || c.is_whitespace()) {
+        return Err("URL must not contain whitespace or control characters".into());
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err("Invalid URL authority".into());
+    }
+    let host_raw = if let Some(inner) = authority.strip_prefix('[') {
+        inner.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    let host = host_raw.to_ascii_lowercase();
+    let blocked = host.is_empty()
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host.starts_with("127.")
+        || host == "0.0.0.0"
+        || host.starts_with("0.")
+        || host.starts_with("169.254.")
+        || host == "::1"
+        || host == "::"
+        || host.starts_with("fe80:")
+        || host.starts_with("::ffff:127.")
+        || host.starts_with("::ffff:169.254.")
+        || host.starts_with("::ffff:0.");
+    if blocked {
+        return Err(format!("Refusing download from loopback or link-local host '{host_raw}'"));
+    }
+    Ok(())
+}
+
 pub async fn download_iso_in(storage: Option<&str>, req: DownloadIsoRequest) -> Result<String, String> {
     let dir = isos_dir_for(storage);
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    if !req.url.starts_with("http://") && !req.url.starts_with("https://") {
-        return Err("URL must start with http:// or https://".into());
-    }
+    validate_external_http_url(&req.url)?;
     let filename = sanitize_filename(&req.filename)?;
     let target = dir.join(&filename);
 
     let out = tokio::process::Command::new("curl")
-        .args(["-fsSL", "-o", &target.to_string_lossy(), &req.url])
+        .args([
+            "-fsSL",
+            "--proto", "=http,https",
+            "--proto-redir", "=http,https",
+            "--max-redirs", "5",
+            "-o", &target.to_string_lossy(),
+            "--",
+            &req.url,
+        ])
         .output()
         .await
         .map_err(|e| format!("curl failed: {e}"))?;
@@ -248,5 +292,16 @@ mod tests {
         assert_eq!(sanitize_filename("ubuntu-24.04.iso").unwrap(), "ubuntu-24.04.iso");
         assert!(sanitize_filename("../etc/passwd").is_err());
         assert!(sanitize_filename("bad name.iso").is_err());
+    }
+
+    #[test]
+    fn validates_external_download_urls() {
+        assert!(validate_external_http_url("https://releases.ubuntu.com/ubuntu-24.04.iso").is_ok());
+        assert!(validate_external_http_url("http://192.168.100.5/debian.iso").is_ok());
+        assert!(validate_external_http_url("http://127.0.0.1:85/api/v1/users").is_err());
+        assert!(validate_external_http_url("http://169.254.169.254/latest/meta-data/").is_err());
+        assert!(validate_external_http_url("http://[::1]:8006/").is_err());
+        assert!(validate_external_http_url("http://localhost/").is_err());
+        assert!(validate_external_http_url("file:///etc/passwd").is_err());
     }
 }

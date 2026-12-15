@@ -255,9 +255,10 @@ function flash(msg) {
 }
 
 function storageQS() {
-  return state.scopeType === "storage" && state.scopeId
-    ? `?storage=${encodeURIComponent(state.scopeId)}`
-    : "";
+  if (state.scopeType === "storage" && state.scopeId) return `?storage=${encodeURIComponent(state.scopeId)}`;
+  if (state.scopeType === "vm" && state.tab === "backup" && state.vmBakStorage) return `?storage=${encodeURIComponent(state.vmBakStorage)}`;
+  if (state.scopeType === "ct" && state.tab === "backup" && state.ctBakStorage) return `?storage=${encodeURIComponent(state.ctBakStorage)}`;
+  return "";
 }
 
 async function api(path, method = "GET", body = null) {

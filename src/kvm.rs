@@ -1613,7 +1613,7 @@ pub fn create_vm(req: CreateVmRequest) -> Result<VmView, String> {
         tablet: req.tablet.unwrap_or(true),
         localtime: req.localtime.unwrap_or(false),
         extra_disk_meta: Vec::new(),
-        hookscript: String::new(),
+        hookscript: validate_hookscript(req.hookscript.as_deref().unwrap_or(""))?,
     };
 
     let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;

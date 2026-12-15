@@ -59,9 +59,8 @@ fn load_custom_pools() -> Vec<StoragePool> {
 }
 
 fn save_custom_pools(list: &[StoragePool]) -> Result<(), String> {
-    let _ = fs::create_dir_all("/etc/cero-ve");
     let json = serde_json::to_string_pretty(list).map_err(|e| e.to_string())?;
-    fs::write(POOLS_FILE, json).map_err(|e| e.to_string())
+    crate::auth::write_secret_file(std::path::Path::new(POOLS_FILE), &json)
 }
 
 pub fn pool_root(storage_id: Option<&str>) -> std::path::PathBuf {

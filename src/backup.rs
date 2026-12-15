@@ -1876,25 +1876,17 @@ pub async fn restore_proxmox_vma(
             return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
         }
         p
-    } else if filename.ends_with(".gz") {
+    } else if filename.ends_with(".gz") || filename.ends_with(".lzo") {
         let p = work.join("image.vma");
-        let out = tokio::process::Command::new("sh")
-            .args(["-c", &format!("gzip -dc '{}' > '{}'", archive_path.display(), p.display())])
+        let bin = if filename.ends_with(".gz") { "gzip" } else { "lzop" };
+        let out_file = fs::File::create(&p).map_err(|e| e.to_string())?;
+        let out = tokio::process::Command::new(bin)
+            .arg("-dc")
+            .arg(archive_path)
+            .stdout(std::process::Stdio::from(out_file))
             .output()
             .await
-            .map_err(|e| format!("gzip decompress failed: {e}"))?;
-        if !out.status.success() {
-            let _ = fs::remove_dir_all(&work);
-            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-        }
-        p
-    } else if filename.ends_with(".lzo") {
-        let p = work.join("image.vma");
-        let out = tokio::process::Command::new("sh")
-            .args(["-c", &format!("lzop -dc '{}' > '{}'", archive_path.display(), p.display())])
-            .output()
-            .await
-            .map_err(|e| format!("lzop decompress failed: {e}"))?;
+            .map_err(|e| format!("{bin} decompress failed: {e}"))?;
         if !out.status.success() {
             let _ = fs::remove_dir_all(&work);
             return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
@@ -2191,9 +2183,8 @@ pub fn get_remote_backup_config() -> RemoteBackupConfig {
 }
 
 pub fn save_remote_backup_config(cfg: RemoteBackupConfig) -> Result<RemoteBackupConfig, String> {
-    let _ = fs::create_dir_all("/etc/cero-ve");
-    fs::write(REMOTE_BACKUP_FILE, serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
+    let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
+    crate::auth::write_secret_file(Path::new(REMOTE_BACKUP_FILE), &json)?;
     Ok(cfg)
 }
 

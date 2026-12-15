@@ -471,20 +471,49 @@ fn load_persisted_sessions() -> HashMap<String, SessionInfo> {
         .unwrap_or_default()
 }
 
-fn persist_sessions(map: &HashMap<String, SessionInfo>) {
-    let _ = fs::create_dir_all("/run/cero-ve");
-    if let Ok(json) = serde_json::to_string(map) {
-        let tmp = format!("{SESSIONS_FILE}.tmp");
-        if fs::write(&tmp, json).is_ok() {
-            let _ = fs::rename(&tmp, SESSIONS_FILE);
+pub fn write_secret_file(path: &std::path::Path, content: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
     }
+    let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("secret");
+    let tmp = path.with_file_name(format!("{fname}.tmp.{}", random_hex(6)));
+    if let Err(e) = fs::write(&tmp, content) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600)) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    Ok(())
+}
+
+fn persist_sessions(map: &HashMap<String, SessionInfo>) {
+    if let Ok(json) = serde_json::to_string(map) {
+        let _ = write_secret_file(std::path::Path::new(SESSIONS_FILE), &json);
+    }
+}
+
+fn valid_oidc_http_url(u: &str) -> bool {
+    !u.is_empty()
+        && (u.starts_with("https://") || u.starts_with("http://"))
+        && !u.chars().any(|c| c.is_ascii_control() || c.is_whitespace())
 }
 
 #[derive(Clone)]
 pub struct AuthStore {
     sessions: Arc<RwLock<HashMap<String, SessionInfo>>>,
-    oidc_states: Arc<RwLock<HashMap<String, String>>>,
+    oidc_states: Arc<RwLock<HashMap<String, (String, u64)>>>,
 }
 
 impl AuthStore {
@@ -497,12 +526,25 @@ impl AuthStore {
 
     pub async fn create_oidc_state(&self, realm_name: &str) -> String {
         let st = random_hex(16);
-        self.oidc_states.write().await.insert(st.clone(), realm_name.to_string());
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let mut guard = self.oidc_states.write().await;
+        guard.retain(|_, (_, ts)| now.saturating_sub(*ts) <= 600);
+        if guard.len() >= 512 {
+            if let Some(oldest) = guard.iter().min_by_key(|(_, (_, ts))| *ts).map(|(k, _)| k.clone()) {
+                guard.remove(&oldest);
+            }
+        }
+        guard.insert(st.clone(), (realm_name.to_string(), now));
         st
     }
 
     pub async fn consume_oidc_state(&self, st: &str) -> Option<String> {
-        self.oidc_states.write().await.remove(st)
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        self.oidc_states
+            .write()
+            .await
+            .remove(st)
+            .and_then(|(realm, ts)| (now.saturating_sub(ts) <= 600).then_some(realm))
     }
 
     pub fn user_requires_totp(&self, user: &str) -> bool {
@@ -600,8 +642,11 @@ impl AuthStore {
             .find(|r| r.name == realm_name && r.kind == "oidc")
             .ok_or_else(|| format!("OIDC realm '{realm_name}' not found"))?;
         let disc_url = format!("{}/.well-known/openid-configuration", realm.endpoint.trim_end_matches('/'));
+        if !valid_oidc_http_url(&disc_url) {
+            return Err("Invalid OIDC issuer URL".into());
+        }
         let out = tokio::process::Command::new("curl")
-            .args(["-sfL", "--max-time", "5", &disc_url])
+            .args(["-sfL", "--proto", "=http,https", "--proto-redir", "=http,https", "--max-time", "5", "--", &disc_url])
             .output()
             .await
             .map_err(|e| format!("OIDC discovery failed: {e}"))?;
@@ -612,7 +657,8 @@ impl AuthStore {
         let auth_ep = doc
             .get("authorization_endpoint")
             .and_then(|v| v.as_str())
-            .ok_or("Missing authorization_endpoint")?;
+            .filter(|u| valid_oidc_http_url(u))
+            .ok_or("Missing or invalid authorization_endpoint")?;
         let st = self.create_oidc_state(realm_name).await;
         Ok(format!(
             "{auth_ep}?response_type=code&scope=openid%20email%20profile&client_id={}&redirect_uri={}&state={st}",
@@ -623,20 +669,24 @@ impl AuthStore {
 
     /// Exchange OIDC authorization code for userinfo and create a CeroSession.
     pub async fn oidc_complete_callback(&self, code: &str, state_tok: &str, redirect_uri: &str) -> Result<(String, String, String), String> {
+        use tokio::io::AsyncWriteExt;
         let realm_name = self.consume_oidc_state(state_tok).await.ok_or("Invalid or expired OIDC state")?;
         let realm = crate::enterprise::list_realms()
             .into_iter()
             .find(|r| r.name == realm_name && r.kind == "oidc")
             .ok_or("OIDC realm missing")?;
         let disc_url = format!("{}/.well-known/openid-configuration", realm.endpoint.trim_end_matches('/'));
+        if !valid_oidc_http_url(&disc_url) {
+            return Err("Invalid OIDC issuer URL".into());
+        }
         let disc_out = tokio::process::Command::new("curl")
-            .args(["-sfL", "--max-time", "5", &disc_url])
+            .args(["-sfL", "--proto", "=http,https", "--proto-redir", "=http,https", "--max-time", "5", "--", &disc_url])
             .output()
             .await
             .map_err(|e| format!("OIDC discovery failed: {e}"))?;
         let doc: serde_json::Value = serde_json::from_slice(&disc_out.stdout).map_err(|_| "Invalid OIDC discovery".to_string())?;
-        let token_ep = doc.get("token_endpoint").and_then(|v| v.as_str()).ok_or("Missing token_endpoint")?;
-        let userinfo_ep = doc.get("userinfo_endpoint").and_then(|v| v.as_str()).ok_or("Missing userinfo_endpoint")?;
+        let token_ep = doc.get("token_endpoint").and_then(|v| v.as_str()).filter(|u| valid_oidc_http_url(u)).ok_or("Missing or invalid token_endpoint")?;
+        let userinfo_ep = doc.get("userinfo_endpoint").and_then(|v| v.as_str()).filter(|u| valid_oidc_http_url(u)).ok_or("Missing or invalid userinfo_endpoint")?;
         let mut form = format!(
             "grant_type=authorization_code&code={}&redirect_uri={}&client_id={}",
             url_encode(code),
@@ -646,18 +696,32 @@ impl AuthStore {
         if !realm.client_secret.is_empty() {
             form.push_str(&format!("&client_secret={}", url_encode(&realm.client_secret)));
         }
-        let tok_out = tokio::process::Command::new("curl")
-            .args(["-sfL", "--max-time", "8", "-X", "POST", "-H", "Content-Type: application/x-www-form-urlencoded", "-d", &form, token_ep])
-            .output()
-            .await
+        let mut tok_child = tokio::process::Command::new("curl")
+            .args(["-sfL", "--proto", "=http,https", "--proto-redir", "=http,https", "--max-time", "8", "-X", "POST", "-H", "Content-Type: application/x-www-form-urlencoded", "--data-binary", "@-", "--", token_ep])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
             .map_err(|e| format!("OIDC token exchange failed: {e}"))?;
+        if let Some(mut sin) = tok_child.stdin.take() {
+            let _ = sin.write_all(form.as_bytes()).await;
+        }
+        let tok_out = tok_child.wait_with_output().await.map_err(|e| format!("OIDC token exchange failed: {e}"))?;
         let tok_json: serde_json::Value = serde_json::from_slice(&tok_out.stdout).map_err(|_| "Invalid OIDC token response".to_string())?;
         let access = tok_json.get("access_token").and_then(|v| v.as_str()).ok_or("Missing access_token")?;
-        let ui_out = tokio::process::Command::new("curl")
-            .args(["-sfL", "--max-time", "5", "-H", &format!("Authorization: Bearer {access}"), userinfo_ep])
-            .output()
-            .await
+        let hdr = crate::cluster::curl_cfg_header("Authorization", &format!("Bearer {access}"))
+            .ok_or_else(|| "Invalid OIDC access token header".to_string())?;
+        let mut ui_child = tokio::process::Command::new("curl")
+            .args(["-sfL", "--proto", "=http,https", "--proto-redir", "=http,https", "--max-time", "5", "-K", "-", "--", userinfo_ep])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
             .map_err(|e| format!("OIDC userinfo failed: {e}"))?;
+        if let Some(mut sin) = ui_child.stdin.take() {
+            let _ = sin.write_all(hdr.as_bytes()).await;
+        }
+        let ui_out = ui_child.wait_with_output().await.map_err(|e| format!("OIDC userinfo failed: {e}"))?;
         let ui: serde_json::Value = serde_json::from_slice(&ui_out.stdout).map_err(|_| "Invalid userinfo JSON".to_string())?;
         let username = ui
             .get("preferred_username")
@@ -848,9 +912,8 @@ fn load_users() -> Vec<UserRecord> {
 }
 
 fn save_users(list: &[UserRecord]) -> Result<(), String> {
-    let _ = fs::create_dir_all("/etc/cero-ve");
     let json = serde_json::to_string_pretty(list).map_err(|e| e.to_string())?;
-    fs::write(USERS_FILE, json).map_err(|e| e.to_string())
+    write_secret_file(std::path::Path::new(USERS_FILE), &json)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1105,9 +1168,8 @@ fn load_tokens() -> Vec<ApiTokenRecord> {
 }
 
 fn save_tokens(list: &[ApiTokenRecord]) -> Result<(), String> {
-    let _ = fs::create_dir_all("/etc/cero-ve");
     let json = serde_json::to_string_pretty(list).map_err(|e| e.to_string())?;
-    fs::write(TOKENS_FILE, json).map_err(|e| e.to_string())
+    write_secret_file(std::path::Path::new(TOKENS_FILE), &json)
 }
 
 pub fn list_tokens() -> Vec<ApiTokenView> {
@@ -1394,5 +1456,27 @@ mod tests {
         assert!(!verify_password("", ""));
         assert!(!verify_password("!root-admin-conf!", "!root-admin-conf!"));
         assert_eq!(list_roles().len(), 4);
+    }
+
+    #[test]
+    fn hardens_secret_files_and_oidc_state() {
+        let dir = std::env::temp_dir().join(format!("cero-sec-{}", random_hex(4)));
+        let path = dir.join("nested/secret.json");
+        write_secret_file(&path, "{\"ok\":true}").expect("write_secret_file");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{\"ok\":true}");
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(valid_oidc_http_url("https://idp.example.com/.well-known/openid-configuration"));
+        assert!(!valid_oidc_http_url("file:///etc/passwd"));
+        assert!(!valid_oidc_http_url("https://idp.example.com/bad url"));
+        assert!(!valid_oidc_http_url("https://idp.example.com/\nbad"));
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let store = AuthStore::new();
+            let st = store.create_oidc_state("corp-sso").await;
+            assert_eq!(store.consume_oidc_state(&st).await.as_deref(), Some("corp-sso"));
+            assert_eq!(store.consume_oidc_state(&st).await, None);
+        });
     }
 }

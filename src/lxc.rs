@@ -3051,14 +3051,20 @@ pub async fn download_lxc_template_url(url: &str, filename: &str) -> Result<Stri
 
 pub async fn download_lxc_template_url_in(storage: Option<&str>, url: &str, filename: &str) -> Result<String, String> {
     let clean = crate::storage::sanitize_filename(filename)?;
-    if !url.starts_with("http://") && !url.starts_with("https://") {
-        return Err("URL must start with http:// or https://".into());
-    }
+    crate::storage::validate_external_http_url(url)?;
     let dir = templates_cache_dir_for(storage);
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let dest = dir.join(&clean);
     let out = tokio::process::Command::new("curl")
-        .args(["-fsSL", "-o", &dest.to_string_lossy(), url])
+        .args([
+            "-fsSL",
+            "--proto", "=http,https",
+            "--proto-redir", "=http,https",
+            "--max-redirs", "5",
+            "-o", &dest.to_string_lossy(),
+            "--",
+            url,
+        ])
         .output()
         .await
         .map_err(|e| format!("curl failed: {e}"))?;
@@ -3117,8 +3123,19 @@ pub async fn pull_oci_template_in(
     let has_skopeo = Command::new("skopeo").arg("--version").output().map(|o| o.status.success()).unwrap_or(false);
     let has_umoci = Command::new("umoci").arg("--version").output().map(|o| o.status.success()).unwrap_or(false);
 
+    #[cfg(unix)]
+    let tmp_base = {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::path::PathBuf::from("/run/cero-ve/tmp");
+        fs::create_dir_all(&base).map_err(|e| e.to_string())?;
+        let _ = fs::set_permissions(&base, fs::Permissions::from_mode(0o700));
+        base
+    };
+    #[cfg(not(unix))]
+    let tmp_base = std::env::temp_dir();
+
     if has_crane {
-        let tmp_tar = Path::new("/tmp").join(format!("cero-oci-{}.tar", std::process::id()));
+        let tmp_tar = tmp_base.join(format!("cero-oci-{}.tar", crate::auth::random_hex(8)));
         let exp = tokio::process::Command::new("crane")
             .args(["export", &clean_ref, &tmp_tar.to_string_lossy()])
             .output()
@@ -3132,7 +3149,10 @@ pub async fn pull_oci_template_in(
             .args(["-c", &tmp_tar.to_string_lossy()])
             .output()
             .await
-            .map_err(|e| format!("gzip failed: {e}"))?;
+            .map_err(|e| {
+                let _ = fs::remove_file(&tmp_tar);
+                format!("gzip failed: {e}")
+            })?;
         let _ = fs::remove_file(&tmp_tar);
         if !gz.status.success() {
             return Err(String::from_utf8_lossy(&gz.stderr).trim().to_string());
@@ -3142,7 +3162,7 @@ pub async fn pull_oci_template_in(
     }
 
     if has_skopeo && has_umoci {
-        let work = Path::new("/tmp").join(format!("cero-oci-{}", std::process::id()));
+        let work = tmp_base.join(format!("cero-oci-{}", crate::auth::random_hex(8)));
         let _ = fs::remove_dir_all(&work);
         fs::create_dir_all(&work).map_err(|e| e.to_string())?;
         let oci_dir = work.join("img");
@@ -3155,7 +3175,10 @@ pub async fn pull_oci_template_in(
             ])
             .output()
             .await
-            .map_err(|e| format!("skopeo copy failed: {e}"))?;
+            .map_err(|e| {
+                let _ = fs::remove_dir_all(&work);
+                format!("skopeo copy failed: {e}")
+            })?;
         if !cp.status.success() {
             let _ = fs::remove_dir_all(&work);
             return Err(String::from_utf8_lossy(&cp.stderr).trim().to_string());
@@ -3170,7 +3193,10 @@ pub async fn pull_oci_template_in(
             ])
             .output()
             .await
-            .map_err(|e| format!("umoci unpack failed: {e}"))?;
+            .map_err(|e| {
+                let _ = fs::remove_dir_all(&work);
+                format!("umoci unpack failed: {e}")
+            })?;
         if !unpack.status.success() {
             let _ = fs::remove_dir_all(&work);
             return Err(String::from_utf8_lossy(&unpack.stderr).trim().to_string());
@@ -3187,7 +3213,10 @@ pub async fn pull_oci_template_in(
             ])
             .output()
             .await
-            .map_err(|e| format!("tar pack failed: {e}"))?;
+            .map_err(|e| {
+                let _ = fs::remove_dir_all(&work);
+                format!("tar pack failed: {e}")
+            })?;
         let _ = fs::remove_dir_all(&work);
         if !tar.status.success() {
             let _ = fs::remove_file(&dest);

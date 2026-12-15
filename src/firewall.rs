@@ -388,6 +388,9 @@ pub fn render_nftables_ruleset_v3(
                             let mut sub = base.clone();
                             sub.protocol = gr.protocol.clone();
                             sub.port = gr.ports.clone();
+                            if !gr.direction.is_empty() {
+                                sub.direction = gr.direction.clone();
+                            }
                             if !gr.action.is_empty() {
                                 sub.action = gr.action.clone();
                             }
@@ -426,8 +429,8 @@ pub fn render_nftables_ruleset_v3(
     let mut out = format!(
         "table inet cero_fw\ndelete table inet cero_fw\ntable bridge cero_fw_bridge\ndelete table bridge cero_fw_bridge\ntable inet cero_fw {{\n  chain input {{\n    type filter hook input priority 0; policy {policy_in_base};\n    iif \"lo\" accept\n    ct state established,related accept\n    tcp dport {{ 22, 8006 }} accept\n"
     );
-    for raw in rules.iter().filter(|r| r.enabled && (r.scope == "datacenter" || r.scope == "node") && r.direction == "IN") {
-        for r in expand_rules(raw) {
+    for raw in rules.iter().filter(|r| r.enabled && (r.scope == "datacenter" || r.scope == "node")) {
+        for r in expand_rules(raw).into_iter().filter(|r| r.direction == "IN") {
             for (addr_p, is_v6) in expand_addr_prefixes(&r.target_ip, "saddr", aliases, ipsets) {
                 let any_addr = addr_p.is_empty();
                 out.push_str(&format_nft_rule(&r, &addr_p, any_addr, is_v6, log_drop));
@@ -552,8 +555,8 @@ pub fn render_nftables_ruleset_v3(
     if opts.policy_out != "ACCEPT" {
         out.push_str("    oif \"lo\" accept\n    ct state established,related accept\n    tcp sport { 22, 8006 } accept\n");
     }
-    for raw in rules.iter().filter(|r| r.enabled && (r.scope == "datacenter" || r.scope == "node") && r.direction == "OUT") {
-        for r in expand_rules(raw) {
+    for raw in rules.iter().filter(|r| r.enabled && (r.scope == "datacenter" || r.scope == "node")) {
+        for r in expand_rules(raw).into_iter().filter(|r| r.direction == "OUT") {
             for (addr_p, is_v6) in expand_addr_prefixes(&r.target_ip, "daddr", aliases, ipsets) {
                 let any_addr = addr_p.is_empty();
                 out.push_str(&format_nft_rule(&r, &addr_p, any_addr, is_v6, log_drop));
@@ -1159,7 +1162,7 @@ mod tests {
                 protocol: "tcp".into(),
                 rules: vec![
                     FwGroupRule { direction: "IN".into(), action: "ACCEPT".into(), protocol: "tcp".into(), ports: "80,443".into(), comment: "".into() },
-                    FwGroupRule { direction: "IN".into(), action: "ACCEPT".into(), protocol: "udp".into(), ports: "443".into(), comment: "".into() },
+                    FwGroupRule { direction: "OUT".into(), action: "ACCEPT".into(), protocol: "udp".into(), ports: "443".into(), comment: "".into() },
                 ],
             }],
             &[],
@@ -1168,6 +1171,7 @@ mod tests {
         assert!(node_macro_txt.contains("tcp dport { 53 } accept"));
         assert!(node_macro_txt.contains("udp dport { 53 } accept"));
         assert!(node_macro_txt.contains("tcp dport { 80,443 } accept"));
+        assert!(node_macro_txt.contains("chain guest_tap200iall_out"));
         assert!(node_macro_txt.contains("udp dport { 443 } accept"));
     }
 }

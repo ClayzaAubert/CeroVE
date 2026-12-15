@@ -169,7 +169,11 @@ pub fn bootstrap_ceph_mon(public_network: &str) -> Result<String, String> {
     let net = if public_network.trim().is_empty() {
         format!("{ip}/24")
     } else {
-        public_network.trim().to_string()
+        let t = public_network.trim();
+        if !t.contains('/') || !t.chars().all(|c| c.is_ascii_hexdigit() || matches!(c, '.' | ':' | '/')) {
+            return Err("Invalid Ceph public_network CIDR".into());
+        }
+        t.to_string()
     };
     let _ = fs::create_dir_all("/etc/ceph");
     let conf = format!(
@@ -337,9 +341,8 @@ pub fn list_realms() -> Vec<AuthRealm> {
 }
 
 fn save_realms(list: &[AuthRealm]) -> Result<(), String> {
-    let _ = fs::create_dir_all("/etc/cero-ve");
     let json = serde_json::to_string_pretty(list).map_err(|e| e.to_string())?;
-    fs::write(REALMS_FILE, json).map_err(|e| e.to_string())
+    crate::auth::write_secret_file(std::path::Path::new(REALMS_FILE), &json)
 }
 
 pub fn add_realm(req: AddRealmRequest) -> Result<AuthRealm, String> {
@@ -398,9 +401,8 @@ pub fn save_acme_config(mut cfg: AcmeConfig) -> Result<AcmeConfig, String> {
     } else {
         "http-01".into()
     };
-    let _ = fs::create_dir_all("/etc/cero-ve");
     let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
-    fs::write(ACME_FILE, json).map_err(|e| e.to_string())?;
+    crate::auth::write_secret_file(std::path::Path::new(ACME_FILE), &json)?;
     Ok(cfg)
 }
 
