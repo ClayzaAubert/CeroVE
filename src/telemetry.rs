@@ -119,8 +119,13 @@ pub struct HistoryPoint {
 
 pub fn load_history_range(range: &str) -> Vec<HistoryPoint> {
     match range {
-        "day" | "week" => {
-            let max_age: u64 = if range == "week" { 7 * 86400 } else { 86400 };
+        "day" | "week" | "month" | "year" => {
+            let max_age: u64 = match range {
+                "week" => 7 * 86400,
+                "month" => 30 * 86400,
+                "year" => 365 * 86400,
+                _ => 86400,
+            };
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())

@@ -89,7 +89,7 @@ pub fn pool_root_checked(storage_id: Option<&str>) -> Result<std::path::PathBuf,
 }
 
 pub fn is_shared_storage_kind(kind: &str) -> bool {
-    matches!(kind, "nfs" | "cifs" | "rbd")
+    matches!(kind, "nfs" | "cifs" | "rbd" | "cephfs")
 }
 
 pub fn is_shared_storage(storage_id: &str) -> bool {
@@ -125,11 +125,11 @@ pub fn is_shared_volume_path(path: &str) -> bool {
     is_shared_volume_path_in_pools(path, &load_custom_pools())
 }
 
-/// Ensures all enabled remote storage pools (NFS/CIFS) present in storage.json are mounted locally.
+/// Ensures all enabled remote storage pools (NFS/CIFS/CephFS) present in storage.json are mounted locally.
 pub fn ensure_remote_pools_mounted() -> usize {
     let mut mounted = 0usize;
     for p in load_custom_pools() {
-        if !p.enabled || !matches!(p.kind.as_str(), "nfs" | "cifs") || p.mountpoint.trim().is_empty() {
+        if !p.enabled || !matches!(p.kind.as_str(), "nfs" | "cifs" | "cephfs") || p.mountpoint.trim().is_empty() {
             continue;
         }
         let already = Command::new("mountpoint")
@@ -149,6 +149,27 @@ pub fn ensure_remote_pools_mounted() -> usize {
                 .unwrap_or(false);
             if st {
                 persist_fstab_pool(&p.id, &format!("{} {} nfs defaults,_netdev 0 0 # cero-pool:{}", p.target, p.mountpoint, p.id));
+            }
+            st
+        } else if p.kind == "cephfs" {
+            let fs_name = p.id.strip_prefix("cephfs-").unwrap_or(&p.id);
+            let st = if Path::new("/etc/ceph/admin.secret").exists() {
+                let mon_host = fs::read_to_string("/etc/ceph/ceph.conf")
+                    .ok()
+                    .and_then(|c| c.lines().find_map(|l| l.trim().strip_prefix("mon host").and_then(|r| r.split('=').nth(1)).map(|s| s.trim().to_string())))
+                    .unwrap_or_default();
+                let src = if mon_host.is_empty() { ":/".to_string() } else { format!("{mon_host}:/") };
+                let opts = format!("name=admin,secretfile=/etc/ceph/admin.secret,fs={fs_name}");
+                Command::new("timeout")
+                    .args(["8", "mount", "-t", "ceph", &src, &p.mountpoint, "-o", &opts])
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+            if st {
+                persist_fstab_pool(&p.id, &format!(":/ {} ceph name=admin,secretfile=/etc/ceph/admin.secret,fs={fs_name},_netdev 0 0 # cero-pool:{}", p.mountpoint, p.id));
             }
             st
         } else {
@@ -273,8 +294,8 @@ pub fn add_pool(req: AddPoolRequest) -> Result<StoragePool, String> {
         return Err("Cannot overwrite built-in 'local' pool".into());
     }
     let kind = match req.kind.trim() {
-        "dir" | "nfs" | "cifs" | "zfs" | "lvmthin" | "rbd" => req.kind.trim().to_string(),
-        _ => return Err("Storage type must be dir, nfs, cifs, zfs, lvmthin, or rbd".into()),
+        "dir" | "nfs" | "cifs" | "zfs" | "lvmthin" | "rbd" | "cephfs" => req.kind.trim().to_string(),
+        _ => return Err("Storage type must be dir, nfs, cifs, zfs, lvmthin, rbd, or cephfs".into()),
     };
     let target = req.target.trim().to_string();
     if target.is_empty() || target.contains('\n') || target.contains('\r') || target.chars().any(char::is_whitespace) {
@@ -345,6 +366,10 @@ pub fn add_pool(req: AddPoolRequest) -> Result<StoragePool, String> {
         }
         "zfs" => format!("/{target}"),
         "rbd" => format!("rbd:{target}"),
+        "cephfs" => {
+            fs::create_dir_all(&target).map_err(|e| format!("Failed creating CephFS dir {target}: {e}"))?;
+            target.clone()
+        }
         _ => format!("/dev/{target}"),
     };
 
@@ -395,7 +420,7 @@ pub fn delete_pool(id: &str) -> Result<(), String> {
     }
     let mut list = load_custom_pools();
     if let Some(pool) = list.iter().find(|p| p.id == id) {
-        if (pool.kind == "nfs" || pool.kind == "cifs") && Path::new(&pool.mountpoint).exists() {
+        if (pool.kind == "nfs" || pool.kind == "cifs" || pool.kind == "cephfs") && Path::new(&pool.mountpoint).exists() {
             let _ = Command::new("umount").arg(&pool.mountpoint).status();
             remove_fstab_pool(id);
         }
@@ -480,6 +505,26 @@ pub fn create_zfs_snapshot(dataset: &str, snap: &str) -> Result<String, String> 
     Ok(format!("Created ZFS snapshot '{target}'"))
 }
 
+pub fn zfs_snapshot_action(target: &str, action: &str) -> Result<String, String> {
+    let (ds, snap) = target.trim().split_once('@').ok_or_else(|| "Invalid ZFS snapshot target (dataset@snap)".to_string())?;
+    let ds_clean = ds.trim();
+    if ds_clean.is_empty() || !ds_clean.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.')) {
+        return Err("Invalid ZFS dataset".into());
+    }
+    let snap_clean = sanitize_tag(snap)?;
+    let full = format!("{ds_clean}@{snap_clean}");
+    let args: Vec<&str> = match action {
+        "rollback" => vec!["rollback", "-r", &full],
+        "delete" => vec!["destroy", &full],
+        _ => return Err("ZFS snapshot action must be rollback or delete".into()),
+    };
+    let out = Command::new("zfs").args(&args).output().map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(format!("ZFS snapshot '{full}' {action} ok"))
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct LvmThinView {
     pub vg: String,
@@ -488,14 +533,27 @@ pub struct LvmThinView {
     pub data_pct: String,
 }
 
-pub fn create_zfs_pool(name: &str, raid_level: &str, devices: &[String]) -> Result<String, String> {
+pub fn create_zfs_pool_opts(name: &str, raid_level: &str, devices: &[String], ashift: Option<u8>, compression: Option<&str>) -> Result<String, String> {
     let clean = sanitize_tag(name)?;
     if devices.is_empty() {
         return Err("Select at least one block device".into());
     }
-    let mut args = vec!["create".to_string(), "-f".to_string(), clean.clone()];
+    let ashift_s = ashift.unwrap_or(12).clamp(9, 16).to_string();
+    let comp = match compression.unwrap_or("lz4") {
+        c @ ("on" | "off" | "lz4" | "zstd" | "gzip") => c,
+        _ => "lz4",
+    };
+    let mut args = vec![
+        "create".to_string(),
+        "-f".to_string(),
+        "-o".to_string(),
+        format!("ashift={ashift_s}"),
+        "-O".to_string(),
+        format!("compression={comp}"),
+        clean.clone(),
+    ];
     match raid_level {
-        "mirror" | "raidz" | "raidz2" => args.push(raid_level.to_string()),
+        "mirror" | "raidz" | "raidz2" | "raidz3" => args.push(raid_level.to_string()),
         _ => {}
     }
     for d in devices {
@@ -511,7 +569,11 @@ pub fn create_zfs_pool(name: &str, raid_level: &str, devices: &[String]) -> Resu
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
-    Ok(format!("Created ZFS pool '{clean}' ({raid_level})"))
+    Ok(format!("Created ZFS pool '{clean}' ({raid_level}, ashift={ashift_s}, compression={comp})"))
+}
+
+pub fn create_zfs_pool(name: &str, raid_level: &str, devices: &[String]) -> Result<String, String> {
+    create_zfs_pool_opts(name, raid_level, devices, None, None)
 }
 
 pub fn list_lvm_thin() -> Vec<LvmThinView> {
@@ -704,7 +766,7 @@ pub fn provision_block_volume(storage_id: &str, vol_name: &str, size_gb: u64) ->
             segs.push(clean_vol);
             let ds = segs.join("/");
             let out = Command::new("zfs")
-                .args(["create", "-V", &format!("{gb}G"), &ds])
+                .args(["create", "-s", "-V", &format!("{gb}G"), &ds])
                 .output()
                 .map_err(|e| format!("zfs create zvol failed: {e}"))?;
             if !out.status.success() {
@@ -875,6 +937,7 @@ mod tests {
         assert!(is_shared_storage_kind("nfs"));
         assert!(is_shared_storage_kind("cifs"));
         assert!(is_shared_storage_kind("rbd"));
+        assert!(is_shared_storage_kind("cephfs"));
         assert!(!is_shared_storage_kind("dir"));
         assert!(!is_shared_storage_kind("zfs"));
         assert!(is_shared_volume_path_in_pools("/mnt/cero-storage/e2e-nfs/images/vm-120.qcow2", &pools));

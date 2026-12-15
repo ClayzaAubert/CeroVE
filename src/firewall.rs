@@ -21,6 +21,12 @@ pub struct FirewallRule {
     pub action: String,
     pub protocol: String,
     pub port: String,
+    #[serde(default)]
+    pub src_ip: String,
+    #[serde(default)]
+    pub src_port: String,
+    #[serde(default)]
+    pub log_level: String,
     pub comment: String,
     pub enabled: bool,
 }
@@ -41,6 +47,12 @@ pub struct AddFirewallRuleRequest {
     pub action: String,
     pub protocol: String,
     pub port: Option<String>,
+    #[serde(default)]
+    pub src_ip: Option<String>,
+    #[serde(default)]
+    pub src_port: Option<String>,
+    #[serde(default)]
+    pub log_level: Option<String>,
     pub comment: Option<String>,
 }
 
@@ -116,6 +128,9 @@ pub fn add_rule(req: AddFirewallRuleRequest) -> Result<Vec<FirewallRule>, String
         action: act,
         protocol: proto,
         port: req.port.unwrap_or_else(|| "any".into()),
+        src_ip: req.src_ip.unwrap_or_default().trim().to_string(),
+        src_port: req.src_port.unwrap_or_default().trim().to_string(),
+        log_level: req.log_level.unwrap_or_default().trim().to_string(),
         comment: req.comment.unwrap_or_default(),
         enabled: true,
     });
@@ -349,7 +364,7 @@ pub fn render_nftables_ruleset_v3(
     guest_opts: &std::collections::BTreeMap<String, GuestFwOptions>,
 ) -> String {
     if !opts.enabled {
-        return "table inet cero_fw\ndelete table inet cero_fw\n".into();
+        return "table inet cero_fw\ndelete table inet cero_fw\ntable bridge cero_fw_bridge\ndelete table bridge cero_fw_bridge\n".into();
     }
 
     let scope_iface_pattern = |scope: &str| -> Option<String> {
@@ -423,7 +438,7 @@ pub fn render_nftables_ruleset_v3(
     let policy_out_base = if opts.policy_out == "DROP" { "drop" } else { "accept" };
     let log_drop = !opts.log_level.eq_ignore_ascii_case("nolog");
 
-    // Key: (is_wildcard, if_match_pattern, chain_iface_id, dir_tag) — exact NICs jump before wildcards
+    // Key: (is_wildcard, if_match_pattern, chain_iface_id, dir_tag) - exact NICs jump before wildcards
     let mut guest_chains: std::collections::BTreeMap<(bool, String, String, String), Vec<String>> = std::collections::BTreeMap::new();
 
     let mut out = format!(
@@ -576,7 +591,7 @@ pub fn render_nftables_ruleset_v3(
         }
         out.push_str("  }\n");
     }
-    out.push_str("}\ntable bridge cero_fw_bridge {\n  chain forward {\n    type filter hook forward priority 0; policy accept;\n");
+    out.push_str("}\ntable bridge cero_fw_bridge {\n  chain forward {\n    type filter hook forward priority 0; policy accept;\n    ct state established,related accept\n");
     for ((_, match_if, chain_if, dir_tag), _) in &guest_chains {
         let hook_if = if dir_tag == "in" { "oifname" } else { "iifname" };
         out.push_str(&format!("    {hook_if} \"{match_if}\" jump guest_{chain_if}_{dir_tag}\n"));
@@ -598,24 +613,36 @@ fn format_nft_rule(r: &FirewallRule, prefix: &str, any_addr: bool, is_v6: bool, 
         return String::new();
     }
     let verdict = r.action.to_lowercase();
-    let log_prefix = if log_drop && matches!(verdict.as_str(), "drop" | "reject") {
+    let rule_log = r.log_level.trim();
+    let log_active = if !rule_log.is_empty() { rule_log != "nolog" } else { log_drop && matches!(verdict.as_str(), "drop" | "reject") };
+    let log_prefix = if log_active {
         "limit rate 5/second log prefix \"cero_fw DROP: \" "
     } else {
         ""
     };
     let port: String = r.port.chars().filter(|c| !c.is_whitespace()).collect();
+    let sport: String = r.src_port.chars().filter(|c| !c.is_whitespace()).collect();
+    let sp_clause = if (r.protocol == "tcp" || r.protocol == "udp")
+        && !sport.is_empty()
+        && sport != "any"
+        && sport.chars().all(|c| c.is_ascii_digit() || c == ',' || c == '-')
+    {
+        format!("{} sport {{ {} }} ", r.protocol, sport)
+    } else {
+        String::new()
+    };
     if (r.protocol == "tcp" || r.protocol == "udp")
         && !port.is_empty()
         && port != "any"
         && port.chars().all(|c| c.is_ascii_digit() || c == ',' || c == '-')
     {
-        format!("    {prefix}{} dport {{ {} }} {log_prefix}{verdict}\n", r.protocol, port)
+        format!("    {prefix}{sp_clause}{} dport {{ {} }} {log_prefix}{verdict}\n", r.protocol, port)
     } else if r.protocol == "icmp" {
         format!("    {prefix}ip protocol icmp {log_prefix}{verdict}\n")
     } else if r.protocol == "icmpv6" {
         format!("    {prefix}ip6 nexthdr icmpv6 {log_prefix}{verdict}\n")
     } else {
-        format!("    {prefix}meta l4proto {} {log_prefix}{verdict}\n", r.protocol)
+        format!("    {prefix}{sp_clause}meta l4proto {} {log_prefix}{verdict}\n", r.protocol)
     }
 }
 
@@ -1016,6 +1043,9 @@ mod tests {
                     action: "DROP".into(),
                     protocol: "tcp".into(),
                     port: "8080".into(),
+                    src_ip: "".into(),
+                    src_port: "".into(),
+                    log_level: "".into(),
                     comment: "".into(),
                     enabled: true,
                 },
@@ -1030,6 +1060,9 @@ mod tests {
                     action: "ACCEPT".into(),
                     protocol: "tcp".into(),
                     port: "any".into(),
+                    src_ip: "".into(),
+                    src_port: "".into(),
+                    log_level: "".into(),
                     comment: "https".into(),
                     enabled: true,
                 },
@@ -1069,6 +1102,9 @@ mod tests {
                     action: "ACCEPT".into(),
                     protocol: "tcp".into(),
                     port: "443".into(),
+                    src_ip: "".into(),
+                    src_port: "".into(),
+                    log_level: "".into(),
                     comment: "mgmt".into(),
                     enabled: true,
                 },
@@ -1083,6 +1119,9 @@ mod tests {
                     action: "DROP".into(),
                     protocol: "tcp".into(),
                     port: "3306".into(),
+                    src_ip: "".into(),
+                    src_port: "".into(),
+                    log_level: "".into(),
                     comment: "block-mysql".into(),
                     enabled: true,
                 },
@@ -1136,6 +1175,9 @@ mod tests {
                     action: "ACCEPT".into(),
                     protocol: "tcp".into(),
                     port: "any".into(),
+                    src_ip: "".into(),
+                    src_port: "".into(),
+                    log_level: "".into(),
                     comment: "dns".into(),
                     enabled: true,
                 },
@@ -1150,6 +1192,9 @@ mod tests {
                     action: "ACCEPT".into(),
                     protocol: "tcp".into(),
                     port: "any".into(),
+                    src_ip: "".into(),
+                    src_port: "".into(),
+                    log_level: "".into(),
                     comment: "".into(),
                     enabled: true,
                 },
@@ -1173,5 +1218,21 @@ mod tests {
         assert!(node_macro_txt.contains("tcp dport { 80,443 } accept"));
         assert!(node_macro_txt.contains("chain guest_tap200iall_out"));
         assert!(node_macro_txt.contains("udp dport { 443 } accept"));
+        assert!(node_macro_txt.contains("ct state established,related accept"));
+
+        let disabled = render_nftables_ruleset_v2(
+            &[],
+            &[],
+            &[],
+            &[],
+            &FwOptions {
+                enabled: false,
+                policy_in: "ACCEPT".into(),
+                policy_out: "ACCEPT".into(),
+                log_level: "nolog".into(),
+            },
+        );
+        assert!(disabled.contains("delete table inet cero_fw"));
+        assert!(disabled.contains("delete table bridge cero_fw_bridge"));
     }
 }

@@ -339,13 +339,98 @@ pub fn create_cephfs(name: &str) -> Result<String, String> {
     }
     let _ = crate::storage_pools::add_pool(crate::storage_pools::AddPoolRequest {
         id: format!("cephfs-{clean}"),
-        kind: "dir".into(),
+        kind: "cephfs".into(),
         target: format!("/mnt/cero-cephfs/{clean}"),
         content: Some("iso, vztmpl, backups".into()),
         username: None,
         password: None,
     });
     Ok(format!("Created CephFS '{clean}' + MDS on {host}"))
+}
+
+pub fn delete_ceph_pool(name: &str) -> Result<String, String> {
+    let clean = sanitize_tag(name)?;
+    let _ = Command::new("ceph")
+        .args(["tell", "mon.*", "injectargs", "--mon-allow-pool-delete=true"])
+        .status();
+    let out = Command::new("ceph")
+        .args(["osd", "pool", "delete", &clean, &clean, "--yes-i-really-really-mean-it"])
+        .output()
+        .map_err(|e| format!("ceph pool delete failed: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    let _ = crate::storage_pools::delete_pool(&clean);
+    Ok(format!("Deleted Ceph pool '{clean}'"))
+}
+
+pub fn list_ceph_osds() -> Vec<serde_json::Value> {
+    let Ok(out) = Command::new("ceph").args(["osd", "tree", "-f", "json"]).output() else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    serde_json::from_slice::<serde_json::Value>(&out.stdout)
+        .ok()
+        .and_then(|v| v.get("nodes").and_then(|n| n.as_array()).cloned())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|n| n.get("type").and_then(|t| t.as_str()) == Some("osd"))
+        .collect()
+}
+
+pub async fn sync_ceph_to_cluster() -> Result<usize, String> {
+    let cluster = load_cluster().ok_or_else(|| "Cluster not configured".to_string())?;
+    if !std::path::Path::new("/etc/ceph/ceph.conf").exists() {
+        return Err("Bootstrap Ceph MON on primary first".into());
+    }
+    let local_host = fs::read_to_string("/etc/hostname")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "cerove".into());
+    let mut synced = 0usize;
+    for node in &cluster.nodes {
+        if node.name == local_host {
+            continue;
+        }
+        let host = node
+            .endpoint
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .to_string();
+        if host.is_empty() || host == "127.0.0.1" {
+            continue;
+        }
+        let _ = tokio::process::Command::new("ssh")
+            .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=accept-new", &format!("root@{host}"), "mkdir -p /etc/ceph /var/lib/ceph/bootstrap-osd"])
+            .status()
+            .await;
+        for (src, dst) in [
+            ("/etc/ceph/ceph.conf", "/etc/ceph/ceph.conf"),
+            ("/etc/ceph/ceph.client.admin.keyring", "/etc/ceph/ceph.client.admin.keyring"),
+            ("/etc/ceph/admin.secret", "/etc/ceph/admin.secret"),
+            ("/var/lib/ceph/bootstrap-osd/ceph.keyring", "/var/lib/ceph/bootstrap-osd/ceph.keyring"),
+        ] {
+            if std::path::Path::new(src).exists() {
+                let _ = tokio::process::Command::new("scp")
+                    .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=accept-new", src, &format!("root@{host}:{dst}")])
+                    .status()
+                    .await;
+            }
+        }
+        let _ = tokio::process::Command::new("ssh")
+            .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=accept-new", &format!("root@{host}"), "chmod 600 /etc/ceph/admin.secret /var/lib/ceph/bootstrap-osd/ceph.keyring 2>/dev/null || true; chown -R ceph:ceph /var/lib/ceph /etc/ceph 2>/dev/null || true"])
+            .status()
+            .await;
+        synced += 1;
+    }
+    Ok(synced)
 }
 
 // --- Corosync Quorum ---
@@ -397,7 +482,7 @@ pub fn render_corosync_conf() -> Result<String, String> {
         ));
     }
     if cluster.nodes.len() == 2 {
-        conf.push_str("}\n\nquorum {\n  provider: corosync_votequorum\n  two_node: 1\n}\n");
+        conf.push_str("}\n\nquorum {\n  provider: corosync_votequorum\n  two_node: 1\n  wait_for_all: 1\n}\n");
     } else {
         conf.push_str("}\n\nquorum {\n  provider: corosync_votequorum\n}\n");
     }

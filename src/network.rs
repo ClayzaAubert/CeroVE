@@ -25,6 +25,9 @@ pub struct NetInterfaceView {
 pub struct UpdateInterfaceRequest {
     pub cidr: Option<String>,
     pub gateway: Option<String>,
+    pub ipv6_cidr: Option<String>,
+    pub ipv6_gateway: Option<String>,
+    pub dhcp: Option<bool>,
     pub ports: Option<String>,
     pub vlan_aware: Option<bool>,
     pub autostart: Option<bool>,
@@ -38,6 +41,7 @@ pub struct CreateBridgeRequest {
     pub ports: Option<String>,
     pub cidr: Option<String>,
     pub gateway: Option<String>,
+    pub ipv6_cidr: Option<String>,
     pub vlan_aware: Option<bool>,
 }
 
@@ -48,6 +52,8 @@ pub struct CreateBondRequest {
     pub mode: Option<String>,
     pub cidr: Option<String>,
     pub gateway: Option<String>,
+    pub xmit_hash_policy: Option<String>,
+    pub lacp_rate: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -249,6 +255,12 @@ pub fn add_bridge(req: CreateBridgeRequest) -> Result<(), String> {
     if req.vlan_aware.unwrap_or(false) {
         stanza.push_str("    bridge-vlan-aware yes\n    bridge-vids 2-4094\n");
     }
+    if let Some(v6) = req.ipv6_cidr.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if !valid_token(v6) {
+            return Err("Invalid IPv6 CIDR address".into());
+        }
+        stanza.push_str(&format!("\niface {name} inet6 static\n    address {v6}\n"));
+    }
 
     let mut updated = existing;
     updated.push_str(&stanza);
@@ -295,6 +307,18 @@ pub fn add_bond(req: CreateBondRequest) -> Result<(), String> {
         stanza.push_str(&format!("iface {name} inet manual\n"));
     }
     stanza.push_str(&format!("    bond-slaves {slaves}\n    bond-miimon 100\n    bond-mode {mode}\n"));
+    if let Some(policy) = req.xmit_hash_policy.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if !matches!(policy, "layer2" | "layer2+3" | "layer3+4" | "encap2+3" | "encap3+4") {
+            return Err("Invalid bond-xmit-hash-policy".into());
+        }
+        stanza.push_str(&format!("    bond-xmit-hash-policy {policy}\n"));
+    }
+    if let Some(rate) = req.lacp_rate.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if !matches!(rate, "slow" | "fast" | "0" | "1") {
+            return Err("Invalid bond-lacp-rate".into());
+        }
+        stanza.push_str(&format!("    bond-lacp-rate {rate}\n"));
+    }
     fs::write(NET_STAGED, format!("{existing}{stanza}")).map_err(|e| e.to_string())
 }
 
@@ -368,7 +392,9 @@ pub fn update_interface(name: &str, req: UpdateInterfaceRequest) -> Result<(), S
         if t.starts_with(&format!("iface {clean} inet6 ")) {
             in_target = false;
             in_target_v6 = true;
-            kept_lines.push(line.to_string());
+            if req.ipv6_cidr.is_none() {
+                kept_lines.push(line.to_string());
+            }
             continue;
         }
         if t.starts_with(&format!("iface {clean} ")) {
@@ -378,7 +404,9 @@ pub fn update_interface(name: &str, req: UpdateInterfaceRequest) -> Result<(), S
             continue;
         }
         if in_target_v6 {
-            kept_lines.push(line.to_string());
+            if req.ipv6_cidr.is_none() {
+                kept_lines.push(line.to_string());
+            }
             if t.is_empty() || t.starts_with("auto ") || t.starts_with("iface ") || t.starts_with("source") {
                 in_target_v6 = false;
             }
@@ -415,6 +443,8 @@ pub fn update_interface(name: &str, req: UpdateInterfaceRequest) -> Result<(), S
             }
             new_stanza.push_str(&format!("    gateway {gw}\n"));
         }
+    } else if req.dhcp.unwrap_or(false) {
+        new_stanza.push_str(&format!("iface {clean} inet dhcp\n"));
     } else {
         new_stanza.push_str(&format!("iface {clean} inet manual\n"));
     }
@@ -452,6 +482,18 @@ pub fn update_interface(name: &str, req: UpdateInterfaceRequest) -> Result<(), S
     }
     if let Some(cmt) = req.comment.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.contains('\n') && !s.contains('\r')) {
         new_stanza.push_str(&format!("    # {cmt}\n"));
+    }
+    if let Some(v6) = req.ipv6_cidr.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if !valid_token(v6) {
+            return Err("Invalid IPv6 CIDR address".into());
+        }
+        new_stanza.push_str(&format!("\niface {clean} inet6 static\n    address {v6}\n"));
+        if let Some(gw6) = req.ipv6_gateway.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if !valid_token(gw6) {
+                return Err("Invalid IPv6 gateway address".into());
+            }
+            new_stanza.push_str(&format!("    gateway {gw6}\n"));
+        }
     }
 
     let mut result = kept_lines.join("\n");

@@ -5,8 +5,8 @@ use cero_core::auth::list_audit_log;
 use cero_core::backup::{create_ct_backup, create_vm_backup, list_backups, restore_backup};
 use cero_core::cluster::{load_cluster, migrate_ct_to_peer, migrate_vm_to_peer};
 use cero_core::kvm::{
-    list_vms, move_vm_disk, qmp_hotplug_memory, qmp_hotplug_vcpu, qmp_shutdown, qmp_simple_action,
-    start_vm, start_vm_with_incoming, stop_vm,
+    list_vms, move_vm_disk, qmp_hotplug_memory, qmp_hotplug_vcpu, qmp_nbd_export, qmp_nbd_stop,
+    qmp_shutdown, qmp_simple_action, start_vm, start_vm_with_incoming, stop_vm,
 };
 use cero_core::lxc::{clone_container, container_action, list_containers, resize_ct_disk};
 use cero_core::raid::list_disks_detailed;
@@ -42,14 +42,25 @@ async fn main() -> ExitCode {
         "storage" => handle_storage(&args[1..]),
         "backup" => handle_backup(&args[1..]).await,
         "cluster" => {
-            match load_cluster() {
-                Some(c) => {
-                    println!("Cluster: {} ({} nodes)", c.cluster_name, c.nodes.len());
-                    for n in c.nodes {
-                        println!("  - {} ({})", n.name, n.endpoint);
-                    }
+            if args.get(1).map(String::as_str) == Some("apply-synced") {
+                let mounts = ensure_remote_pools_mounted();
+                if cero_core::firewall::get_fw_options().enabled {
+                    let _ = cero_core::firewall::apply_nftables();
                 }
-                None => println!("Standalone node (no cluster configured)"),
+                if !cero_core::sdn::list_vnets().is_empty() {
+                    let _ = cero_core::sdn::apply_sdn();
+                }
+                println!("Applied synced cluster state ({mounts} pool(s) mounted)");
+            } else {
+                match load_cluster() {
+                    Some(c) => {
+                        println!("Cluster: {} ({} nodes)", c.cluster_name, c.nodes.len());
+                        for n in c.nodes {
+                            println!("  - {} ({})", n.name, n.endpoint);
+                        }
+                    }
+                    None => println!("Standalone node (no cluster configured)"),
+                }
             }
             Ok(())
         }
@@ -117,6 +128,20 @@ async fn handle_vm(args: &[String]) -> Result<(), String> {
             let port: u16 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(49152);
             start_vm_with_incoming(id, Some(port))?;
             println!("Started VM {id} incoming listener on TCP port {port}");
+            Ok(())
+        }
+        Some("nbd-export") => {
+            let id = parse_id(args.get(1))?;
+            let port: u16 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(50152);
+            let drives: Vec<String> = args.iter().skip(3).cloned().collect();
+            qmp_nbd_export(id, port, &drives).await?;
+            println!("Exported NBD drives on VM {id} port {port}");
+            Ok(())
+        }
+        Some("nbd-stop") => {
+            let id = parse_id(args.get(1))?;
+            qmp_nbd_stop(id).await?;
+            println!("Stopped NBD server on VM {id}");
             Ok(())
         }
         Some("hotplug") => {
@@ -260,7 +285,7 @@ fn parse_id(raw: Option<&String>) -> Result<u32, String> {
 
 fn print_help() {
     println!(
-        "cero v{} — Official Cero VE Administration CLI (replaces qm/pct/pvesm/pvecm)\n\n\
+        "cero v{} - Official Cero VE Administration CLI (replaces qm/pct/pvesm/pvecm)\n\n\
          Commands:\n\
          \x20 cero status\n\
          \x20 cero vm [list|start|stop|shutdown|pause|resume|reset|hibernate|move-disk|backup] ...\n\

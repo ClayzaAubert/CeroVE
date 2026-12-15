@@ -32,14 +32,51 @@ pub struct CloudInitConfig {
     pub searchdomain: String,
     #[serde(default)]
     pub custom_user_data: String,
+    #[serde(default)]
+    pub cicustom: String,
+    #[serde(default)]
+    pub ciupgrade: bool,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtraDiskMeta {
     #[serde(default)]
     pub storage: String,
     #[serde(default)]
     pub bus: String,
+    #[serde(default)]
+    pub volume_uri: String,
+    #[serde(default)]
+    pub cache: String,
+    #[serde(default = "default_true")]
+    pub discard: bool,
+    #[serde(default)]
+    pub iothread: bool,
+    #[serde(default = "default_true")]
+    pub backup: bool,
+    #[serde(default)]
+    pub ssd: bool,
+    #[serde(default)]
+    pub io_mbps: u64,
+    #[serde(default)]
+    pub io_iops: u64,
+}
+
+impl Default for ExtraDiskMeta {
+    fn default() -> Self {
+        Self {
+            storage: String::new(),
+            bus: String::new(),
+            volume_uri: String::new(),
+            cache: String::new(),
+            discard: true,
+            iothread: false,
+            backup: true,
+            ssd: false,
+            io_mbps: 0,
+            io_iops: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -721,11 +758,12 @@ pub fn query_qga_ips(id: u32) -> Vec<String> {
             }
             if let Some(addrs) = iface.get("ip-addresses").and_then(|v| v.as_array()) {
                 for a in addrs {
-                    if a.get("ip-address-type").and_then(|v| v.as_str()) == Some("ipv4") {
-                        if let Some(ip) = a.get("ip-address").and_then(|v| v.as_str()) {
-                            if !ip.starts_with("127.") {
-                                ips.push(ip.to_string());
-                            }
+                    let atype = a.get("ip-address-type").and_then(|v| v.as_str()).unwrap_or("");
+                    if let Some(ip) = a.get("ip-address").and_then(|v| v.as_str()) {
+                        if atype == "ipv4" && !ip.starts_with("127.") {
+                            ips.push(ip.to_string());
+                        } else if atype == "ipv6" && ip != "::1" && !ip.to_ascii_lowercase().starts_with("fe80:") {
+                            ips.push(ip.to_string());
                         }
                     }
                 }
@@ -733,6 +771,53 @@ pub fn query_qga_ips(id: u32) -> Vec<String> {
         }
     }
     ips
+    }
+}
+
+pub async fn qga_exec(id: u32, action: &str) -> Result<serde_json::Value, String> {
+    #[cfg(not(unix))]
+    {
+        let _ = (id, action);
+        return Err("QGA requires Linux".into());
+    }
+    #[cfg(unix)]
+    {
+        use tokio::io::AsyncReadExt;
+        let path = vm_qga_path(id);
+        if !path.exists() {
+            return Err(format!("QEMU Guest Agent socket not found for VM {id}"));
+        }
+        let Some(_qga_guard) = QgaBusyGuard::acquire_timeout(id, std::time::Duration::from_secs(2)).await else {
+            return Err("QEMU Guest Agent is busy".into());
+        };
+        let mut stream = connect_unix_async_timeout(&path, std::time::Duration::from_secs(2))
+            .await
+            .map_err(|e| format!("QGA connect failed: {e}"))?;
+        let cmd = match action {
+            "ping" => "{\"execute\":\"guest-ping\"}\n",
+            "shutdown" => "{\"execute\":\"guest-shutdown\",\"arguments\":{\"mode\":\"powerdown\"}}\n",
+            "reboot" => "{\"execute\":\"guest-shutdown\",\"arguments\":{\"mode\":\"reboot\"}}\n",
+            "fsfreeze" => "{\"execute\":\"guest-fsfreeze-freeze\"}\n",
+            "fsthaw" => "{\"execute\":\"guest-fsfreeze-thaw\"}\n",
+            "fstrim" => "{\"execute\":\"guest-fstrim\"}\n",
+            _ => return Err(format!("Unsupported QGA action '{action}'")),
+        };
+        stream.write_all(cmd.as_bytes()).await.map_err(|e| e.to_string())?;
+        let mut buf = [0u8; 4096];
+        match tokio::time::timeout(std::time::Duration::from_secs(3), stream.read(&mut buf)).await {
+            Ok(Ok(n)) if n > 0 => {
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                if let Some(res) = classify_qmp_reply_line(&raw) {
+                    return res;
+                }
+                Ok(serde_json::json!({ "ok": true, "raw": raw.trim() }))
+            }
+            Ok(Ok(_)) if matches!(action, "shutdown" | "reboot") => Ok(serde_json::json!({ "ok": true })),
+            Ok(Ok(_)) => Err("Empty QGA reply".into()),
+            Ok(Err(e)) => Err(format!("QGA read error: {e}")),
+            Err(_) if matches!(action, "shutdown" | "reboot") => Ok(serde_json::json!({ "ok": true })),
+            Err(_) => Err("QGA command timed out".into()),
+        }
     }
 }
 
@@ -769,6 +854,77 @@ pub async fn qga_fsfreeze(id: u32, freeze: bool) -> bool {
         _ => false,
     }
     }
+}
+
+#[cfg(unix)]
+pub async fn qmp_nbd_export(id: u32, port: u16, drive_ids: &[String]) -> Result<(), String> {
+    if drive_ids.is_empty() {
+        return Ok(());
+    }
+    let mut reader = qmp_connect_handshake(id).await?;
+    reader.get_mut().write_all(b"{\"execute\":\"query-block\"}\n").await.map_err(|e| e.to_string())?;
+    let _ = reader.get_mut().flush().await;
+    let blk_reply = qmp_read_reply(&mut reader, std::time::Duration::from_secs(5)).await?;
+    let mut node_map = std::collections::HashMap::<String, String>::new();
+    if let Some(arr) = blk_reply.as_array() {
+        for item in arr {
+            let dev = item.get("device").and_then(|v| v.as_str()).unwrap_or("");
+            let node = item.get("inserted").and_then(|i| i.get("node-name")).and_then(|v| v.as_str()).unwrap_or("");
+            if !dev.is_empty() && !node.is_empty() {
+                node_map.insert(dev.to_string(), node.to_string());
+            }
+        }
+    }
+    let start_cmd = format!(
+        "{{\"execute\":\"nbd-server-start\",\"arguments\":{{\"addr\":{{\"type\":\"inet\",\"data\":{{\"host\":\"127.0.0.1\",\"port\":\"{port}\"}}}}}}}}\n"
+    );
+    reader.get_mut().write_all(start_cmd.as_bytes()).await.map_err(|e| e.to_string())?;
+    let _ = reader.get_mut().flush().await;
+    let _ = qmp_read_reply(&mut reader, std::time::Duration::from_secs(5)).await?;
+
+    for dev in drive_ids {
+        let mut exported = false;
+        if let Some(node) = node_map.get(dev) {
+            let add_cmd = format!(
+                "{{\"execute\":\"block-export-add\",\"arguments\":{{\"id\":\"exp-{dev}\",\"type\":\"nbd\",\"node-name\":\"{node}\",\"name\":\"{dev}\",\"writable\":true}}}}\n"
+            );
+            reader.get_mut().write_all(add_cmd.as_bytes()).await.map_err(|e| e.to_string())?;
+            let _ = reader.get_mut().flush().await;
+            if qmp_read_reply(&mut reader, std::time::Duration::from_secs(5)).await.is_ok() {
+                exported = true;
+            }
+        }
+        if !exported {
+            let leg_cmd = format!(
+                "{{\"execute\":\"nbd-server-add\",\"arguments\":{{\"device\":\"{dev}\",\"name\":\"{dev}\",\"writable\":true}}}}\n"
+            );
+            reader.get_mut().write_all(leg_cmd.as_bytes()).await.map_err(|e| e.to_string())?;
+            let _ = reader.get_mut().flush().await;
+            let _ = qmp_read_reply(&mut reader, std::time::Duration::from_secs(5)).await?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub async fn qmp_nbd_export(id: u32, port: u16, drive_ids: &[String]) -> Result<(), String> {
+    let _ = (id, port, drive_ids);
+    Err("QMP requires Linux".into())
+}
+
+#[cfg(unix)]
+pub async fn qmp_nbd_stop(id: u32) -> Result<(), String> {
+    let mut reader = qmp_connect_handshake(id).await?;
+    reader.get_mut().write_all(b"{\"execute\":\"nbd-server-stop\"}\n").await.map_err(|e| e.to_string())?;
+    let _ = reader.get_mut().flush().await;
+    let _ = qmp_read_reply(&mut reader, std::time::Duration::from_secs(5)).await;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub async fn qmp_nbd_stop(id: u32) -> Result<(), String> {
+    let _ = id;
+    Err("QMP requires Linux".into())
 }
 
 pub async fn qmp_live_migrate(id: u32, target_uri: &str) -> Result<(), String> {
@@ -997,13 +1153,11 @@ pub async fn qmp_hotplug_memory(id: u32, memory_mb: u64) -> Result<String, Strin
     {
     let mb = memory_mb.clamp(256, 524_288);
     let bytes = mb * 1024 * 1024;
-    let mut stream = connect_unix_async_timeout(&vm_qmp_path(id), std::time::Duration::from_secs(3))
-        .await
-        .map_err(|e| format!("VM {id} is not running / QMP unavailable: {e}"))?;
-    let cmd = format!(
-        "{{\"execute\":\"qmp_capabilities\"}}\n{{\"execute\":\"balloon\",\"arguments\":{{\"value\":{bytes}}}}}\n"
-    );
-    stream.write_all(cmd.as_bytes()).await.map_err(|e| e.to_string())?;
+    let mut reader = qmp_connect_handshake(id).await?;
+    let cmd = format!("{{\"execute\":\"balloon\",\"arguments\":{{\"value\":{bytes}}}}}\n");
+    reader.get_mut().write_all(cmd.as_bytes()).await.map_err(|e| e.to_string())?;
+    let _ = reader.get_mut().flush().await;
+    let _ = qmp_read_reply(&mut reader, std::time::Duration::from_secs(3)).await?;
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut cfg = get_vm_config(id)?;
     cfg.memory_mb = mb;
@@ -1016,13 +1170,25 @@ pub async fn qmp_hotplug_vcpu(id: u32, cores: u32) -> Result<String, String> {
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut cfg = get_vm_config(id)?;
     let target = cores.clamp(1, 128);
-    if read_running_pid(id).is_some() && target > cfg.cores {
-        for idx in cfg.cores..target {
-            let _ = qmp_monitor_command(
-                id,
-                &format!("device_add host-x86_64-cpu,id=cpu{idx},socket-id=0,core-id={idx},thread-id=0"),
-            )
-            .await;
+    let sockets = cfg.sockets.max(1);
+    let max_cores = cfg.cores.max((16 / sockets).max(1)).min((128 / sockets).max(1));
+    let cur_total = sockets.saturating_mul(cfg.cores);
+    let dst_total = sockets.saturating_mul(target).min(sockets.saturating_mul(max_cores));
+    if read_running_pid(id).is_some() {
+        if dst_total > cur_total {
+            for idx in cur_total..dst_total {
+                let s_id = idx / max_cores;
+                let c_id = idx % max_cores;
+                let _ = qmp_monitor_command(
+                    id,
+                    &format!("device_add host-x86_64-cpu,id=cpu{idx},socket-id={s_id},core-id={c_id},thread-id=0"),
+                )
+                .await;
+            }
+        } else if dst_total < cur_total {
+            for idx in (dst_total..cur_total).rev() {
+                let _ = qmp_monitor_command(id, &format!("device_del cpu{idx}")).await;
+            }
         }
     }
     cfg.cores = target;
@@ -1171,9 +1337,42 @@ fn check_hmp_snap_output(out: &str) -> Result<String, String> {
 }
 
 pub async fn qmp_live_snapshot(id: u32, tag: &str) -> Result<String, String> {
+    qmp_live_snapshot_opts(id, tag, true).await
+}
+
+pub async fn qmp_live_snapshot_opts(id: u32, tag: &str, include_ram: bool) -> Result<String, String> {
     let clean = sanitize_tag(tag)?;
-    let out = qmp_monitor_command(id, &format!("savevm {clean}")).await?;
-    check_hmp_snap_output(&out)
+    if include_ram {
+        let out = qmp_monitor_command(id, &format!("savevm {clean}")).await?;
+        return check_hmp_snap_output(&out);
+    }
+    #[cfg(not(unix))]
+    {
+        return Err("QMP requires Linux".into());
+    }
+    #[cfg(unix)]
+    {
+        let cfg = get_vm_config(id)?;
+        let primary_drv = match cfg.disk_bus.as_str() {
+            "scsi" => "drive-scsi0",
+            "sata" => "drive-sata0",
+            _ => "drive-virtio0",
+        };
+        let mut drives = vec![primary_drv.to_string()];
+        for idx in 1..=cfg.extra_disks.len() {
+            drives.push(format!("drive-extra{idx}"));
+        }
+        let mut reader = qmp_connect_handshake(id).await?;
+        for drv in drives {
+            let cmd = format!(
+                "{{\"execute\":\"blockdev-snapshot-internal-sync\",\"arguments\":{{\"device\":\"{drv}\",\"name\":\"{clean}\"}}}}\n"
+            );
+            reader.get_mut().write_all(cmd.as_bytes()).await.map_err(|e| e.to_string())?;
+            let _ = reader.get_mut().flush().await;
+            let _ = qmp_read_reply(&mut reader, std::time::Duration::from_secs(10)).await?;
+        }
+        Ok(format!("Created disk-only live snapshot '{clean}' on VM {id}"))
+    }
 }
 
 pub async fn qmp_live_rollback(id: u32, tag: &str) -> Result<String, String> {
@@ -1295,6 +1494,7 @@ pub fn move_vm_disk_idx_offline(
             cfg.extra_disk_meta.push(ExtraDiskMeta {
                 storage: cfg.storage.clone(),
                 bus: "virtio".into(),
+                ..Default::default()
             });
         }
         cfg.extra_disk_meta[disk_idx - 1].storage = dst_pool.clone();
@@ -1447,6 +1647,7 @@ pub async fn move_vm_disk_live_opts(
             cfg.extra_disk_meta.push(ExtraDiskMeta {
                 storage: cfg.storage.clone(),
                 bus: "scsi".into(),
+                ..Default::default()
             });
         }
         cfg.extra_disk_meta[disk_idx - 1].storage = dst_pool.clone();
@@ -1953,6 +2154,10 @@ pub fn update_vm(id: u32, req: UpdateVmRequest) -> Result<VmConfig, String> {
         }
     }
     if let Some(sb) = req.secure_boot {
+        if sb && !cfg.secure_boot && read_running_pid(id).is_none() {
+            let _ = fs::remove_file(vm_efivars_path(id));
+            let _ = fs::remove_file(vm_efivars_legacy_path(id));
+        }
         cfg.secure_boot = sb;
     }
     if let Some(pr) = req.protection {
@@ -1986,6 +2191,14 @@ pub fn update_vm(id: u32, req: UpdateVmRequest) -> Result<VmConfig, String> {
         cfg.pending.insert("hardware".into(), format!("{}C / {} MiB / {} / {}", cfg.cores, cfg.memory_mb, cfg.bios, cfg.nic_model));
     }
 
+    let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
+    fs::write(vm_config_path(id), json).map_err(|e| e.to_string())?;
+    Ok(cfg)
+}
+
+pub fn revert_vm_pending(id: u32) -> Result<VmConfig, String> {
+    let mut cfg = get_vm_config(id)?;
+    cfg.pending.clear();
     let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
     fs::write(vm_config_path(id), json).map_err(|e| e.to_string())?;
     Ok(cfg)
@@ -2091,7 +2304,12 @@ pub fn start_vm_with_incoming(id: u32, incoming_port: Option<u16>) -> Result<(),
         }
     }
     if let Some(port) = incoming_port {
-        cmd.args(["-incoming", &format!("tcp:0:{port}")]);
+        let bind_host = if crate::system::get_datacenter_options().migration_type == "insecure" {
+            "0"
+        } else {
+            "127.0.0.1"
+        };
+        cmd.args(["-incoming", &format!("tcp:{bind_host}:{port}")]);
     }
 
     if Path::new("/dev/kvm").exists() {
@@ -2194,6 +2412,10 @@ pub fn start_vm_with_incoming(id: u32, incoming_port: Option<u16>) -> Result<(),
         }
     }
 
+    let dc_kbd = crate::system::get_datacenter_options().keyboard;
+    if !dc_kbd.is_empty() && dc_kbd != "en-us" {
+        cmd.args(["-k", &dc_kbd]);
+    }
     match cfg.display.as_str() {
         "virtio" => { cmd.args(["-vga", "virtio"]); }
         "qxl" => { cmd.args(["-vga", "qxl"]); }
@@ -2271,45 +2493,80 @@ pub fn start_vm_with_incoming(id: u32, incoming_port: Option<u16>) -> Result<(),
     }
 
     let mut ext_scsi_added = cfg.disk_bus == "scsi";
+    let mut ext_ahci_added = cfg.disk_bus == "sata";
     for (idx, _size) in cfg.extra_disks.iter().enumerate() {
         let (st, bus) = extra_disk_storage_and_bus(&cfg, idx);
         let d_idx = idx + 1;
-        let extra = vm_extra_disk_path_for(id, d_idx, &st);
-        let fallback_primary = vm_extra_disk_path_for(id, d_idx, &cfg.storage);
-        let fallback_local = images_dir().join(format!("vm-{id}-disk-{d_idx}.qcow2"));
-        let target_extra = if extra.exists() {
-            extra
-        } else if fallback_primary.exists() {
-            fallback_primary
+        let meta = cfg.extra_disk_meta.get(idx);
+        let blk_uri = meta.map(|m| m.volume_uri.as_str()).filter(|s| !s.is_empty());
+        let (file_str, fmt_str) = if let Some(uri) = blk_uri {
+            (uri.to_string(), "raw")
         } else {
-            fallback_local
-        };
-        if target_extra.exists() {
-            if bus == "scsi" {
-                let scsi_bus = if cfg.disk_bus == "scsi" { "scsihw0.0" } else {
-                    if !ext_scsi_added {
-                        cmd.args(["-device", "virtio-scsi-pci,id=scsihw_ext"]);
-                        ext_scsi_added = true;
-                    }
-                    "scsihw_ext.0"
-                };
-                cmd.args([
-                    "-drive",
-                    &format!("file={},format=qcow2,if=none,id=drive-extra{d_idx}", target_extra.display()),
-                    "-device",
-                    &format!("scsi-hd,bus={scsi_bus},drive=drive-extra{d_idx},id=extra-scsi{d_idx}"),
-                ]);
-            } else if bus == "sata" {
-                cmd.args([
-                    "-drive",
-                    &format!("file={},format=qcow2,if=ide", target_extra.display()),
-                ]);
+            let extra = vm_extra_disk_path_for(id, d_idx, &st);
+            let fallback_primary = vm_extra_disk_path_for(id, d_idx, &cfg.storage);
+            let fallback_local = images_dir().join(format!("vm-{id}-disk-{d_idx}.qcow2"));
+            let target_extra = if extra.exists() {
+                extra
+            } else if fallback_primary.exists() {
+                fallback_primary
             } else {
-                cmd.args([
-                    "-drive",
-                    &format!("file={},format=qcow2,if=virtio", target_extra.display()),
-                ]);
+                fallback_local
+            };
+            if !target_extra.exists() {
+                continue;
             }
+            (target_extra.to_string_lossy().to_string(), "qcow2")
+        };
+        let mut ext_opts = format!("file={file_str},format={fmt_str},if=none,id=drive-extra{d_idx}");
+        if meta.map(|m| m.discard).unwrap_or(true) {
+            ext_opts.push_str(",discard=unmap");
+        }
+        if let Some(cache) = meta.map(|m| m.cache.as_str()).filter(|c| matches!(*c, "none" | "writeback" | "writethrough" | "directsync")) {
+            ext_opts.push_str(&format!(",cache={cache}"));
+            if cache == "none" {
+                ext_opts.push_str(",aio=threads");
+            }
+        }
+        if let Some(mbps) = meta.map(|m| m.io_mbps).filter(|&v| v > 0) {
+            ext_opts.push_str(&format!(",throttling.bps-total={}", mbps * 1_048_576));
+        }
+        if let Some(iops) = meta.map(|m| m.io_iops).filter(|&v| v > 0) {
+            ext_opts.push_str(&format!(",throttling.iops-total={iops}"));
+        }
+        let is_ssd = meta.map(|m| m.ssd).unwrap_or(false);
+        let use_iot = meta.map(|m| m.iothread).unwrap_or(false) && cfg.iothread;
+        if bus == "scsi" {
+            let scsi_bus = if cfg.disk_bus == "scsi" { "scsihw0.0" } else {
+                if !ext_scsi_added {
+                    cmd.args(["-device", "virtio-scsi-pci,id=scsihw_ext"]);
+                    ext_scsi_added = true;
+                }
+                "scsihw_ext.0"
+            };
+            let mut dev_arg = format!("scsi-hd,bus={scsi_bus},drive=drive-extra{d_idx},id=extra-scsi{d_idx}");
+            if is_ssd {
+                dev_arg.push_str(",rotation_rate=1");
+            }
+            cmd.args(["-drive", &ext_opts, "-device", &dev_arg]);
+        } else if bus == "sata" {
+            let sata_bus = if cfg.disk_bus == "sata" { "ahci0" } else {
+                if !ext_ahci_added {
+                    cmd.args(["-device", "ahci,id=ahci_ext"]);
+                    ext_ahci_added = true;
+                }
+                "ahci_ext"
+            };
+            let mut dev_arg = format!("ide-hd,bus={sata_bus}.{},drive=drive-extra{d_idx},id=extra-sata{d_idx}", idx.min(5));
+            if is_ssd {
+                dev_arg.push_str(",rotation_rate=1");
+            }
+            cmd.args(["-drive", &ext_opts, "-device", &dev_arg]);
+        } else {
+            let mut dev_arg = format!("virtio-blk-pci,drive=drive-extra{d_idx},id=extra-virtio{d_idx}");
+            if use_iot {
+                dev_arg.push_str(",iothread=iothread0");
+            }
+            cmd.args(["-drive", &ext_opts, "-device", &dev_arg]);
         }
     }
 
@@ -2389,12 +2646,23 @@ pub fn start_vm_with_incoming(id: u32, incoming_port: Option<u16>) -> Result<(),
             ]);
         }
     }
-    for bdf in &cfg.pci_devices {
+    let mappings = list_mappings();
+    let local_host = fs::read_to_string("/etc/hostname").map(|s| s.trim().to_string()).unwrap_or_default();
+    let resolve_mapping = |raw: &str, expected_kind: &str| -> String {
+        if let Some(m) = mappings.iter().find(|m| m.kind == expected_kind && m.id == raw && (m.node.is_empty() || m.node == local_host)) {
+            m.device_id.clone()
+        } else {
+            raw.to_string()
+        }
+    };
+    for raw_pci in &cfg.pci_devices {
+        let bdf = resolve_mapping(raw_pci, "pci");
         cmd.args(["-device", &format!("vfio-pci,host={bdf}")]);
     }
     if !cfg.usb_devices.is_empty() {
         cmd.args(["-device", "qemu-xhci"]);
-        for usb in &cfg.usb_devices {
+        for raw_usb in &cfg.usb_devices {
+            let usb = resolve_mapping(raw_usb, "usb");
             if let Some((vid, pid)) = usb.split_once(':') {
                 cmd.args(["-device", &format!("usb-host,vendorid=0x{vid},productid=0x{pid}")]);
             }
@@ -2494,6 +2762,10 @@ fn apply_vm_cgroup_and_balloon(id: u32, cfg: &VmConfig) {
 }
 
 pub async fn qmp_shutdown(id: u32) -> Result<(), String> {
+    if get_vm_config(id).map(|c| c.agent).unwrap_or(false) && qga_exec(id, "shutdown").await.is_ok() {
+        let _ = fs::remove_file(vm_paused_path(id));
+        return Ok(());
+    }
     #[cfg(unix)]
     {
     if vm_qmp_path(id).exists() {
@@ -2560,7 +2832,7 @@ pub fn stop_vm(id: u32, force: bool) -> Result<(), String> {
 pub fn delete_vm(id: u32) -> Result<(), String> {
     if let Ok(cfg) = get_vm_config(id) {
         if cfg.protection {
-            return Err(format!("VM {id} is protected — disable Protection in Options before removing"));
+            return Err(format!("VM {id} is protected: disable Protection in Options before removing"));
         }
     }
     let _ = stop_vm(id, true);
@@ -2571,6 +2843,11 @@ pub fn delete_vm(id: u32) -> Result<(), String> {
         }
         let _ = fs::remove_file(vm_disk_path_for(id, &cfg.storage));
         for idx in 1..=cfg.extra_disks.len() {
+            if let Some(m) = cfg.extra_disk_meta.get(idx - 1) {
+                if !m.volume_uri.is_empty() {
+                    crate::storage_pools::destroy_block_volume(&m.volume_uri);
+                }
+            }
             let (st, _) = extra_disk_storage_and_bus(&cfg, idx - 1);
             let _ = fs::remove_file(vm_extra_disk_path_for(id, idx, &st));
             let _ = fs::remove_file(vm_extra_disk_path_for(id, idx, &cfg.storage));
@@ -2684,21 +2961,38 @@ pub fn parse_qemu_snapshots(output: &str) -> Vec<SnapshotInfo> {
 
 pub fn create_snapshot(id: u32, name: &str) -> Result<(), String> {
     let clean = sanitize_tag(name)?;
-    if let Ok(cfg) = get_vm_config(id) {
+    let cfg_opt = get_vm_config(id).ok();
+    if let Some(ref cfg) = cfg_opt {
         if !cfg.volume_uri.is_empty() {
             crate::storage_pools::block_volume_snapshot(&cfg.volume_uri, &clean, "create")?;
             return Ok(());
         }
     }
-    let disk = get_vm_config(id)
+    let disk = cfg_opt
+        .as_ref()
         .map(|c| vm_disk_path_for(id, &c.storage))
-        .unwrap_or_else(|_| vm_disk_path(id));
+        .unwrap_or_else(|| vm_disk_path(id));
     let out = Command::new("qemu-img")
         .args(["snapshot", "-c", &clean, &disk.to_string_lossy()])
         .output()
         .map_err(|e| e.to_string())?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    if let Some(ref cfg) = cfg_opt {
+        for idx in 1..=cfg.extra_disks.len() {
+            if let Some(m) = cfg.extra_disk_meta.get(idx - 1) {
+                if !m.volume_uri.is_empty() {
+                    let _ = crate::storage_pools::block_volume_snapshot(&m.volume_uri, &clean, "create");
+                    continue;
+                }
+            }
+            let (st, _) = extra_disk_storage_and_bus(cfg, idx - 1);
+            let ed = vm_extra_disk_path_for(id, idx, &st);
+            if ed.exists() {
+                let _ = Command::new("qemu-img").args(["snapshot", "-c", &clean, &ed.to_string_lossy()]).output();
+            }
+        }
     }
     let efi = vm_efivars_path(id);
     if efi.exists() {
@@ -2712,20 +3006,37 @@ pub fn rollback_snapshot(id: u32, name: &str) -> Result<(), String> {
         return Err("Stop the VM before rolling back a snapshot".into());
     }
     let clean = sanitize_tag(name)?;
-    if let Ok(cfg) = get_vm_config(id) {
+    let cfg_opt = get_vm_config(id).ok();
+    if let Some(ref cfg) = cfg_opt {
         if !cfg.volume_uri.is_empty() {
             return crate::storage_pools::block_volume_snapshot(&cfg.volume_uri, &clean, "rollback");
         }
     }
-    let disk = get_vm_config(id)
+    let disk = cfg_opt
+        .as_ref()
         .map(|c| vm_disk_path_for(id, &c.storage))
-        .unwrap_or_else(|_| vm_disk_path(id));
+        .unwrap_or_else(|| vm_disk_path(id));
     let out = Command::new("qemu-img")
         .args(["snapshot", "-a", &clean, &disk.to_string_lossy()])
         .output()
         .map_err(|e| e.to_string())?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    if let Some(ref cfg) = cfg_opt {
+        for idx in 1..=cfg.extra_disks.len() {
+            if let Some(m) = cfg.extra_disk_meta.get(idx - 1) {
+                if !m.volume_uri.is_empty() {
+                    let _ = crate::storage_pools::block_volume_snapshot(&m.volume_uri, &clean, "rollback");
+                    continue;
+                }
+            }
+            let (st, _) = extra_disk_storage_and_bus(cfg, idx - 1);
+            let ed = vm_extra_disk_path_for(id, idx, &st);
+            if ed.exists() {
+                let _ = Command::new("qemu-img").args(["snapshot", "-a", &clean, &ed.to_string_lossy()]).output();
+            }
+        }
     }
     let efi = vm_efivars_path(id);
     if efi.exists() {
@@ -2745,20 +3056,37 @@ pub fn delete_snapshot(id: u32, name: &str) -> Result<(), String> {
     let mut meta = load_snaps_meta(id);
     meta.retain(|s| s.tag != clean);
     let _ = fs::write(snaps_meta_path(id), serde_json::to_string_pretty(&meta).unwrap_or_default());
-    if let Ok(cfg) = get_vm_config(id) {
+    let cfg_opt = get_vm_config(id).ok();
+    if let Some(ref cfg) = cfg_opt {
         if !cfg.volume_uri.is_empty() {
             return crate::storage_pools::block_volume_snapshot(&cfg.volume_uri, &clean, "delete");
         }
     }
-    let disk = get_vm_config(id)
+    let disk = cfg_opt
+        .as_ref()
         .map(|c| vm_disk_path_for(id, &c.storage))
-        .unwrap_or_else(|_| vm_disk_path(id));
+        .unwrap_or_else(|| vm_disk_path(id));
     let out = Command::new("qemu-img")
         .args(["snapshot", "-d", &clean, &disk.to_string_lossy()])
         .output()
         .map_err(|e| e.to_string())?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    if let Some(ref cfg) = cfg_opt {
+        for idx in 1..=cfg.extra_disks.len() {
+            if let Some(m) = cfg.extra_disk_meta.get(idx - 1) {
+                if !m.volume_uri.is_empty() {
+                    let _ = crate::storage_pools::block_volume_snapshot(&m.volume_uri, &clean, "delete");
+                    continue;
+                }
+            }
+            let (st, _) = extra_disk_storage_and_bus(cfg, idx - 1);
+            let ed = vm_extra_disk_path_for(id, idx, &st);
+            if ed.exists() {
+                let _ = Command::new("qemu-img").args(["snapshot", "-d", &clean, &ed.to_string_lossy()]).output();
+            }
+        }
     }
     let efi = vm_efivars_path(id);
     if efi.exists() {
@@ -2797,12 +3125,59 @@ pub fn render_cloudinit_user_data(ci: &CloudInitConfig) -> String {
         let safe_pw = ci.password.replace(['\n', '\r'], "");
         out.push_str(&format!("chpasswd:\n  expire: false\n  list: |\n    {user}:{safe_pw}\n"));
     }
+    if ci.ciupgrade {
+        out.push_str("package_upgrade: true\n");
+    }
+    if !ci.cicustom.trim().is_empty() {
+        let raw_path = ci.cicustom.trim().trim_start_matches("local:snippets/");
+        let snip = Path::new("/var/lib/cero-ve/snippets").join(raw_path);
+        if !raw_path.contains("..") && snip.is_file() {
+            if let Ok(snippet_txt) = fs::read_to_string(&snip) {
+                out.push('\n');
+                out.push_str(snippet_txt.trim());
+                out.push('\n');
+            }
+        }
+    }
     if !ci.custom_user_data.trim().is_empty() {
         out.push('\n');
         out.push_str(ci.custom_user_data.trim());
         out.push('\n');
     }
     out
+}
+
+pub fn dump_cloudinit_config(id: u32) -> Result<serde_json::Value, String> {
+    let cfg = get_vm_config(id)?;
+    let ci = cfg.cloudinit.ok_or_else(|| format!("VM {id} has no Cloud-Init config yet"))?;
+    let user_data = render_cloudinit_user_data(&ci);
+    let safe_host = cfg.name.replace(['\n', '\r'], "");
+    let meta_data = format!("instance-id: cero-{id}\nlocal-hostname: {safe_host}\n");
+    let mac0 = if cfg.mac_addr.is_empty() { default_mac_for_id(id, 0) } else { cfg.mac_addr.clone() };
+    let has_v4 = !ci.ip_cidr.trim().is_empty();
+    let has_v6 = !ci.ipv6_cidr.trim().is_empty();
+    let mut network_config = format!(
+        "version: 2\nethernets:\n  net0:\n    match:\n      macaddress: \"{}\"\n    dhcp4: {}\n",
+        mac0.to_lowercase(),
+        if has_v4 { "false" } else { "true" }
+    );
+    if has_v6 {
+        network_config.push_str("    dhcp6: false\n");
+    }
+    if has_v4 || has_v6 {
+        network_config.push_str("    addresses:\n");
+        if has_v4 {
+            network_config.push_str(&format!("      - {}\n", ci.ip_cidr.trim()));
+        }
+        if has_v6 {
+            network_config.push_str(&format!("      - {}\n", ci.ipv6_cidr.trim()));
+        }
+    }
+    Ok(serde_json::json!({
+        "user_data": user_data,
+        "meta_data": meta_data,
+        "network_config": network_config,
+    }))
 }
 
 pub fn generate_cloudinit_iso(id: u32, ci: CloudInitConfig) -> Result<String, String> {
@@ -2970,61 +3345,73 @@ pub fn clone_vm_full_opts(
         .unwrap_or_else(|| src.storage.clone());
     let src_disk = vm_disk_path_for(source_id, &src.storage);
     let dst_disk = vm_disk_path_for(new_id, &dst_storage);
-    if !src_disk.exists() {
-        return Err(format!("Source disk for VM {source_id} not found"));
-    }
-    if let Some(parent) = dst_disk.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let src_s = src_disk.to_string_lossy().to_string();
-    let dst_s = dst_disk.to_string_lossy().to_string();
-    let out = if linked && src.storage == dst_storage {
-        Command::new("qemu-img")
-            .args([
-                "create",
-                "-f",
-                "qcow2",
-                "-F",
-                "qcow2",
-                "-b",
-                src_s.as_str(),
-                dst_s.as_str(),
-            ])
-            .output()
-            .map_err(|e| format!("qemu-img linked clone failed: {e}"))?
+    let src_input = if !src.volume_uri.is_empty() {
+        src.volume_uri.clone()
+    } else if src_disk.exists() {
+        src_disk.to_string_lossy().to_string()
     } else {
-        Command::new("qemu-img")
-            .args([
-                "convert",
-                "-O",
-                "qcow2",
-                src_s.as_str(),
-                dst_s.as_str(),
-            ])
-            .output()
-            .map_err(|e| format!("qemu-img convert failed: {e}"))?
+        return Err(format!("Source disk for VM {source_id} not found"));
     };
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-    }
     let mut cloned = src.clone();
     cloned.storage = dst_storage.clone();
+    if let Some(vol_uri) = crate::storage_pools::provision_block_volume(&dst_storage, &format!("vm-{new_id}-disk-0"), src.disk_gb)? {
+        if linked {
+            crate::storage_pools::destroy_block_volume(&vol_uri);
+            return Err("Linked clones are not supported on block storage pools".into());
+        }
+        let out = Command::new("qemu-img")
+            .args(["convert", "-O", "raw", &src_input, &vol_uri])
+            .output()
+            .map_err(|e| format!("qemu-img convert to block volume failed: {e}"))?;
+        if !out.status.success() {
+            crate::storage_pools::destroy_block_volume(&vol_uri);
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        cloned.volume_uri = vol_uri;
+    } else {
+        if let Some(parent) = dst_disk.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let dst_s = dst_disk.to_string_lossy().to_string();
+        let src_fmt = if !src.volume_uri.is_empty() { "raw" } else { "qcow2" };
+        let out = if linked && src.storage == dst_storage && src.volume_uri.is_empty() {
+            Command::new("qemu-img")
+                .args(["create", "-f", "qcow2", "-F", "qcow2", "-b", &src_input, &dst_s])
+                .output()
+                .map_err(|e| format!("qemu-img linked clone failed: {e}"))?
+        } else {
+            Command::new("qemu-img")
+                .args(["convert", "-f", src_fmt, "-O", "qcow2", &src_input, &dst_s])
+                .output()
+                .map_err(|e| format!("qemu-img convert failed: {e}"))?
+        };
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        cloned.volume_uri = String::new();
+    }
     // Clone extra disks too (1:1 Proxmox clone)
     let mut new_meta = Vec::new();
-    for (idx, _) in src.extra_disks.iter().enumerate() {
+    for (idx, sz_gb) in src.extra_disks.iter().enumerate() {
         let (st_i, bus_i) = extra_disk_storage_and_bus(&src, idx);
         let ed_dst_st = norm_target_storage.clone().unwrap_or(st_i.clone());
+        let src_blk = src.extra_disk_meta.get(idx).map(|m| m.volume_uri.as_str()).filter(|s| !s.is_empty());
         let src_e = vm_extra_disk_path_for(source_id, idx + 1, &st_i);
-        let dst_e = vm_extra_disk_path_for(new_id, idx + 1, &ed_dst_st);
-        if src_e.exists() {
-            if let Some(p) = dst_e.parent() {
-                let _ = fs::create_dir_all(p);
+        let src_ext_in = src_blk.map(String::from).unwrap_or_else(|| src_e.to_string_lossy().to_string());
+        let mut new_vol_uri = String::new();
+        if Path::new(&src_ext_in).exists() || src_blk.is_some() {
+            if let Ok(Some(vol_uri)) = crate::storage_pools::provision_block_volume(&ed_dst_st, &format!("vm-{new_id}-disk-{}", idx + 1), *sz_gb) {
+                let _ = Command::new("qemu-img").args(["convert", "-O", "raw", &src_ext_in, &vol_uri]).status();
+                new_vol_uri = vol_uri;
+            } else {
+                let dst_e = vm_extra_disk_path_for(new_id, idx + 1, &ed_dst_st);
+                if let Some(p) = dst_e.parent() {
+                    let _ = fs::create_dir_all(p);
+                }
+                let _ = Command::new("qemu-img").args(["convert", "-O", "qcow2", &src_ext_in, &dst_e.to_string_lossy()]).status();
             }
-            let _ = Command::new("qemu-img")
-                .args(["convert", "-O", "qcow2", &src_e.to_string_lossy(), &dst_e.to_string_lossy()])
-                .status();
         }
-        new_meta.push(ExtraDiskMeta { storage: ed_dst_st, bus: bus_i });
+        new_meta.push(ExtraDiskMeta { storage: ed_dst_st, bus: bus_i, volume_uri: new_vol_uri, ..Default::default() });
     }
     cloned.extra_disk_meta = new_meta;
     let src_efi_q = vm_efivars_path(source_id);
@@ -3088,33 +3475,41 @@ pub fn add_vm_disk_opts(
         .filter(|b| matches!(*b, "scsi" | "virtio" | "sata"))
         .unwrap_or(&cfg.disk_bus)
         .to_string();
-    let disk = vm_extra_disk_path_for(id, idx, &chosen_st);
-    if let Some(parent) = disk.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let out = Command::new("qemu-img")
-        .args([
-            "create",
-            "-f",
-            "qcow2",
-            &disk.to_string_lossy(),
-            &format!("{}G", size_gb.max(1)),
-        ])
-        .output()
-        .map_err(|e| format!("qemu-img create failed: {e}"))?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-    }
+    let volume_uri = if let Some(uri) = crate::storage_pools::provision_block_volume(&chosen_st, &format!("vm-{id}-disk-{idx}"), size_gb.max(1))? {
+        uri
+    } else {
+        let disk = vm_extra_disk_path_for(id, idx, &chosen_st);
+        if let Some(parent) = disk.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let out = Command::new("qemu-img")
+            .args([
+                "create",
+                "-f",
+                "qcow2",
+                &disk.to_string_lossy(),
+                &format!("{}G", size_gb.max(1)),
+            ])
+            .output()
+            .map_err(|e| format!("qemu-img create failed: {e}"))?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        String::new()
+    };
     while cfg.extra_disk_meta.len() < cfg.extra_disks.len() {
         cfg.extra_disk_meta.push(ExtraDiskMeta {
             storage: cfg.storage.clone(),
             bus: "virtio".into(),
+            ..Default::default()
         });
     }
     cfg.extra_disks.push(size_gb.max(1));
     cfg.extra_disk_meta.push(ExtraDiskMeta {
         storage: chosen_st,
         bus: chosen_bus,
+        volume_uri,
+        ..Default::default()
     });
     let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
     fs::write(vm_config_path(id), json).map_err(|e| e.to_string())?;
@@ -3129,6 +3524,11 @@ pub fn remove_vm_extra_disk(id: u32, idx: usize) -> Result<VmConfig, String> {
     let mut cfg = get_vm_config(id)?;
     if idx >= cfg.extra_disks.len() {
         return Err(format!("Extra disk index {idx} not found on VM {id}"));
+    }
+    if let Some(m) = cfg.extra_disk_meta.get(idx) {
+        if !m.volume_uri.is_empty() {
+            crate::storage_pools::destroy_block_volume(&m.volume_uri);
+        }
     }
     let total = cfg.extra_disks.len();
     let (rm_st, _) = extra_disk_storage_and_bus(&cfg, idx);

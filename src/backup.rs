@@ -15,6 +15,12 @@ pub struct BackupSchedule {
     pub id: u64,
     #[serde(default = "default_target_type")]
     pub target_type: String,
+    #[serde(default)]
+    pub node: Option<String>,
+    #[serde(default = "default_sel_mode")]
+    pub selection_mode: String,
+    #[serde(default)]
+    pub pool: Option<String>,
     pub vmid: Option<u32>,
     #[serde(default)]
     pub ct_name: Option<String>,
@@ -31,12 +37,18 @@ pub struct BackupSchedule {
     pub keep_weekly: usize,
     #[serde(default)]
     pub keep_monthly: usize,
+    #[serde(default)]
+    pub keep_yearly: usize,
     #[serde(default = "default_sched_mode")]
     pub mode: String,
     #[serde(default)]
     pub start_time: String,
     pub enabled: bool,
     pub last_run: u64,
+}
+
+fn default_sel_mode() -> String {
+    "include".into()
 }
 
 fn default_sched_mode() -> String {
@@ -59,6 +71,12 @@ fn default_zstd() -> String {
 #[derive(Debug, Deserialize)]
 pub struct AddScheduleRequest {
     pub target_type: Option<String>,
+    #[serde(default)]
+    pub node: Option<String>,
+    #[serde(default)]
+    pub selection_mode: Option<String>,
+    #[serde(default)]
+    pub pool: Option<String>,
     pub vmid: Option<u32>,
     pub ct_name: Option<String>,
     pub target_storage: Option<String>,
@@ -68,6 +86,8 @@ pub struct AddScheduleRequest {
     pub keep_daily: Option<usize>,
     pub keep_weekly: Option<usize>,
     pub keep_monthly: Option<usize>,
+    #[serde(default)]
+    pub keep_yearly: Option<usize>,
     #[serde(default)]
     pub mode: Option<String>,
     #[serde(default)]
@@ -471,6 +491,15 @@ pub async fn create_ct_backup_in(
     target_storage: Option<&str>,
     compression: &str,
 ) -> Result<String, String> {
+    create_ct_backup_opts(name, target_storage, compression, "snapshot").await
+}
+
+pub async fn create_ct_backup_opts(
+    name: &str,
+    target_storage: Option<&str>,
+    compression: &str,
+    mode: &str,
+) -> Result<String, String> {
     let clean = crate::kvm::sanitize_tag(name)?;
     ensure_dirs()?;
     let bdir = backups_dir_for(target_storage);
@@ -708,21 +737,29 @@ pub async fn create_ct_backup_in(
     let meta_str = meta_stage.to_string_lossy().to_string();
     let root_str = src_root.to_string_lossy().to_string();
     let mut t_args: Vec<&str> = vec!["--numeric-owner"];
+    if mounted_mps.is_empty() {
+        t_args.push("--one-file-system");
+    }
     if running_ct {
         t_args.extend(["--exclude=./proc/*", "--exclude=./sys/*", "--exclude=./dev/*", "--exclude=./run/*"]);
-    } else if mounted_mps.is_empty() {
-        t_args.push("--one-file-system");
     }
     t_args.extend([
         flag, "-cf", archive_str.as_str(),
         "-C", meta_str.as_str(), "./etc/vzdump/pct.conf",
         "-C", root_str.as_str(), ".",
     ]);
+    let suspended = running_ct && mode == "suspend";
+    if suspended {
+        let _ = tokio::process::Command::new("lxc-freeze").args(["-n", &clean]).status().await;
+    }
     let out = tokio::process::Command::new("tar")
         .args(&t_args)
         .output()
-        .await
-        .map_err(|e| format!("tar ct backup failed: {e}"))?;
+        .await;
+    if suspended {
+        let _ = tokio::process::Command::new("lxc-unfreeze").args(["-n", &clean]).status().await;
+    }
+    let out = out.map_err(|e| format!("tar ct backup failed: {e}"))?;
 
     for mp in mounted_mps.into_iter().rev() {
         let _ = tokio::process::Command::new("umount").arg(&mp).status().await;
@@ -733,9 +770,12 @@ pub async fn create_ct_backup_in(
     }
     let _ = fs::remove_dir_all(&meta_stage);
 
-    if !out.status.success() {
+    if !out.status.success() && out.status.code() != Some(1) {
         let _ = fs::remove_file(&archive_path);
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    if out.status.code() == Some(1) {
+        eprintln!("Warning: tar exited with code 1 (files changed during live CT backup '{}')", clean);
     }
     Ok(archive_name)
 }
@@ -763,6 +803,14 @@ pub async fn restore_backup_opts(
     name: &str,
     opts: RestoreOptions,
 ) -> Result<String, String> {
+    restore_backup_opts_ext(storage, name, opts).await.map(|(msg, _)| msg)
+}
+
+pub async fn restore_backup_opts_ext(
+    storage: Option<&str>,
+    name: &str,
+    opts: RestoreOptions,
+) -> Result<(String, Option<u32>), String> {
     let clean = sanitize_filename(name)?;
     let archive_path = backups_dir_for(storage).join(&clean);
     if !archive_path.exists() {
@@ -793,13 +841,14 @@ pub async fn restore_backup_opts(
             let _ = fs::remove_file(&target_copy);
             return Err("Backup decryption failed (wrong encryption key?)".into());
         }
-        let res = Box::pin(restore_backup_opts(storage, &tmp_name, opts)).await;
+        let res = Box::pin(restore_backup_opts_ext(storage, &tmp_name, opts)).await;
         let _ = fs::remove_file(&target_copy);
         return res;
     }
 
     if clean.ends_with(".vma") || clean.ends_with(".vma.zst") || clean.ends_with(".vma.gz") || clean.ends_with(".vma.lzo") {
         let msg = restore_proxmox_vma(&archive_path, &clean, opts.target_id).await?;
+        let mut restored_id = opts.target_id;
         // Apply post-restore overrides if requested
         let target_vm = if let Some(tid) = opts.target_id {
             get_vm_config(tid).ok()
@@ -807,6 +856,7 @@ pub async fn restore_backup_opts(
             list_vms().ok().and_then(|mut l| l.pop()).map(|v| v.config)
         };
         if let Some(mut cfg) = target_vm {
+            restored_id = Some(cfg.id);
             if let Some(n) = opts.target_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 cfg.name = n.to_string();
             }
@@ -818,7 +868,7 @@ pub async fn restore_backup_opts(
                 let _ = crate::kvm::move_vm_disk(cfg.id, dst_st);
             }
         }
-        return Ok(msg);
+        return Ok((msg, restored_id));
     }
 
     let zflag = if clean.ends_with(".gz") { "-z" } else { "--zstd" };
@@ -915,7 +965,7 @@ pub async fn restore_backup_opts(
         let _ = fs::remove_dir_all(&stage);
         fs::write(vm_config_path(new_id), serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
-        return Ok(format!("Restored VM {new_id} ('{}') from {clean}", cfg.name));
+        return Ok((format!("Restored VM {new_id} ('{}') from {clean}", cfg.name), Some(new_id)));
     }
 
     if clean.starts_with("cero-backup-ct-") {
@@ -928,7 +978,7 @@ pub async fn restore_backup_opts(
         if !out.status.success() {
             return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
         }
-        return Ok(format!("Restored LXC backup {clean}"));
+        return Ok((format!("Restored LXC backup {clean}"), opts.target_id));
     }
 
     // Proxmox vzdump-lxc-*.tar.{zst,gz,xz} or generic LXC rootfs archive
@@ -1024,6 +1074,15 @@ pub async fn restore_backup_opts(
         .or(peek_pct)
         .unwrap_or_default();
     let _ = fs::remove_dir_all(target_extract_dir.join("etc/vzdump"));
+
+    // Shift rootfs UIDs by +100000 when restoring an unprivileged LXC vzdump archive
+    let is_unpriv_pct = pct_raw.lines().any(|l| {
+        let t = l.trim();
+        t == "unprivileged: 1" || t.starts_with("lxc.idmap")
+    });
+    if is_unpriv_pct {
+        crate::lxc::shift_dir_uids(&target_extract_dir, 100_000);
+    }
 
     // Extract pct.conf mp0..mp7 directories into separate allocated .raw loop volumes before packing rootfs
     let mut restored_mp_lines: Vec<String> = Vec::new();
@@ -1137,6 +1196,10 @@ pub async fn restore_backup_opts(
         lines.push(format!("lxc.net.0.link = {br}"));
         cfg = format!("{}\n", lines.join("\n"));
     }
+    let restored_ctid = cfg
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("# cero-ctid:").and_then(|v| v.trim().parse::<u32>().ok()))
+        .or(opts.target_id);
     fs::write(ct_dir.join("config"), cfg).map_err(|e| format!("write lxc config failed: {e}"))?;
 
     let disk_note = if used_raw {
@@ -1147,7 +1210,7 @@ pub async fn restore_backup_opts(
     } else {
         String::new()
     };
-    Ok(format!("Restored LXC container '{ct_name}'{disk_note} from {clean}"))
+    Ok((format!("Restored LXC container '{ct_name}'{disk_note} from {clean}"), restored_ctid))
 }
 
 async fn peek_vzdump_pct_conf(archive_path: &Path) -> Option<String> {
@@ -1531,7 +1594,7 @@ pub fn delete_backup(name: &str) -> Result<(), String> {
 pub fn delete_backup_in_dir(dir: &Path, name: &str) -> Result<(), String> {
     let clean = sanitize_filename(name)?;
     if dir.join(format!("{clean}.protected")).exists() {
-        return Err(format!("Backup '{clean}' is protected — unlock it before deleting"));
+        return Err(format!("Backup '{clean}' is protected: unlock it before deleting"));
     }
     let _ = fs::remove_file(dir.join(format!("{clean}.notes")));
     fs::remove_file(dir.join(clean)).map_err(|e| e.to_string())
@@ -1638,6 +1701,17 @@ pub fn select_gfs_to_delete(
     keep_weekly: usize,
     keep_monthly: usize,
 ) -> Vec<String> {
+    select_gfs_to_delete_ext(entries, keep_last, keep_daily, keep_weekly, keep_monthly, 0)
+}
+
+pub fn select_gfs_to_delete_ext(
+    entries: &[BackupEntry],
+    keep_last: usize,
+    keep_daily: usize,
+    keep_weekly: usize,
+    keep_monthly: usize,
+    keep_yearly: usize,
+) -> Vec<String> {
     let mut sorted: Vec<&BackupEntry> = entries.iter().filter(|b| !b.protected).collect();
     sorted.sort_by(|a, b| b.modified_at.cmp(&a.modified_at));
 
@@ -1668,6 +1742,15 @@ pub fn select_gfs_to_delete(
         for b in &sorted {
             let ym = unix_year_month(b.modified_at);
             if months.len() < keep_monthly && months.insert(ym) {
+                keep_names.insert(b.name.clone());
+            }
+        }
+    }
+    if keep_yearly > 0 {
+        let mut years = std::collections::HashSet::new();
+        for b in &sorted {
+            let (y, _) = unix_year_month(b.modified_at);
+            if years.len() < keep_yearly && years.insert(y) {
                 keep_names.insert(b.name.clone());
             }
         }
@@ -1707,9 +1790,18 @@ pub fn add_schedule(req: AddScheduleRequest) -> Result<BackupSchedule, String> {
         "all" => "all".into(),
         _ => "vm".into(),
     };
+    let sel_mode = match req.selection_mode.as_deref() {
+        Some("all") => "all",
+        Some("pool") => "pool",
+        _ => "include",
+    }
+    .to_string();
     let item = BackupSchedule {
         id,
         target_type: ttype,
+        node: req.node.and_then(|s| crate::kvm::sanitize_tag(&s).ok()),
+        selection_mode: sel_mode,
+        pool: req.pool.and_then(|s| crate::kvm::sanitize_tag(&s).ok()),
         vmid: req.vmid,
         ct_name: req.ct_name.and_then(|n| crate::kvm::sanitize_tag(&n).ok()),
         target_storage: req
@@ -1723,6 +1815,7 @@ pub fn add_schedule(req: AddScheduleRequest) -> Result<BackupSchedule, String> {
         keep_daily: req.keep_daily.unwrap_or(0).min(365),
         keep_weekly: req.keep_weekly.unwrap_or(0).min(52),
         keep_monthly: req.keep_monthly.unwrap_or(0).min(24),
+        keep_yearly: req.keep_yearly.unwrap_or(0).min(20),
         mode: match req.mode.as_deref() {
             Some("stop") => "stop".into(),
             Some("suspend") => "suspend".into(),
@@ -1764,34 +1857,42 @@ async fn execute_schedule(sched: &BackupSchedule, rcfg: &RemoteBackupConfig) -> 
     let st = Some(sched.target_storage.as_str());
     let mut errors: Vec<String> = Vec::new();
     let mut created_files: Vec<String> = Vec::new();
+    let pool_members: Option<(Vec<u32>, Vec<String>)> = if sched.selection_mode == "pool" {
+        sched.pool.as_deref().map(|pn| {
+            crate::auth::list_resource_pools()
+                .into_iter()
+                .find(|p| p.id == pn)
+                .map(|p| (p.vms, p.cts))
+                .unwrap_or_default()
+        })
+    } else {
+        None
+    };
     if sched.target_type == "ct" || sched.target_type == "all" {
-        let ct_targets: Vec<String> = match &sched.ct_name {
-            Some(n) => vec![n.clone()],
-            None => crate::lxc::list_containers()
+        let ct_targets: Vec<String> = match (&sched.ct_name, &pool_members) {
+            (Some(n), _) if sched.selection_mode != "all" => vec![n.clone()],
+            (_, Some((_, ct_names))) => ct_names.clone(),
+            _ => crate::lxc::list_containers()
                 .unwrap_or_default()
                 .into_iter()
                 .map(|c| c.name)
                 .collect(),
         };
         for ct in ct_targets {
-            let was_running = (sched.mode == "stop" || sched.mode == "suspend")
+            let was_running = sched.mode == "stop"
                 && crate::lxc::list_containers()
                     .unwrap_or_default()
                     .iter()
                     .any(|c| c.name == ct && c.state == "running");
-            if was_running && sched.mode == "stop" {
+            if was_running {
                 let _ = crate::lxc::container_action(&ct, "stop");
-            } else if was_running && sched.mode == "suspend" {
-                let _ = std::process::Command::new("lxc-freeze").args(["-n", &ct]).status();
             }
-            match create_ct_backup_in(&ct, st, &sched.compression).await {
+            match create_ct_backup_opts(&ct, st, &sched.compression, &sched.mode).await {
                 Ok(fname) => created_files.push(fname),
                 Err(e) => errors.push(format!("CT {ct}: {e}")),
             }
-            if was_running && sched.mode == "stop" {
+            if was_running {
                 let _ = crate::lxc::container_action(&ct, "start");
-            } else if was_running && sched.mode == "suspend" {
-                let _ = std::process::Command::new("lxc-unfreeze").args(["-n", &ct]).status();
             }
             if let Ok(all) = list_backups_in(st) {
                 let p_vzdump = format!("vzdump-lxc-{ct}-");
@@ -1800,12 +1901,13 @@ async fn execute_schedule(sched: &BackupSchedule, rcfg: &RemoteBackupConfig) -> 
                     .into_iter()
                     .filter(|b| b.name.starts_with(&p_vzdump) || b.name.starts_with(&p_cero))
                     .collect();
-                let to_del = select_gfs_to_delete(
+                let to_del = select_gfs_to_delete_ext(
                     &matching,
                     sched.keep_last,
                     sched.keep_daily,
                     sched.keep_weekly,
                     sched.keep_monthly,
+                    sched.keep_yearly,
                 );
                 for old_name in to_del {
                     let _ = delete_backup_in(st, &old_name);
@@ -1814,9 +1916,15 @@ async fn execute_schedule(sched: &BackupSchedule, rcfg: &RemoteBackupConfig) -> 
         }
     }
     if sched.target_type != "ct" {
-        let targets: Vec<u32> = match sched.vmid {
-            Some(id) => vec![id],
-            None => list_vms()
+        let targets: Vec<u32> = match (sched.vmid, &pool_members) {
+            (Some(id), _) if sched.selection_mode != "all" => vec![id],
+            (_, Some((vm_ids, _))) => list_vms()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|v| vm_ids.contains(&v.config.id))
+                .map(|v| v.config.id)
+                .collect(),
+            _ => list_vms()
                 .unwrap_or_default()
                 .into_iter()
                 .map(|v| v.config.id)
@@ -1833,12 +1941,13 @@ async fn execute_schedule(sched: &BackupSchedule, rcfg: &RemoteBackupConfig) -> 
                     .into_iter()
                     .filter(|b| b.name.starts_with(&prefix))
                     .collect();
-                let to_del = select_gfs_to_delete(
+                let to_del = select_gfs_to_delete_ext(
                     &matching,
                     sched.keep_last,
                     sched.keep_daily,
                     sched.keep_weekly,
                     sched.keep_monthly,
+                    sched.keep_yearly,
                 );
                 for old_name in to_del {
                     let _ = delete_backup_in(st, &old_name);
@@ -1894,11 +2003,19 @@ pub async fn run_schedule_now(id: u64) -> Result<String, String> {
 pub async fn run_due_schedules() {
     let mut list = list_schedules();
     let now = now_secs();
+    let local_host = fs::read_to_string("/etc/hostname")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "cerove".into());
     let mut changed = false;
     let rcfg = get_remote_backup_config();
     for sched in &mut list {
         if !sched.enabled {
             continue;
+        }
+        if let Some(ref target_node) = sched.node {
+            if !target_node.trim().is_empty() && target_node.trim() != local_host {
+                continue;
+            }
         }
         if !schedule_is_due(now, sched.last_run, sched.interval_hours, &sched.start_time) {
             continue;
@@ -2126,8 +2243,15 @@ fn parse_vma_qemu_conf(vmid: u32, filename: &str, conf: &str, disk_bytes: u64) -
     let mut memory_mb = 2048u64;
     let mut bios = "seabios".to_string();
     let mut machine = "q35".to_string();
+    let mut disk_bus = "virtio".to_string();
     let mut bridge = "vmbr0".to_string();
+    let mut vlan: Option<u16> = None;
+    let mut net0_rate_mbps: u32 = 0;
     let mut onboot = false;
+    let mut tpm2 = false;
+    let mut secure_boot = false;
+    let mut agent = true;
+    let mut boot_order = "c".to_string();
     for line in conf.lines() {
         if let Some((k, v)) = line.trim().split_once(':') {
             let k = k.trim();
@@ -2138,14 +2262,35 @@ fn parse_vma_qemu_conf(vmid: u32, filename: &str, conf: &str, disk_bytes: u64) -
                 "sockets" => if let Ok(n) = v.parse::<u32>() { sockets = n.clamp(1, 4); },
                 "memory" => if let Ok(n) = v.parse::<u64>() { memory_mb = n.max(256); },
                 "bios" if v.eq_ignore_ascii_case("ovmf") => bios = "ovmf".into(),
-                "machine" if v.starts_with("pc") => machine = "pc".into(),
+                "machine" if v.starts_with("pc") && !v.contains("q35") => machine = "pc".into(),
+                "scsihw" if v.contains("scsi") => disk_bus = "scsi".into(),
+                "efidisk0" => {
+                    bios = "ovmf".into();
+                    if v.contains("pre-enrolled-keys=1") {
+                        secure_boot = true;
+                    }
+                }
+                "tpmstate0" => tpm2 = true,
+                "agent" => agent = !v.starts_with('0'),
+                "boot" => {
+                    if let Some(order) = v.split(',').find_map(|p| p.trim().strip_prefix("order=")) {
+                        if order.contains("ide") || order.contains("sata") || order.contains("cd") {
+                            boot_order = "dc".into();
+                        }
+                    }
+                }
                 "onboot" => onboot = v == "1",
                 "net0" => {
                     for kv in v.split(',') {
-                        if let Some(br) = kv.trim().strip_prefix("bridge=") {
+                        let kv = kv.trim();
+                        if let Some(br) = kv.strip_prefix("bridge=") {
                             if Path::new(&format!("/sys/class/net/{br}")).exists() {
                                 bridge = br.to_string();
                             }
+                        } else if let Some(tg) = kv.strip_prefix("tag=") {
+                            vlan = tg.trim().parse::<u16>().ok().filter(|n| (1..=4094).contains(n));
+                        } else if let Some(rt) = kv.strip_prefix("rate=") {
+                            net0_rate_mbps = rt.trim().parse::<u32>().unwrap_or(0);
                         }
                     }
                 }
@@ -2167,11 +2312,11 @@ fn parse_vma_qemu_conf(vmid: u32, filename: &str, conf: &str, disk_bytes: u64) -
         cpu_units: 1024,
         disk_gb: (disk_bytes / (1024 * 1024 * 1024)).max(1),
         storage: "local".into(),
-        disk_bus: "virtio".into(),
+        disk_bus,
         iso: None,
         bridge,
-        vlan: None,
-        net0_rate_mbps: 0,
+        vlan,
+        net0_rate_mbps,
         bios,
         machine,
         onboot,
@@ -2182,9 +2327,9 @@ fn parse_vma_qemu_conf(vmid: u32, filename: &str, conf: &str, disk_bytes: u64) -
         extra_disks: Vec::new(),
         extra_nics: Vec::new(),
         pci_devices: Vec::new(),
-        tpm2: false,
-        agent: true,
-        boot_order: "c".into(),
+        tpm2,
+        agent,
+        boot_order,
         display: "std".into(),
         usb_devices: Vec::new(),
         virtiofs_shares: Vec::new(),
@@ -2201,7 +2346,7 @@ fn parse_vma_qemu_conf(vmid: u32, filename: &str, conf: &str, disk_bytes: u64) -
         tags: Vec::new(),
         pending: std::collections::BTreeMap::new(),
         os_type: "linux".into(),
-        secure_boot: false,
+        secure_boot,
         protection: false,
         rng: true,
         tablet: true,

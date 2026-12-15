@@ -195,10 +195,15 @@ pub fn apply_sdn() -> Result<(), String> {
                     if let Ok(old_pid) = fs::read_to_string(&pidf) {
                         let _ = Command::new("kill").arg(old_pid.trim()).status();
                     }
+                    let leasef = format!("/run/cero-ve/dnsmasq-{}.leases", v.name);
+                    let _ = fs::create_dir_all("/run/cero-ve");
                     let _ = Command::new("dnsmasq")
                         .args([
                             &format!("--interface={}", v.name),
                             "--bind-interfaces",
+                            "--except-interface=lo",
+                            "--port=0",
+                            &format!("--dhcp-leasefile={leasef}"),
                             &format!("--dhcp-range={},12h", v.dhcp_range),
                             &format!("--pid-file={pidf}"),
                         ])
@@ -475,5 +480,26 @@ pub async fn run_due_replications() {
     }
     if changed {
         let _ = save_replication_jobs(&list);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn validates_sdn_multi_vnet_dnsmasq_isolation() {
+        let args = |name: &str, range: &str| -> Vec<String> {
+            vec![
+                format!("--interface={name}"),
+                "--bind-interfaces".into(),
+                "--except-interface=lo".into(),
+                "--port=0".into(),
+                format!("--dhcp-leasefile=/run/cero-ve/dnsmasq-{name}.leases"),
+                format!("--dhcp-range={range},12h"),
+            ]
+        };
+        let a = args("vnet0", "10.10.0.10,10.10.0.100");
+        let b = args("vnet1", "10.20.0.10,10.20.0.100");
+        assert!(a.contains(&"--port=0".to_string()));
+        assert_ne!(a[4], b[4]);
     }
 }

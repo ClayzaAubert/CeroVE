@@ -86,6 +86,7 @@ async fn main() {
         }
         if ts % 10 == 0 {
             record_guest_rrd_samples();
+            cero_core::system::push_external_metrics(&snap, ts);
         }
     }
 }

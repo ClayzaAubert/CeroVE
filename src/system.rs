@@ -189,7 +189,7 @@ pub fn apt_upgrade_status() -> (bool, Vec<String>) {
 pub async fn upgrade_apt_packages() -> Result<String, String> {
     let (already_running, _) = apt_upgrade_status();
     if already_running {
-        return Ok("Upgrade already in progress in background — watch live log below".into());
+        return Ok("Upgrade already in progress in background - watch live log below".into());
     }
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -495,7 +495,7 @@ pub fn render_prometheus_metrics() -> String {
     let cts = list_containers().unwrap_or_default();
     let vms_running = vms.iter().filter(|v| v.status == "running").count();
     let cts_running = cts.iter().filter(|c| c.state == "running").count();
-    format!(
+    let mut out = format!(
         "# HELP cero_cpu_usage_percent Host CPU usage percentage\n\
          # TYPE cero_cpu_usage_percent gauge\n\
          cero_cpu_usage_percent {}\n\
@@ -517,14 +517,109 @@ pub fn render_prometheus_metrics() -> String {
          # HELP cero_containers_running Running LXC containers\n\
          # TYPE cero_containers_running gauge\n\
          cero_containers_running {}\n",
-         t.cpu_usage_pct,
+        t.cpu_usage_pct,
         t.mem_used_bytes,
         t.mem_total_bytes,
         vms.len(),
         vms_running,
         cts.len(),
         cts_running
-    )
+    );
+    out.push_str("# HELP cero_guest_mem_used_bytes Guest used memory bytes\n# TYPE cero_guest_mem_used_bytes gauge\n");
+    for v in &vms {
+        let state = if v.status == "running" { 1 } else { 0 };
+        out.push_str(&format!(
+            "cero_guest_up{{kind=\"vm\",id=\"{}\",name=\"{}\"}} {}\ncero_guest_mem_used_bytes{{kind=\"vm\",id=\"{}\",name=\"{}\"}} {}\n",
+            v.config.id, v.config.name, state, v.config.id, v.config.name, v.mem_used_bytes
+        ));
+    }
+    for c in &cts {
+        let state = if c.state == "running" { 1 } else { 0 };
+        out.push_str(&format!(
+            "cero_guest_up{{kind=\"ct\",id=\"{}\",name=\"{}\"}} {}\ncero_guest_mem_used_bytes{{kind=\"ct\",id=\"{}\",name=\"{}\"}} {}\n",
+            c.ctid, c.name, state, c.ctid, c.name, c.memory_used_bytes
+        ));
+    }
+    out
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MetricServerConfig {
+    #[serde(default)]
+    pub kind: String, // "disabled" | "influxdb" | "graphite"
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub org: String,
+    #[serde(default)]
+    pub bucket: String,
+    #[serde(default)]
+    pub token: String,
+    #[serde(default)]
+    pub prefix: String,
+}
+
+const METRIC_SERVER_FILE: &str = "/etc/cero-ve/metric-server.json";
+
+pub fn get_metric_server_config() -> MetricServerConfig {
+    fs::read_to_string(METRIC_SERVER_FILE)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_metric_server_config(mut cfg: MetricServerConfig) -> Result<MetricServerConfig, String> {
+    cfg.kind = match cfg.kind.trim().to_lowercase().as_str() {
+        "influxdb" => "influxdb".into(),
+        "graphite" => "graphite".into(),
+        _ => "disabled".into(),
+    };
+    cfg.url = cfg.url.trim().to_string();
+    if cfg.kind != "disabled" && (cfg.url.is_empty() || cfg.url.chars().any(char::is_whitespace)) {
+        return Err("Metric server URL/host:port required".into());
+    }
+    let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
+    crate::auth::write_secret_file(Path::new(METRIC_SERVER_FILE), &json)?;
+    Ok(cfg)
+}
+
+pub fn push_external_metrics(snap: &crate::telemetry::NodeTelemetry, ts: u64) {
+    let cfg = get_metric_server_config();
+    if cfg.kind == "disabled" || cfg.url.is_empty() {
+        return;
+    }
+    if cfg.kind == "influxdb" && (cfg.url.starts_with("http://") || cfg.url.starts_with("https://")) {
+        let ep = format!(
+            "{}/api/v2/write?org={}&bucket={}&precision=s",
+            cfg.url.trim_end_matches('/'),
+            cfg.org.trim(),
+            cfg.bucket.trim()
+        );
+        let body = format!(
+            "cerove_host,host={} cpu_pct={},mem_used={},mem_total={},load1={} {}\n",
+            snap.hostname, snap.cpu_usage_pct, snap.mem_used_bytes, snap.mem_total_bytes, snap.load_avg[0], ts
+        );
+        let mut cmd = std::process::Command::new("curl");
+        cmd.args(["-s", "--max-time", "2", "-X", "POST", &ep, "-d", &body]);
+        if !cfg.token.trim().is_empty() {
+            cmd.args(["-H", &format!("Authorization: Token {}", cfg.token.trim())]);
+        }
+        let _ = cmd.output();
+    } else if cfg.kind == "graphite" {
+        if let Some((h, p)) = cfg.url.split_once(':') {
+            if let Ok(port) = p.parse::<u16>() {
+                if let Ok(mut sock) = std::net::TcpStream::connect((h, port)) {
+                    use std::io::Write;
+                    let pfx = if cfg.prefix.trim().is_empty() { "cerove" } else { cfg.prefix.trim() };
+                    let payload = format!(
+                        "{pfx}.{}.cpu {} {ts}\n{pfx}.{}.mem_used {} {ts}\n",
+                        snap.hostname, snap.cpu_usage_pct, snap.hostname, snap.mem_used_bytes
+                    );
+                    let _ = sock.write_all(payload.as_bytes());
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]

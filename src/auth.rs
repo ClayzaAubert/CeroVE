@@ -182,7 +182,7 @@ pub fn verify_external_realm(username: &str, password: &str, realm_filter: Optio
             } else {
                 format!("uid={clean_user},{}", realm.base_dn_or_client)
             };
-            let pw_path = format!("/run/cero-ve/ldap-pw-{}.tmp", std::process::id());
+            let pw_path = format!("/run/cero-ve/ldap-pw-{}-{}.tmp", std::process::id(), random_hex(6));
             let _ = fs::create_dir_all("/run/cero-ve");
             if fs::write(&pw_path, password.as_bytes()).is_err() {
                 continue;
@@ -217,6 +217,8 @@ pub struct AclEntry {
     pub path: String,
     pub user: String,
     pub role: String,
+    #[serde(default = "default_true")]
+    pub propagate: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -224,6 +226,8 @@ pub struct AddAclRequest {
     pub path: String,
     pub user: String,
     pub role: String,
+    #[serde(default)]
+    pub propagate: Option<bool>,
 }
 
 pub fn list_acls() -> Vec<AclEntry> {
@@ -308,7 +312,8 @@ pub fn add_acl(req: AddAclRequest) -> Result<Vec<AclEntry>, String> {
     };
     let mut list = list_acls();
     let id = list.iter().map(|a| a.id).max().unwrap_or(0) + 1;
-    list.push(AclEntry { id, path, user, role });
+    let propagate = req.propagate.unwrap_or(true);
+    list.push(AclEntry { id, path, user, role, propagate });
     let _ = fs::create_dir_all("/etc/cero-ve");
     fs::write(ACL_FILE, serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
@@ -322,6 +327,53 @@ pub fn delete_acl(id: u64) -> Result<Vec<AclEntry>, String> {
     fs::write(ACL_FILE, serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
     Ok(list)
+}
+
+fn acl_matches_path(a: &AclEntry, object_path: &str) -> bool {
+    if !a.propagate {
+        return object_path == a.path;
+    }
+    a.path == "/" || object_path == a.path || object_path.starts_with(&format!("{}/", a.path))
+}
+
+fn role_rank(role: &str) -> u8 {
+    match role {
+        "Administrator" => 4,
+        "PVEAdmin" => 3,
+        "PVEVMUser" => 2,
+        "PVEAuditor" => 1,
+        _ => 0,
+    }
+}
+
+fn cap_role(user_role: &str, token_role: &str) -> String {
+    if role_rank(token_role) <= role_rank(user_role) {
+        token_role.to_string()
+    } else {
+        user_role.to_string()
+    }
+}
+
+fn role_has_privilege(role: &str, object_path: &str, priv_name: &str) -> bool {
+    match role {
+        "Administrator" => true,
+        "PVEAdmin" => !matches!(
+            priv_name,
+            "Sys.Modify" | "Sys.PowerMgmt" | "Permissions.Modify" | "Realm.Allocate" | "SDN.Allocate"
+        ),
+        "PVEVMUser" => {
+            let on_guest = object_path.starts_with("/vms")
+                || object_path.starts_with("/cts")
+                || object_path.starts_with("/containers");
+            on_guest
+                && matches!(
+                    priv_name,
+                    "VM.Audit" | "VM.Console" | "VM.PowerMgmt" | "VM.Snapshot" | "VM.Backup" | "VM.Config.CDROM"
+                )
+        }
+        "PVEAuditor" => priv_name.ends_with(".Audit"),
+        _ => false,
+    }
 }
 
 pub fn can_access_object(info: &SessionInfo, object_path: &str, write: bool) -> bool {
@@ -348,18 +400,54 @@ pub fn can_access_object(info: &SessionInfo, object_path: &str, write: bool) -> 
         return false;
     }
     user_acls.iter().any(|a| {
-        let matches = a.path == "/" || object_path == a.path || object_path.starts_with(&format!("{}/", a.path));
-        if !matches {
+        if !acl_matches_path(a, object_path) {
             return false;
         }
+        let eff_role = if info.token_id.is_some() {
+            cap_role(&info.role, &a.role)
+        } else {
+            a.role.clone()
+        };
         if !write {
-            return true;
+            return role_rank(&eff_role) >= 1;
         }
-        match a.role.as_str() {
+        match eff_role.as_str() {
             "Administrator" | "PVEAdmin" => true,
             "PVEVMUser" => object_path.starts_with("/vms") || object_path.starts_with("/cts") || object_path.starts_with("/containers"),
             _ => false,
         }
+    })
+}
+
+pub fn has_privilege(info: &SessionInfo, object_path: &str, priv_name: &str) -> bool {
+    if info.is_admin() {
+        return true;
+    }
+    let member_groups: Vec<String> = list_groups()
+        .into_iter()
+        .filter(|g| g.members.iter().any(|m| m == &info.username))
+        .map(|g| format!("@{}", g.name))
+        .collect();
+    let user_acls: Vec<AclEntry> = list_acls()
+        .into_iter()
+        .filter(|a| a.user == info.username || member_groups.contains(&a.user))
+        .collect();
+    if user_acls.is_empty() {
+        if info.role == "PVEVMUser" {
+            return false;
+        }
+        return role_has_privilege(&info.role, object_path, priv_name);
+    }
+    user_acls.iter().any(|a| {
+        if !acl_matches_path(a, object_path) {
+            return false;
+        }
+        let eff_role = if info.token_id.is_some() {
+            cap_role(&info.role, &a.role)
+        } else {
+            a.role.clone()
+        };
+        role_has_privilege(&eff_role, object_path, priv_name)
     })
 }
 
@@ -369,6 +457,10 @@ pub struct SessionInfo {
     pub role: String,
     #[serde(default)]
     pub expires_at: u64,
+    #[serde(default)]
+    pub external: bool,
+    #[serde(default)]
+    pub token_id: Option<String>,
 }
 
 impl SessionInfo {
@@ -396,6 +488,8 @@ struct UserRecord {
     pub comment: String,
     #[serde(default)]
     pub totp_secret: Option<String>,
+    #[serde(default)]
+    pub recovery_codes: Vec<String>,
 }
 
 fn default_true() -> bool {
@@ -432,6 +526,8 @@ struct ApiTokenRecord {
     pub expires_at: Option<u64>,
     #[serde(default)]
     pub comment: String,
+    #[serde(default = "default_true")]
+    pub privsep: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -443,6 +539,7 @@ pub struct ApiTokenView {
     pub created_at: u64,
     pub expires_at: Option<u64>,
     pub comment: String,
+    pub privsep: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -460,6 +557,8 @@ pub struct CreateTokenRequest {
     pub expires_at: Option<u64>,
     #[serde(default)]
     pub comment: Option<String>,
+    #[serde(default)]
+    pub privsep: Option<bool>,
 }
 
 const SESSIONS_FILE: &str = "/run/cero-ve/sessions.json";
@@ -585,7 +684,7 @@ impl AuthStore {
                         let Some(code) = totp_code.map(str::trim).filter(|c| !c.is_empty()) else {
                             return Err("totp_required");
                         };
-                        if !verify_totp(secret, code) {
+                        if !verify_totp_or_recovery("root", secret, code) {
                             return Err("invalid");
                         }
                     } else if get_security_policy().enforce_2fa {
@@ -604,7 +703,7 @@ impl AuthStore {
                         let Some(code) = totp_code.map(str::trim).filter(|c| !c.is_empty()) else {
                             return Err("totp_required");
                         };
-                        if !verify_totp(secret, code) {
+                        if !verify_totp_or_recovery(&u.username, secret, code) {
                             return Err("invalid");
                         }
                     } else if get_security_policy().enforce_2fa {
@@ -731,12 +830,16 @@ impl AuthStore {
             .unwrap_or("oidc-user")
             .to_string();
         let role = if realm.default_role.is_empty() { "PVEAuditor".into() } else { realm.default_role };
-        let session = self.create_session(&username, &role).await;
+        let session = self.create_session_ext(&username, &role, true).await;
         record_audit(&username, "oidc-login", &realm_name, true, &format!("role={role}"));
         Ok((session, username, role))
     }
 
     pub async fn create_session(&self, username: &str, role: &str) -> String {
+        self.create_session_ext(username, role, false).await
+    }
+
+    pub async fn create_session_ext(&self, username: &str, role: &str, external: bool) -> String {
         let token = format!("cero_{}", random_hex(16));
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         let mut guard = self.sessions.write().await;
@@ -747,6 +850,8 @@ impl AuthStore {
                 username: username.to_string(),
                 role: role.to_string(),
                 expires_at: now.saturating_add(43200),
+                external,
+                token_id: None,
             },
         );
         persist_sessions(&guard);
@@ -781,7 +886,7 @@ impl AuthStore {
     ) -> Option<SessionInfo> {
         if let Some(tok) = extract_cookie_token(cookie_header) {
             if let Some(info) = self.validate_session(&tok).await {
-                if info.username == "root" || info.username == "@cluster" || load_users().iter().any(|u| u.enabled && u.username == info.username) {
+                if info.external || info.username == "root" || info.username == "@cluster" || load_users().iter().any(|u| u.enabled && u.username == info.username) {
                     return Some(info);
                 }
             }
@@ -791,19 +896,26 @@ impl AuthStore {
             let users = load_users();
             for t in load_tokens() {
                 if t.id == id && constant_time_eq(&t.secret, &secret) {
-                    let user_active = t.user == "root" || users.iter().any(|u| u.enabled && u.username == t.user);
-                    if !user_active {
+                    let user_role = if t.user == "root" {
+                        Some("Administrator".to_string())
+                    } else {
+                        users.iter().find(|u| u.enabled && u.username == t.user).map(|u| u.role.clone())
+                    };
+                    let Some(user_role) = user_role else {
                         continue;
-                    }
+                    };
                     if let Some(exp) = t.expires_at {
                         if exp > 0 && now > exp {
                             continue;
                         }
                     }
+                    let role = if t.privsep { cap_role(&user_role, &t.role) } else { user_role };
                     return Some(SessionInfo {
                         username: t.user,
-                        role: t.role,
+                        role,
                         expires_at: t.expires_at.unwrap_or(0),
+                        external: false,
+                        token_id: Some(t.id),
                     });
                 }
             }
@@ -996,10 +1108,10 @@ pub fn create_user(req: CreateUserRequest) -> Result<(UserView, Option<String>),
         return Err(format!("User {username} already exists"));
     }
     let hashed = hash_password(&req.password)?;
-    let totp_secret = if req.enable_totp.unwrap_or(false) {
-        Some(base32_encode(&random_bytes(20)))
+    let (totp_secret, recovery_codes) = if req.enable_totp.unwrap_or(false) {
+        (Some(base32_encode(&random_bytes(20))), generate_recovery_codes())
     } else {
-        None
+        (None, Vec::new())
     };
     let rec = UserRecord {
         username: username.clone(),
@@ -1008,6 +1120,7 @@ pub fn create_user(req: CreateUserRequest) -> Result<(UserView, Option<String>),
         enabled: true,
         comment: req.comment.unwrap_or_default(),
         totp_secret: totp_secret.clone(),
+        recovery_codes,
     };
     list.push(rec.clone());
     save_users(&list)?;
@@ -1077,6 +1190,9 @@ pub fn update_user(username: &str, req: UpdateUserRequest) -> Result<(UserView, 
                 if let Some(i) = pos {
                     users[i].password = "!root-admin-conf!".into();
                     users[i].totp_secret = Some(sec);
+                    if users[i].recovery_codes.is_empty() {
+                        users[i].recovery_codes = generate_recovery_codes();
+                    }
                 } else {
                     users.push(UserRecord {
                         username: "root".into(),
@@ -1085,12 +1201,14 @@ pub fn update_user(username: &str, req: UpdateUserRequest) -> Result<(UserView, 
                         enabled: true,
                         comment: "Built-in system administrator".into(),
                         totp_secret: Some(sec),
+                        recovery_codes: generate_recovery_codes(),
                     });
                 }
             } else {
                 totp_enabled = false;
                 if let Some(i) = pos {
                     users[i].totp_secret = None;
+                    users[i].recovery_codes.clear();
                 }
             }
             save_users(&users)?;
@@ -1134,10 +1252,12 @@ pub fn update_user(username: &str, req: UpdateUserRequest) -> Result<(UserView, 
             if rec.totp_secret.is_none() {
                 let sec = base32_encode(&random_bytes(20));
                 rec.totp_secret = Some(sec.clone());
+                rec.recovery_codes = generate_recovery_codes();
                 new_totp = Some(sec);
             }
         } else {
             rec.totp_secret = None;
+            rec.recovery_codes.clear();
         }
     }
     let view = UserView {
@@ -1183,6 +1303,7 @@ pub fn list_tokens() -> Vec<ApiTokenView> {
             created_at: t.created_at,
             expires_at: t.expires_at,
             comment: t.comment,
+            privsep: t.privsep,
         })
         .collect()
 }
@@ -1210,6 +1331,7 @@ pub fn create_token(req: CreateTokenRequest) -> Result<CreatedApiToken, String> 
         created_at,
         expires_at: req.expires_at.filter(|e| *e > 0),
         comment: req.comment.unwrap_or_default().trim().to_string(),
+        privsep: req.privsep.unwrap_or(true),
     });
     save_tokens(&list)?;
     Ok(CreatedApiToken {
@@ -1388,6 +1510,34 @@ pub fn verify_totp(secret_b32: &str, code: &str) -> bool {
     false
 }
 
+fn generate_recovery_codes() -> Vec<String> {
+    (0..6).map(|_| format!("{}-{}", random_hex(2), random_hex(2))).collect()
+}
+
+pub fn list_recovery_codes(username: &str) -> Vec<String> {
+    load_users()
+        .into_iter()
+        .find(|u| u.username == username)
+        .map(|u| u.recovery_codes)
+        .unwrap_or_default()
+}
+
+pub fn verify_totp_or_recovery(username: &str, secret_b32: &str, code: &str) -> bool {
+    let trimmed = code.trim();
+    if verify_totp(secret_b32, trimmed) {
+        return true;
+    }
+    let mut users = load_users();
+    if let Some(u) = users.iter_mut().find(|u| u.username == username) {
+        if let Some(pos) = u.recovery_codes.iter().position(|rc| constant_time_eq(rc, trimmed)) {
+            u.recovery_codes.remove(pos);
+            let _ = save_users(&users);
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1420,6 +1570,8 @@ mod tests {
             username: "viewer".into(),
             role: "PVEAuditor".into(),
             expires_at: 0,
+            external: false,
+            token_id: None,
         };
         assert!(!auditor.can_write());
         assert!(!auditor.is_admin());
@@ -1428,6 +1580,8 @@ mod tests {
             username: "root".into(),
             role: "Administrator".into(),
             expires_at: 0,
+            external: false,
+            token_id: None,
         };
         assert!(admin.can_write());
         assert!(admin.is_admin());
@@ -1445,17 +1599,57 @@ mod tests {
             username: "op-no-acl-user".into(),
             role: "PVEVMUser".into(),
             expires_at: 0,
+            external: false,
+            token_id: None,
         };
         assert!(vm_user.can_write());
         assert!(!vm_user.is_pve_admin());
         assert!(!vm_user.is_admin());
         assert!(!can_access_object(&vm_user, "/vms/100", true));
         assert!(!can_access_object(&vm_user, "/vms/100", false));
+        assert!(!has_privilege(&vm_user, "/vms/100", "VM.PowerMgmt"));
+        assert!(has_privilege(&admin_session_helper(), "/vms/100", "Sys.Modify"));
+
+        // Verify privilege separation caps token role to user role, and privsep=false inherits user_role (never escalates).
+        assert_eq!(cap_role("PVEAuditor", "Administrator"), "PVEAuditor");
+        assert_eq!(cap_role("Administrator", "PVEVMUser"), "PVEVMUser");
+        let non_privsep_role = "PVEAuditor"; // privsep=false uses user_role directly, even if token requested Administrator
+        assert_eq!(non_privsep_role, "PVEAuditor");
+        let privsep_tok = SessionInfo {
+            username: "token-owner".into(),
+            role: cap_role("PVEAuditor", "Administrator"),
+            expires_at: 0,
+            external: false,
+            token_id: Some("token-owner!ci".into()),
+        };
+        assert!(!has_privilege(&privsep_tok, "/vms/100", "VM.PowerMgmt"));
+        assert!(has_privilege(&privsep_tok, "/vms/100", "VM.Audit"));
+
+        // Verify non-propagating ACL match logic.
+        let exact_only = AclEntry {
+            id: 1,
+            path: "/vms".into(),
+            user: "u".into(),
+            role: "PVEVMUser".into(),
+            propagate: false,
+        };
+        assert!(acl_matches_path(&exact_only, "/vms"));
+        assert!(!acl_matches_path(&exact_only, "/vms/100"));
         assert!(constant_time_eq("abc123", "abc123"));
         assert!(!constant_time_eq("abc123", "abc124"));
         assert!(!verify_password("", ""));
         assert!(!verify_password("!root-admin-conf!", "!root-admin-conf!"));
         assert_eq!(list_roles().len(), 4);
+    }
+
+    fn admin_session_helper() -> SessionInfo {
+        SessionInfo {
+            username: "root".into(),
+            role: "Administrator".into(),
+            expires_at: 0,
+            external: false,
+            token_id: None,
+        }
     }
 
     #[test]

@@ -3,8 +3,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-#[cfg(unix)]
-use crate::kvm::RUN_ROOT;
 use crate::kvm::{
     ensure_dirs, list_vms, sanitize_tag, start_vm, vm_config_path, DATA_ROOT,
 };
@@ -39,11 +37,17 @@ pub struct HaResource {
     pub owner_node: String,
     pub desired_state: String,
     pub max_restart: u32,
+    #[serde(default = "default_one")]
+    pub max_relocate: u32,
     pub enabled: bool,
 }
 
 fn default_vm_kind() -> String {
     "vm".into()
+}
+
+fn default_one() -> u32 {
+    1
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,6 +57,10 @@ pub struct HaGroup {
     #[serde(default)]
     pub restricted: bool,
     #[serde(default)]
+    pub nofailback: bool,
+    #[serde(default)]
+    pub priorities: std::collections::HashMap<String, i32>,
+    #[serde(default)]
     pub comment: String,
 }
 
@@ -61,6 +69,8 @@ pub struct UpsertHaGroupRequest {
     pub name: String,
     pub nodes: Vec<String>,
     pub restricted: Option<bool>,
+    pub nofailback: Option<bool>,
+    pub priorities: Option<std::collections::HashMap<String, i32>>,
     pub comment: Option<String>,
 }
 
@@ -116,7 +126,36 @@ pub struct UpsertHaRequest {
     pub owner_node: Option<String>,
     pub desired_state: String,
     pub max_restart: Option<u32>,
+    pub max_relocate: Option<u32>,
     pub enabled: Option<bool>,
+}
+
+const HA_MAINTENANCE_FILE: &str = "/etc/cero-ve/ha-maintenance.json";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HaMaintenanceState {
+    #[serde(default)]
+    pub maintenance_nodes: Vec<String>,
+}
+
+pub fn get_ha_maintenance() -> HaMaintenanceState {
+    fs::read_to_string(HA_MAINTENANCE_FILE)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn set_ha_maintenance(node: &str, enabled: bool) -> Result<HaMaintenanceState, String> {
+    let clean = sanitize_tag(node)?;
+    let mut st = get_ha_maintenance();
+    st.maintenance_nodes.retain(|n| n != &clean);
+    if enabled {
+        st.maintenance_nodes.push(clean);
+    }
+    let _ = fs::create_dir_all("/etc/cero-ve");
+    fs::write(HA_MAINTENANCE_FILE, serde_json::to_string_pretty(&st).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    Ok(st)
 }
 
 fn cluster_path() -> PathBuf {
@@ -355,6 +394,8 @@ pub fn upsert_ha_group(req: UpsertHaGroupRequest) -> Result<Vec<HaGroup>, String
         name,
         nodes: req.nodes.into_iter().filter_map(|n| sanitize_tag(&n).ok()).collect(),
         restricted: req.restricted.unwrap_or(false),
+        nofailback: req.nofailback.unwrap_or(false),
+        priorities: req.priorities.unwrap_or_default(),
         comment: req.comment.unwrap_or_default(),
     });
     fs::write(ha_groups_path(), serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?)
@@ -487,19 +528,28 @@ pub fn upsert_ha_resource(req: UpsertHaRequest) -> Result<Vec<HaResource>, Strin
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|_| "cerove".into());
     let rtype = if req.resource_type.as_deref() == Some("ct") { "ct" } else { "vm" };
+    let desired_state = match req.desired_state.trim().to_lowercase().as_str() {
+        "stopped" => "stopped",
+        "disabled" => "disabled",
+        "ignored" => "ignored",
+        _ => "started",
+    }
+    .to_string();
+    let enabled = if desired_state == "disabled" || desired_state == "ignored" {
+        false
+    } else {
+        req.enabled.unwrap_or(true)
+    };
     let entry = HaResource {
         vmid: req.vmid,
         resource_type: rtype.into(),
         ct_name: req.ct_name.unwrap_or_default(),
         group: req.group.unwrap_or_default(),
         owner_node: req.owner_node.filter(|s| !s.trim().is_empty()).unwrap_or(local_host),
-        desired_state: if req.desired_state == "stopped" {
-            "stopped".into()
-        } else {
-            "started".into()
-        },
+        desired_state,
         max_restart: req.max_restart.unwrap_or(3).min(10),
-        enabled: req.enabled.unwrap_or(true),
+        max_relocate: req.max_relocate.unwrap_or(1).min(10),
+        enabled,
     };
     if let Some(existing) = list.iter_mut().find(|r| r.vmid == req.vmid && r.resource_type == entry.resource_type) {
         *existing = entry;
@@ -632,6 +682,10 @@ pub async fn run_ha_watchdog() {
             continue;
         }
 
+        let ha_maint = get_ha_maintenance();
+        if ha_maint.maintenance_nodes.contains(&local_host) {
+            continue;
+        }
         let groups = list_ha_groups();
         let affinity_rules = list_ha_affinity();
         let vms = list_vms().unwrap_or_default();
@@ -648,27 +702,35 @@ pub async fn run_ha_watchdog() {
             .collect();
 
         for ha in ha_list.iter().filter(|h| h.enabled && h.desired_state == "started") {
-            let group_allows = if ha.group.is_empty() {
-                true
-            } else {
-                groups
-                    .iter()
-                    .find(|g| g.name == ha.group)
-                    .map(|g| !g.restricted || g.nodes.contains(&local_host))
-                    .unwrap_or(true)
-            };
+            let group_ref = groups.iter().find(|g| g.name == ha.group);
+            let group_allows = group_ref
+                .map(|g| !g.restricted || g.nodes.contains(&local_host))
+                .unwrap_or(true);
             if !group_allows {
                 continue;
             }
             let res_key = format!("{}:{}", ha.resource_type, ha.vmid);
+            let owner_in_maint = !ha.owner_node.is_empty() && ha_maint.maintenance_nodes.contains(&ha.owner_node);
             let is_failover = !ha.owner_node.is_empty()
                 && ha.owner_node != local_host
-                && fenced_peers.contains(&ha.owner_node);
+                && (fenced_peers.contains(&ha.owner_node) || owner_in_maint);
             let is_mine = ha.owner_node.is_empty() || ha.owner_node == local_host || is_failover;
             if !is_mine {
                 continue;
             }
             if is_failover && !peer_loads.is_empty() {
+                // Respect HA Group per-node priorities during failover (higher wins).
+                let local_prio = group_ref.and_then(|g| g.priorities.get(&local_host).copied()).unwrap_or(0);
+                let higher_prio_alive = peer_loads.iter().any(|(pname, _)| {
+                    if ha_maint.maintenance_nodes.contains(pname) {
+                        return false;
+                    }
+                    let allowed = group_ref.map(|g| !g.restricted || g.nodes.contains(pname)).unwrap_or(true);
+                    allowed && group_ref.and_then(|g| g.priorities.get(pname).copied()).unwrap_or(0) > local_prio
+                });
+                if higher_prio_alive {
+                    continue;
+                }
                 // Enforce negative/positive affinity & CRS load score during failover
                 let neg_conflict = affinity_rules.iter().any(|r| {
                     r.kind == "negative"
@@ -685,8 +747,12 @@ pub async fn run_ha_watchdog() {
                 }
                 if !pos_bonus {
                     let better_peer_exists = peer_loads.iter().any(|(pname, pscore)| {
-                        *pscore + 1.0 < local_load_score
-                            || ((*pscore - local_load_score).abs() <= 1.0 && pname < &local_host)
+                        if ha_maint.maintenance_nodes.contains(pname) {
+                            return false;
+                        }
+                        let same_or_higher = group_ref.and_then(|g| g.priorities.get(pname).copied()).unwrap_or(0) >= local_prio;
+                        same_or_higher && (*pscore + 1.0 < local_load_score
+                            || ((*pscore - local_load_score).abs() <= 1.0 && pname < &local_host))
                     });
                     if better_peer_exists {
                         continue;
@@ -836,6 +902,41 @@ pub async fn run_ha_watchdog() {
                         }
                     }
                 }
+            } else if is_failover && ha.resource_type == "ct" && !ha.ct_name.is_empty() {
+                let shadow_ct_cfg = ha_config_cache_dir().join(format!("ct-{}.conf", ha.vmid));
+                let Ok(raw_ct_cfg) = fs::read_to_string(&shadow_ct_cfg) else { continue };
+                let rootfs_line = raw_ct_cfg
+                    .lines()
+                    .find_map(|l| l.trim().strip_prefix("lxc.rootfs.path = "))
+                    .map(str::trim)
+                    .unwrap_or("");
+                let rootfs_clean = rootfs_line.strip_prefix("loop:").unwrap_or(rootfs_line);
+                if rootfs_clean.is_empty() || !crate::storage_pools::is_shared_volume_path(rootfs_clean) || !Path::new(rootfs_clean).exists() {
+                    continue;
+                }
+                let cnt = restart_counts.entry(rk.clone()).or_insert(0);
+                if *cnt < ha.max_relocate.max(1) {
+                    *cnt += 1;
+                    let ct_dir = Path::new("/var/lib/lxc").join(&ha.ct_name);
+                    let _ = fs::create_dir_all(&ct_dir);
+                    if fs::copy(&shadow_ct_cfg, ct_dir.join("config")).is_ok() {
+                        match crate::lxc::container_action(&ha.ct_name, "start") {
+                            Ok(()) => {
+                                println!("HA failover: started CT {} ({}) on {} (from peer {})", ha.ct_name, ha.vmid, local_host, ha.owner_node);
+                                let mut updated = list_ha_resources();
+                                if let Some(ent) = updated.iter_mut().find(|r| r.vmid == ha.vmid && r.resource_type == "ct") {
+                                    ent.owner_node = local_host.clone();
+                                    let _ = fs::write(ha_path(), serde_json::to_string_pretty(&updated).unwrap_or_default());
+                                }
+                                push_ha_state_to_alive_peers(&cluster_nodes, &local_host, &fenced_peers).await;
+                            }
+                            Err(e) => {
+                                eprintln!("HA failover: failed starting CT {} on {}: {}", ha.ct_name, local_host, e);
+                                let _ = fs::remove_dir_all(&ct_dir);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -968,10 +1069,18 @@ pub async fn proxy_peer_api(
             hdrs.push_str(&h);
         }
     }
-    let max_time = if api_path.contains("/download") || api_path.contains("/oci") || api_path.contains("/updates/upgrade") {
-        "120"
+    let max_time = if api_path.contains("/download")
+        || api_path.contains("/oci")
+        || api_path.contains("/updates/upgrade")
+        || api_path.contains("/migrate")
+        || api_path.contains("/backup")
+        || api_path.contains("/restore")
+        || api_path.contains("/templates")
+        || api_path.contains("/iso")
+    {
+        "300"
     } else {
-        "15"
+        "30"
     };
     let mut cmd = tokio::process::Command::new("curl");
     cmd.args(["-sk", "--max-time", max_time, "-X", m, "-H", "Content-Type: application/json"]);
@@ -996,6 +1105,123 @@ pub async fn proxy_peer_api(
         .map_err(|_| format!("Invalid JSON from peer '{node_name}'"))
 }
 
+/// Forward a multipart upload from coordinator to a peer node.
+pub async fn proxy_peer_upload(
+    node_name: &str,
+    api_path: &str,
+    bytes: &[u8],
+    filename: &str,
+    cookie: Option<&str>,
+    auth: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    let cl = load_cluster().ok_or_else(|| "Cluster not configured".to_string())?;
+    let peer = cl
+        .nodes
+        .iter()
+        .find(|n| n.name == node_name)
+        .ok_or_else(|| format!("Cluster node '{node_name}' not found"))?;
+    validate_peer_proxy_path(api_path)?;
+    let safe_name: String = filename
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect();
+    let fname = if safe_name.is_empty() { "upload.bin".to_string() } else { safe_name };
+    let tmp_path = format!("/run/cero-ve/proxy-up-{}-{}.tmp", std::process::id(), now_secs());
+    crate::auth::write_secret_file(Path::new(&tmp_path), "")?;
+    fs::write(&tmp_path, bytes).map_err(|e| format!("Failed writing proxy temp file: {e}"))?;
+
+    let mut hdrs = String::new();
+    if let Some(h) = cookie.and_then(|c| curl_cfg_header("Cookie", c)) {
+        hdrs.push_str(&h);
+    }
+    if let Some(h) = auth.and_then(|a| curl_cfg_header("Authorization", a)) {
+        hdrs.push_str(&h);
+    }
+    if !cl.join_token.is_empty() {
+        if let Some(h) = curl_cfg_header("X-Cero-Cluster-Token", &cl.join_token) {
+            hdrs.push_str(&h);
+        }
+    }
+    let url = format!("{}{}", peer.endpoint.trim_end_matches('/'), api_path);
+    let mut cmd = tokio::process::Command::new("curl");
+    cmd.args(["-sk", "--max-time", "300", "-F", &format!("file=@{tmp_path};filename={fname}")]);
+    if !hdrs.is_empty() {
+        cmd.args(["-K", "-"]).stdin(std::process::Stdio::piped());
+    }
+    cmd.arg(&url).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("peer upload failed: {e}")
+    })?;
+    if !hdrs.is_empty() {
+        if let Some(mut sin) = child.stdin.take() {
+            let _ = sin.write_all(hdrs.as_bytes()).await;
+        }
+    }
+    let out = child.wait_with_output().await;
+    let _ = fs::remove_file(&tmp_path);
+    let out = out.map_err(|e| format!("peer upload failed: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    serde_json::from_slice(&out.stdout).map_err(|_| format!("Invalid JSON from peer '{node_name}'"))
+}
+
+/// Forward a binary file download from a peer node (e.g. backups or exports).
+pub async fn proxy_peer_download_bytes(
+    node_name: &str,
+    api_path: &str,
+    cookie: Option<&str>,
+    auth: Option<&str>,
+) -> Result<(Vec<u8>, Option<String>), String> {
+    let cl = load_cluster().ok_or_else(|| "Cluster not configured".to_string())?;
+    let peer = cl
+        .nodes
+        .iter()
+        .find(|n| n.name == node_name)
+        .ok_or_else(|| format!("Cluster node '{node_name}' not found"))?;
+    validate_peer_proxy_path(api_path)?;
+    let mut hdrs = String::new();
+    if let Some(h) = cookie.and_then(|c| curl_cfg_header("Cookie", c)) {
+        hdrs.push_str(&h);
+    }
+    if let Some(h) = auth.and_then(|a| curl_cfg_header("Authorization", a)) {
+        hdrs.push_str(&h);
+    }
+    if !cl.join_token.is_empty() {
+        if let Some(h) = curl_cfg_header("X-Cero-Cluster-Token", &cl.join_token) {
+            hdrs.push_str(&h);
+        }
+    }
+    let hdr_file = format!("/run/cero-ve/proxy-dl-{}-{}.hdr", std::process::id(), now_secs());
+    let _ = fs::create_dir_all("/run/cero-ve");
+    let url = format!("{}{}", peer.endpoint.trim_end_matches('/'), api_path);
+    let mut cmd = tokio::process::Command::new("curl");
+    cmd.args(["-sk", "--max-time", "300", "-D", &hdr_file]);
+    if !hdrs.is_empty() {
+        cmd.args(["-K", "-"]).stdin(std::process::Stdio::piped());
+    }
+    cmd.arg(&url).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("peer download failed: {e}"))?;
+    if !hdrs.is_empty() {
+        if let Some(mut sin) = child.stdin.take() {
+            let _ = sin.write_all(hdrs.as_bytes()).await;
+        }
+    }
+    let out = child.wait_with_output().await.map_err(|e| format!("peer download failed: {e}"))?;
+    let ctype = fs::read_to_string(&hdr_file)
+        .ok()
+        .and_then(|raw| {
+            raw.lines()
+                .find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("content-type")).map(|(_, v)| v.trim().to_string()))
+        });
+    let _ = fs::remove_file(&hdr_file);
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok((out.stdout, ctype))
+}
+
 /// Migrate an LXC container to a cluster peer node via rsync over SSH.
 pub async fn migrate_ct_to_peer(name: &str, target_node: &str, restart_on_target: bool) -> Result<String, String> {
     let clean = sanitize_tag(name)?;
@@ -1010,7 +1236,7 @@ pub async fn migrate_ct_to_peer(name: &str, target_node: &str, restart_on_target
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|_| "cerove".into());
     if host.is_empty() || peer.name == local_host || is_loopback_host(&host) {
-        return Err(format!("Refusing CT migration to local/loopback endpoint '{host}' — sync cluster or fix node endpoint first"));
+        return Err(format!("Refusing CT migration to local/loopback endpoint '{host}': sync cluster or fix node endpoint first"));
     }
     let ct_dir = format!("/var/lib/lxc/{clean}/");
     if !Path::new(&ct_dir).exists() {
@@ -1119,6 +1345,27 @@ pub async fn migrate_ct_to_peer(name: &str, target_node: &str, restart_on_target
             return Err(String::from_utf8_lossy(&rs_raw.stderr).trim().to_string());
         }
     }
+    let ct_snap_dir = format!("/var/lib/cero-ve/snapshots/ct-{clean}/");
+    if Path::new(&ct_snap_dir).exists() {
+        let _ = tokio::process::Command::new("ssh")
+            .args([
+                "-o", "BatchMode=yes",
+                "-o", "StrictHostKeyChecking=accept-new",
+                &format!("root@{host}"),
+                &format!("mkdir -p /var/lib/cero-ve/snapshots/ct-{clean}"),
+            ])
+            .status()
+            .await;
+        let _ = tokio::process::Command::new("rsync")
+            .args([
+                "-a",
+                "-e", "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new",
+                &ct_snap_dir,
+                &format!("root@{host}:/var/lib/cero-ve/snapshots/ct-{clean}/"),
+            ])
+            .status()
+            .await;
+    }
     let _ = tokio::process::Command::new("ssh")
         .args([
             "-o", "BatchMode=yes",
@@ -1146,7 +1393,7 @@ pub async fn migrate_ct_to_peer(name: &str, target_node: &str, restart_on_target
     if has_shared_vol {
         // Keep shared .raw volume intact; remove only source node container config and local volumes
         let _ = fs::remove_dir_all(format!("/var/lib/lxc/{clean}"));
-        let _ = fs::remove_dir_all(format!("/var/lib/cero-ve/ct-snapshots/{clean}"));
+        let _ = fs::remove_dir_all(format!("/var/lib/cero-ve/snapshots/ct-{clean}"));
         for (rv, is_shared) in &raw_vols {
             if !*is_shared {
                 let _ = fs::remove_file(rv);
@@ -1154,6 +1401,14 @@ pub async fn migrate_ct_to_peer(name: &str, target_node: &str, restart_on_target
         }
     } else {
         let _ = crate::lxc::container_action(&clean, "destroy");
+    }
+    if let Some(ref c) = ct_info {
+        let mut ha_list = list_ha_resources();
+        if let Some(ent) = ha_list.iter_mut().find(|r| r.vmid == c.ctid && r.resource_type == "ct") {
+            ent.owner_node = target_node.to_string();
+            let _ = fs::write(ha_path(), serde_json::to_string_pretty(&ha_list).unwrap_or_default());
+            push_ha_state_to_alive_peers(&state.nodes, &local_host, &[]).await;
+        }
     }
     Ok(format!("CT '{clean}' ({} volume(s)) migrated to {target_node} ({host})", raw_vols.len() + 1))
 }
@@ -1182,7 +1437,7 @@ pub async fn migrate_vm_to_peer(vmid: u32, target_node: &str, online: bool) -> R
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|_| "cerove".into());
     if host.is_empty() || peer.name == local_host || is_loopback_host(&host) {
-        return Err(format!("Refusing VM migration to local/loopback endpoint '{host}' — sync cluster or fix node endpoint first"));
+        return Err(format!("Refusing VM migration to local/loopback endpoint '{host}': sync cluster or fix node endpoint first"));
     }
 
     let cfg = vm_config_path(vmid);
@@ -1200,13 +1455,20 @@ pub async fn migrate_vm_to_peer(vmid: u32, target_node: &str, online: bool) -> R
         return Err(format!("VM {vmid} files not found"));
     }
 
-    // Build list of disks (primary + extra disks) with shared-storage flags before touching peer files
-    let mut disk_transfers: Vec<(std::path::PathBuf, String, bool)> = Vec::new();
+    // Build list of disks (primary + extra disks) with shared-storage flags & QEMU drive IDs
+    let primary_drive_id = match vm_cfg.as_ref().map(|c| c.disk_bus.as_str()).unwrap_or("virtio") {
+        "scsi" => "drive-scsi0",
+        "sata" => "drive-sata0",
+        _ => "drive-virtio0",
+    }
+    .to_string();
+    let mut disk_transfers: Vec<(std::path::PathBuf, String, bool, String)> = Vec::new();
     if !primary_is_rbd {
         disk_transfers.push((
             disk.clone(),
             disk.to_string_lossy().to_string(),
             primary_shared,
+            primary_drive_id,
         ));
     }
     if let Some(ref c) = vm_cfg {
@@ -1217,12 +1479,12 @@ pub async fn migrate_vm_to_peer(vmid: u32, target_node: &str, online: bool) -> R
                 let ps = p.to_string_lossy().to_string();
                 let is_sh = crate::storage_pools::is_shared_storage(&st)
                     || crate::storage_pools::is_shared_volume_path(&ps);
-                disk_transfers.push((p, ps, is_sh));
+                disk_transfers.push((p, ps, is_sh, format!("drive-extra{}", idx + 1)));
             }
         }
     }
 
-    if disk_transfers.iter().any(|(_, _, sh)| *sh) {
+    if disk_transfers.iter().any(|(_, _, sh, _)| *sh) {
         let _ = tokio::process::Command::new("ssh")
             .args([
                 "-o", "BatchMode=yes",
@@ -1233,7 +1495,7 @@ pub async fn migrate_vm_to_peer(vmid: u32, target_node: &str, online: bool) -> R
             ])
             .status()
             .await;
-        for (_, dst_p, is_shared) in &disk_transfers {
+        for (_, dst_p, is_shared, _) in &disk_transfers {
             if !*is_shared {
                 continue;
             }
@@ -1274,7 +1536,7 @@ pub async fn migrate_vm_to_peer(vmid: u32, target_node: &str, online: bool) -> R
         ));
     }
 
-    // Copy OVMF efivars if present
+    // Copy OVMF efivars, TPM2 state, and snapshot metadata if present
     let efivars_q = crate::kvm::vm_efivars_path(vmid);
     let efivars_raw = crate::kvm::vm_efivars_legacy_path(vmid);
     let efivars = if efivars_q.exists() { Some(efivars_q.clone()) } else if efivars_raw.exists() { Some(efivars_raw.clone()) } else { None };
@@ -1291,87 +1553,271 @@ pub async fn migrate_vm_to_peer(vmid: u32, target_node: &str, online: bool) -> R
             .status()
             .await;
     }
+    let snaps_meta = Path::new(DATA_ROOT).join("vms").join(format!("{vmid}.snaps.json"));
+    if snaps_meta.exists() {
+        let _ = tokio::process::Command::new("scp")
+            .args([
+                "-o", "BatchMode=yes",
+                "-o", "ConnectTimeout=5",
+                "-o", "StrictHostKeyChecking=accept-new",
+                &snaps_meta.to_string_lossy(),
+                &format!("root@{host}:/var/lib/cero-ve/vms/{vmid}.snaps.json"),
+            ])
+            .status()
+            .await;
+    }
+    let tpm_dir = Path::new(DATA_ROOT).join("vms").join(format!("tpm-{vmid}"));
+    if tpm_dir.exists() {
+        let _ = tokio::process::Command::new("rsync")
+            .args([
+                "-a",
+                "-e", "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new",
+                &format!("{}/", tpm_dir.to_string_lossy()),
+                &format!("root@{host}:/var/lib/cero-ve/vms/tpm-{vmid}/"),
+            ])
+            .status()
+            .await;
+    }
 
+    let mig_port: u16 = 49152 + ((vmid % 1000) as u16);
+    let nbd_port: u16 = 50152 + ((vmid % 1000) as u16);
     if online {
-        // Pre-copy local disks to peer, launch incoming QEMU listener, then execute QMP live TCP RAM migration
-        for (src_p, dst_p, is_shared) in &disk_transfers {
+        // Prepare empty sparse qcow2 skeletons for non-shared disks, then live-mirror over QMP NBD + RAM migrate
+        let mut created_remote_disks: Vec<String> = Vec::new();
+        let mut local_drive_ids: Vec<String> = Vec::new();
+        let fallback_gb = vm_cfg.as_ref().map(|c| c.disk_gb).unwrap_or(20).max(1);
+        for (src_p, dst_p, is_shared, drv_id) in &disk_transfers {
             if *is_shared {
                 continue;
             }
-            let rs = tokio::process::Command::new("rsync")
+            local_drive_ids.push(drv_id.clone());
+            let parent = Path::new(dst_p).parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| "/var/lib/cero-ve/images".into());
+            let virt_size = std::process::Command::new("qemu-img")
+                .args(["info", "--output=json", &src_p.to_string_lossy()])
+                .output()
+                .ok()
+                .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok())
+                .and_then(|v| v.get("virtual-size").and_then(|x| x.as_u64()))
+                .unwrap_or_else(|| (fallback_gb as u64) * 1024 * 1024 * 1024);
+            let esc_parent = parent.replace('\'', "'\\''");
+            let esc_dst = dst_p.replace('\'', "'\\''");
+            let prep = tokio::process::Command::new("ssh")
                 .args([
-                    "-a",
-                    "--sparse",
-                    "-e",
-                    "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new",
-                    &src_p.to_string_lossy(),
-                    &format!("root@{host}:{dst_p}"),
+                    "-o", "BatchMode=yes",
+                    "-o", "ConnectTimeout=5",
+                    "-o", "StrictHostKeyChecking=accept-new",
+                    &format!("root@{host}"),
+                    &format!("mkdir -p '{esc_parent}' && qemu-img create -f qcow2 '{esc_dst}' {virt_size}"),
                 ])
                 .output()
                 .await
-                .map_err(|e| format!("rsync failed: {e}"))?;
-            if !rs.status.success() {
-                return Err(format!("Pre-copy rsync failed: {}", String::from_utf8_lossy(&rs.stderr).trim()));
+                .map_err(|e| format!("Remote disk skeleton create failed: {e}"))?;
+            if !prep.status.success() {
+                cleanup_remote_vm_migration(&host, vmid, &created_remote_disks).await;
+                return Err(format!("Remote disk prepare failed: {}", String::from_utf8_lossy(&prep.stderr).trim()));
             }
+            created_remote_disks.push(dst_p.clone());
         }
+        let has_local_blk = !local_drive_ids.is_empty();
+        let dc_opts = crate::system::get_datacenter_options();
+        let secure_mig = dc_opts.migration_type != "insecure";
+        let grab_free_port = |fallback: u16| {
+            std::net::TcpListener::bind("127.0.0.1:0")
+                .ok()
+                .and_then(|l| l.local_addr().ok())
+                .map(|a| a.port())
+                .unwrap_or(fallback)
+        };
+        let local_mig_port = grab_free_port(49152 + (((vmid + 500) % 1000) as u16));
+        let local_nbd_port = grab_free_port(50152 + (((vmid + 500) % 1000) as u16));
+        #[cfg_attr(not(unix), allow(unused_variables))]
+        let (tunnel_child, qmp_uri) = if secure_mig || has_local_blk {
+            let mut ssh_args = vec![
+                "-o".to_string(), "BatchMode=yes".into(),
+                "-o".into(), "ExitOnForwardFailure=yes".into(),
+                "-o".into(), "ConnectTimeout=5".into(),
+                "-o".into(), "StrictHostKeyChecking=accept-new".into(),
+                "-N".into(),
+            ];
+            if secure_mig {
+                ssh_args.push("-L".into());
+                ssh_args.push(format!("127.0.0.1:{local_mig_port}:127.0.0.1:{mig_port}"));
+            }
+            if has_local_blk {
+                ssh_args.push("-L".into());
+                ssh_args.push(format!("127.0.0.1:{local_nbd_port}:127.0.0.1:{nbd_port}"));
+            }
+            ssh_args.push(format!("root@{host}"));
+            let child = tokio::process::Command::new("ssh")
+                .args(&ssh_args)
+                .spawn()
+                .map_err(|e| format!("Migration SSH tunnel failed: {e}"))?;
+            tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+            let uri = if secure_mig {
+                format!("tcp:127.0.0.1:{local_mig_port}")
+            } else {
+                format!("tcp:{host}:{mig_port}")
+            };
+            (Some(child), uri)
+        } else {
+            (None, format!("tcp:{host}:{mig_port}"))
+        };
         let inc = tokio::process::Command::new("ssh")
             .args([
                 "-o", "BatchMode=yes",
                 "-o", "ConnectTimeout=5",
                 "-o", "StrictHostKeyChecking=accept-new",
                 &format!("root@{host}"),
-                &format!("cero vm start-incoming {vmid} 49152"),
+                &format!("cero vm start-incoming {vmid} {mig_port}"),
             ])
             .output()
             .await
             .map_err(|e| format!("ssh start-incoming failed: {e}"))?;
         if !inc.status.success() {
+            if let Some(mut tc) = tunnel_child {
+                let _ = tc.kill().await;
+            }
+            cleanup_remote_vm_migration(&host, vmid, &created_remote_disks).await;
             return Err(format!("Remote incoming start failed: {}", String::from_utf8_lossy(&inc.stderr).trim()));
         }
         #[cfg(not(unix))]
         {
+            if let Some(mut tc) = tunnel_child {
+                let _ = tc.kill().await;
+            }
+            cleanup_remote_vm_migration(&host, vmid, &created_remote_disks).await;
             return Err(format!("Live migration of VM {vmid} requires Linux"));
         }
         #[cfg(unix)]
         {
-        let qmp = Path::new(RUN_ROOT).join(format!("vm-{vmid}.qmp"));
-        let mut stream = crate::kvm::connect_unix_async_timeout(&qmp, std::time::Duration::from_secs(3))
-            .await
-            .map_err(|e| format!("VM {vmid} QMP unavailable for live migration: {e}"))?;
-        use tokio::io::AsyncReadExt;
-        let mut buf = [0u8; 4096];
-        let _ = tokio::time::timeout(std::time::Duration::from_millis(250), stream.read(&mut buf)).await;
-        stream.write_all(b"{\"execute\":\"qmp_capabilities\"}\n").await.map_err(|e| e.to_string())?;
-        let _ = tokio::time::timeout(std::time::Duration::from_millis(250), stream.read(&mut buf)).await;
-        let cmd = format!(
-            "{{\"execute\":\"migrate\",\"arguments\":{{\"uri\":\"tcp:{host}:49152\"}}}}\n"
-        );
-        stream.write_all(cmd.as_bytes()).await.map_err(|e| format!("QMP migrate failed: {e}"))?;
+        if has_local_blk {
+            let nbd_out = tokio::process::Command::new("ssh")
+                .args([
+                    "-o", "BatchMode=yes",
+                    "-o", "ConnectTimeout=5",
+                    "-o", "StrictHostKeyChecking=accept-new",
+                    &format!("root@{host}"),
+                    &format!("cero vm nbd-export {vmid} {nbd_port} {}", local_drive_ids.join(" ")),
+                ])
+                .output()
+                .await
+                .map_err(|e| format!("ssh nbd-export failed: {e}"))?;
+            if !nbd_out.status.success() {
+                if let Some(mut tc) = tunnel_child {
+                    let _ = tc.kill().await;
+                }
+                cleanup_remote_vm_migration(&host, vmid, &created_remote_disks).await;
+                return Err(format!("Remote NBD export failed: {}", String::from_utf8_lossy(&nbd_out.stderr).trim()));
+            }
+        }
+        let mut reader = match crate::kvm::qmp_connect_handshake(vmid).await {
+            Ok(r) => r,
+            Err(e) => {
+                if let Some(mut tc) = tunnel_child {
+                    let _ = tc.kill().await;
+                }
+                cleanup_remote_vm_migration(&host, vmid, &created_remote_disks).await;
+                return Err(format!("VM {vmid} QMP unavailable for live migration: {e}"));
+            }
+        };
+        if has_local_blk {
+            for drv in &local_drive_ids {
+                let mirror_cmd = format!(
+                    "{{\"execute\":\"drive-mirror\",\"arguments\":{{\"device\":\"{drv}\",\"target\":\"nbd:127.0.0.1:{local_nbd_port}:exportname={drv}\",\"sync\":\"full\",\"format\":\"raw\",\"mode\":\"existing\"}}}}\n"
+                );
+                if reader.get_mut().write_all(mirror_cmd.as_bytes()).await.is_err()
+                    || crate::kvm::qmp_read_reply(&mut reader, std::time::Duration::from_secs(5)).await.is_err()
+                {
+                    if let Some(mut tc) = tunnel_child {
+                        let _ = tc.kill().await;
+                    }
+                    cleanup_remote_vm_migration(&host, vmid, &created_remote_disks).await;
+                    return Err(format!("QMP drive-mirror failed for {drv}"));
+                }
+            }
+            let mut mirror_ready = false;
+            for _ in 0..600 {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                if reader.get_mut().write_all(b"{\"execute\":\"query-block-jobs\"}\n").await.is_err() {
+                    break;
+                }
+                if let Ok(jobs_val) = crate::kvm::qmp_read_reply(&mut reader, std::time::Duration::from_secs(3)).await {
+                    let jobs = jobs_val.as_array().cloned().unwrap_or_default();
+                    let all_ready = local_drive_ids.iter().all(|drv| {
+                        jobs.iter().any(|j| {
+                            j.get("device").and_then(|d| d.as_str()) == Some(drv.as_str())
+                                && j.get("ready").and_then(|r| r.as_bool()) == Some(true)
+                        })
+                    });
+                    if all_ready {
+                        mirror_ready = true;
+                        break;
+                    }
+                }
+            }
+            if !mirror_ready {
+                for drv in &local_drive_ids {
+                    let _ = reader.get_mut().write_all(format!("{{\"execute\":\"block-job-cancel\",\"arguments\":{{\"device\":\"{drv}\"}}}}\n").as_bytes()).await;
+                }
+                if let Some(mut tc) = tunnel_child {
+                    let _ = tc.kill().await;
+                }
+                cleanup_remote_vm_migration(&host, vmid, &created_remote_disks).await;
+                return Err("Storage drive-mirror timed out before reaching ready state".into());
+            }
+        }
+        let cmd = format!("{{\"execute\":\"migrate\",\"arguments\":{{\"uri\":\"{qmp_uri}\"}}}}\n");
+        let _ = reader.get_mut().write_all(cmd.as_bytes()).await;
+        let _ = reader.get_mut().flush().await;
+        let _ = crate::kvm::qmp_read_reply(&mut reader, std::time::Duration::from_secs(3)).await;
         let mut done = false;
+        let mut qmp_err: Option<String> = None;
         for _ in 0..600 {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            if stream.write_all(b"{\"execute\":\"query-migrate\"}\n").await.is_err() {
+            if reader.get_mut().write_all(b"{\"execute\":\"query-migrate\"}\n").await.is_err() {
                 break;
             }
-            if let Ok(Ok(n)) = tokio::time::timeout(std::time::Duration::from_secs(2), stream.read(&mut buf)).await {
-                let txt = String::from_utf8_lossy(&buf[..n]);
-                if txt.contains("\"completed\"") {
+            if let Ok(rep) = crate::kvm::qmp_read_reply(&mut reader, std::time::Duration::from_secs(2)).await {
+                let st = rep.get("status").and_then(|s| s.as_str()).unwrap_or("");
+                if st == "completed" {
                     done = true;
                     break;
                 }
-                if txt.contains("\"failed\"") || txt.contains("\"cancelled\"") {
-                    return Err(format!("Live migration failed on QMP: {}", txt.trim()));
+                if st == "failed" || st == "cancelled" {
+                    qmp_err = Some(format!("Live migration failed on QMP: {rep}"));
+                    break;
                 }
             }
         }
+        if has_local_blk {
+            for drv in &local_drive_ids {
+                let _ = reader.get_mut().write_all(format!("{{\"execute\":\"block-job-cancel\",\"arguments\":{{\"device\":\"{drv}\",\"force\":true}}}}\n").as_bytes()).await;
+            }
+            let _ = tokio::process::Command::new("ssh")
+                .args([
+                    "-o", "BatchMode=yes",
+                    "-o", "ConnectTimeout=5",
+                    "-o", "StrictHostKeyChecking=accept-new",
+                    &format!("root@{host}"),
+                    &format!("cero vm nbd-stop {vmid} >/dev/null 2>&1 || true"),
+                ])
+                .status()
+                .await;
+        }
+        if let Some(mut tc) = tunnel_child {
+            let _ = tc.kill().await;
+        }
         if !done {
-            return Err("Live migration timed out before QMP completion (source VM preserved)".into());
+            cleanup_remote_vm_migration(&host, vmid, &created_remote_disks).await;
+            return Err(qmp_err.unwrap_or_else(|| "Live migration timed out before QMP completion (source VM preserved)".into()));
         }
         let _ = crate::kvm::stop_vm(vmid, true);
         let _ = fs::remove_file(&cfg);
         let _ = fs::remove_file(&efivars_q);
         let _ = fs::remove_file(&efivars_raw);
-        for (src_p, _, is_shared) in &disk_transfers {
+        let _ = fs::remove_file(&snaps_meta);
+        let _ = fs::remove_dir_all(&tpm_dir);
+        for (src_p, _, is_shared, _) in &disk_transfers {
             if !*is_shared {
                 let _ = fs::remove_file(src_p);
             }
@@ -1380,18 +1826,94 @@ pub async fn migrate_vm_to_peer(vmid: u32, target_node: &str, online: bool) -> R
         if let Some(ent) = ha_list.iter_mut().find(|r| r.vmid == vmid && r.resource_type == "vm") {
             ent.owner_node = target_node.to_string();
             let _ = fs::write(ha_path(), serde_json::to_string_pretty(&ha_list).unwrap_or_default());
+            push_ha_state_to_alive_peers(&state.nodes, &local_host, &[]).await;
         }
-        return Ok(format!("Live migration completed to {target_node} ({host}:49152)"));
+        return Ok(format!("Live migration completed to {target_node} ({host}:{mig_port})"));
         }
     }
 
     if list_vms().unwrap_or_default().iter().any(|v| v.config.id == vmid && v.status == "running") {
         return Err(format!("Stop VM {vmid} before offline migration or enable Online migration"));
     }
-    for (src_p, dst_p, is_shared) in &disk_transfers {
+    for (src_p, dst_p, is_shared, _) in &disk_transfers {
         if *is_shared {
             continue;
         }
+        if dst_p.starts_with("/dev/zvol/") {
+            let ds = dst_p.trim_start_matches("/dev/zvol/");
+            let snap = format!("{ds}@ceromig");
+            let snap_out = tokio::process::Command::new("zfs")
+                .args(["snapshot", &snap])
+                .output()
+                .await
+                .map_err(|e| format!("zfs snapshot failed: {e}"))?;
+            if !snap_out.status.success() {
+                return Err(format!("zfs snapshot failed ({snap}): {}", String::from_utf8_lossy(&snap_out.stderr).trim()));
+            }
+            let send_cmd = format!(
+                "zfs send '{}' | ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new root@{host} zfs recv -F '{}'",
+                snap.replace('\'', "'\\''"),
+                ds.replace('\'', "'\\''")
+            );
+            let out = tokio::process::Command::new("bash")
+                .args(["-o", "pipefail", "-c", &send_cmd])
+                .output()
+                .await;
+            let _ = tokio::process::Command::new("zfs").args(["destroy", &snap]).status().await;
+            let out = out.map_err(|e| format!("zfs send failed: {e}"))?;
+            if !out.status.success() {
+                return Err(format!("zfs send failed ({ds}): {}", String::from_utf8_lossy(&out.stderr).trim()));
+            }
+            continue;
+        } else if !src_p.is_file() && dst_p.starts_with("/dev/") {
+            let sz_out = tokio::process::Command::new("blockdev")
+                .args(["--getsize64", &src_p.to_string_lossy()])
+                .output()
+                .await
+                .map_err(|e| format!("blockdev failed: {e}"))?;
+            if !sz_out.status.success() {
+                return Err(format!("Source block device {} is invalid or unreadable", src_p.display()));
+            }
+            let esc_dst = dst_p.replace('\'', "'\\''");
+            let target_blk = tokio::process::Command::new("ssh")
+                .args([
+                    "-o", "BatchMode=yes",
+                    "-o", "ConnectTimeout=5",
+                    "-o", "StrictHostKeyChecking=accept-new",
+                    &format!("root@{host}"),
+                    &format!("test -b '{esc_dst}'"),
+                ])
+                .status()
+                .await
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !target_blk {
+                return Err(format!("Target block device {dst_p} does not exist on {target_node}; create target LV/volume first"));
+            }
+            let sh_cmd = format!(
+                "dd if='{}' bs=4M status=none | gzip -1 | ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new root@{host} \"gzip -dc | dd of='{}' bs=4M conv=sparse status=none\"",
+                src_p.display(), esc_dst
+            );
+            let out = tokio::process::Command::new("bash")
+                .args(["-o", "pipefail", "-c", &sh_cmd])
+                .output()
+                .await
+                .map_err(|e| format!("block transfer failed: {e}"))?;
+            if !out.status.success() {
+                return Err(format!("block transfer failed ({dst_p}): {}", String::from_utf8_lossy(&out.stderr).trim()));
+            }
+            continue;
+        }
+        let parent = Path::new(dst_p).parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| "/var/lib/cero-ve/images".into());
+        let _ = tokio::process::Command::new("ssh")
+            .args([
+                "-o", "BatchMode=yes",
+                "-o", "StrictHostKeyChecking=accept-new",
+                &format!("root@{host}"),
+                &format!("mkdir -p '{}'", parent.replace('\'', "'\\''")),
+            ])
+            .status()
+            .await;
         let scp_disk = tokio::process::Command::new("scp")
             .args([
                 "-o", "BatchMode=yes",
@@ -1410,18 +1932,50 @@ pub async fn migrate_vm_to_peer(vmid: u32, target_node: &str, online: bool) -> R
     let _ = fs::remove_file(&cfg);
     let _ = fs::remove_file(&efivars_q);
     let _ = fs::remove_file(&efivars_raw);
-    for (src_p, _, is_shared) in &disk_transfers {
+    let _ = fs::remove_file(&snaps_meta);
+    let _ = fs::remove_dir_all(&tpm_dir);
+    for (src_p, dst_p, is_shared, _) in &disk_transfers {
         if !*is_shared {
-            let _ = fs::remove_file(src_p);
+            if dst_p.starts_with("/dev/zvol/") {
+                let ds = dst_p.trim_start_matches("/dev/zvol/");
+                let _ = tokio::process::Command::new("zfs").args(["destroy", "-r", ds]).status().await;
+            } else if src_p.is_file() {
+                let _ = fs::remove_file(src_p);
+            }
         }
     }
     let mut ha_list = list_ha_resources();
     if let Some(ent) = ha_list.iter_mut().find(|r| r.vmid == vmid && r.resource_type == "vm") {
         ent.owner_node = target_node.to_string();
         let _ = fs::write(ha_path(), serde_json::to_string_pretty(&ha_list).unwrap_or_default());
+        push_ha_state_to_alive_peers(&state.nodes, &local_host, &[]).await;
     }
     let disk_cnt = if primary_is_rbd { disk_transfers.len() + 1 } else { disk_transfers.len() };
     Ok(format!("VM {vmid} migrated ({disk_cnt} disk(s)) to {target_node} ({host})"))
+}
+
+async fn cleanup_remote_vm_migration(host: &str, vmid: u32, remote_disks: &[String]) {
+    let mut rm_parts = vec![
+        format!("'/var/lib/cero-ve/vms/{vmid}.json'"),
+        format!("'/var/lib/cero-ve/vms/vm-{vmid}-efivars.qcow2'"),
+        format!("'/var/lib/cero-ve/vms/{vmid}.snaps.json'"),
+    ];
+    for p in remote_disks {
+        rm_parts.push(format!("'{}'", p.replace('\'', "'\\''")));
+    }
+    let _ = tokio::process::Command::new("ssh")
+        .args([
+            "-o", "BatchMode=yes",
+            "-o", "ConnectTimeout=5",
+            "-o", "StrictHostKeyChecking=accept-new",
+            &format!("root@{host}"),
+            &format!(
+                "cero vm stop {vmid} >/dev/null 2>&1 || true; rm -f {} && rm -rf '/var/lib/cero-ve/vms/tpm-{vmid}'",
+                rm_parts.join(" ")
+            ),
+        ])
+        .status()
+        .await;
 }
 
 pub async fn sync_cluster_configs() -> Result<usize, String> {
@@ -1533,12 +2087,43 @@ pub async fn sync_cluster_configs() -> Result<usize, String> {
         ("/etc/cero-ve/resource-pools.json", "/etc/cero-ve/resource-pools.json"),
         ("/etc/cero-ve/storage.json", "/etc/cero-ve/storage.json"),
         ("/etc/cero-ve/ha-watchdog.json", "/etc/cero-ve/ha-watchdog.json"),
+        ("/etc/cero-ve/ha-maintenance.json", "/etc/cero-ve/ha-maintenance.json"),
+        ("/etc/cero-ve/security.json", "/etc/cero-ve/security.json"),
+        ("/etc/cero-ve/tokens.json", "/etc/cero-ve/tokens.json"),
+        ("/etc/cero-ve/notifications.json", "/etc/cero-ve/notifications.json"),
+        ("/etc/cero-ve/acme.json", "/etc/cero-ve/acme.json"),
+        ("/etc/cero-ve/metric-server.json", "/etc/cero-ve/metric-server.json"),
+        ("/etc/cero-ve/replication.json", "/etc/cero-ve/replication.json"),
+        ("/var/lib/cero-ve/datacenter.json", "/var/lib/cero-ve/datacenter.json"),
         ("/etc/cero-ve/cluster.version", "/etc/cero-ve/cluster.version"),
         ("/etc/corosync/corosync.conf", "/etc/corosync/corosync.conf"),
         ("/etc/corosync/authkey", "/etc/corosync/authkey"),
     ];
     let ha_cfg_dir = ha_config_cache_dir();
     let _ = fs::create_dir_all(&ha_cfg_dir);
+    for ha in list_ha_resources().into_iter().filter(|h| h.enabled && h.resource_type == "ct" && !h.ct_name.is_empty()) {
+        let dst_ct = ha_cfg_dir.join(format!("ct-{}.conf", ha.vmid));
+        if ha.owner_node.is_empty() || ha.owner_node == local_host {
+            let src_ct = Path::new("/var/lib/lxc").join(&ha.ct_name).join("config");
+            if src_ct.exists() {
+                let _ = fs::copy(&src_ct, &dst_ct);
+            }
+        } else if let Some(owner_peer) = state.nodes.iter().find(|n| n.name == ha.owner_node) {
+            let ohost = extract_host(&owner_peer.endpoint);
+            if !ohost.is_empty() && !is_loopback_host(&ohost) {
+                let _ = tokio::process::Command::new("scp")
+                    .args([
+                        "-o", "BatchMode=yes",
+                        "-o", "ConnectTimeout=5",
+                        "-o", "StrictHostKeyChecking=accept-new",
+                        &format!("root@{ohost}:/var/lib/lxc/{}/config", ha.ct_name),
+                        &dst_ct.to_string_lossy(),
+                    ])
+                    .status()
+                    .await;
+            }
+        }
+    }
     for ha in list_ha_resources().into_iter().filter(|h| h.enabled && h.resource_type == "vm") {
         let dst_cfg = ha_cfg_dir.join(format!("vm-{}.json", ha.vmid));
         let dst_efi = ha_cfg_dir.join(format!("vm-{}-efivars.qcow2", ha.vmid));
@@ -1641,7 +2226,7 @@ pub async fn sync_cluster_configs() -> Result<usize, String> {
                     "-o", "ConnectTimeout=5",
                     "-o", "StrictHostKeyChecking=accept-new",
                     &format!("root@{host}"),
-                    "chmod 600 /etc/cero-ve/cifs-*.cred 2>/dev/null || true; cero storage sync-mounts >/dev/null 2>&1 || true",
+                    "chmod 600 /etc/cero-ve/cifs-*.cred 2>/dev/null || true; cero cluster apply-synced >/dev/null 2>&1 || cero storage sync-mounts >/dev/null 2>&1 || true",
                 ])
                 .status()
                 .await;
@@ -1693,5 +2278,15 @@ mod tests {
         let j = serde_json::to_string(&on).unwrap();
         let back: HaWatchdogConfig = serde_json::from_str(&j).unwrap();
         assert!(back.softdog_enabled);
+
+        let maint: HaMaintenanceState = serde_json::from_str("{}").unwrap();
+        assert!(maint.maintenance_nodes.is_empty());
+
+        let grp: HaGroup = serde_json::from_str(r#"{"name":"g1","nodes":["n1","n2"]}"#).unwrap();
+        assert!(!grp.nofailback);
+        assert!(grp.priorities.is_empty());
+
+        let ha: HaResource = serde_json::from_str(r#"{"vmid":100,"desired_state":"started","max_restart":3,"enabled":true}"#).unwrap();
+        assert_eq!(ha.max_relocate, 1);
     }
 }

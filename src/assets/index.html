@@ -31,8 +31,8 @@
           <input id="login-pass" name="password" type="password" required placeholder="Root password" />
         </div>
         <div class="field-group" id="login-totp-group" hidden>
-          <label for="login-totp">2FA TOTP Code</label>
-          <input id="login-totp" name="totp_code" type="text" inputmode="numeric" maxlength="6" placeholder="6-digit code from Authenticator app" />
+          <label for="login-totp">2FA TOTP or Recovery Code</label>
+          <input id="login-totp" name="totp_code" type="text" maxlength="16" placeholder="6-digit TOTP or recovery code" />
         </div>
         <div class="field-row">
           <div class="field-group" style="margin:0;">
@@ -60,11 +60,11 @@
     <div class="pve-shell" id="app-shell" hidden>
       <header class="pve-topbar">
         <div class="pve-topbar-left">
-          <button type="button" class="icon-btn mobile-only" id="open-tree-btn" aria-label="Toggle resource tree">&#9776;</button>
+          <button type="button" class="icon-btn mobile-only" id="open-tree-btn" aria-label="Toggle resource tree"><svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M2.5 4h11M2.5 8h11M2.5 12h11"/></svg></button>
           <div class="brand">
             <img src="/assets/logo.png" alt="CeroSphere" width="28" height="22" class="brand-logo" />
             <span class="brand-name"><strong>cero</strong><span>ve</span></span>
-            <span class="version-tag">v1.2.6</span>
+            <span class="version-tag">v1.2.15</span>
           </div>
           <div class="pve-search">
             <input type="search" id="tree-search" placeholder="Search VM, CT, ID, tag, or node..." autocomplete="off" />
@@ -152,6 +152,7 @@
         </div>
         <div class="wiz-panel" data-wiz-panel="0">
           <div class="field-row">
+            <div class="field-group"><label for="vm-node">Node</label><select id="vm-node" name="node"><option value="">local</option></select></div>
             <div class="field-group"><label for="vm-id">VM ID (blank = auto)</label><input id="vm-id" name="id" type="number" min="100" max="999999" placeholder="Auto (e.g. 100)" /></div>
             <div class="field-group"><label for="vm-name">Name</label><input id="vm-name" name="name" type="text" required placeholder="e.g. ubuntu-srv-01" /></div>
             <div class="field-group"><label for="vm-rpool">Resource Pool</label><select id="vm-rpool" name="resource_pool"><option value="">None</option></select></div>
@@ -232,6 +233,7 @@
         </div>
         <div class="wiz-panel" data-wiz-panel="7" hidden>
           <div id="vm-confirm-summary" class="table-wrap"></div>
+          <label class="check-row" style="margin-top:10px;"><input type="checkbox" name="start_after" value="1" /> Start after created</label>
         </div>
         <p class="error-inline" id="vm-error" hidden></p>
         <div class="modal-footer">
@@ -262,6 +264,7 @@
         </div>
         <div class="wiz-panel" data-ctwiz-panel="0">
           <div class="field-row">
+            <div class="field-group"><label for="ct-node">Node</label><select id="ct-node" name="node"><option value="">local</option></select></div>
             <div class="field-group"><label for="ct-id">CT ID (blank = auto)</label><input id="ct-id" name="ctid" type="number" min="100" max="999999" placeholder="Auto (e.g. 101)" /></div>
             <div class="field-group"><label for="ct-name">Hostname</label><input id="ct-name" name="name" type="text" required placeholder="e.g. nginx-ct-01" /></div>
             <div class="field-group"><label for="ct-pass">Root Password</label><input id="ct-pass" name="password" type="password" placeholder="Set root password" /></div>
@@ -332,6 +335,7 @@
         </div>
         <div class="wiz-panel" data-ctwiz-panel="7" hidden>
           <div id="ct-confirm-summary" class="table-wrap"></div>
+          <label class="check-row" style="margin-top:10px;"><input type="checkbox" name="start_after" value="1" /> Start after created</label>
         </div>
         <p class="error-inline" id="ct-error" hidden></p>
         <div class="modal-footer">
@@ -530,6 +534,7 @@
         </div>
         <input type="hidden" name="kind" id="mgm-kind" />
         <input type="hidden" name="source_id" id="mgm-source" />
+        <input type="hidden" name="source_node" id="mgm-source-node" />
         <div class="field-row">
           <div class="field-group"><label for="mgm-target">Target Node</label><select id="mgm-target" name="target_node" required></select></div>
         </div>
@@ -597,12 +602,15 @@
           <div class="field-group"><label for="fwem-proto">Protocol</label><select id="fwem-proto" name="protocol"><option value="tcp">TCP</option><option value="udp">UDP</option><option value="icmp">ICMP</option><option value="icmpv6">ICMPv6</option></select></div>
         </div>
         <div class="field-row">
-          <div class="field-group"><label for="fwem-ip">Remote IP / Alias / +IPSet</label><input id="fwem-ip" name="target_ip" placeholder="any, lan_net, or +mgmt" /></div>
-          <div class="field-group"><label for="fwem-port">Port(s)</label><input id="fwem-port" name="port" placeholder="80,443 or any" /></div>
+          <div class="field-group"><label for="fwem-src-ip">Source IP / Alias (opt.)</label><input id="fwem-src-ip" name="src_ip" placeholder="any" /></div>
+          <div class="field-group"><label for="fwem-src-port">Source Port(s) (opt.)</label><input id="fwem-src-port" name="src_port" placeholder="any" /></div>
+          <div class="field-group"><label for="fwem-ip">Dest IP / Alias / +IPSet</label><input id="fwem-ip" name="target_ip" placeholder="any, lan_net, or +mgmt" /></div>
+          <div class="field-group"><label for="fwem-port">Dest Port(s)</label><input id="fwem-port" name="port" placeholder="80,443 or any" /></div>
         </div>
         <div class="field-row">
           <div class="field-group"><label for="fwem-macro">Macro (opt.)</label><select id="fwem-macro" name="macro_name"><option value="">None (Manual)</option><option value="SSH">SSH (22/tcp)</option><option value="HTTP">HTTP (80/tcp)</option><option value="HTTPS">HTTPS (443/tcp)</option><option value="HTTP_HTTPS">HTTP+HTTPS</option><option value="Ping">Ping (ICMP/v6)</option><option value="DNS">DNS (53/tcp+udp)</option><option value="CeroVE">Cero VE (8006/tcp)</option><option value="SMB">SMB (445/tcp)</option><option value="NFS">NFS (2049/tcp)</option><option value="NTP">NTP (123/udp)</option><option value="SMTP">SMTP (25,465,587)</option></select></div>
           <div class="field-group"><label for="fwem-sg">Security Group (opt.)</label><select id="fwem-sg" name="security_group"><option value="">Manual Proto/Port</option></select></div>
+          <div class="field-group"><label for="fwem-log">Log Level</label><select id="fwem-log" name="log_level"><option value="nolog">nolog</option><option value="info">info</option><option value="warning">warning</option></select></div>
           <div class="field-group"><label for="fwem-cmt">Comment</label><input id="fwem-cmt" name="comment" /></div>
         </div>
         <div class="modal-footer">
@@ -613,6 +621,7 @@
       </form>
     </dialog>
 
+    <div id="toast-slot" class="toast-slot" role="status" aria-live="polite"></div>
     <script src="/assets/app.js" defer></script>
   </body>
 </html>

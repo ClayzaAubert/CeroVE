@@ -81,6 +81,8 @@ pub struct ContainerView {
     pub protection: bool,
     pub features_keyctl: bool,
     pub features_fuse: bool,
+    pub features_mknod: bool,
+    pub features_mount: String,
     pub console_mode: String,
     pub extra_nics: Vec<String>,
     pub gw4: String,
@@ -197,6 +199,10 @@ pub struct UpdateContainerRequest {
     pub remove_nic_idx: Option<usize>,
     pub features_keyctl: Option<bool>,
     pub features_fuse: Option<bool>,
+    #[serde(default)]
+    pub features_mknod: Option<bool>,
+    #[serde(default)]
+    pub features_mount: Option<String>,
     pub console_mode: Option<String>,
     pub protection: Option<bool>,
     pub io_mbps: Option<u64>,
@@ -348,6 +354,7 @@ fn build_container_view(
     let (vlan, rate_mbps, mac_addr) = read_ct_net_extras(&name);
     let (protection, features_keyctl, features_fuse, console_mode, extra_nics) =
         read_ct_extended_meta(&name);
+    let (features_mknod, features_mount) = read_ct_features_ext(&name);
     let (gw4, gw6, searchdomain, cpu_limit, cpu_units, mp_volumes) =
         read_ct_pve_meta(&name, &mounts);
     let (tty, entrypoint, env_vars) = read_ct_pve9_opts(&name);
@@ -388,6 +395,8 @@ fn build_container_view(
         protection,
         features_keyctl,
         features_fuse,
+        features_mknod,
+        features_mount,
         console_mode,
         extra_nics,
         gw4,
@@ -627,6 +636,22 @@ pub fn read_ct_extended_meta(name: &str) -> (bool, bool, bool, String, Vec<Strin
         return (false, false, false, "tty".into(), Vec::new());
     };
     parse_ct_extended_meta_from_str(&cfg)
+}
+
+pub fn read_ct_features_ext(name: &str) -> (bool, String) {
+    let mut mknod = false;
+    let mut mount_fstypes = String::new();
+    if let Ok(cfg) = fs::read_to_string(format!("/var/lib/lxc/{name}/config")) {
+        for line in cfg.lines() {
+            let t = line.trim();
+            if t == "# cero-features-mknod: 1" {
+                mknod = true;
+            } else if let Some(rest) = t.strip_prefix("# cero-features-mount:") {
+                mount_fstypes = rest.trim().to_string();
+            }
+        }
+    }
+    (mknod, mount_fstypes)
 }
 
 fn read_ct_pve_meta(name: &str, mounts: &[String]) -> (String, String, String, f64, u32, Vec<String>) {
@@ -1145,6 +1170,20 @@ pub fn create_container(req: CreateContainerRequest) -> Result<(), String> {
         crate::kvm::next_vm_id(&vms)
     };
 
+    // Validate target storage pool compatibility before downloading/extracting template
+    let target_pool = req
+        .storage
+        .as_deref()
+        .and_then(|sid| crate::storage_pools::list_pools().into_iter().find(|p| p.id == sid));
+    if let Some(ref pool_rec) = target_pool {
+        if matches!(pool_rec.kind.as_str(), "lvmthin" | "rbd") {
+            return Err(format!(
+                "Storage pool '{}' (kind '{}') is block-only and does not support LXC containers yet; choose a dir, zfs, nfs, or cifs pool",
+                pool_rec.id, pool_rec.kind
+            ));
+        }
+    }
+
     // Validate static IP/gateway format before provisioning (Proxmox JSONSchema parity)
     if let Some(ip) = req.ip_cidr.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         validate_ip_cidr(ip, false)?;
@@ -1228,8 +1267,6 @@ pub fn create_container(req: CreateContainerRequest) -> Result<(), String> {
     }
 
     // Proxmox-style hard-quota sparse ext4 .raw loop image (enforces disk_gb on any pool: local, RAID/NAS, NFS)
-    let mut rootfs_path = orig_rootfs.clone();
-    let mut rootfs_spec = format!("dir:{orig_rootfs}");
     let disk_gb = req.disk_gb.unwrap_or(8).clamp(1, 4096);
     let images_dir = crate::storage_pools::pool_root(req.storage.as_deref()).join("images");
     let _ = fs::create_dir_all(&images_dir);
@@ -1318,37 +1355,75 @@ pub fn create_container(req: CreateContainerRequest) -> Result<(), String> {
         shift_dir_uids(Path::new(&orig_rootfs), 100_000);
     }
 
-    let _ = Command::new("modprobe").arg("loop").status();
-    let made_raw = Command::new("truncate")
-        .args(["-s", &format!("{disk_gb}G"), &raw_str])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-        && Command::new("mkfs.ext4")
-            .args(["-q", "-F", "-m", "1", &raw_str])
+    let mut rootfs_path = orig_rootfs.clone();
+    let mut rootfs_spec = format!("dir:{orig_rootfs}");
+    let zfs_pool_name = target_pool
+        .as_ref()
+        .filter(|p| p.kind == "zfs" && !p.target.trim_matches('/').is_empty())
+        .map(|p| p.target.trim_matches('/').to_string());
+    if let Some(zp) = zfs_pool_name {
+        let zfs_ds = format!("{zp}/subvol-{assigned_id}-disk-0");
+        let zc = Command::new("zfs")
+            .args(["create", "-o", &format!("refquota={disk_gb}G"), &zfs_ds])
+            .output()
+            .map_err(|e| format!("zfs create subvol failed: {e}"))?;
+        if !zc.status.success() {
+            let _ = fs::remove_dir_all(&ct_dir);
+            return Err(format!(
+                "Failed creating ZFS subvol {zfs_ds}: {}",
+                String::from_utf8_lossy(&zc.stderr).trim()
+            ));
+        }
+        let zfs_mp = Command::new("zfs")
+            .args(["get", "-H", "-o", "value", "mountpoint", &zfs_ds])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| s.starts_with('/'))
+            .unwrap_or_else(|| format!("/{zfs_ds}"));
+        if copy_rootfs_tree(&orig_rootfs, &zfs_mp).is_ok() {
+            let _ = fs::remove_dir_all(&orig_rootfs);
+            rootfs_path = zfs_mp.clone();
+            rootfs_spec = format!("dir:{zfs_mp}");
+        } else {
+            let _ = Command::new("zfs").args(["destroy", "-r", &zfs_ds]).status();
+            let _ = fs::remove_dir_all(&ct_dir);
+            return Err(format!("Failed populating ZFS subvol {zfs_ds}"));
+        }
+    } else {
+        let _ = Command::new("modprobe").arg("loop").status();
+        let made_raw = Command::new("truncate")
+            .args(["-s", &format!("{disk_gb}G"), &raw_str])
             .status()
             .map(|s| s.success())
             .unwrap_or(false)
-        && Command::new("mount")
-            .args(["-o", "loop", &raw_str, &tmp_mnt])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+            && Command::new("mkfs.ext4")
+                .args(["-q", "-F", "-m", "1", &raw_str])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+            && Command::new("mount")
+                .args(["-o", "loop", &raw_str, &tmp_mnt])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
 
-    if made_raw {
-        let copied = copy_rootfs_tree(&orig_rootfs, &tmp_mnt).is_ok();
-        let _ = Command::new("umount").arg(&tmp_mnt).status();
-        let _ = fs::remove_dir(&tmp_mnt);
-        if copied {
-            let _ = fs::remove_dir_all(&orig_rootfs);
-            rootfs_path = raw_str.clone();
-            rootfs_spec = format!("loop:{raw_str}");
+        if made_raw {
+            let copied = copy_rootfs_tree(&orig_rootfs, &tmp_mnt).is_ok();
+            let _ = Command::new("umount").arg(&tmp_mnt).status();
+            let _ = fs::remove_dir(&tmp_mnt);
+            if copied {
+                let _ = fs::remove_dir_all(&orig_rootfs);
+                rootfs_path = raw_str.clone();
+                rootfs_spec = format!("loop:{raw_str}");
+            } else {
+                let _ = fs::remove_file(&raw_img);
+            }
         } else {
             let _ = fs::remove_file(&raw_img);
+            let _ = fs::remove_dir(&tmp_mnt);
         }
-    } else {
-        let _ = fs::remove_file(&raw_img);
-        let _ = fs::remove_dir(&tmp_mnt);
     }
 
     // Apply Proxmox-style CT resource, network, autostart, and DNS settings to LXC config
@@ -1426,6 +1501,9 @@ pub fn create_container(req: CreateContainerRequest) -> Result<(), String> {
         }
         if req.unprivileged.unwrap_or(false) {
             ensure_root_subids();
+            if Path::new("/usr/share/lxc/config/userns.conf").exists() && !cfg.contains("userns.conf") {
+                cfg.push_str("lxc.include = /usr/share/lxc/config/userns.conf\n");
+            }
             if !cfg.contains("lxc.idmap") {
                 cfg.push_str("lxc.idmap = u 0 100000 65536\nlxc.idmap = g 0 100000 65536\n");
             }
@@ -1461,25 +1539,54 @@ pub fn create_container(req: CreateContainerRequest) -> Result<(), String> {
     Ok(())
 }
 
-fn shift_dir_uids(root: &Path, offset: u32) {
+pub fn shift_dir_uids(root: &Path, offset: u32) {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{lchown, MetadataExt};
+        use std::io::Write;
+        use std::os::unix::fs::{lchown, MetadataExt, PermissionsExt};
+        use std::process::Stdio;
+        let saved_caps = Command::new("getfattr")
+            .current_dir("/")
+            .args(["-h", "-R", "-d", "-m", "^security\\.capability$"])
+            .arg(root)
+            .output()
+            .ok()
+            .filter(|o| o.status.success() && !o.stdout.is_empty())
+            .map(|o| o.stdout);
         let mut stack = vec![root.to_path_buf()];
         while let Some(dir) = stack.pop() {
             if let Ok(meta) = fs::symlink_metadata(&dir) {
+                let mode = meta.mode();
+                let is_file = meta.is_file();
+                let is_dir = meta.is_dir();
                 let _ = lchown(
                     &dir,
                     Some(meta.uid().saturating_add(offset)),
                     Some(meta.gid().saturating_add(offset)),
                 );
-                if meta.is_dir() {
+                if is_file && (mode & 0o6000) != 0 {
+                    let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(mode));
+                }
+                if is_dir {
                     if let Ok(entries) = fs::read_dir(&dir) {
                         for e in entries.flatten() {
                             stack.push(e.path());
                         }
                     }
                 }
+            }
+        }
+        if let Some(caps_dump) = saved_caps {
+            if let Ok(mut child) = Command::new("setfattr")
+                .current_dir("/")
+                .args(["-h", "--restore=-"])
+                .stdin(Stdio::piped())
+                .spawn()
+            {
+                if let Some(mut sin) = child.stdin.take() {
+                    let _ = sin.write_all(&caps_dump);
+                }
+                let _ = child.wait();
             }
         }
     }
@@ -1710,6 +1817,27 @@ pub fn update_container(name: &str, req: UpdateContainerRequest) -> Result<(), S
             lines.push("lxc.mount.entry = /dev/fuse dev/fuse none bind,optional,create=file".into());
         }
     }
+    if let Some(mknod_en) = req.features_mknod {
+        lines.retain(|l| !l.trim().starts_with("# cero-features-mknod:") && !l.trim().starts_with("lxc.cap.keep = mknod"));
+        if mknod_en {
+            lines.push("# cero-features-mknod: 1".into());
+            lines.push("lxc.cap.keep = mknod".into());
+        }
+    }
+    if let Some(ref fm) = req.features_mount {
+        let allowed: Vec<&str> = fm
+            .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+            .map(str::trim)
+            .filter(|s| matches!(*s, "nfs" | "cifs"))
+            .collect();
+        lines.retain(|l| !l.trim().starts_with("# cero-features-mount:"));
+        if !allowed.is_empty() {
+            lines.push(format!("# cero-features-mount: {}", allowed.join(",")));
+            if !lines.iter().any(|l| l.trim().starts_with("lxc.apparmor.profile")) {
+                lines.push("lxc.apparmor.profile = unconfined".into());
+            }
+        }
+    }
     if let Some(ref cm) = req.console_mode {
         if matches!(cm.as_str(), "tty" | "shell") {
             lines.retain(|l| !l.trim().starts_with("# cero-console:"));
@@ -1816,6 +1944,18 @@ pub fn update_container(name: &str, req: UpdateContainerRequest) -> Result<(), S
         if !mkfs.status.success() {
             let _ = fs::remove_file(&mp_raw);
             return Err(String::from_utf8_lossy(&mkfs.stderr).trim().to_string());
+        }
+        if lines.iter().any(|l| l.trim().starts_with("lxc.idmap")) {
+            let tmp_mp = format!("/tmp/cero-mp-chown-{clean}");
+            let _ = fs::create_dir_all(&tmp_mp);
+            if Command::new("mount").args(["-o", "loop", mp_str.as_str(), tmp_mp.as_str()]).status().map(|s| s.success()).unwrap_or(false) {
+                #[cfg(unix)]
+                {
+                    let _ = std::os::unix::fs::lchown(&tmp_mp, Some(100_000), Some(100_000));
+                }
+                let _ = Command::new("umount").arg(&tmp_mp).status();
+            }
+            let _ = fs::remove_dir(&tmp_mp);
         }
         lines.push(format!("lxc.mount.entry = {mp_str} {mp_rel} ext4 loop,create=dir 0 0"));
     }
@@ -1972,6 +2112,15 @@ pub fn update_container(name: &str, req: UpdateContainerRequest) -> Result<(), S
     Ok(())
 }
 
+fn chown_if_unpriv(path: &Path, unpriv: bool) {
+    #[cfg(unix)]
+    if unpriv && path.exists() {
+        let _ = std::os::unix::fs::lchown(path, Some(100_000), Some(100_000));
+    }
+    #[cfg(not(unix))]
+    let _ = (path, unpriv);
+}
+
 fn apply_rootfs_sync_at(
     root: &Path,
     hostname: Option<&str>,
@@ -1982,8 +2131,38 @@ fn apply_rootfs_sync_at(
     dns: Option<&str>,
     searchdomain: Option<&str>,
     extra_nics_net: &[(usize, Option<String>, Option<String>, Option<String>, Option<String>)],
+    unpriv: bool,
 ) {
     apply_ct_static_net_to_rootfs(root, ip4, gw4, ip6, gw6, dns);
+    let np_file = root.join("etc/netplan/10-lxc.yaml");
+    if np_file.exists() && !extra_nics_net.is_empty() {
+        if let Ok(mut yaml) = fs::read_to_string(&np_file) {
+            for (idx, e_ip4, e_gw4, e_ip6, e_gw6) in extra_nics_net {
+                if e_ip4.is_some() || e_ip6.is_some() {
+                    yaml.push_str(&format!("    eth{idx}:\n      dhcp4: false\n      dhcp6: false\n      addresses:\n"));
+                    if let Some(v4) = e_ip4.as_deref().filter(|s| s.contains('/')) {
+                        yaml.push_str(&format!("        - {v4}\n"));
+                    }
+                    if let Some(v6) = e_ip6.as_deref().filter(|s| s.contains('/')) {
+                        yaml.push_str(&format!("        - {v6}\n"));
+                    }
+                    let has_g4 = e_gw4.as_deref().is_some_and(|s| !s.is_empty());
+                    let has_g6 = e_gw6.as_deref().is_some_and(|s| !s.is_empty());
+                    if has_g4 || has_g6 {
+                        yaml.push_str("      routes:\n");
+                        if let Some(g4) = e_gw4.as_deref().filter(|s| !s.is_empty()) {
+                            yaml.push_str(&format!("        - to: default\n          via: {g4}\n"));
+                        }
+                        if let Some(g6) = e_gw6.as_deref().filter(|s| !s.is_empty()) {
+                            yaml.push_str(&format!("        - to: \"::/0\"\n          via: {g6}\n"));
+                        }
+                    }
+                }
+            }
+            let _ = fs::write(&np_file, yaml);
+        }
+    }
+    chown_if_unpriv(&np_file, unpriv);
     let sd_dir = root.join("etc/systemd/network");
     if sd_dir.exists() {
         for (idx, e_ip4, e_gw4, e_ip6, e_gw6) in extra_nics_net {
@@ -2001,13 +2180,18 @@ fn apply_rootfs_sync_at(
                 if let Some(g6) = e_gw6.as_deref().filter(|s| !s.is_empty()) {
                     net.push_str(&format!("Gateway={g6}\n"));
                 }
-                let _ = fs::write(sd_dir.join(format!("10-cero-eth{idx}.network")), net);
+                let p = sd_dir.join(format!("10-cero-eth{idx}.network"));
+                let _ = fs::write(&p, net);
+                chown_if_unpriv(&p, unpriv);
             }
         }
+        chown_if_unpriv(&sd_dir.join("10-cero-eth0.network"), unpriv);
     }
     if root.join("etc").is_dir() {
         if let Some(h) = hostname.map(str::trim).filter(|s| !s.is_empty() && !s.contains('\n')) {
-            let _ = fs::write(root.join("etc/hostname"), format!("{h}\n"));
+            let hp = root.join("etc/hostname");
+            let _ = fs::write(&hp, format!("{h}\n"));
+            chown_if_unpriv(&hp, unpriv);
         }
         let mut rconf = Vec::new();
         if let Some(sd) = searchdomain.map(str::trim).filter(|s| !s.is_empty() && !s.contains('\n')) {
@@ -2019,7 +2203,9 @@ fn apply_rootfs_sync_at(
             }
         }
         if !rconf.is_empty() {
-            let _ = fs::write(root.join("etc/resolv.conf"), format!("{}\n", rconf.join("\n")));
+            let rp = root.join("etc/resolv.conf");
+            let _ = fs::write(&rp, format!("{}\n", rconf.join("\n")));
+            chown_if_unpriv(&rp, unpriv);
         }
     }
 }
@@ -2027,6 +2213,7 @@ fn apply_rootfs_sync_at(
 pub fn sync_ct_network_to_rootfs(name: &str) {
     let Ok(clean) = sanitize_tag(name) else { return };
     let Ok(cfg) = fs::read_to_string(format!("/var/lib/lxc/{clean}/config")) else { return };
+    let unpriv = cfg.lines().any(|l| l.trim().starts_with("lxc.idmap"));
     let mut rootfs_path = format!("/var/lib/lxc/{clean}/rootfs");
     let mut hostname: Option<String> = None;
     let mut ip4: Option<String> = None;
@@ -2119,6 +2306,7 @@ pub fn sync_ct_network_to_rootfs(name: &str) {
                 dns.as_deref(),
                 searchdomain.as_deref(),
                 &extra_vec,
+                unpriv,
             );
             let _ = Command::new("umount").arg(&tmp_mnt).status();
         }
@@ -2134,6 +2322,7 @@ pub fn sync_ct_network_to_rootfs(name: &str) {
             dns.as_deref(),
             searchdomain.as_deref(),
             &extra_vec,
+            unpriv,
         );
     }
 }
@@ -2216,7 +2405,7 @@ pub fn resize_ct_volume_opts(
         let locks = RESIZE_LOCKS.get_or_init(|| Mutex::new(HashSet::new()));
         let mut guard = locks.lock().map_err(|_| "Resize lock poisoned".to_string())?;
         if !guard.insert(clean.clone()) {
-            return Err(format!("Disk resize already in progress for CT '{clean}' — wait for current operation to finish"));
+            return Err(format!("Disk resize already in progress for CT '{clean}': wait for current operation to finish"));
         }
     }
     let _resize_guard = ResizeLockGuard(clean.clone());
@@ -2820,7 +3009,7 @@ fn cgroup2_has_cpuset() -> bool {
 pub fn container_action(name: &str, action: &str) -> Result<(), String> {
     let clean = sanitize_tag(name)?;
     if action == "destroy" && read_ct_extended_meta(&clean).0 {
-        return Err(format!("CT '{clean}' is protected — disable Protection in Options before removing"));
+        return Err(format!("CT '{clean}' is protected: disable Protection in Options before removing"));
     }
     let mut applied_cpuset = false;
     let hook = read_ct_view_extras(&clean).4;
@@ -3217,7 +3406,7 @@ fn builtin_lxc_templates() -> Vec<LxcTemplateView> {
             release: (*rel).into(),
             arch: "amd64".into(),
             headline: (*hl).into(),
-            description: format!("{hl} — downloaded on demand from images.linuxcontainers.org."),
+            description: format!("{hl} - downloaded on demand from images.linuxcontainers.org."),
             download_url: String::new(),
             source: "builtin".into(),
             cached: false,

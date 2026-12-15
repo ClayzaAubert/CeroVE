@@ -26,30 +26,34 @@ use tokio::net::TcpStream;
 use cero_core::auth::{
     add_acl, can_access_object, constant_time_eq, create_token, create_user, delete_acl, delete_group,
     delete_resource_pool, delete_token, delete_user, extract_cookie_token, get_security_policy,
-    list_acls, list_audit_log, list_groups, list_resource_pools, list_roles, list_tokens,
-    list_users, record_audit, save_security_policy, update_user, upsert_group,
-    upsert_resource_pool, AddAclRequest, AuthStore, CreateTokenRequest, CreateUserRequest,
-    SecurityPolicy, SessionInfo, UpdateUserRequest, UpsertGroupRequest, UpsertResourcePoolRequest,
+    has_privilege, list_acls, list_audit_log, list_groups, list_recovery_codes,
+    list_resource_pools, list_roles, list_tokens, list_users, record_audit, save_security_policy,
+    update_user, upsert_group, upsert_resource_pool, AddAclRequest, AuthStore, CreateTokenRequest,
+    CreateUserRequest, SecurityPolicy, SessionInfo, UpdateUserRequest, UpsertGroupRequest,
+    UpsertResourcePoolRequest,
 };
 use cero_core::backup::{
-    add_schedule, backups_dir_for, create_ct_backup_in, create_vm_backup_opts, delete_backup_in,
+    add_schedule, backups_dir_for, create_ct_backup_opts, create_vm_backup_opts, delete_backup_in,
     delete_schedule, encrypt_backup_in, extract_backup_file, get_remote_backup_config,
-    inspect_backup_config, list_backup_files, list_backups_in, list_schedules, restore_backup_opts,
-    run_schedule_now, save_remote_backup_config, set_backup_protection_in, sync_backup_to_remote,
-    AddScheduleRequest, RemoteBackupConfig, RestoreOptions,
+    inspect_backup_config, list_backup_files, list_backups_in, list_schedules,
+    restore_backup_opts_ext, run_schedule_now, save_remote_backup_config,
+    set_backup_protection_in, sync_backup_to_remote, AddScheduleRequest, RemoteBackupConfig,
+    RestoreOptions,
 };
 use cero_core::cluster::{
     add_cluster_node, create_cluster, delete_ha_affinity, delete_ha_group, delete_ha_resource,
-    fetch_cluster_peers, get_watchdog_cfg, list_ha_affinity, list_ha_groups, list_ha_resources,
-    load_cluster, migrate_ct_to_peer, migrate_vm_to_peer, proxy_peer_api, remove_cluster_node,
-    save_watchdog_cfg, sync_cluster_configs, upsert_ha_affinity, upsert_ha_group,
+    fetch_cluster_peers, get_ha_maintenance, get_watchdog_cfg, list_ha_affinity, list_ha_groups,
+    list_ha_resources, load_cluster, migrate_ct_to_peer, migrate_vm_to_peer, proxy_peer_api,
+    proxy_peer_download_bytes, proxy_peer_upload, remove_cluster_node, save_watchdog_cfg,
+    set_ha_maintenance, sync_cluster_configs, upsert_ha_affinity, upsert_ha_group,
     upsert_ha_resource, CreateClusterRequest, HaWatchdogConfig, JoinNodeRequest,
     UpsertHaAffinityRequest, UpsertHaGroupRequest, UpsertHaRequest,
 };
 use cero_core::enterprise::{
     add_realm, bootstrap_ceph_mon, ceph_status, create_ceph_osd, create_ceph_pool, create_cephfs,
-    delete_realm, get_acme_config, init_corosync, install_ceph, list_ceph_pools, list_realms,
-    quorum_status, renew_acme_cert, save_acme_config, AcmeConfig, AddRealmRequest,
+    delete_ceph_pool, delete_realm, get_acme_config, init_corosync, install_ceph,
+    list_ceph_osds, list_ceph_pools, list_realms, quorum_status, renew_acme_cert,
+    save_acme_config, sync_ceph_to_cluster, AcmeConfig, AddRealmRequest,
 };
 use cero_core::firewall::{
     add_alias, add_ipset, add_rule, add_security_group_v2, apply_nftables, delete_alias,
@@ -60,12 +64,13 @@ use cero_core::firewall::{
 };
 use cero_core::kvm::{
     add_vm_disk_opts, change_vm_cdrom, clone_vm_full_opts, convert_to_template, create_snapshot,
-    create_vm, delete_mapping, delete_snapshot, delete_vm, generate_cloudinit_iso,
-    get_vm_config, import_vm_disk, list_mappings, list_pci_devices, list_snapshots,
-    list_usb_devices, list_vms, move_vm_disk_live_opts, qmp_hotplug_disk, qmp_hotplug_memory,
-    qmp_hotplug_nic, qmp_hotplug_vcpu, qmp_live_delete_snapshot, qmp_live_rollback,
-    qmp_live_snapshot, qmp_monitor_command, qmp_shutdown, qmp_simple_action, record_snapshot_meta,
-    remove_vm_extra_disk, resize_vm_disk_idx, rollback_snapshot, sanitize_tag, start_vm, stop_vm,
+    create_vm, delete_mapping, delete_snapshot, delete_vm, dump_cloudinit_config,
+    generate_cloudinit_iso, get_vm_config, import_vm_disk, list_mappings, list_pci_devices,
+    list_snapshots, list_usb_devices, list_vms, move_vm_disk_live_opts, qga_exec,
+    qmp_hotplug_disk, qmp_hotplug_memory, qmp_hotplug_nic, qmp_hotplug_vcpu,
+    qmp_live_delete_snapshot, qmp_live_rollback, qmp_live_snapshot_opts, qmp_monitor_command,
+    qmp_shutdown, qmp_simple_action, record_snapshot_meta, remove_vm_extra_disk,
+    resize_vm_disk_idx, revert_vm_pending, rollback_snapshot, sanitize_tag, start_vm, stop_vm,
     update_vm, upsert_mapping, vm_serial_path, CloudInitConfig, CreateVmRequest, ResourceMapping,
     UpdateVmRequest,
 };
@@ -105,16 +110,18 @@ use cero_core::storage::{
 use cero_core::storage_pools::{
     add_pool, create_lvm_thin, create_zfs_pool, create_zfs_snapshot, delete_pool,
     list_iscsi_sessions, list_lvm_thin, list_pools, list_zfs_pools, list_zfs_snapshots,
-    login_iscsi, logout_iscsi, update_pool, zfs_scrub, AddPoolRequest, UpdatePoolRequest,
+    login_iscsi, logout_iscsi, update_pool, zfs_scrub, zfs_snapshot_action, AddPoolRequest,
+    UpdatePoolRequest,
 };
 use cero_core::system::{
     add_apt_repo, add_apt_repo_preset, apt_upgrade_status, dispatch_notification,
-    get_datacenter_options, get_host_system_info, get_ksm_status, get_notification_config,
-    get_tls_cert_info, list_apt_repos, list_apt_updates, list_notes, list_services,
-    node_power_action, read_syslog, refresh_apt_updates, render_prometheus_metrics,
-    save_datacenter_options, save_note, save_notification_config, service_action,
-    set_host_timezone, set_ksm, toggle_apt_repo, update_host_dns, update_host_hosts,
-    upgrade_apt_packages, upload_custom_tls_cert, DatacenterOptions, NotificationConfig,
+    get_datacenter_options, get_host_system_info, get_ksm_status, get_metric_server_config,
+    get_notification_config, get_tls_cert_info, list_apt_repos, list_apt_updates, list_notes,
+    list_services, node_power_action, read_syslog, refresh_apt_updates,
+    render_prometheus_metrics, save_datacenter_options, save_metric_server_config, save_note,
+    save_notification_config, service_action, set_host_timezone, set_ksm, toggle_apt_repo,
+    update_host_dns, update_host_hosts, upgrade_apt_packages, upload_custom_tls_cert,
+    DatacenterOptions, MetricServerConfig, NotificationConfig,
 };
 use cero_core::tasks::TaskStore;
 use cero_core::telemetry::{
@@ -402,6 +409,29 @@ struct ShellQuery {
     rows: Option<u16>,
 }
 
+#[derive(Deserialize)]
+struct VncQuery {
+    node: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PeerPathQuery {
+    node: String,
+    path: String,
+}
+
+#[derive(Deserialize)]
+struct HaMaintRequest {
+    node: String,
+    enabled: bool,
+}
+
+#[derive(Deserialize)]
+struct ZfsSnapActionRequest {
+    target: String,
+    action: String,
+}
+
 #[tokio::main]
 async fn main() {
     let bind_addr: SocketAddr = env::var("CERO_DAEMON_BIND")
@@ -463,9 +493,13 @@ async fn main() {
         .route("/api/v1/ceph/status", get(api_ceph_status))
         .route("/api/v1/ceph/install", post(api_ceph_install))
         .route("/api/v1/ceph/bootstrap", post(api_ceph_bootstrap))
+        .route("/api/v1/ceph/join", post(api_ceph_join))
         .route("/api/v1/ceph/osd", post(api_ceph_osd))
+        .route("/api/v1/ceph/osds", get(api_list_ceph_osds))
         .route("/api/v1/ceph/pools", get(api_list_ceph_pools).post(api_create_ceph_pool))
+        .route("/api/v1/ceph/pools/{name}", delete(api_delete_ceph_pool))
         .route("/api/v1/ceph/fs", post(api_create_cephfs))
+        .route("/api/v1/metrics/config", get(api_get_metrics_config).put(api_save_metrics_config))
         .route("/api/v1/cluster/quorum", get(api_quorum_status))
         .route("/api/v1/cluster/corosync-init", post(api_corosync_init))
         .route("/api/v1/realms", get(api_list_realms).post(api_add_realm))
@@ -484,12 +518,16 @@ async fn main() {
         .route("/api/v1/tasks/{id}/cancel", post(api_task_cancel))
         .route("/api/v1/cluster", get(api_get_cluster))
         .route("/api/v1/cluster/peers", get(api_cluster_peers))
+        .route("/api/v1/cluster/tasks", get(api_cluster_tasks))
         .route("/api/v1/cluster/proxy", post(api_cluster_proxy))
+        .route("/api/v1/cluster/proxy-upload", post(api_cluster_proxy_upload).layer(DefaultBodyLimit::disable()))
+        .route("/api/v1/cluster/proxy-download", get(api_cluster_proxy_download))
         .route("/api/v1/cluster/create", post(api_create_cluster))
         .route("/api/v1/cluster/join", post(api_join_cluster))
         .route("/api/v1/cluster/sync", post(api_sync_cluster))
         .route("/api/v1/cluster/nodes/{name}", delete(api_remove_cluster_node))
         .route("/api/v1/ha", get(api_list_ha).post(api_upsert_ha))
+        .route("/api/v1/ha/maintenance", get(api_get_ha_maintenance).post(api_set_ha_maintenance))
         .route("/api/v1/ha/groups", get(api_list_ha_groups).post(api_upsert_ha_group))
         .route("/api/v1/ha/groups/{name}", delete(api_delete_ha_group))
         .route("/api/v1/ha/affinity", get(api_list_ha_affinity).post(api_upsert_ha_affinity))
@@ -560,6 +598,9 @@ async fn main() {
         .route("/api/v1/smb/users", post(api_smb_set_user))
         .route("/api/v1/smb/users/{username}", delete(api_smb_del_user))
         .route("/api/v1/vms/{id}/cloudinit", post(api_vm_cloudinit))
+        .route("/api/v1/vms/{id}/cloudinit/dump", get(api_dump_vm_cloudinit))
+        .route("/api/v1/vms/{id}/pending/revert", post(api_revert_vm_pending))
+        .route("/api/v1/vms/{id}/agent/{action}", post(api_vm_agent_action))
         .route("/api/v1/vms/{id}/vnc", get(ws_vnc_proxy))
         .route("/api/v1/vms/{id}/rrd", get(api_vm_rrd))
         .route("/api/v1/vms/{id}/backup", post(api_backup_vm))
@@ -597,6 +638,7 @@ async fn main() {
         .route("/api/v1/storage/zfs", get(api_list_zfs).post(api_create_zfs_pool))
         .route("/api/v1/storage/zfs/scrub", post(api_zfs_scrub))
         .route("/api/v1/storage/zfs/snapshots", get(api_list_zfs_snaps).post(api_create_zfs_snap))
+        .route("/api/v1/storage/zfs/snapshots/action", post(api_zfs_snap_action))
         .route("/api/v1/storage/lvmthin", get(api_list_lvmthin).post(api_create_lvmthin))
         .route("/api/v1/storage/iscsi", get(api_list_iscsi).post(api_login_iscsi))
         .route("/api/v1/storage/iscsi/logout", post(api_logout_iscsi))
@@ -642,6 +684,8 @@ async fn require_auth(
                     username: "@cluster".into(),
                     role: "Administrator".into(),
                     expires_at: 0,
+                    external: false,
+                    token_id: None,
                 });
             }
         }
@@ -685,6 +729,42 @@ async fn require_pve_admin(
         return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "PVEAdmin or Administrator role required" }))));
     }
     Ok(info)
+}
+
+async fn require_priv(
+    state: &AppState,
+    headers: &HeaderMap,
+    object_path: &str,
+    priv_name: &str,
+) -> Result<SessionInfo, (StatusCode, Json<serde_json::Value>)> {
+    let info = require_auth(state, headers).await?;
+    if !has_privilege(&info, object_path, priv_name) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": format!("Permission denied: missing {priv_name} on {object_path}") })),
+        ));
+    }
+    Ok(info)
+}
+
+fn peer_host_by_name(node_name: &str) -> Result<String, String> {
+    let cl = load_cluster().ok_or_else(|| "Cluster not configured".to_string())?;
+    let peer = cl
+        .nodes
+        .iter()
+        .find(|n| n.name == node_name)
+        .ok_or_else(|| format!("Cluster node '{node_name}' not found"))?;
+    let stripped = peer.endpoint.trim_start_matches("https://").trim_start_matches("http://");
+    let auth = stripped.split('/').next().unwrap_or("");
+    let host = if let Some(rest) = auth.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("").to_string()
+    } else {
+        auth.split(':').next().unwrap_or("").to_string()
+    };
+    if host.is_empty() {
+        return Err(format!("Peer node '{node_name}' has invalid endpoint"));
+    }
+    Ok(host)
 }
 
 fn can_access_storage(info: &SessionInfo, storage: Option<&str>, write: bool) -> bool {
@@ -762,7 +842,8 @@ async fn api_login(State(state): State<AppState>, in_headers: HeaderMap, Json(re
         }
     };
     state.login_failures.lock().await.remove(&req.username);
-    let token = state.auth.create_session(&req.username, &role).await;
+    let is_external = req.realm.as_deref().map(str::trim).is_some_and(|r| !r.is_empty() && r != "pam" && r != "pve");
+    let token = state.auth.create_session_ext(&req.username, &role, is_external).await;
     record_audit(&req.username, "login", "auth", true, &format!("role={role}"));
     let mut headers = HeaderMap::new();
     let sec = if is_https_request(&in_headers) { "; Secure" } else { "" };
@@ -843,30 +924,96 @@ async fn ws_vnc_proxy(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<u32>,
+    Query(q): Query<VncQuery>,
     ws: WebSocketUpgrade,
 ) -> impl IntoResponse {
     if !is_same_origin_ws(&headers) {
         return (StatusCode::FORBIDDEN, Json(json!({ "error": "Cross-origin WebSocket rejected" }))).into_response();
     }
-    let info = match require_auth(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
-    if !can_access_object(&info, &format!("/vms/{id}"), true) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /vms/{id}") }))).into_response();
+    let info = match require_priv(&state, &headers, &format!("/vms/{id}"), "VM.Console").await {
+        Ok(i) => i,
+        Err(e) => return e.into_response(),
+    };
+    let _ = info;
+    let wants_binary = headers
+        .get("sec-websocket-protocol")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.split(',').any(|p| p.trim().eq_ignore_ascii_case("binary")))
+        .unwrap_or(false);
+    let local_host = fs::read_to_string("/etc/hostname").map(|s| s.trim().to_string()).unwrap_or_default();
+    if let Some(peer_node) = q.node.as_deref().map(str::trim).filter(|n| !n.is_empty() && *n != local_host) {
+        let host = match peer_host_by_name(peer_node) {
+            Ok(h) => h,
+            Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+        };
+        let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
+        let auth = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
+        let mut port = 5900 + ((id % 900) as u16);
+        if let Ok(v) = proxy_peer_api(peer_node, "GET", "/api/v1/vms", None, cookie, auth).await {
+            if let Some(arr) = v.get("data").and_then(|d| d.as_array()) {
+                if let Some(found) = arr.iter().find(|vm| vm.get("config").and_then(|c| c.get("id")).and_then(|x| x.as_u64()) == Some(id as u64)) {
+                    if let Some(vp) = found.get("config").and_then(|c| c.get("vnc_port")).and_then(|x| x.as_u64()) {
+                        port = vp as u16;
+                    }
+                }
+            }
+        }
+        if wants_binary {
+            return ws.protocols(["binary"]).on_upgrade(move |socket| handle_vnc_peer_socket(socket, host, port)).into_response();
+        }
+        return ws.on_upgrade(move |socket| handle_vnc_peer_socket(socket, host, port)).into_response();
     }
     let cfg = match get_vm_config(id) {
         Ok(c) => c,
         Err(e) => return (StatusCode::NOT_FOUND, Json(json!({ "error": e }))).into_response(),
     };
     let port = cfg.vnc_port;
-    let wants_binary = headers
-        .get("sec-websocket-protocol")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.split(',').any(|p| p.trim().eq_ignore_ascii_case("binary")))
-        .unwrap_or(false);
     if wants_binary {
         ws.protocols(["binary"]).on_upgrade(move |socket| handle_vnc_socket(socket, port)).into_response()
     } else {
         ws.on_upgrade(move |socket| handle_vnc_socket(socket, port)).into_response()
     }
+}
+
+async fn handle_vnc_peer_socket(ws: WebSocket, host: String, vnc_port: u16) {
+    let Ok(mut child) = tokio::process::Command::new("ssh")
+        .args([
+            "-o", "BatchMode=yes",
+            "-o", "ConnectTimeout=5",
+            "-o", "StrictHostKeyChecking=accept-new",
+            "-W", &format!("127.0.0.1:{vnc_port}"),
+            &format!("root@{host}"),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return;
+    };
+    let Some(mut sin) = child.stdin.take() else { return };
+    let Some(mut sout) = child.stdout.take() else { return };
+    let (mut ws_tx, mut ws_rx) = ws.split();
+    let mut to_ws = tokio::spawn(async move {
+        let mut buf = [0u8; 16384];
+        while let Ok(n) = sout.read(&mut buf).await {
+            if n == 0 || ws_tx.send(Message::Binary(buf[..n].to_vec().into())).await.is_err() { break; }
+        }
+    });
+    let mut to_ssh = tokio::spawn(async move {
+        while let Some(Ok(msg)) = ws_rx.next().await {
+            match msg {
+                Message::Binary(data) => { if sin.write_all(&data).await.is_err() { break; } }
+                Message::Close(_) => break,
+                _ => {}
+            }
+        }
+    });
+    tokio::select! {
+        _ = &mut to_ws => { to_ssh.abort(); },
+        _ = &mut to_ssh => { to_ws.abort(); },
+    }
+    let _ = child.kill().await;
 }
 
 async fn handle_vnc_socket(ws: WebSocket, vnc_port: u16) {
@@ -905,12 +1052,30 @@ async fn ws_shell(
     }
     let info = match require_auth(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
     let target = q.target.unwrap_or_else(|| "host".into());
-    if let Some(ct) = target.strip_prefix("lxc:") {
-        if !can_access_object(&info, &format!("/cts/{ct}"), true) {
+    if let Some(peer_rest) = target.strip_prefix("peer:") {
+        let Some((pnode, sub)) = peer_rest.split_once(':') else {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Invalid peer shell target" }))).into_response();
+        };
+        if sanitize_tag(pnode).is_err() {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Invalid peer node name" }))).into_response();
+        }
+        if let Some(ct) = sub.strip_prefix("lxc:").or_else(|| sub.strip_prefix("ct:")) {
+            if !has_privilege(&info, &format!("/cts/{ct}"), "VM.Console") {
+                return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /cts/{ct}") }))).into_response();
+            }
+        } else if let Some(vid) = sub.strip_prefix("serial:").or_else(|| sub.strip_prefix("vm:")) {
+            if !has_privilege(&info, &format!("/vms/{vid}"), "VM.Console") {
+                return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /vms/{vid}") }))).into_response();
+            }
+        } else if !info.is_admin() {
+            return (StatusCode::FORBIDDEN, Json(json!({ "error": "Administrator role required for peer host shell" }))).into_response();
+        }
+    } else if let Some(ct) = target.strip_prefix("lxc:") {
+        if !has_privilege(&info, &format!("/cts/{ct}"), "VM.Console") {
             return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /cts/{ct}") }))).into_response();
         }
     } else if let Some(vid) = target.strip_prefix("serial:") {
-        if !can_access_object(&info, &format!("/vms/{vid}"), true) {
+        if !has_privilege(&info, &format!("/vms/{vid}"), "VM.Console") {
             return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /vms/{vid}") }))).into_response();
         }
     } else if !info.is_admin() {
@@ -994,7 +1159,25 @@ async fn handle_shell_socket(ws: WebSocket, target: String, cols: u16, rows: u16
         }
     }
 
-    let shell_cmd = if let Some(ct) = target.strip_prefix("lxc:") {
+    let shell_cmd = if let Some(peer_rest) = target.strip_prefix("peer:") {
+        let Some((pnode, sub)) = peer_rest.split_once(':') else { return };
+        let Ok(host) = peer_host_by_name(pnode) else { return };
+        if let Some(ct) = sub.strip_prefix("lxc:").or_else(|| sub.strip_prefix("ct:")) {
+            let Ok(clean) = sanitize_tag(ct) else { return };
+            format!(
+                "stty cols {cols} rows {rows} 2>/dev/null; exec ssh -tt -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new root@{host} 'cero ct enter {clean}'"
+            )
+        } else if let Some(vid_s) = sub.strip_prefix("serial:").or_else(|| sub.strip_prefix("vm:")) {
+            let Ok(vid) = vid_s.parse::<u32>() else { return };
+            format!(
+                "stty cols {cols} rows {rows} 2>/dev/null; exec ssh -tt -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new root@{host} 'if command -v socat >/dev/null 2>&1; then exec socat -,raw,echo=0 UNIX-CONNECT:/run/cero-ve/vm-{vid}.serial; else exec nc -U /run/cero-ve/vm-{vid}.serial; fi'"
+            )
+        } else {
+            format!(
+                "stty cols {cols} rows {rows} 2>/dev/null; exec ssh -tt -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new root@{host}"
+            )
+        }
+    } else if let Some(ct) = target.strip_prefix("lxc:") {
         let Ok(clean) = sanitize_tag(ct) else { return };
         let (_, _, _, cmode, _) = read_ct_extended_meta(&clean);
         if cmode == "shell" {
@@ -1096,10 +1279,17 @@ async fn api_create_vm(State(state): State<AppState>, headers: HeaderMap, Json(r
 }
 
 async fn api_update_vm(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<u32>, Json(req): Json<UpdateVmRequest>) -> impl IntoResponse {
-    let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
-    if !can_access_object(&info, &format!("/vms/{id}"), true) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /vms/{id}") }))).into_response();
-    }
+    let only_cdrom = req.iso.is_some()
+        && req.name.is_none() && req.cores.is_none() && req.sockets.is_none() && req.cpu_type.is_none()
+        && req.memory_mb.is_none() && req.balloon_min_mb.is_none() && req.bridge.is_none()
+        && req.bios.is_none() && req.boot_order.is_none() && req.display.is_none()
+        && req.pci_devices.is_none() && req.usb_devices.is_none() && req.virtiofs_shares.is_none()
+        && req.hookscript.is_none() && req.extra_nics.is_none();
+    let need_priv = if only_cdrom { "VM.Config.CDROM" } else { "VM.Config.*" };
+    let info = match require_priv(&state, &headers, &format!("/vms/{id}"), need_priv).await {
+        Ok(i) => i,
+        Err(e) => return e.into_response(),
+    };
     if !info.is_pve_admin() {
         let iso_bad = req.iso.as_deref().map(|s| s.contains('/') || s.contains('\\') || s.contains("..")).unwrap_or(false);
         if req.virtiofs_shares.is_some()
@@ -1118,9 +1308,8 @@ async fn api_update_vm(State(state): State<AppState>, headers: HeaderMap, Path(i
 }
 
 async fn api_vm_action(State(state): State<AppState>, headers: HeaderMap, Path((id, action)): Path<(u32, String)>) -> impl IntoResponse {
-    let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
-    if !can_access_object(&info, &format!("/vms/{id}"), true) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /vms/{id}") }))).into_response();
+    if let Err(e) = require_priv(&state, &headers, &format!("/vms/{id}"), "VM.PowerMgmt").await {
+        return e.into_response();
     }
     let res = match action.as_str() {
         "start" => start_vm(id),
@@ -1145,9 +1334,8 @@ async fn api_vm_monitor(State(state): State<AppState>, headers: HeaderMap, Path(
 }
 
 async fn api_move_vm_disk(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<u32>, Json(req): Json<MoveDiskRequest>) -> impl IntoResponse {
-    let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
-    if !can_access_object(&info, &format!("/vms/{id}"), true) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /vms/{id}") }))).into_response();
+    if let Err(e) = require_priv(&state, &headers, &format!("/vms/{id}"), "VM.Config.*").await {
+        return e.into_response();
     }
     let res = move_vm_disk_live_opts(id, req.disk_idx.unwrap_or(0), &req.storage, req.delete_source.unwrap_or(true)).await;
     state.tasks.record_instant("vm-move-disk", &format!("vm-{id}->{}", req.storage), &res.as_ref().map(|_| ()).map_err(|e| e.clone())).await;
@@ -1158,9 +1346,8 @@ async fn api_move_vm_disk(State(state): State<AppState>, headers: HeaderMap, Pat
 }
 
 async fn api_delete_vm(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<u32>) -> impl IntoResponse {
-    let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
-    if !can_access_object(&info, &format!("/vms/{id}"), true) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /vms/{id}") }))).into_response();
+    if let Err(e) = require_priv(&state, &headers, &format!("/vms/{id}"), "VM.Allocate").await {
+        return e.into_response();
     }
     let res = delete_vm(id);
     state.tasks.record_instant("vm-delete", &format!("vm-{id}"), &res).await;
@@ -1179,9 +1366,8 @@ async fn api_list_snaps(State(state): State<AppState>, headers: HeaderMap, Path(
 }
 
 async fn api_create_snap(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<u32>, Json(req): Json<SnapshotRequest>) -> impl IntoResponse {
-    let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
-    if !can_access_object(&info, &format!("/vms/{id}"), true) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /vms/{id}") }))).into_response();
+    if let Err(e) = require_priv(&state, &headers, &format!("/vms/{id}"), "VM.Snapshot").await {
+        return e.into_response();
     }
     let want_ram = req.include_ram.unwrap_or(true);
     let desc = req.description.unwrap_or_default();
@@ -1190,7 +1376,7 @@ async fn api_create_snap(State(state): State<AppState>, headers: HeaderMap, Path
         Ok(clean) => {
             let running = get_vm_config(id).ok().and_then(|_| list_vms().ok()).map(|v| v.iter().any(|x| x.config.id == id && x.status == "running")).unwrap_or(false);
             let r = if running {
-                match qmp_live_snapshot(id, &clean).await {
+                match qmp_live_snapshot_opts(id, &clean, want_ram).await {
                     Ok(_) => {
                         actual_ram = want_ram;
                         Ok(())
@@ -1215,9 +1401,8 @@ async fn api_create_snap(State(state): State<AppState>, headers: HeaderMap, Path
 }
 
 async fn api_rollback_snap(State(state): State<AppState>, headers: HeaderMap, Path((id, name)): Path<(u32, String)>) -> impl IntoResponse {
-    let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
-    if !can_access_object(&info, &format!("/vms/{id}"), true) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /vms/{id}") }))).into_response();
+    if let Err(e) = require_priv(&state, &headers, &format!("/vms/{id}"), "VM.Snapshot").await {
+        return e.into_response();
     }
     let res = match qmp_live_rollback(id, &name).await {
         Ok(_) => Ok(()),
@@ -1231,9 +1416,8 @@ async fn api_rollback_snap(State(state): State<AppState>, headers: HeaderMap, Pa
 }
 
 async fn api_delete_snap(State(state): State<AppState>, headers: HeaderMap, Path((id, name)): Path<(u32, String)>) -> impl IntoResponse {
-    let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
-    if !can_access_object(&info, &format!("/vms/{id}"), true) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /vms/{id}") }))).into_response();
+    if let Err(e) = require_priv(&state, &headers, &format!("/vms/{id}"), "VM.Snapshot").await {
+        return e.into_response();
     }
     let running = list_vms()
         .ok()
@@ -1268,22 +1452,22 @@ async fn api_backup_vm(
     Path(id): Path<u32>,
     Query(q): Query<BackupOptsQuery>,
 ) -> impl IntoResponse {
-    let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
-    if !can_access_object(&info, &format!("/vms/{id}"), true) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /vms/{id}") }))).into_response();
+    if let Err(e) = require_priv(&state, &headers, &format!("/vms/{id}"), "VM.Backup").await {
+        return e.into_response();
     }
     let tasks = state.tasks.clone();
     let tid = tasks.start("backup", &format!("vm-{id}")).await;
     let st = q.storage;
     let comp = q.compression.unwrap_or_else(|| "zstd".into());
     let mode = q.mode.unwrap_or_else(|| "snapshot".into());
+    let tid_ret = tid.clone();
     tokio::spawn(async move {
         match create_vm_backup_opts(id, st.as_deref(), &comp, &mode).await {
             Ok(archive) => tasks.finish(&tid, true, format!("Created {archive} ({mode})")).await,
             Err(e) => tasks.finish(&tid, false, e).await,
         }
     });
-    (StatusCode::ACCEPTED, Json(json!({ "ok": true }))).into_response()
+    (StatusCode::ACCEPTED, Json(json!({ "ok": true, "task_id": tid_ret }))).into_response()
 }
 
 async fn api_upload_backup(
@@ -1329,10 +1513,10 @@ async fn api_restore_backup(
     if let Err(e) = require_pve_admin(&state, &headers).await { return e.into_response(); }
     let tid = state.tasks.start("restore", &name).await;
     let ropts = opts.map(|Json(o)| o).unwrap_or_default();
-    match restore_backup_opts(q.storage.as_deref(), &name, ropts).await {
-        Ok(msg) => {
+    match restore_backup_opts_ext(q.storage.as_deref(), &name, ropts).await {
+        Ok((msg, vmid)) => {
             state.tasks.finish(&tid, true, msg.clone()).await;
-            Json(json!({ "ok": true, "message": msg })).into_response()
+            Json(json!({ "ok": true, "message": msg, "vmid": vmid, "task_id": tid })).into_response()
         }
         Err(e) => {
             state.tasks.finish(&tid, false, e.clone()).await;
@@ -1503,9 +1687,9 @@ async fn api_template_ct(State(state): State<AppState>, headers: HeaderMap, Path
 }
 
 async fn api_ct_action(State(state): State<AppState>, headers: HeaderMap, Path((name, action)): Path<(String, String)>) -> impl IntoResponse {
-    let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
-    if !can_access_object(&info, &format!("/cts/{name}"), true) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /cts/{name}") }))).into_response();
+    let need_priv = if action == "destroy" { "VM.Allocate" } else { "VM.PowerMgmt" };
+    if let Err(e) = require_priv(&state, &headers, &format!("/cts/{name}"), need_priv).await {
+        return e.into_response();
     }
     let res = container_action(&name, &action);
     state.tasks.record_instant(&format!("ct-{action}"), &name, &res).await;
@@ -2008,8 +2192,9 @@ async fn api_create_user(
     if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
     match create_user(req) {
         Ok((user, totp_secret)) => {
+            let recovery_codes = if totp_secret.is_some() { list_recovery_codes(&user.username) } else { Vec::new() };
             state.tasks.record_instant("user-create", &user.username, &Ok(())).await;
-            (StatusCode::CREATED, Json(json!({ "data": user, "totp_secret": totp_secret }))).into_response()
+            (StatusCode::CREATED, Json(json!({ "data": user, "totp_secret": totp_secret, "recovery_codes": recovery_codes }))).into_response()
         }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
@@ -2035,8 +2220,9 @@ async fn api_update_user(
             if revoke_target {
                 state.auth.revoke_user_sessions(&username).await;
             }
+            let recovery_codes = if totp_secret.is_some() { list_recovery_codes(&user.username) } else { Vec::new() };
             state.tasks.record_instant("user-update", &user.username, &Ok(())).await;
-            Json(json!({ "data": user, "totp_secret": totp_secret })).into_response()
+            Json(json!({ "data": user, "totp_secret": totp_secret, "recovery_codes": recovery_codes })).into_response()
         }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
@@ -2139,9 +2325,8 @@ async fn api_clone_vm(
     Path(id): Path<u32>,
     Json(req): Json<CloneVmRequest>,
 ) -> impl IntoResponse {
-    let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
-    if !can_access_object(&info, &format!("/vms/{id}"), true) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /vms/{id}") }))).into_response();
+    if let Err(e) = require_priv(&state, &headers, &format!("/vms/{id}"), "VM.Clone").await {
+        return e.into_response();
     }
     let res = clone_vm_full_opts(id, &req.name, req.target_id, req.linked.unwrap_or(false), req.target_storage.as_deref());
     state
@@ -2180,9 +2365,8 @@ async fn api_add_vm_disk(
     Path(id): Path<u32>,
     Json(req): Json<AddDiskRequest>,
 ) -> impl IntoResponse {
-    let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
-    if !can_access_object(&info, &format!("/vms/{id}"), true) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /vms/{id}") }))).into_response();
+    if let Err(e) = require_priv(&state, &headers, &format!("/vms/{id}"), "VM.Config.*").await {
+        return e.into_response();
     }
     let res = add_vm_disk_opts(id, req.size_gb, req.storage.as_deref(), req.bus.as_deref());
     state
@@ -2200,9 +2384,8 @@ async fn api_remove_vm_disk(
     headers: HeaderMap,
     Path((id, idx)): Path<(u32, usize)>,
 ) -> impl IntoResponse {
-    let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
-    if !can_access_object(&info, &format!("/vms/{id}"), true) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /vms/{id}") }))).into_response();
+    if let Err(e) = require_priv(&state, &headers, &format!("/vms/{id}"), "VM.Config.*").await {
+        return e.into_response();
     }
     let res = remove_vm_extra_disk(id, idx);
     state
@@ -2247,9 +2430,8 @@ async fn api_migrate_vm(
     Path(id): Path<u32>,
     Json(req): Json<MigrateVmRequest>,
 ) -> impl IntoResponse {
-    let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
-    if !can_access_object(&info, &format!("/vms/{id}"), true) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /vms/{id}") }))).into_response();
+    if let Err(e) = require_priv(&state, &headers, &format!("/vms/{id}"), "VM.Migrate").await {
+        return e.into_response();
     }
     let res = migrate_vm_to_peer(id, &req.target_node, req.online.unwrap_or(false)).await;
     state
@@ -2839,9 +3021,8 @@ async fn api_resize_vm_disk(
     Path(id): Path<u32>,
     Json(req): Json<ResizeVmDiskRequest>,
 ) -> impl IntoResponse {
-    let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
-    if !can_access_object(&info, &format!("/vms/{id}"), true) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /vms/{id}") }))).into_response();
+    if let Err(e) = require_priv(&state, &headers, &format!("/vms/{id}"), "VM.Config.*").await {
+        return e.into_response();
     }
     let res = resize_vm_disk_idx(id, req.size_gb, req.disk_idx.unwrap_or(0));
     state
@@ -3029,27 +3210,22 @@ async fn api_backup_ct(
     Path(name): Path<String>,
     Query(q): Query<BackupOptsQuery>,
 ) -> impl IntoResponse {
-    let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
-    if !can_access_object(&info, &format!("/cts/{name}"), true) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /cts/{name}") }))).into_response();
+    if let Err(e) = require_priv(&state, &headers, &format!("/cts/{name}"), "VM.Backup").await {
+        return e.into_response();
     }
     let comp = q.compression.unwrap_or_else(|| "zstd".into());
     let mode = q.mode.unwrap_or_else(|| "snapshot".into());
-    let was_running = matches!(mode.as_str(), "stop" | "suspend")
+    let was_running = mode == "stop"
         && list_containers()
             .unwrap_or_default()
             .iter()
             .any(|c| c.name == name && c.state == "running");
-    if was_running && mode == "stop" {
+    if was_running {
         let _ = container_action(&name, "stop");
-    } else if was_running && mode == "suspend" {
-        let _ = std::process::Command::new("lxc-freeze").args(["-n", &name]).status();
     }
-    let res = create_ct_backup_in(&name, q.storage.as_deref(), &comp).await;
-    if was_running && mode == "stop" {
+    let res = create_ct_backup_opts(&name, q.storage.as_deref(), &comp, &mode).await;
+    if was_running {
         let _ = container_action(&name, "start");
-    } else if was_running && mode == "suspend" {
-        let _ = std::process::Command::new("lxc-unfreeze").args(["-n", &name]).status();
     }
     state
         .tasks
@@ -3081,9 +3257,8 @@ async fn api_create_ct_snap(
     Path(name): Path<String>,
     body: Option<Json<CreateCtSnapReq>>,
 ) -> impl IntoResponse {
-    let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
-    if !can_access_object(&info, &format!("/cts/{name}"), true) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /cts/{name}") }))).into_response();
+    if let Err(e) = require_priv(&state, &headers, &format!("/cts/{name}"), "VM.Snapshot").await {
+        return e.into_response();
     }
     let snap_name = body.and_then(|Json(b)| b.name);
     let name_c = name.clone();
@@ -3102,9 +3277,8 @@ async fn api_delete_ct_snap(
     headers: HeaderMap,
     Path((name, snap)): Path<(String, String)>,
 ) -> impl IntoResponse {
-    let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
-    if !can_access_object(&info, &format!("/cts/{name}"), true) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /cts/{name}") }))).into_response();
+    if let Err(e) = require_priv(&state, &headers, &format!("/cts/{name}"), "VM.Snapshot").await {
+        return e.into_response();
     }
     match delete_ct_snapshot(&name, &snap) {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
@@ -3117,9 +3291,8 @@ async fn api_rollback_ct_snap(
     headers: HeaderMap,
     Path((name, snap)): Path<(String, String)>,
 ) -> impl IntoResponse {
-    let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
-    if !can_access_object(&info, &format!("/cts/{name}"), true) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /cts/{name}") }))).into_response();
+    if let Err(e) = require_priv(&state, &headers, &format!("/cts/{name}"), "VM.Snapshot").await {
+        return e.into_response();
     }
     let name_c = name.clone();
     let snap_c = snap.clone();
@@ -3459,10 +3632,10 @@ async fn api_cluster_proxy(State(state): State<AppState>, headers: HeaderMap, Js
 }
 
 async fn api_migrate_ct(State(state): State<AppState>, headers: HeaderMap, Path(name): Path<String>, Json(req): Json<MigrateVmRequest>) -> impl IntoResponse {
-    let info = match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
-    if !can_access_object(&info, &format!("/cts/{name}"), true) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /cts/{name}") }))).into_response();
-    }
+    let info = match require_priv(&state, &headers, &format!("/cts/{name}"), "VM.Migrate").await {
+        Ok(i) => i,
+        Err(e) => return e.into_response(),
+    };
     let res = migrate_ct_to_peer(&name, &req.target_node, req.online.unwrap_or(true)).await;
     state.tasks.record_instant("ct-migrate", &format!("{name}->{}", req.target_node), &res.as_ref().map(|_| ()).map_err(|e| e.clone())).await;
     record_audit(&info.username, "ct-migrate", &name, res.is_ok(), &req.target_node);
@@ -4077,6 +4250,216 @@ async fn api_delete_group(State(state): State<AppState>, headers: HeaderMap, Pat
     if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
     match delete_group(&name) {
         Ok(list) => Json(json!({ "data": list })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_cluster_proxy_upload(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<PeerPathQuery>,
+    mut multipart: Multipart,
+) -> impl IntoResponse {
+    let info = match require_pve_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
+    let auth = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
+    while let Ok(Some(field)) = multipart.next_field().await {
+        let fname = field.file_name().unwrap_or("upload.bin").to_string();
+        let Ok(bytes) = field.bytes().await else {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Failed reading uploaded file bytes" }))).into_response();
+        };
+        let res = proxy_peer_upload(&q.node, &q.path, &bytes, &fname, cookie, auth).await;
+        record_audit(&info.username, "peer-proxy-upload", &format!("{}:{}", q.node, q.path), res.is_ok(), &fname);
+        return match res {
+            Ok(v) => Json(v).into_response(),
+            Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
+        };
+    }
+    (StatusCode::BAD_REQUEST, Json(json!({ "error": "No multipart file uploaded" }))).into_response()
+}
+
+async fn api_cluster_proxy_download(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<PeerPathQuery>,
+) -> impl IntoResponse {
+    let info = match require_auth(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    if !info.is_pve_admin() && info.role != "PVEAuditor" {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "PVEAdmin or PVEAuditor required for peer downloads" }))).into_response();
+    }
+    let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
+    let auth = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
+    match proxy_peer_download_bytes(&q.node, &q.path, cookie, auth).await {
+        Ok((bytes, ctype)) => {
+            let ct = ctype.unwrap_or_else(|| "application/octet-stream".into());
+            let mut hdr = HeaderMap::new();
+            if let Ok(hv) = HeaderValue::from_str(&ct) {
+                hdr.insert(header::CONTENT_TYPE, hv);
+            }
+            (StatusCode::OK, hdr, Body::from(bytes)).into_response()
+        }
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_cluster_tasks(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    let local_host = fs::read_to_string("/etc/hostname").map(|s| s.trim().to_string()).unwrap_or_else(|_| "cerove".into());
+    let mut merged: Vec<serde_json::Value> = Vec::new();
+    for t in state.tasks.list().await {
+        if let Ok(mut v) = serde_json::to_value(&t) {
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("node".into(), json!(local_host));
+            }
+            merged.push(v);
+        }
+    }
+    if let Some(cl) = load_cluster() {
+        let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
+        let auth = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
+        for peer in cl.nodes.into_iter().filter(|n| n.name != local_host) {
+            if let Ok(resp) = proxy_peer_api(&peer.name, "GET", "/api/v1/tasks", None, cookie, auth).await {
+                if let Some(arr) = resp.get("data").and_then(|d| d.as_array()) {
+                    for item in arr {
+                        let mut v = item.clone();
+                        if let Some(obj) = v.as_object_mut() {
+                            obj.insert("node".into(), json!(peer.name));
+                        }
+                        merged.push(v);
+                    }
+                }
+            }
+        }
+    }
+    merged.sort_by(|a, b| {
+        let ta = a.get("started_at").and_then(|x| x.as_u64()).unwrap_or(0);
+        let tb = b.get("started_at").and_then(|x| x.as_u64()).unwrap_or(0);
+        tb.cmp(&ta)
+    });
+    merged.truncate(200);
+    Json(json!({ "data": merged })).into_response()
+}
+
+async fn api_get_ha_maintenance(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": get_ha_maintenance() })).into_response()
+}
+
+async fn api_set_ha_maintenance(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<HaMaintRequest>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match set_ha_maintenance(&req.node, req.enabled) {
+        Ok(st) => {
+            let act = if req.enabled { "ha-maint-enable" } else { "ha-maint-disable" };
+            state.tasks.record_instant(act, &req.node, &Ok(())).await;
+            Json(json!({ "ok": true, "data": st })).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_get_metrics_config(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": get_metric_server_config() })).into_response()
+}
+
+async fn api_save_metrics_config(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(cfg): Json<MetricServerConfig>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match save_metric_server_config(cfg) {
+        Ok(saved) => Json(json!({ "ok": true, "data": saved })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_ceph_join(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = sync_ceph_to_cluster().await;
+    record_audit(&info.username, "ceph-join", "cluster", res.is_ok(), "");
+    match res {
+        Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_list_ceph_osds(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": list_ceph_osds() })).into_response()
+}
+
+async fn api_delete_ceph_pool(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = delete_ceph_pool(&name);
+    record_audit(&info.username, "ceph-pool-delete", &name, res.is_ok(), "");
+    match res {
+        Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_zfs_snap_action(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ZfsSnapActionRequest>,
+) -> impl IntoResponse {
+    if let Err(e) = require_pve_admin(&state, &headers).await { return e.into_response(); }
+    let res = zfs_snapshot_action(&req.target, &req.action);
+    state.tasks.record_instant(&format!("zfs-snap-{}", req.action), &req.target, &res.as_ref().map(|_| ()).map_err(|e| e.clone())).await;
+    match res {
+        Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_revert_vm_pending(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<u32>,
+) -> impl IntoResponse {
+    if let Err(e) = require_priv(&state, &headers, &format!("/vms/{id}"), "VM.Config.*").await {
+        return e.into_response();
+    }
+    match revert_vm_pending(id) {
+        Ok(cfg) => Json(json!({ "ok": true, "data": cfg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_vm_agent_action(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, action)): Path<(u32, String)>,
+) -> impl IntoResponse {
+    let need = if matches!(action.as_str(), "shutdown" | "reboot") { "VM.PowerMgmt" } else { "VM.Audit" };
+    if let Err(e) = require_priv(&state, &headers, &format!("/vms/{id}"), need).await {
+        return e.into_response();
+    }
+    match qga_exec(id, &action).await {
+        Ok(val) => Json(json!({ "ok": true, "data": val })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_dump_vm_cloudinit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<u32>,
+) -> impl IntoResponse {
+    if let Err(e) = require_priv(&state, &headers, &format!("/vms/{id}"), "VM.Audit").await {
+        return e.into_response();
+    }
+    match dump_cloudinit_config(id) {
+        Ok(val) => Json(json!({ "data": val })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
 }
