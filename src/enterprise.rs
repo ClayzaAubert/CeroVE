@@ -120,23 +120,35 @@ pub fn create_ceph_osd(device: &str) -> Result<String, String> {
     if !dev.starts_with("/dev/") || dev.contains(' ') || dev.contains('\n') {
         return Err("Device must be a valid /dev/... path".into());
     }
-    if !Path::new("/var/lib/ceph/bootstrap-osd/ceph.keyring").exists()
-        && Path::new("/etc/ceph/ceph.client.admin.keyring").exists()
-    {
+    let keyring_ok = fs::read_to_string("/var/lib/ceph/bootstrap-osd/ceph.keyring")
+        .map(|s| s.contains("key ="))
+        .unwrap_or(false);
+    if !keyring_ok && Path::new("/etc/ceph/ceph.client.admin.keyring").exists() {
         let _ = fs::create_dir_all("/var/lib/ceph/bootstrap-osd");
-        let _ = Command::new("ceph")
+        let got = Command::new("ceph")
             .args([
                 "auth",
-                "get-or-create",
+                "get",
                 "client.bootstrap-osd",
-                "mon",
-                "profile bootstrap-osd",
-                "mgr",
-                "allow r",
                 "-o",
                 "/var/lib/ceph/bootstrap-osd/ceph.keyring",
             ])
-            .status();
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !got {
+            let _ = Command::new("ceph")
+                .args([
+                    "auth",
+                    "get-or-create",
+                    "client.bootstrap-osd",
+                    "mon",
+                    "allow profile bootstrap-osd",
+                    "-o",
+                    "/var/lib/ceph/bootstrap-osd/ceph.keyring",
+                ])
+                .status();
+        }
         let _ = Command::new("chmod").args(["600", "/var/lib/ceph/bootstrap-osd/ceph.keyring"]).status();
         let _ = Command::new("chown").args(["-R", "ceph:ceph", "/var/lib/ceph/bootstrap-osd"]).status();
     }
@@ -244,7 +256,7 @@ pub fn bootstrap_ceph_mon(public_network: &str) -> Result<String, String> {
          ceph-mon --mkfs -i {host} --monmap /tmp/monmap --keyring /tmp/ceph.mon.keyring; \
          chown -R ceph:ceph /var/lib/ceph /etc/ceph || true; \
          systemctl enable --now ceph-mon@{host}; \
-         ceph auth get-or-create client.bootstrap-osd mon 'profile bootstrap-osd' mgr 'allow r' -o /var/lib/ceph/bootstrap-osd/ceph.keyring; \
+         (ceph auth get client.bootstrap-osd -o /var/lib/ceph/bootstrap-osd/ceph.keyring || ceph auth get-or-create client.bootstrap-osd mon 'allow profile bootstrap-osd' -o /var/lib/ceph/bootstrap-osd/ceph.keyring); \
          chmod 600 /var/lib/ceph/bootstrap-osd/ceph.keyring; \
          ceph auth get-or-create mgr.{host} mon 'allow profile mgr' osd 'allow *' mds 'allow *' -o /var/lib/ceph/mgr/ceph-{host}/keyring; \
          chown -R ceph:ceph /var/lib/ceph/mgr/ceph-{host} /var/lib/ceph/bootstrap-osd /var/lib/ceph/bootstrap-mds /var/lib/ceph/bootstrap-mgr || true; \
@@ -305,13 +317,14 @@ pub fn create_cephfs(name: &str) -> Result<String, String> {
          ceph auth get-or-create mds.{host} mon 'profile mds' mgr 'profile mds' mds 'allow *' osd 'allow *' -o /var/lib/ceph/mds/ceph-{host}/keyring; \
          chown -R ceph:ceph /var/lib/ceph/mds/ceph-{host} || true; \
          systemctl enable --now ceph-mds@{host}; \
-         for i in $(seq 1 20); do ceph fs status {clean} 2>/dev/null | grep -qi 'active' && break; sleep 1; done; \
-         ceph auth print-key client.admin > /etc/ceph/admin.secret; \
+         for i in $(seq 1 30); do ceph mds stat 2>/dev/null | grep -q 'up:active' && break; sleep 1; done; \
+         ceph auth print-key client.admin | tr -d '\\r\\n' > /etc/ceph/admin.secret; \
          chmod 600 /etc/ceph/admin.secret; \
          MON_HOST=$(awk -F= '/^[[:space:]]*mon host[[:space:]]*=/{{gsub(/[[:space:]]/,\"\",$2); print $2; exit}}' /etc/ceph/ceph.conf); \
          [ -n \"$MON_HOST\" ] || MON_HOST=$(hostname -I | awk '{{print $1}}'); \
          mkdir -p /mnt/cero-cephfs/{clean}; \
-         (mount -t ceph \"${{MON_HOST}}:/\" /mnt/cero-cephfs/{clean} -o \"name=admin,secretfile=/etc/ceph/admin.secret,fs={clean}\" \
+         (mount -t ceph \"admin@.{clean}=/\" /mnt/cero-cephfs/{clean} -o \"mon_addr=${{MON_HOST}},secretfile=/etc/ceph/admin.secret\" \
+          || mount -t ceph \"${{MON_HOST}}:/\" /mnt/cero-cephfs/{clean} -o \"name=admin,secretfile=/etc/ceph/admin.secret,fs={clean}\" \
           || mount -t ceph \"${{MON_HOST}}:6789:/\" /mnt/cero-cephfs/{clean} -o \"name=admin,secretfile=/etc/ceph/admin.secret\" \
           || mount -t ceph \":/\" /mnt/cero-cephfs/{clean} -o \"name=admin,secretfile=/etc/ceph/admin.secret\" \
           || ceph-fuse -r / /mnt/cero-cephfs/{clean}); \
