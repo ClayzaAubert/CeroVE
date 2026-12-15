@@ -6,7 +6,8 @@ const state = {
   tab: "summary",
   search: "",
   treeView: "server",
-  nodeCollapsed: false,
+  dcCollapsed: false,
+  collapsedNodes: {},
   dockTab: "tasks",
   dockCollapsed: false,
   openDrawer: "",
@@ -94,6 +95,11 @@ const state = {
   lxcTemplates: [],
   localTemplates: [],
   tplSearch: "",
+  tplSection: "all",
+  tplLocalSearch: "",
+  selectedTplId: "",
+  tplUpdating: false,
+  tplModalTarget: null,
   sdn: [],
   replications: [],
   pciDevices: [],
@@ -300,13 +306,15 @@ async function refreshAll(silent = false) {
     state.telemetry = node.telemetry;
     state.disks = node.disks || [];
 
-    const [vms, cts, tasks, pools, hist] = await Promise.all([
+    const [vms, cts, tasks, pools, hist, cpeers] = await Promise.all([
       api("/vms"),
       api("/containers"),
       api("/tasks"),
       api("/storage/pools").catch(() => ({ data: [] })),
       api(`/node/history?range=${encodeURIComponent(state.historyRange || "hour")}`).catch(() => ({ data: [] })),
+      api("/cluster/peers").catch(() => ({ data: [] })),
     ]);
+    state.clusterPeers = cpeers.data || [];
     const nowMs = Date.now();
     state.vms = vms.data || [];
     for (const v of state.vms) {
@@ -396,7 +404,6 @@ async function refreshAll(silent = false) {
     if (sc === "datacenter" && tb === "options") lazy.push(api("/datacenter/options").then((r) => { state.dcOptions = r.data || state.dcOptions; }).catch(() => {}));
     if (sc === "datacenter" && (tb === "summary" || tb === "cluster")) {
       lazy.push(api("/cluster").then((r) => { state.cluster = r.data || null; }).catch(() => {}));
-      lazy.push(api("/cluster/peers").then((r) => { state.clusterPeers = r.data || []; }).catch(() => {}));
       if (tb === "cluster") {
         lazy.push(api("/cluster/quorum").then((r) => { state.quorum = r.data || null; }).catch(() => {}));
         lazy.push(api("/node/certificates").then((r) => { state.tlsCert = r.data || null; }).catch(() => {}));
@@ -485,10 +492,48 @@ async function refreshAll(silent = false) {
       lazy.push(api("/mappings").then((r) => { state.mappings = r.data || []; }).catch(() => {}));
     }
     if (sc === "peernode" && tb !== "summary") {
-      const peerMap = { services: "/api/v1/node/services", network: "/api/v1/network", updates: "/api/v1/node/updates", disks: "/api/v1/disks/detailed", tasks: "/api/v1/tasks" };
+      const peerMap = {
+        services: "/api/v1/node/services",
+        network: "/api/v1/network",
+        updates: "/api/v1/node/updates",
+        disks: "/api/v1/disks/detailed",
+        tasks: "/api/v1/tasks",
+        syslog: "/api/v1/node/syslog",
+        certificates: "/api/v1/node/certificates",
+        ceph: "/api/v1/ceph/status",
+        firewall: "/api/v1/firewall",
+        replication: "/api/v1/replication",
+        pci: "/api/v1/node/pci",
+      };
       if (peerMap[tb]) {
         lazy.push(api("/cluster/proxy", "POST", { node: state.scopeId, method: "GET", path: peerMap[tb] })
-          .then((r) => { state.peerDetail = r.upgrading !== undefined ? r : (r.data || []); }).catch(() => { state.peerDetail = null; }));
+          .then((r) => {
+            if (tb === "updates" || tb === "certificates" || tb === "ceph") state.peerDetail = r.data !== undefined ? r.data : r;
+            else state.peerDetail = r.data || [];
+          }).catch(() => { state.peerDetail = null; }));
+      }
+    }
+    if (sc === "peerstorage") {
+      const [pNode, poolId = "local"] = String(state.scopeId).split("::");
+      const pSt = `?storage=${encodeURIComponent(poolId)}`;
+      const psMap = {
+        vmdisks: `/api/v1/storage/volumes${pSt}`,
+        ctvolumes: `/api/v1/storage/volumes${pSt}`,
+        isos: `/api/v1/storage/isos${pSt}`,
+        cttemplates: `/api/v1/storage/lxc-templates${pSt}`,
+        backups: `/api/v1/backups${pSt}`,
+        snippets: `/api/v1/storage/snippets${pSt}`,
+      };
+      if (psMap[tb]) {
+        lazy.push(api("/cluster/proxy", "POST", { node: pNode, method: "GET", path: psMap[tb] })
+          .then((r) => {
+            if (tb === "cttemplates") {
+              state.lxcTemplates = r.data || state.lxcTemplates || [];
+              state.peerDetail = r;
+            } else {
+              state.peerDetail = r.data || [];
+            }
+          }).catch(() => { state.peerDetail = null; }));
       }
     }
     if ((sc === "peervm" || sc === "peerct") && (tb === "snapshots" || tb === "backup")) {
@@ -679,39 +724,81 @@ function renderTagPills(tags = []) {
 function renderTree() {
   const host = state.telemetry?.hostname || "cerove";
   const q = state.search.toLowerCase();
-  const vms = state.vms.filter((v) => !q || String(v.name).toLowerCase().includes(q) || String(v.id).includes(q) || (v.tags || []).some((tg) => tg.toLowerCase().includes(q)));
-  const cts = state.containers.filter((c) => !q || String(c.name).toLowerCase().includes(q) || String(c.ctid || "").includes(q) || (c.tags || []).some((tg) => tg.toLowerCase().includes(q)));
+  const matchGuest = (id, name, tags) => !q || String(name).toLowerCase().includes(q) || String(id).includes(q) || (tags || []).some((tg) => tg.toLowerCase().includes(q));
+  const vms = state.vms.filter((v) => matchGuest(v.id, v.name, v.tags));
+  const cts = state.containers.filter((c) => matchGuest(c.ctid || "", c.name, c.tags));
+
+  const allNodes = [
+    {
+      name: host,
+      online: true,
+      isLocal: true,
+      vms: state.vms,
+      containers: state.containers,
+      pools: state.pools.length ? state.pools : [{ id: "local", kind: "dir" }],
+    },
+    ...(state.clusterPeers || []).map((p) => ({
+      ...p,
+      isLocal: false,
+      pools: p.pools?.length ? p.pools : (p.online ? [{ id: "local", kind: "dir" }] : []),
+    })),
+  ].sort((a, b) => a.name.localeCompare(b.name));
 
   const isActive = (t, id) => state.scopeType === t && String(state.scopeId) === String(id);
   const items = [
     `<div class="tree-item ${isActive("datacenter", "datacenter") ? "active" : ""}" data-scope="datacenter" data-id="datacenter" role="button" tabindex="0">
-       <span class="tree-caret">▾</span>${ico("datacenter", "ico-indigo")}<span>Datacenter</span>
+       <button type="button" class="tree-caret" data-toggle-dc="1" aria-expanded="${!state.dcCollapsed}" aria-label="Toggle Datacenter">${state.dcCollapsed ? "▸" : "▾"}</button>${ico("datacenter", "ico-indigo")}<span>Datacenter</span>
      </div>`,
   ];
 
+  if (state.dcCollapsed) {
+    $("#server-tree").innerHTML = items.join("");
+    return;
+  }
+
   if (state.treeView === "storage") {
-    for (const p of state.pools) {
-      items.push(`<button type="button" class="tree-item tree-indent-1 ${isActive("storage", p.id) ? "active" : ""}" data-scope="storage" data-id="${esc(p.id)}">
-        ${ico("storage", "ico-ok")}<span>${esc(p.id)} (${esc(p.kind)})</span>
-      </button>`);
+    for (const nd of allNodes) {
+      for (const p of nd.pools || []) {
+        const sc = nd.isLocal ? "storage" : "peerstorage";
+        const id = nd.isLocal ? p.id : `${nd.name}::${p.id}`;
+        items.push(`<button type="button" class="tree-item tree-indent-1 ${isActive(sc, id) ? "active" : ""}" data-scope="${sc}" data-id="${esc(id)}">
+          ${ico("storage", "ico-ok")}<span>${esc(p.id)} (${esc(nd.name)})</span>
+        </button>`);
+      }
     }
   } else if (state.treeView === "folder") {
-    items.push(`<div class="tree-item tree-indent-1">${ico("vm", "ico-indigo")}<span>Virtual Machine (${vms.filter((v) => !v.is_template).length})</span></div>`);
-    for (const v of vms.filter((x) => !x.is_template)) {
-      items.push(`<button type="button" class="tree-item tree-indent-2 ${isActive("vm", v.id) ? "active" : ""}" data-scope="vm" data-id="${v.id}">${ico("vm", v.status === "running" ? "ico-ok" : "ico-muted")}<span>${v.id} (${esc(v.name)})${renderTagPills(v.tags)}</span></button>`);
+    const allVms = [
+      ...vms.map((v) => ({ ...v, scope: "vm", scopeId: v.id, node: host })),
+      ...(state.clusterPeers || []).flatMap((p) => (p.vms || []).filter((v) => matchGuest(v.id, v.name, v.tags)).map((v) => ({ ...v, scope: "peervm", scopeId: `${p.name}::${v.id}`, node: p.name }))),
+    ];
+    const allCts = [
+      ...cts.map((c) => ({ ...c, scope: "ct", scopeId: c.name, node: host })),
+      ...(state.clusterPeers || []).flatMap((p) => (p.containers || []).filter((c) => matchGuest(c.ctid || "", c.name, c.tags)).map((c) => ({ ...c, scope: "peerct", scopeId: `${p.name}::${c.name}`, node: p.name }))),
+    ];
+    items.push(`<div class="tree-item tree-indent-1">${ico("vm", "ico-indigo")}<span>Virtual Machine (${allVms.filter((v) => !v.is_template).length})</span></div>`);
+    for (const v of allVms.filter((x) => !x.is_template).sort((a, b) => a.id - b.id)) {
+      items.push(`<button type="button" class="tree-item tree-indent-2 ${isActive(v.scope, v.scopeId) ? "active" : ""}" data-scope="${v.scope}" data-id="${esc(v.scopeId)}">${ico("vm", v.status === "running" ? "ico-ok" : "ico-muted")}<span>${v.id} (${esc(v.name)})${renderTagPills(v.tags)}</span></button>`);
     }
-    items.push(`<div class="tree-item tree-indent-1">${ico("ct", "ico-indigo")}<span>LXC Container (${cts.filter((c) => !c.is_template).length})</span></div>`);
-    for (const c of cts.filter((x) => !x.is_template)) {
-      items.push(`<button type="button" class="tree-item tree-indent-2 ${isActive("ct", c.name) ? "active" : ""}" data-scope="ct" data-id="${esc(c.name)}">${ico("ct", c.state === "running" ? "ico-ok" : "ico-muted")}<span>${c.ctid || 100} (${esc(c.name)})${renderTagPills(c.tags)}</span></button>`);
+    items.push(`<div class="tree-item tree-indent-1">${ico("ct", "ico-indigo")}<span>LXC Container (${allCts.filter((c) => !c.is_template).length})</span></div>`);
+    for (const c of allCts.filter((x) => !x.is_template).sort((a, b) => (a.ctid || 100) - (b.ctid || 100))) {
+      items.push(`<button type="button" class="tree-item tree-indent-2 ${isActive(c.scope, c.scopeId) ? "active" : ""}" data-scope="${c.scope}" data-id="${esc(c.scopeId)}">${ico("ct", c.state === "running" ? "ico-ok" : "ico-muted")}<span>${c.ctid || 100} (${esc(c.name)})${renderTagPills(c.tags)}</span></button>`);
     }
-    const tpls = [...vms.filter((x) => x.is_template).map((v) => ({ t: "vm", id: v.id, label: `${v.id} (${v.name})` })), ...cts.filter((x) => x.is_template).map((c) => ({ t: "ct", id: c.name, label: `${c.ctid || 100} (${c.name})` }))];
+    const tpls = [
+      ...allVms.filter((x) => x.is_template).map((v) => ({ t: v.scope, id: v.scopeId, label: `${v.id} (${v.name})` })),
+      ...allCts.filter((x) => x.is_template).map((c) => ({ t: c.scope, id: c.scopeId, label: `${c.ctid || 100} (${c.name})` })),
+    ];
     items.push(`<div class="tree-item tree-indent-1">${ico("template", "ico-indigo")}<span>Templates (${tpls.length})</span></div>`);
     for (const tp of tpls) {
       items.push(`<button type="button" class="tree-item tree-indent-2 ${isActive(tp.t, tp.id) ? "active" : ""}" data-scope="${tp.t}" data-id="${esc(tp.id)}">${ico("template", "ico-muted")}<span>${esc(tp.label)}</span></button>`);
     }
-    items.push(`<div class="tree-item tree-indent-1">${ico("storage", "ico-indigo")}<span>Storage (${state.pools.length})</span></div>`);
-    for (const p of state.pools) {
-      items.push(`<button type="button" class="tree-item tree-indent-2 ${isActive("storage", p.id) ? "active" : ""}" data-scope="storage" data-id="${esc(p.id)}">${ico("storage", "ico-indigo")}<span>${esc(p.id)} (${esc(host)})</span></button>`);
+    const totalPools = allNodes.reduce((n, nd) => n + (nd.pools || []).length, 0);
+    items.push(`<div class="tree-item tree-indent-1">${ico("storage", "ico-indigo")}<span>Storage (${totalPools})</span></div>`);
+    for (const nd of allNodes) {
+      for (const p of nd.pools || []) {
+        const sc = nd.isLocal ? "storage" : "peerstorage";
+        const id = nd.isLocal ? p.id : `${nd.name}::${p.id}`;
+        items.push(`<button type="button" class="tree-item tree-indent-2 ${isActive(sc, id) ? "active" : ""}" data-scope="${sc}" data-id="${esc(id)}">${ico("storage", "ico-indigo")}<span>${esc(p.id)} (${esc(nd.name)})</span></button>`);
+      }
     }
   } else if (state.treeView === "pool") {
     for (const rp of state.rpools) {
@@ -727,38 +814,34 @@ function renderTree() {
     }
     if (!state.rpools.length) items.push(`<div class="tree-item tree-indent-1 muted">No pools (create under Permissions)</div>`);
   } else {
-    items.push(`<div class="tree-item tree-indent-1 ${isActive("node", host) ? "active" : ""}" data-scope="node" data-id="${esc(host)}" role="button" tabindex="0">
-      <button type="button" class="tree-caret" id="toggle-node-tree" aria-label="Toggle node">${state.nodeCollapsed ? "▸" : "▾"}</button>
-      ${ico("node", "ico-ok")}<span>${esc(host)}</span>
-    </div>`);
-    if (!state.nodeCollapsed) {
-      // Unified Proxmox 1:1 numeric VMID + CTID sorted guest list
-      const guests = [
-        ...vms.map((v) => ({ kind: "vm", numId: v.id, scopeId: v.id, name: v.name, running: v.status === "running", tpl: v.is_template, tags: v.tags })),
-        ...cts.map((c) => ({ kind: "ct", numId: c.ctid || 100, scopeId: c.name, name: c.name, running: c.state === "running", tpl: c.is_template, tags: c.tags })),
-      ].sort((a, b) => a.numId - b.numId);
-      for (const g of guests) {
-        const iconName = g.tpl ? "template" : g.kind;
-        const iconCls = g.running ? "ico-ok" : "ico-muted";
-        items.push(`<button type="button" class="tree-item tree-indent-2 ${isActive(g.kind, g.scopeId) ? "active" : ""}" data-scope="${g.kind}" data-id="${esc(g.scopeId)}">
-          ${ico(iconName, iconCls)}<span>${g.numId} (${esc(g.name)})${renderTagPills(g.tags)}</span>
-        </button>`);
-      }
-      for (const p of state.pools) {
-        items.push(`<button type="button" class="tree-item tree-indent-2 ${isActive("storage", p.id) ? "active" : ""}" data-scope="storage" data-id="${esc(p.id)}">
-          ${ico("storage", "ico-indigo")}<span>${esc(p.id)} (${esc(host)})</span>
-        </button>`);
-      }
-    }
-    for (const peer of state.clusterPeers || []) {
-      items.push(`<button type="button" class="tree-item tree-indent-1 ${isActive("peernode", peer.name) ? "active" : ""}" data-scope="peernode" data-id="${esc(peer.name)}">${ico("node", peer.online ? "ico-ok" : "ico-muted")}<span>${esc(peer.name)} ${peer.online ? "" : "(offline)"}</span></button>`);
-      for (const pv of peer.vms || []) {
-        const pid = `${peer.name}::${pv.id}`;
-        items.push(`<button type="button" class="tree-item tree-indent-2 ${isActive("peervm", pid) ? "active" : ""}" data-scope="peervm" data-id="${esc(pid)}">${ico("vm", pv.status === "running" ? "ico-ok" : "ico-muted")}<span>${pv.id} (${esc(pv.name)})</span></button>`);
-      }
-      for (const pc of peer.containers || []) {
-        const cid = `${peer.name}::${pc.name}`;
-        items.push(`<button type="button" class="tree-item tree-indent-2 ${isActive("peerct", cid) ? "active" : ""}" data-scope="peerct" data-id="${esc(cid)}">${ico("ct", pc.state === "running" ? "ico-ok" : "ico-muted")}<span>${pc.ctid || 100} (${esc(pc.name)})</span></button>`);
+    for (const nd of allNodes) {
+      const nodeSc = nd.isLocal ? "node" : "peernode";
+      const collapsed = Boolean(state.collapsedNodes?.[nd.name]);
+      items.push(`<div class="tree-item tree-indent-1 ${isActive(nodeSc, nd.name) ? "active" : ""}" data-scope="${nodeSc}" data-id="${esc(nd.name)}" role="button" tabindex="0">
+        <button type="button" class="tree-caret" data-toggle-node="${esc(nd.name)}" aria-expanded="${!collapsed}" aria-label="Toggle ${esc(nd.name)}">${collapsed ? "▸" : "▾"}</button>
+        ${ico("node", nd.online ? "ico-ok" : "ico-muted")}<span>${esc(nd.name)}${nd.online ? "" : " (offline)"}</span>
+      </div>`);
+      if (!collapsed) {
+        const nVms = (nd.vms || []).filter((v) => matchGuest(v.id, v.name, v.tags));
+        const nCts = (nd.containers || []).filter((c) => matchGuest(c.ctid || "", c.name, c.tags));
+        const guests = [
+          ...nVms.map((v) => ({ kind: nd.isLocal ? "vm" : "peervm", numId: v.id, scopeId: nd.isLocal ? v.id : `${nd.name}::${v.id}`, name: v.name, running: v.status === "running", tpl: v.is_template, tags: v.tags })),
+          ...nCts.map((c) => ({ kind: nd.isLocal ? "ct" : "peerct", numId: c.ctid || 100, scopeId: nd.isLocal ? c.name : `${nd.name}::${c.name}`, name: c.name, running: c.state === "running", tpl: c.is_template, tags: c.tags })),
+        ].sort((a, b) => a.numId - b.numId);
+        for (const g of guests) {
+          const iconName = g.tpl ? "template" : (g.kind.endsWith("vm") ? "vm" : "ct");
+          const iconCls = g.running ? "ico-ok" : "ico-muted";
+          items.push(`<button type="button" class="tree-item tree-indent-2 ${isActive(g.kind, g.scopeId) ? "active" : ""}" data-scope="${g.kind}" data-id="${esc(g.scopeId)}">
+            ${ico(iconName, iconCls)}<span>${g.numId} (${esc(g.name)})${renderTagPills(g.tags)}</span>
+          </button>`);
+        }
+        for (const p of nd.pools || []) {
+          const stSc = nd.isLocal ? "storage" : "peerstorage";
+          const stId = nd.isLocal ? p.id : `${nd.name}::${p.id}`;
+          items.push(`<button type="button" class="tree-item tree-indent-2 ${isActive(stSc, stId) ? "active" : ""}" data-scope="${stSc}" data-id="${esc(stId)}">
+            ${ico("storage", "ico-indigo")}<span>${esc(p.id)} (${esc(nd.name)})</span>
+          </button>`);
+        }
       }
     }
   }
@@ -835,9 +918,15 @@ function getContextTabs() {
       ["summary", "Summary"],
       ["services", "System / Services"],
       ["network", "Network"],
+      ["certificates", "Certificates"],
+      ["firewall", "Firewall"],
+      ["replication", "Replication"],
+      ["syslog", "System Log"],
       ["updates", "Updates"],
-      ["disks", "Disks"],
       ["tasks", "Task History"],
+      ["ceph", "Ceph"],
+      ["pci", "PCIe / GPU"],
+      ["disks", "Disks"],
     ];
   }
   if (state.scopeType === "peervm") {
@@ -871,12 +960,17 @@ function renderContextNav() {
   const tabs = getContextTabs();
   if (!tabs.some(([k]) => k === state.tab)) state.tab = tabs[0][0];
 
+  const [pPeer, pPool] = String(state.scopeId || "").split("::");
   const labels = {
     datacenter: "Datacenter",
     node: `Node '${state.scopeId}'`,
+    peernode: `Node '${state.scopeId}'`,
     vm: `VM ${state.scopeId}`,
+    peervm: `VM ${pPool || state.scopeId}`,
     ct: `CT '${state.scopeId}'`,
+    peerct: `CT '${pPool || state.scopeId}'`,
     storage: `Storage '${state.scopeId}'`,
+    peerstorage: `Storage '${pPool || "local"}' (${pPeer})`,
   };
   $("#context-header").textContent = labels[state.scopeType] || "Menu";
   $("#context-nav").innerHTML = tabs
@@ -2373,6 +2467,41 @@ function renderMain() {
           <div class="table-wrap"><table><thead><tr><th>Device</th><th>Model</th><th>Size</th><th>Mount / Usage</th></tr></thead><tbody>
           ${disks.map((d) => `<tr><td><code>${esc(d.path || d.device || d.name || "")}</code></td><td>${esc(d.model || "-")}</td><td>${esc(d.capacity || d.size || formatBytes(d.size_bytes || 0))}</td><td><code>${esc(d.used_by || d.mountpoint || d.fstype || "-")}</code></td></tr>`).join("") || `<tr><td colspan="4">No peer disks reported.</td></tr>`}
           </tbody></table></div></section>`;
+      } else if (state.tab === "syslog") {
+        const lines = Array.isArray(pd) ? pd : [];
+        html = `<section class="panel"><div class="panel-head"><h2>Peer '${esc(peer.name)}' System Log</h2></div>
+          <div class="shell-box" style="height:420px;">${esc(lines.join("\n") || "No journalctl entries loaded.")}</div></section>`;
+      } else if (state.tab === "certificates") {
+        const tc = (pd && !Array.isArray(pd)) ? pd : {};
+        html = `<section class="panel"><div class="panel-head"><h2>Peer '${esc(peer.name)}' TLS Certificate</h2></div>
+          <table class="kv-table"><tbody>
+            <tr><td>Subject</td><td><code>${esc(tc.subject || "-")}</code></td></tr>
+            <tr><td>Issuer</td><td><code>${esc(tc.issuer || "-")}</code></td></tr>
+            <tr><td>Valid Until</td><td><code>${esc(tc.not_after || "-")}</code></td></tr>
+            <tr><td>SHA-256 Fingerprint</td><td><code>${esc(tc.fingerprint || "-")}</code></td></tr>
+          </tbody></table></section>`;
+      } else if (state.tab === "ceph") {
+        const cp = (pd && !Array.isArray(pd)) ? pd : {};
+        html = `<section class="panel"><div class="panel-head"><h2>Peer '${esc(peer.name)}' Ceph</h2><span class="status-tag status-${cp.health === "HEALTH_OK" ? "running" : "stopped"}">${esc(cp.health || "UNCONFIGURED")}</span></div>
+          <div class="shell-box" style="height:260px;">${esc(cp.summary || "No Ceph cluster configured on peer.")}</div></section>`;
+      } else if (state.tab === "firewall") {
+        const fw = Array.isArray(pd) ? pd.filter((r) => r.scope === "node") : [];
+        html = `<section class="panel"><div class="panel-head"><h2>Peer '${esc(peer.name)}' Node Firewall Rules</h2></div>
+          <div class="table-wrap"><table><thead><tr><th>Dir</th><th>Action</th><th>Source</th><th>Proto / Port</th><th>Comment</th></tr></thead><tbody>
+          ${fw.map((r) => `<tr><td>${esc(r.direction)}</td><td><strong>${esc(r.action)}</strong></td><td><code>${esc(r.target_ip || "any")}</code></td><td>${esc(r.macro_name || `${r.protocol}:${r.port || "any"}`)}</td><td>${esc(r.comment || "-")}</td></tr>`).join("") || `<tr><td colspan="5">No node firewall rules on '${esc(peer.name)}'.</td></tr>`}
+          </tbody></table></div></section>`;
+      } else if (state.tab === "replication") {
+        const reps = Array.isArray(pd) ? pd : [];
+        html = `<section class="panel"><div class="panel-head"><h2>Peer '${esc(peer.name)}' Replication Jobs</h2></div>
+          <div class="table-wrap"><table><thead><tr><th>ID</th><th>Source</th><th>Target</th><th>Interval</th><th>Status</th></tr></thead><tbody>
+          ${reps.map((r) => `<tr><td>${r.id}</td><td><code>${esc(r.dataset)}</code></td><td><code>${esc(r.target_host)}:${esc(r.target_dataset)}</code></td><td>${r.interval_mins}m</td><td>${esc(r.last_status || "pending")}</td></tr>`).join("") || `<tr><td colspan="5">No ZFS replication jobs on '${esc(peer.name)}'.</td></tr>`}
+          </tbody></table></div></section>`;
+      } else if (state.tab === "pci") {
+        const pci = Array.isArray(pd) ? pd : [];
+        html = `<section class="panel"><div class="panel-head"><h2>Peer '${esc(peer.name)}' PCIe Devices</h2></div>
+          <div class="table-wrap"><table><thead><tr><th>Slot</th><th>Device</th><th>Class</th></tr></thead><tbody>
+          ${pci.map((d) => `<tr><td><code>${esc(d.slot || d.id || "")}</code></td><td>${esc(d.device || d.description || "-")}</td><td>${esc(d.class || "-")}</td></tr>`).join("") || `<tr><td colspan="3">No PCIe devices reported.</td></tr>`}
+          </tbody></table></div></section>`;
       } else if (state.tab === "tasks") {
         const ptasks = Array.isArray(pd) ? pd : [];
         html = `<section class="panel"><div class="panel-head"><h2>Peer '${esc(peer.name)}' Tasks</h2></div>
@@ -2446,6 +2575,69 @@ function renderMain() {
             <tr><td>Disk</td><td>${obj?.disk_gb || "-"} GiB</td></tr>
           </tbody></table></section>`;
       }
+    }
+  } else if (state.scopeType === "peerstorage") {
+    const [pNode, poolId = "local"] = String(state.scopeId).split("::");
+    const peer = (state.clusterPeers || []).find((p) => p.name === pNode);
+    const pool = (peer?.pools || []).find((p) => p.id === poolId) || { id: poolId, kind: "dir", target: "/var/lib/cero-ve", mountpoint: "/var/lib/cero-ve", content: "images, isos, backups, templates", used_bytes: 0, total_bytes: 0 };
+    const pd = state.peerDetail;
+    const pSt = `?storage=${encodeURIComponent(pool.id)}`;
+    heading = `Storage '${pool.id}' (${pNode}) - ${state.tab[0].toUpperCase() + state.tab.slice(1)}`;
+    if (state.tab === "cttemplates") {
+      const locals = (pd?.local || []).filter((lt) => {
+        const lq = (state.tplLocalSearch || "").toLowerCase();
+        return !lq || (lt.name || "").toLowerCase().includes(lq) || (lt.volid || "").toLowerCase().includes(lq);
+      });
+      html = `<section class="panel"><div class="panel-head"><h2>CT Templates on '${esc(pool.id)}' (${esc(pNode)})</h2>
+        <div class="action-row">
+          <button type="button" class="btn-primary btn-sm" id="open-ct-tpl-modal" data-tpl-peer="${esc(pNode)}" data-tpl-storage="${esc(pool.id)}">Templates</button>
+          <input id="ct-local-tpl-search" type="search" value="${esc(state.tplLocalSearch || "")}" placeholder="Search" style="min-height:28px;padding:0 8px;border:1px solid var(--border);border-radius:4px;background:var(--bg);width:170px;" />
+        </div></div>
+        <div class="table-wrap"><table><thead><tr><th>Name</th><th>Date</th><th>Format</th><th>Size</th><th>Action</th></tr></thead>
+        <tbody>${locals.map((lt) => `<tr><td><code>${esc(lt.volid || `${pool.id}:vztmpl/${lt.name}`)}</code></td><td>${lt.modified ? formatDateTime(lt.modified) : "-"}</td><td><code>${esc(lt.format)}</code></td><td>${formatBytes(lt.size_bytes)}</td><td><button type="button" class="btn-danger btn-xs" data-peer-node="${esc(pNode)}" data-peer-method="DELETE" data-peer-path="/api/v1/storage/lxc-templates/${esc(lt.name)}${pSt}">Remove</button></td></tr>`).join("") || `<tr><td colspan="5">No CT templates on '${esc(pNode)}:${esc(pool.id)}'. Click <strong>Templates</strong> to download.</td></tr>`}</tbody></table></div></section>`;
+    } else if (state.tab === "vmdisks" || state.tab === "ctvolumes") {
+      const vols = Array.isArray(pd) ? pd : [];
+      html = `<section class="panel"><div class="panel-head"><h2>${state.tab === "vmdisks" ? "VM Disks" : "CT Volumes"} on '${esc(pool.id)}' (${esc(pNode)})</h2></div>
+        <div class="table-wrap"><table><thead><tr><th>Filename</th><th>Owner</th><th>Format</th><th>Size</th></tr></thead><tbody>
+        ${vols.map((v) => `<tr><td><code>${esc(v.filename)}</code></td><td>${v.owner ? `<strong>${esc(v.owner)}</strong>` : `<span class="badge warn">orphan</span>`}</td><td><code>${esc(v.format || "-")}</code></td><td>${formatBytes(v.size_bytes || 0)}</td></tr>`).join("") || `<tr><td colspan="4">No volume files reported on '${esc(pNode)}:${esc(pool.id)}'.</td></tr>`}
+        </tbody></table></div></section>`;
+    } else if (state.tab === "isos") {
+      const isos = Array.isArray(pd) ? pd : [];
+      html = `<section class="panel"><div class="panel-head"><h2>ISO Images on '${esc(pool.id)}' (${esc(pNode)})</h2></div>
+        <div class="table-wrap"><table><thead><tr><th>Name</th><th>Size</th></tr></thead><tbody>
+        ${isos.map((i) => `<tr><td><code>${esc(i.name)}</code></td><td>${formatBytes(i.size_bytes || 0)}</td></tr>`).join("") || `<tr><td colspan="2">No ISOs on '${esc(pNode)}:${esc(pool.id)}'.</td></tr>`}
+        </tbody></table></div></section>`;
+    } else if (state.tab === "backups") {
+      const baks = Array.isArray(pd) ? pd : [];
+      html = `<section class="panel"><div class="panel-head"><h2>Backups on '${esc(pool.id)}' (${esc(pNode)})</h2></div>
+        <div class="table-wrap"><table><thead><tr><th>Archive</th><th>Size</th><th>Notes</th></tr></thead><tbody>
+        ${baks.map((b) => `<tr><td><code>${esc(b.name)}</code></td><td>${formatBytes(b.size_bytes || 0)}</td><td>${esc(b.notes || "-")}</td></tr>`).join("") || `<tr><td colspan="3">No backups on '${esc(pNode)}:${esc(pool.id)}'.</td></tr>`}
+        </tbody></table></div></section>`;
+    } else if (state.tab === "snippets") {
+      const snips = Array.isArray(pd) ? pd : [];
+      html = `<section class="panel"><div class="panel-head"><h2>Snippets on '${esc(pool.id)}' (${esc(pNode)})</h2></div>
+        <div class="table-wrap"><table><thead><tr><th>Filename</th><th>Size</th></tr></thead><tbody>
+        ${snips.map((s) => `<tr><td><code>${esc(s.name)}</code></td><td>${formatBytes(s.size_bytes || 0)}</td></tr>`).join("") || `<tr><td colspan="2">No snippets on '${esc(pNode)}:${esc(pool.id)}'.</td></tr>`}
+        </tbody></table></div></section>`;
+    } else {
+      const poolUsed = pool.used_bytes || 0;
+      const poolTotal = pool.total_bytes || 0;
+      const diskPct = pct(poolUsed, poolTotal);
+      html = `<section class="panel"><div class="panel-head"><h2>Storage '${esc(pool.id)}' on '${esc(pNode)}' Summary</h2><span class="status-tag status-running">${esc(pool.kind)}</span></div>
+        <div class="spec-grid" style="margin-bottom:12px;">
+          <table class="kv-table"><tbody>
+            <tr><td>Storage ID</td><td><strong>${esc(pool.id)}</strong></td></tr>
+            <tr><td>Node</td><td><strong>${esc(pNode)}</strong></td></tr>
+            <tr><td>Type</td><td><code>${esc(pool.kind)}</code></td></tr>
+            <tr><td>Content</td><td>${esc(pool.content)}</td></tr>
+          </tbody></table>
+          <table class="kv-table"><tbody>
+            <tr><td>Target / Export</td><td><code>${esc(pool.target)}</code></td></tr>
+            <tr><td>Mountpoint</td><td><code>${esc(pool.mountpoint)}</code></td></tr>
+            <tr><td>Usage</td><td>${formatBytes(poolUsed)} / ${formatBytes(poolTotal)} (${diskPct}%)</td></tr>
+          </tbody></table>
+        </div>
+        <div class="bar"><div class="bar-fill" style="width:${diskPct}%"></div></div></section>`;
     }
   } else {
     const pool = state.pools.find((p) => p.id === state.scopeId) || { id: state.scopeId || "local", kind: "dir", target: "/var/lib/cero-ve", mountpoint: "/var/lib/cero-ve", content: "images, isos, backups, templates" };
@@ -2542,18 +2734,21 @@ function renderMain() {
         <form id="download-iso-form" class="field-row" style="margin-bottom:12px;align-items:end;"><div class="field-group" style="margin:0;"><label>Download from URL</label><input name="url" type="url" required placeholder="https://..." /></div><div class="field-group" style="margin:0;"><label>Filename</label><input name="filename" required placeholder="ubuntu.iso" /></div><button type="submit" class="btn-secondary">Download</button></form>
         <div class="table-wrap"><table><thead><tr><th>Name</th><th>Size</th><th>Action</th></tr></thead><tbody>${state.isos.map((i) => `<tr><td><code>${esc(i.name)}</code></td><td>${formatBytes(i.size_bytes)}</td><td><button type="button" class="btn-danger btn-xs" data-iso-del="${esc(i.name)}">Remove</button></td></tr>`).join("") || `<tr><td colspan="3">No ISOs.</td></tr>`}</tbody></table></div></section>`;
     } else if (state.tab === "cttemplates") {
+      const lq = (state.tplLocalSearch || "").toLowerCase();
+      const filteredLocal = (state.localTemplates || []).filter((lt) => !lq || (lt.name || "").toLowerCase().includes(lq) || (lt.volid || "").toLowerCase().includes(lq));
       html = `<section class="panel"><div class="panel-head"><h2>CT Templates</h2>
         <div class="action-row">
-          <button type="button" class="btn-primary btn-sm" id="open-ct-tpl-modal">Templates</button>
           <button type="button" class="btn-secondary btn-sm" data-toggle-drawer="tpl-upload">Upload</button>
           <button type="button" class="btn-secondary btn-sm" data-toggle-drawer="tpl-url">Download from URL</button>
+          <button type="button" class="btn-primary btn-sm" id="open-ct-tpl-modal">Templates</button>
           <button type="button" class="btn-secondary btn-sm" data-toggle-drawer="tpl-oci">Pull OCI Image</button>
+          <input id="ct-local-tpl-search" type="search" value="${esc(state.tplLocalSearch || "")}" placeholder="Search" style="min-height:28px;padding:0 8px;border:1px solid var(--border);border-radius:4px;background:var(--bg);width:170px;" />
         </div></div>
         ${state.openDrawer === "tpl-upload" ? `<form id="upload-tpl-form" class="drawer-form field-row" style="align-items:end;"><div class="field-group" style="margin:0;"><label>Upload CT Template (.tar.xz / .tar.gz / .tar.zst)</label><input id="tpl-file" name="file" type="file" accept=".xz,.gz,.zst,.tar,.tgz" required /></div><button type="submit" class="btn-primary">Upload</button></form>` : ""}
         ${state.openDrawer === "tpl-url" ? `<form id="download-tpl-url-form" class="drawer-form field-row" style="align-items:end;"><div class="field-group" style="margin:0;"><label>Template URL</label><input name="url" type="url" required placeholder="https://..." /></div><div class="field-group" style="margin:0;"><label>Filename</label><input name="filename" required placeholder="debian-13-amd64.tar.xz" /></div><button type="submit" class="btn-primary">Download</button></form>` : ""}
         ${state.openDrawer === "tpl-oci" ? `<form id="pull-oci-form" class="drawer-form field-row" style="align-items:end;"><div class="field-group" style="margin:0;flex:1;"><label>OCI Image Reference (docker.io / ghcr.io)</label><input name="image_ref" required placeholder="docker.io/library/alpine:latest" /></div><div class="field-group" style="margin:0;"><label>Filename (opt.)</label><input name="filename" placeholder="oci-alpine-latest.tar.gz" /></div><button type="submit" class="btn-primary">Pull OCI Image</button></form>` : ""}
-        <div class="table-wrap"><table><thead><tr><th>Name</th><th>Format</th><th>Size</th><th>Action</th></tr></thead>
-        <tbody>${state.localTemplates.map((lt) => `<tr><td><code>${esc(lt.name)}</code></td><td><code>${esc(lt.format)}</code></td><td>${formatBytes(lt.size_bytes)}</td><td><button type="button" class="btn-danger btn-xs" data-local-tpl-del="${esc(lt.name)}">Remove</button></td></tr>`).join("") || `<tr><td colspan="4">No CT templates downloaded yet. Click <strong>Templates</strong> to browse &amp; download.</td></tr>`}</tbody></table></div></section>`;
+        <div class="table-wrap"><table><thead><tr><th>Name</th><th>Date</th><th>Format</th><th>Size</th><th>Action</th></tr></thead>
+        <tbody>${filteredLocal.map((lt) => `<tr><td><code>${esc(lt.volid || `${pool.id}:vztmpl/${lt.name}`)}</code></td><td>${lt.modified ? formatDateTime(lt.modified) : "-"}</td><td><code>${esc(lt.format)}</code></td><td>${formatBytes(lt.size_bytes)}</td><td><button type="button" class="btn-danger btn-xs" data-local-tpl-del="${esc(lt.name)}">Remove</button></td></tr>`).join("") || `<tr><td colspan="5">${lq ? "No matching CT templates." : `No CT templates downloaded yet. Click <strong>Templates</strong> to browse 130+ OS &amp; TurnKey images.`}</td></tr>`}</tbody></table></div></section>`;
     } else if (state.tab === "backups") {
       html = `<section class="panel"><div class="panel-head"><h2>All Backups (Restore / File-Level Restore / Encrypt / Remote Sync)</h2><div class="action-row"><button type="button" class="btn-primary btn-xs" data-toggle-drawer="bak-upload">Upload Backup</button></div></div>
         ${state.openDrawer === "bak-upload" ? `<form id="upload-bak-form" class="drawer-form field-row" style="align-items:end;"><div class="field-group" style="margin:0;"><label>Upload Backup (.tar.zst / .vma.zst / .vma / .enc — Proxmox VM &amp; LXC + Cero VE)</label><input id="bak-file" name="file" type="file" accept=".zst,.gz,.xz,.tar,.tgz,.lzo,.vma,.enc" required /></div><button type="submit" id="upload-bak-btn" class="btn-primary">Upload</button></form><div id="bak-upload-bar-wrap" hidden style="margin:8px 0;"><div class="progress-bar"><div id="bak-upload-bar-fill" class="progress-fill" style="width:0%"></div></div><span id="bak-upload-bar-pct" class="muted">0%</span></div>` : ""}
@@ -2882,6 +3077,11 @@ function renderSearchPopover(query) {
         results.push({ scope: "peerct", id: `${peer.name}::${pc.name}`, badge: `Peer CT ${pc.ctid || 100}`, label: pc.name, sub: `@${peer.name} (${pc.state})` });
       }
     }
+    for (const pp of peer.pools || []) {
+      if ((pp.id || "").toLowerCase().includes(q) || (pp.kind || "").toLowerCase().includes(q)) {
+        results.push({ scope: "peerstorage", id: `${peer.name}::${pp.id}`, badge: `Storage (${pp.kind})`, label: `${pp.id} (${peer.name})`, sub: pp.mountpoint || pp.target });
+      }
+    }
   }
   if (!results.length) {
     pop.innerHTML = `<div class="muted" style="padding:8px 10px;font-size:0.78rem;">No matching VM, CT, ID, tag, storage, or node.</div>`;
@@ -3002,17 +3202,142 @@ function bindEvents() {
     if (e.target.value.trim()) renderSearchPopover(e.target.value);
   });
 
+  function getSelectedTpl() {
+    return (state.lxcTemplates || []).find((t) => t.id === state.selectedTplId) || null;
+  }
+
+  function renderTplDetail() {
+    const sel = getSelectedTpl();
+    const box = $("#ct-tpl-detail");
+    const dlBtn = $("#ct-tpl-download-btn");
+    if (dlBtn) dlBtn.disabled = !sel;
+    if (!box) return;
+    if (!sel) {
+      box.innerHTML = `<span class="muted">Select a template row above to inspect package details and description.</span>`;
+      return;
+    }
+    const metaParts = [
+      sel.section ? `Section: ${sel.section}` : "",
+      sel.source ? `Source: ${sel.source}` : "",
+      sel.arch ? `Arch: ${sel.arch}` : "",
+      sel.cached ? `Cached (${formatBytes(sel.size_bytes)})` : "Not cached locally",
+    ].filter(Boolean).join(" · ");
+    box.innerHTML = `<strong>${esc(sel.package || sel.id)}</strong> <span class="muted">${esc(sel.version || sel.release)}</span><br><span class="muted" style="font-size:0.76rem;">${esc(metaParts)}</span><br>${esc(sel.description || sel.headline || sel.id)}`;
+  }
+
   function renderTplCatalog() {
     const q = (state.tplSearch || "").toLowerCase();
-    const rows = state.lxcTemplates
-      .filter((t) => !q || t.id.toLowerCase().includes(q) || t.dist.toLowerCase().includes(q) || t.release.toLowerCase().includes(q))
-      .map((t) => `<tr><td><code>${esc(t.id)}</code></td><td>${esc(t.dist)}</td><td>${esc(t.release)}</td><td><span class="status-tag status-${t.cached ? "running" : "stopped"}">${t.cached ? formatBytes(t.size_bytes) : "Available"}</span></td><td><button type="button" class="btn-primary btn-xs" data-tpl-dl="${esc(t.dist)}|${esc(t.release)}">${t.cached ? "Re-download" : "Download"}</button></td></tr>`);
+    const secSel = $("#ct-tpl-section");
+    if (secSel) {
+      const secs = ["all", ...Array.from(new Set((state.lxcTemplates || []).map((t) => t.section || "system").filter(Boolean))).sort()];
+      const cur = state.tplSection || "all";
+      secSel.innerHTML = secs.map((s) => `<option value="${esc(s)}" ${cur === s ? "selected" : ""}>${s === "all" ? "All" : esc(s)}</option>`).join("");
+    }
+    const secFilter = state.tplSection || "all";
+    const filtered = (state.lxcTemplates || []).filter((t) => {
+      if (secFilter !== "all" && (t.section || "system") !== secFilter) return false;
+      if (!q) return true;
+      return [t.id, t.package, t.dist, t.release, t.version, t.headline, t.description].some((f) => String(f || "").toLowerCase().includes(q));
+    });
+    if (state.selectedTplId && !filtered.some((t) => t.id === state.selectedTplId)) {
+      state.selectedTplId = "";
+    }
+    const rows = filtered.map((t) => {
+      const selCls = t.id === state.selectedTplId ? "hw-row-selected" : "";
+      return `<tr class="${selCls}" data-tpl-select="${esc(t.id)}">
+        <td>lxc</td>
+        <td><code>${esc(t.package || t.id)}</code></td>
+        <td><code>${esc(t.version || t.release)}</code></td>
+        <td>${esc(t.headline || t.id)}</td>
+        <td>${t.cached ? `<span class="status-tag status-running">${formatBytes(t.size_bytes)}</span>` : `<span class="muted">Available</span>`}</td>
+      </tr>`;
+    });
     const tbody = $("#ct-tpl-catalog-body");
     if (tbody) tbody.innerHTML = rows.join("") || `<tr><td colspan="5">No matching templates.</td></tr>`;
+    if ($("#ct-tpl-count")) $("#ct-tpl-count").textContent = `${filtered.length} / ${(state.lxcTemplates || []).length} templates`;
+    const tgt = state.tplModalTarget;
+    if ($("#ct-tpl-target-badge")) $("#ct-tpl-target-badge").textContent = tgt?.peerNode ? `${tgt.peerNode}:${tgt.storageId}` : (tgt?.storageId || state.scopeId || "local");
+    renderTplDetail();
   }
+
+  async function downloadSelectedTemplate(tpl) {
+    if (!tpl) return;
+    const tgt = state.tplModalTarget;
+    const stId = tgt?.storageId || (state.scopeType === "storage" ? state.scopeId : "local");
+    const stQs = stId ? `?storage=${encodeURIComponent(stId)}` : "";
+    const payload = {
+      dist: tpl.dist || "",
+      release: tpl.release || "",
+      url: tpl.download_url || "",
+      filename: tpl.download_url ? (tpl.id || "") : "",
+    };
+    $("#ct-tpl-modal")?.close();
+    flash(`Downloading CT template ${tpl.package || tpl.id}...`);
+    try {
+      if (tgt?.peerNode) {
+        await api("/cluster/proxy", "POST", {
+          node: tgt.peerNode,
+          method: "POST",
+          path: `/api/v1/storage/lxc-templates/download${stQs}`,
+          body: payload,
+        });
+      } else {
+        await api(`/storage/lxc-templates/download${stQs}`, "POST", payload);
+      }
+      flash(`Downloaded ${tpl.package || tpl.id}.`);
+      await refreshAll();
+    } catch (err) {
+      state.error = err.message;
+      renderMain();
+    }
+  }
+
   $("#ct-tpl-search")?.addEventListener("input", (e) => {
     state.tplSearch = e.target.value;
     renderTplCatalog();
+  });
+  $("#ct-tpl-section")?.addEventListener("change", (e) => {
+    state.tplSection = e.target.value || "all";
+    renderTplCatalog();
+  });
+  $("#ct-tpl-download-btn")?.addEventListener("click", () => {
+    downloadSelectedTemplate(getSelectedTpl());
+  });
+  $("#ct-tpl-catalog-body")?.addEventListener("dblclick", (e) => {
+    const tr = e.target.closest("[data-tpl-select]");
+    if (!tr) return;
+    state.selectedTplId = tr.dataset.tplSelect;
+    downloadSelectedTemplate(getSelectedTpl());
+  });
+  $("#ct-tpl-update-btn")?.addEventListener("click", async () => {
+    const btn = $("#ct-tpl-update-btn");
+    const statusEl = $("#ct-tpl-modal-status");
+    const tgt = state.tplModalTarget;
+    const stId = tgt?.storageId || (state.scopeType === "storage" ? state.scopeId : "local");
+    const stQs = stId ? `?storage=${encodeURIComponent(stId)}` : "";
+    if (btn) { btn.disabled = true; btn.textContent = "Updating..."; }
+    if (statusEl) statusEl.textContent = "Fetching Proxmox, TurnKey & LXC indexes...";
+    try {
+      const r = tgt?.peerNode
+        ? await api("/cluster/proxy", "POST", { node: tgt.peerNode, method: "POST", path: `/api/v1/storage/lxc-templates/update${stQs}` })
+        : await api(`/storage/lxc-templates/update${stQs}`, "POST");
+      state.lxcTemplates = r.data || state.lxcTemplates || [];
+      if (r.local) state.localTemplates = r.local;
+      if (statusEl) statusEl.textContent = `Updated catalog (${r.count || state.lxcTemplates.length} templates).`;
+      renderTplCatalog();
+    } catch (err) {
+      if (statusEl) statusEl.textContent = `Update failed: ${err.message}`;
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = "Update"; }
+    }
+  });
+  $("#main-content")?.addEventListener("input", (e) => {
+    if (e.target.id === "ct-local-tpl-search") {
+      state.tplLocalSearch = e.target.value;
+      renderMain();
+      const inp = $("#ct-local-tpl-search");
+      if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
+    }
   });
 
   $("#toggle-theme-btn").addEventListener("click", () => {
@@ -3075,19 +3400,20 @@ function bindEvents() {
   }
   function renderCtTemplateSelect() {
     const localOpts = (state.localTemplates || [])
-      .map((lt) => `<option value="local:${esc(lt.name)}">${esc(lt.name)} (${formatBytes(lt.size_bytes)})</option>`)
+      .map((lt) => `<option value="local:${esc(lt.name)}">${esc(lt.volid || lt.name)} (${formatBytes(lt.size_bytes)})</option>`)
       .join("");
-    const tpls = state.lxcTemplates.length
+    const tpls = (state.lxcTemplates || []).length
       ? state.lxcTemplates
       : [
-          { id: "debian-trixie-amd64", dist: "debian", release: "trixie", cached: false },
-          { id: "ubuntu-noble-amd64", dist: "ubuntu", release: "noble", cached: false },
-          { id: "alpine-3.21-amd64", dist: "alpine", release: "3.21", cached: false },
+          { id: "debian-trixie-amd64", dist: "debian", release: "trixie", package: "debian-trixie", cached: false, source: "builtin" },
+          { id: "ubuntu-noble-amd64", dist: "ubuntu", release: "noble", package: "ubuntu-noble", cached: false, source: "builtin" },
+          { id: "alpine-3.21-amd64", dist: "alpine", release: "3.21", package: "alpine-3.21", cached: false, source: "builtin" },
         ];
     const catalogOpts = tpls
-      .map((tpl) => `<option value="${esc(tpl.dist)}|${esc(tpl.release)}">${esc(tpl.id)} [${tpl.cached ? "Local Cache" : "Auto-Download"}]</option>`)
+      .filter((tpl) => !tpl.cached && (!tpl.download_url || tpl.source === "linuxcontainers" || tpl.source === "builtin"))
+      .map((tpl) => `<option value="${esc(tpl.dist)}|${esc(tpl.release)}">${esc(tpl.package || tpl.id)} [Auto-Download]</option>`)
       .join("");
-    $("#ct-template").innerHTML = `${localOpts ? `<optgroup label="Local Uploaded Templates (vztmpl)">${localOpts}</optgroup>` : ""}<optgroup label="Online Catalog (images.linuxcontainers.org)">${catalogOpts}</optgroup>`;
+    $("#ct-template").innerHTML = `${localOpts ? `<optgroup label="Local Uploaded / Downloaded Templates (vztmpl)">${localOpts}</optgroup>` : ""}<optgroup label="Online Catalog (images.linuxcontainers.org)">${catalogOpts}</optgroup>`;
   }
 
   $("#open-ct-modal-btn").addEventListener("click", openCreateCtModal);
@@ -3638,9 +3964,18 @@ function bindEvents() {
       return;
     }
 
-    if (e.target.id === "toggle-node-tree") {
+    const toggleDc = e.target.closest("[data-toggle-dc]");
+    if (toggleDc) {
       e.stopPropagation();
-      state.nodeCollapsed = !state.nodeCollapsed;
+      state.dcCollapsed = !state.dcCollapsed;
+      renderTree();
+      return;
+    }
+    const toggleNode = e.target.closest("[data-toggle-node]");
+    if (toggleNode) {
+      e.stopPropagation();
+      const nName = toggleNode.dataset.toggleNode;
+      state.collapsedNodes[nName] = !state.collapsedNodes[nName];
       renderTree();
       return;
     }
@@ -4399,19 +4734,23 @@ function bindEvents() {
       return;
     }
 
-    const tplDl = e.target.closest("[data-tpl-dl]");
-    if (tplDl) {
-      const [dist, release] = tplDl.dataset.tplDl.split("|");
-      $("#ct-tpl-modal")?.close();
-      flash(`Downloading LXC template ${dist}/${release}...`);
-      try { await api(`/storage/lxc-templates/download${storageQS()}`, "POST", { dist, release }); flash(`Downloaded ${dist}/${release}.`); await refreshAll(); }
-      catch (err) { state.error = err.message; renderMain(); }
+    const tplRow = e.target.closest("[data-tpl-select]");
+    if (tplRow) {
+      state.selectedTplId = tplRow.dataset.tplSelect;
+      renderTplCatalog();
       return;
     }
 
     if (e.target.id === "open-ct-tpl-modal") {
+      const btn = e.target;
       state.tplSearch = "";
+      state.tplSection = "all";
+      state.selectedTplId = "";
+      state.tplModalTarget = btn.dataset.tplPeer
+        ? { peerNode: btn.dataset.tplPeer, storageId: btn.dataset.tplStorage || "local" }
+        : { peerNode: "", storageId: state.scopeType === "storage" ? state.scopeId : "local" };
       if ($("#ct-tpl-search")) $("#ct-tpl-search").value = "";
+      if ($("#ct-tpl-modal-status")) $("#ct-tpl-modal-status").textContent = "";
       renderTplCatalog();
       $("#ct-tpl-modal")?.showModal();
       return;
@@ -4597,9 +4936,9 @@ function bindEvents() {
     if (peerBtn && confirm(`Send action to peer node '${peerBtn.dataset.peerNode}' (${peerBtn.dataset.peerPath})?`)) {
       try {
         const body = peerBtn.dataset.peerBody ? JSON.parse(peerBtn.dataset.peerBody) : null;
-        await api("/cluster/proxy", "POST", { node: peerBtn.dataset.peerNode, method: "POST", path: peerBtn.dataset.peerPath, body });
+        const method = peerBtn.dataset.peerMethod || "POST";
+        await api("/cluster/proxy", "POST", { node: peerBtn.dataset.peerNode, method, path: peerBtn.dataset.peerPath, body });
         flash(`Proxied action to peer '${peerBtn.dataset.peerNode}'.`);
-        await api("/cluster/peers").then((r) => { state.clusterPeers = r.data || []; }).catch(() => {});
         await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
       return;

@@ -344,20 +344,47 @@
     </dialog>
 
     <!-- CT Templates Catalog Modal (1:1 Proxmox Templates Dialog) -->
-    <dialog class="modal modal-wizard" id="ct-tpl-modal" aria-labelledby="ct-tpl-modal-title">
+    <dialog class="modal modal-wizard modal-templates" id="ct-tpl-modal" aria-labelledby="ct-tpl-modal-title">
       <div class="modal-card">
         <div class="modal-header">
-          <h2 id="ct-tpl-modal-title">Templates</h2>
-          <div class="action-row">
-            <input id="ct-tpl-search" type="search" placeholder="Search templates (debian, ubuntu, alpine...)" style="min-height:30px;padding:0 10px;border:1px solid var(--border);border-radius:4px;background:var(--bg);width:260px;" />
-            <button type="button" class="icon-btn" data-close-modal="ct-tpl-modal" aria-label="Close">&times;</button>
+          <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+            <h2 id="ct-tpl-modal-title">Templates</h2>
+            <span class="badge" id="ct-tpl-target-badge">local</span>
+            <span class="muted" id="ct-tpl-count" style="font-size:0.78rem;">0 templates</span>
+          </div>
+          <button type="button" class="icon-btn" data-close-modal="ct-tpl-modal" aria-label="Close">&times;</button>
+        </div>
+        <div class="tpl-filter-bar">
+          <div class="field-group" style="margin:0;width:160px;">
+            <label for="ct-tpl-section">Section</label>
+            <select id="ct-tpl-section">
+              <option value="all">All</option>
+              <option value="system">system</option>
+              <option value="turnkeylinux">turnkeylinux</option>
+            </select>
+          </div>
+          <button type="button" class="btn-secondary btn-sm" id="ct-tpl-update-btn">Update</button>
+          <div class="spacer"></div>
+          <div class="field-group" style="margin:0;width:260px;">
+            <label for="ct-tpl-search">Search</label>
+            <input id="ct-tpl-search" type="search" placeholder="Search package, OS, turnkey..." />
           </div>
         </div>
-        <div class="table-wrap" style="max-height:380px;overflow-y:auto;">
+        <div class="table-wrap" style="max-height:290px;overflow-y:auto;">
           <table>
-            <thead><tr><th>Package</th><th>Distribution</th><th>Release</th><th>Status</th><th>Action</th></tr></thead>
+            <thead><tr><th>Type</th><th>Package</th><th>Version</th><th>Headline</th><th>Status</th></tr></thead>
             <tbody id="ct-tpl-catalog-body"></tbody>
           </table>
+        </div>
+        <div class="tpl-detail-box" id="ct-tpl-detail">
+          <span class="muted">Select a template row above to inspect package details and description.</span>
+        </div>
+        <div class="modal-footer">
+          <span class="muted" id="ct-tpl-modal-status" style="font-size:0.78rem;"></span>
+          <div class="action-row">
+            <button type="button" class="btn-primary" id="ct-tpl-download-btn" disabled>Download</button>
+            <button type="button" class="btn-secondary" data-close-modal="ct-tpl-modal">Close</button>
+          </div>
         </div>
       </div>
     </dialog>

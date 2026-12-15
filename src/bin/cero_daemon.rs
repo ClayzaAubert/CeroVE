@@ -73,9 +73,10 @@ use cero_core::lxc::{
     clone_container_opts, container_action, convert_ct_to_template, create_container,
     create_ct_snapshot_named, delete_ct_snapshot, delete_lxc_template_in,
     download_lxc_template_in, download_lxc_template_url_in, list_containers, list_ct_snapshots,
-    list_local_lxc_templates_in, list_lxc_templates, move_ct_volume_opts, pull_oci_template_in,
-    read_ct_extended_meta, resize_ct_volume_opts, rollback_ct_snapshot, templates_cache_dir_for,
-    update_container, CreateContainerRequest, UpdateContainerRequest,
+    list_local_lxc_templates_in, list_lxc_templates_in, move_ct_volume_opts, pull_oci_template_in,
+    read_ct_extended_meta, refresh_template_catalog, resize_ct_volume_opts, rollback_ct_snapshot,
+    template_catalog_stale, templates_cache_dir_for, update_container, CreateContainerRequest,
+    UpdateContainerRequest,
 };
 use cero_core::network::{
     add_bond, add_bridge, add_vlan, apply_network, delete_interface, get_network_pending_diff,
@@ -185,8 +186,14 @@ struct MigrateVmRequest {
 
 #[derive(Deserialize)]
 struct DownloadTemplateRequest {
+    #[serde(default)]
     dist: String,
+    #[serde(default)]
     release: String,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    filename: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -594,6 +601,7 @@ async fn main() {
         .route("/api/v1/storage/iscsi", get(api_list_iscsi).post(api_login_iscsi))
         .route("/api/v1/storage/iscsi/logout", post(api_logout_iscsi))
         .route("/api/v1/storage/lxc-templates", get(api_list_lxc_templates))
+        .route("/api/v1/storage/lxc-templates/update", post(api_update_lxc_templates))
         .route("/api/v1/storage/lxc-templates/download", post(api_download_lxc_template))
         .route("/api/v1/storage/lxc-templates/download-url", post(api_download_lxc_template_url))
         .route("/api/v1/storage/lxc-templates/oci", post(api_pull_oci_template))
@@ -2521,10 +2529,34 @@ async fn api_create_zfs_snap(
 
 async fn api_list_lxc_templates(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<StorageQuery>) -> impl IntoResponse {
     if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    if template_catalog_stale() {
+        let _ = refresh_template_catalog().await;
+    }
     Json(json!({
-        "data": list_lxc_templates(),
+        "data": list_lxc_templates_in(q.storage.as_deref()),
         "local": list_local_lxc_templates_in(q.storage.as_deref())
     })).into_response()
+}
+
+async fn api_update_lxc_templates(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<StorageQuery>) -> impl IntoResponse {
+    let info = match require_pve_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = refresh_template_catalog().await;
+    state
+        .tasks
+        .record_instant("lxc-template-update", "pveam-catalog", &res.as_ref().map(|_| ()).map_err(|e| e.clone()))
+        .await;
+    match res {
+        Ok(cnt) => {
+            record_audit(&info.username, "lxc-template-update", "catalog", true, &format!("{cnt} templates"));
+            Json(json!({
+                "ok": true,
+                "count": cnt,
+                "data": list_lxc_templates_in(q.storage.as_deref()),
+                "local": list_local_lxc_templates_in(q.storage.as_deref())
+            })).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
 }
 
 async fn api_download_lxc_template_url(
@@ -2601,14 +2633,26 @@ async fn api_download_lxc_template(
     if !can_access_storage(&info, q.storage.as_deref(), true) {
         return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /storage/{}", q.storage.as_deref().unwrap_or("local")) }))).into_response();
     }
-    let res = download_lxc_template_in(q.storage.as_deref(), &req.dist, &req.release).await;
-    state
-        .tasks
-        .record_instant("lxc-template-dl", &format!("{}/{}", req.dist, req.release), &res.as_ref().map(|_| ()).map_err(|e| e.clone()))
-        .await;
+    let url_opt = req.url.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let fname_opt = req.filename.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let target = if let Some(f) = fname_opt { f.to_string() } else { format!("{}/{}", req.dist, req.release) };
+    let tid = state.tasks.start("lxc-template-dl", &target).await;
+    let res = if let (Some(u), Some(f)) = (url_opt, fname_opt) {
+        download_lxc_template_url_in(q.storage.as_deref(), u, f).await
+    } else {
+        download_lxc_template_in(q.storage.as_deref(), &req.dist, &req.release).await
+    };
     match res {
-        Ok(path) => Json(json!({ "ok": true, "path": path })).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+        Ok(path) => {
+            record_audit(&info.username, "lxc-template-dl", &target, true, &path);
+            state.tasks.finish(&tid, true, format!("Downloaded {path}")).await;
+            Json(json!({ "ok": true, "path": path })).into_response()
+        }
+        Err(e) => {
+            record_audit(&info.username, "lxc-template-dl", &target, false, &e);
+            state.tasks.finish(&tid, false, e.clone()).await;
+            (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response()
+        }
     }
 }
 

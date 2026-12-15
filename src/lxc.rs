@@ -9,21 +9,39 @@ use std::time::{Duration, Instant};
 
 use crate::kvm::{sanitize_tag, DATA_ROOT};
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LxcTemplateView {
     pub id: String,
+    #[serde(default)]
+    pub package: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub section: String,
     pub dist: String,
     pub release: String,
     pub arch: String,
+    #[serde(default)]
+    pub headline: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub download_url: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
     pub cached: bool,
+    #[serde(default)]
     pub size_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct LocalTemplateView {
     pub name: String,
+    pub volid: String,
     pub format: String,
     pub size_bytes: u64,
+    pub modified: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -3016,40 +3034,327 @@ pub fn templates_cache_dir_for(storage: Option<&str>) -> std::path::PathBuf {
     crate::storage_pools::pool_root(storage).join("template/cache")
 }
 
-pub fn list_lxc_templates() -> Vec<LxcTemplateView> {
-    let cache_dir = templates_cache_dir();
+const TEMPLATE_CATALOG_FILE: &str = "/var/lib/cero-ve/template-catalog.json";
+
+pub fn parse_aplinfo(raw: &str, base_url: &str, default_section: &str, source: &str) -> Vec<LxcTemplateView> {
+    let mut out = Vec::new();
+    let mut fields: HashMap<String, String> = HashMap::new();
+    let mut last_key = String::new();
+    let flush = |f: &mut HashMap<String, String>, dest: &mut Vec<LxcTemplateView>| {
+        if f.is_empty() {
+            return;
+        }
+        let pkg = f.get("package").cloned().unwrap_or_default().trim().to_string();
+        let loc = f.get("location").cloned().unwrap_or_default().trim().to_string();
+        let kind = f.get("type").cloned().unwrap_or_default().trim().to_lowercase();
+        let arch = f.get("architecture").cloned().unwrap_or_else(|| "amd64".into()).trim().to_lowercase();
+        let type_ok = kind.is_empty() || kind == "lxc";
+        let arch_ok = arch.is_empty() || arch == "amd64" || arch == "all";
+        if !pkg.is_empty() && !loc.is_empty() && type_ok && arch_ok {
+            let ver = f.get("version").cloned().unwrap_or_default().trim().to_string();
+            let sec = f
+                .get("section")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| default_section.to_string());
+            let os = f.get("os").cloned().unwrap_or_default().trim().to_string();
+            let dist = if !os.is_empty() {
+                os
+            } else {
+                pkg.split('-').next().unwrap_or(&pkg).to_string()
+            };
+            let id = loc.rsplit('/').next().unwrap_or(&loc).trim().to_string();
+            let download_url = if loc.starts_with("http://") || loc.starts_with("https://") {
+                loc.clone()
+            } else {
+                format!("{}/{}", base_url.trim_end_matches('/'), loc.trim_start_matches('/'))
+            };
+            let desc_raw = f.get("description").cloned().unwrap_or_default().trim().to_string();
+            let hl = f
+                .get("headline")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    desc_raw
+                        .lines()
+                        .next()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .unwrap_or_else(|| pkg.clone())
+                });
+            let description = if desc_raw.is_empty() { hl.clone() } else { desc_raw };
+            dest.push(LxcTemplateView {
+                id,
+                package: pkg,
+                version: ver.clone(),
+                section: sec,
+                dist,
+                release: ver,
+                arch,
+                headline: hl,
+                description,
+                download_url,
+                source: source.to_string(),
+                cached: false,
+                size_bytes: 0,
+            });
+        }
+        f.clear();
+    };
+
+    for line in raw.lines() {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed.trim().is_empty() {
+            flush(&mut fields, &mut out);
+            last_key.clear();
+            continue;
+        }
+        if (trimmed.starts_with(' ') || trimmed.starts_with('\t')) && !last_key.is_empty() {
+            let cont = trimmed.trim();
+            let cur = fields.entry(last_key.clone()).or_default();
+            if cont == "." {
+                cur.push('\n');
+            } else {
+                if !cur.is_empty() && !cur.ends_with('\n') {
+                    cur.push(' ');
+                }
+                cur.push_str(cont);
+            }
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let key = k.trim().to_lowercase();
+            fields.insert(key.clone(), v.trim().to_string());
+            last_key = key;
+        }
+    }
+    flush(&mut fields, &mut out);
+    out
+}
+
+pub fn parse_lxc_index_system(raw: &str) -> Vec<LxcTemplateView> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = t.split(';').collect();
+        if cols.len() < 6 {
+            continue;
+        }
+        let (dist, rel, arch, variant, build, path) = (
+            cols[0].trim(),
+            cols[1].trim(),
+            cols[2].trim(),
+            cols[3].trim(),
+            cols[4].trim(),
+            cols[5].trim(),
+        );
+        if arch != "amd64" || variant != "default" || dist.is_empty() || rel.is_empty() || path.is_empty() {
+            continue;
+        }
+        out.push(LxcTemplateView {
+            id: format!("{dist}-{rel}-amd64.tar.xz"),
+            package: format!("{dist}-{rel}"),
+            version: build.to_string(),
+            section: "system".into(),
+            dist: dist.to_string(),
+            release: rel.to_string(),
+            arch: arch.to_string(),
+            headline: format!("{dist} {rel} ({arch} {variant})"),
+            description: format!("Official Linux Containers rootfs image for {dist} {rel} ({arch})."),
+            download_url: format!("https://images.linuxcontainers.org/{}/rootfs.tar.xz", path.trim_matches('/')),
+            source: "linuxcontainers".into(),
+            cached: false,
+            size_bytes: 0,
+        });
+    }
+    out
+}
+
+fn builtin_lxc_templates() -> Vec<LxcTemplateView> {
     let catalog = [
-        ("debian", "trixie"),
-        ("debian", "bookworm"),
-        ("debian", "bullseye"),
-        ("ubuntu", "noble"),
-        ("ubuntu", "jammy"),
-        ("alpine", "3.21"),
-        ("alpine", "3.20"),
-        ("rockylinux", "9"),
-        ("almalinux", "9"),
-        ("fedora", "41"),
-        ("archlinux", "current"),
-        ("opensuse", "15.6"),
-        ("devuan", "daedalus"),
-        ("kali", "current"),
+        ("debian", "trixie", "Debian 13 (Trixie) standard system"),
+        ("debian", "bookworm", "Debian 12 (Bookworm) standard system"),
+        ("debian", "bullseye", "Debian 11 (Bullseye) standard system"),
+        ("ubuntu", "noble", "Ubuntu 24.04 LTS (Noble Numbat)"),
+        ("ubuntu", "jammy", "Ubuntu 22.04 LTS (Jammy Jellyfish)"),
+        ("ubuntu", "focal", "Ubuntu 20.04 LTS (Focal Fossa)"),
+        ("ubuntu", "plucky", "Ubuntu 25.04 (Plucky Puffin)"),
+        ("alpine", "3.21", "Alpine Linux 3.21 lightweight container"),
+        ("alpine", "3.20", "Alpine Linux 3.20 lightweight container"),
+        ("alpine", "3.19", "Alpine Linux 3.19 lightweight container"),
+        ("alpine", "3.18", "Alpine Linux 3.18 lightweight container"),
+        ("alpine", "edge", "Alpine Linux Edge rolling release"),
+        ("rockylinux", "9", "Rocky Linux 9 Enterprise Linux"),
+        ("rockylinux", "8", "Rocky Linux 8 Enterprise Linux"),
+        ("almalinux", "9", "AlmaLinux OS 9 Enterprise Linux"),
+        ("almalinux", "8", "AlmaLinux OS 8 Enterprise Linux"),
+        ("centos", "9-Stream", "CentOS Stream 9 Linux"),
+        ("fedora", "42", "Fedora Linux 42 Workstation/Server"),
+        ("fedora", "41", "Fedora Linux 41"),
+        ("fedora", "40", "Fedora Linux 40"),
+        ("archlinux", "current", "Arch Linux rolling release"),
+        ("opensuse", "15.6", "openSUSE Leap 15.6"),
+        ("opensuse", "tumbleweed", "openSUSE Tumbleweed rolling release"),
+        ("devuan", "daedalus", "Devuan 5 (Daedalus) init-free Debian"),
+        ("kali", "current", "Kali Linux rolling security distro"),
+        ("voidlinux", "current", "Void Linux rolling release"),
+        ("gentoo", "current", "Gentoo Linux stage3 rootfs"),
+        ("oracle", "9", "Oracle Linux 9"),
+        ("nixos", "unstable", "NixOS Linux rootfs"),
     ];
     catalog
         .iter()
-        .map(|(dist, rel)| {
-            let id = format!("{dist}-{rel}-amd64");
-            let path = cache_dir.join(format!("{id}.tar.xz"));
-            let size_bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-            LxcTemplateView {
-                id,
-                dist: (*dist).into(),
-                release: (*rel).into(),
-                arch: "amd64".into(),
-                cached: path.exists(),
-                size_bytes,
-            }
+        .map(|(dist, rel, hl)| LxcTemplateView {
+            id: format!("{dist}-{rel}-amd64.tar.xz"),
+            package: format!("{dist}-{rel}"),
+            version: (*rel).into(),
+            section: "system".into(),
+            dist: (*dist).into(),
+            release: (*rel).into(),
+            arch: "amd64".into(),
+            headline: (*hl).into(),
+            description: format!("{hl} — downloaded on demand from images.linuxcontainers.org."),
+            download_url: String::new(),
+            source: "builtin".into(),
+            cached: false,
+            size_bytes: 0,
         })
         .collect()
+}
+
+async fn fetch_text_maybe_gz(url: &str) -> Option<String> {
+    let out = tokio::process::Command::new("curl")
+        .args(["-fsSL", "--max-time", "15", url])
+        .output()
+        .await
+        .ok()?;
+    if !out.status.success() || out.stdout.is_empty() {
+        return None;
+    }
+    if url.ends_with(".gz") || out.stdout.starts_with(&[0x1f, 0x8b]) {
+        use tokio::io::AsyncWriteExt;
+        let mut gz = tokio::process::Command::new("gzip")
+            .arg("-dc")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok()?;
+        if let Some(mut sin) = gz.stdin.take() {
+            let _ = sin.write_all(&out.stdout).await;
+        }
+        let dec = gz.wait_with_output().await.ok()?;
+        if dec.status.success() {
+            return Some(String::from_utf8_lossy(&dec.stdout).to_string());
+        }
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+pub fn template_catalog_stale() -> bool {
+    let Ok(meta) = fs::metadata(TEMPLATE_CATALOG_FILE) else {
+        return true;
+    };
+    if meta.len() < 128 {
+        return true;
+    }
+    meta.modified()
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .map(|d| d > Duration::from_secs(24 * 3600))
+        .unwrap_or(true)
+}
+
+pub async fn refresh_template_catalog() -> Result<usize, String> {
+    let (pve_raw, tkl_gz, tkl_plain, lxc_raw) = tokio::join!(
+        fetch_text_maybe_gz("http://download.proxmox.com/images/aplinfo-pve-9.dat.gz"),
+        fetch_text_maybe_gz("https://releases.turnkeylinux.org/pve/aplinfo.dat.gz"),
+        fetch_text_maybe_gz("https://releases.turnkeylinux.org/pve/aplinfo.dat"),
+        fetch_text_maybe_gz("https://images.linuxcontainers.org/meta/1.0/index-system"),
+    );
+
+    let mut merged = Vec::new();
+    if let Some(raw) = pve_raw {
+        merged.extend(parse_aplinfo(&raw, "http://download.proxmox.com/images", "system", "proxmox"));
+    }
+    if let Some(raw) = tkl_gz.or(tkl_plain) {
+        merged.extend(parse_aplinfo(
+            &raw,
+            "http://mirror.turnkeylinux.org/turnkeylinux/images/proxmox",
+            "turnkeylinux",
+            "turnkey",
+        ));
+    }
+    if let Some(raw) = lxc_raw {
+        merged.extend(parse_lxc_index_system(&raw));
+    }
+
+    if merged.is_empty() {
+        return Err("Failed to fetch remote template indexes".into());
+    }
+
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut deduped = Vec::new();
+    for item in merged {
+        let key = (item.package.to_lowercase(), item.version.to_lowercase());
+        if seen.insert(key) {
+            deduped.push(item);
+        }
+    }
+    deduped.sort_by(|a, b| {
+        let rank = |s: &str| match s {
+            "system" => 0,
+            "turnkeylinux" => 1,
+            _ => 2,
+        };
+        rank(&a.section)
+            .cmp(&rank(&b.section))
+            .then_with(|| a.package.cmp(&b.package))
+            .then_with(|| a.version.cmp(&b.version))
+    });
+
+    let cnt = deduped.len();
+    let _ = fs::create_dir_all(DATA_ROOT);
+    let json = serde_json::to_string(&deduped).map_err(|e| e.to_string())?;
+    fs::write(TEMPLATE_CATALOG_FILE, json).map_err(|e| e.to_string())?;
+    Ok(cnt)
+}
+
+pub fn list_lxc_templates() -> Vec<LxcTemplateView> {
+    list_lxc_templates_in(None)
+}
+
+pub fn list_lxc_templates_in(storage: Option<&str>) -> Vec<LxcTemplateView> {
+    let cache_dir = templates_cache_dir_for(storage);
+    let mut list: Vec<LxcTemplateView> = fs::read_to_string(TEMPLATE_CATALOG_FILE)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<LxcTemplateView>>(&s).ok())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(builtin_lxc_templates);
+    for t in &mut list {
+        let exact = cache_dir.join(&t.id);
+        let alt = cache_dir.join(format!("{}-{}-amd64.tar.xz", t.dist, t.release));
+        let hit = if exact.exists() {
+            Some(exact)
+        } else if alt.exists() {
+            Some(alt)
+        } else {
+            None
+        };
+        if let Some(p) = hit {
+            t.cached = true;
+            t.size_bytes = fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        } else {
+            t.cached = false;
+            t.size_bytes = 0;
+        }
+    }
+    list
 }
 
 pub fn list_local_lxc_templates() -> Vec<LocalTemplateView> {
@@ -3057,6 +3362,7 @@ pub fn list_local_lxc_templates() -> Vec<LocalTemplateView> {
 }
 
 pub fn list_local_lxc_templates_in(storage: Option<&str>) -> Vec<LocalTemplateView> {
+    let st = storage.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("local");
     let dir = templates_cache_dir_for(storage);
     let _ = fs::create_dir_all(&dir);
     let Ok(entries) = fs::read_dir(&dir) else {
@@ -3076,10 +3382,18 @@ pub fn list_local_lxc_templates_in(storage: Option<&str>) -> Vec<LocalTemplateVi
                 } else {
                     "tar"
                 };
+                let modified = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
                 out.push(LocalTemplateView {
+                    volid: format!("{st}:vztmpl/{name}"),
                     name,
                     format: format.into(),
                     size_bytes: meta.len(),
+                    modified,
                 });
             }
         }
@@ -3648,5 +3962,53 @@ lxc.net.1.ipv4.address = 10.10.0.5/24
         assert_eq!(db.ipv4, "-");
         assert_eq!(db.ipv6, "-");
         assert!(!db.autostart);
+    }
+
+    #[test]
+    fn parses_aplinfo_and_lxc_index_system() {
+        let apl = "\
+Package: debian-13-standard
+Version: 13.0-1
+Type: lxc
+Section: system
+Architecture: amd64
+OS: debian-13
+Headline: Debian 13 (standard)
+Description: Debian 13 standard system
+ Minimal Debian Trixie image.
+ .
+ Includes systemd.
+Location: system/debian-13-standard_13.0-1_amd64.tar.zst
+
+Package: turnkey-wordpress
+Version: 18.1-1
+Architecture: arm64
+Location: turnkey-wordpress.tar.gz
+
+Package: turnkey-lamp
+Version: 18.1-1
+Architecture: amd64
+Description: TurnKey LAMP stack
+Location: turnkey-lamp-18.1-bookworm-amd64.tar.gz
+";
+        let items = parse_aplinfo(apl, "http://download.proxmox.com/images", "turnkeylinux", "proxmox");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].id, "debian-13-standard_13.0-1_amd64.tar.zst");
+        assert_eq!(items[0].section, "system");
+        assert_eq!(items[0].download_url, "http://download.proxmox.com/images/system/debian-13-standard_13.0-1_amd64.tar.zst");
+        assert!(items[0].description.contains("Minimal Debian Trixie image.\nIncludes systemd."));
+        assert_eq!(items[1].package, "turnkey-lamp");
+        assert_eq!(items[1].section, "turnkeylinux");
+
+        let idx = "\
+# comment
+alpine;3.21;amd64;default;20261201_13:00;/images/alpine/3.21/amd64/default/20261201_13:00/
+alpine;3.21;arm64;default;20261201_13:00;/images/alpine/3.21/arm64/default/20261201_13:00/
+ubuntu;noble;amd64;cloud;20261201_07:42;/images/ubuntu/noble/amd64/cloud/20261201_07:42/
+";
+        let sys = parse_lxc_index_system(idx);
+        assert_eq!(sys.len(), 1);
+        assert_eq!(sys[0].id, "alpine-3.21-amd64.tar.xz");
+        assert_eq!(sys[0].download_url, "https://images.linuxcontainers.org/images/alpine/3.21/amd64/default/20261201_13:00/rootfs.tar.xz");
     }
 }

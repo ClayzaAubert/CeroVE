@@ -850,6 +850,7 @@ pub struct ClusterPeerOverview {
     pub telemetry: Option<serde_json::Value>,
     pub vms: Vec<serde_json::Value>,
     pub containers: Vec<serde_json::Value>,
+    pub pools: Vec<serde_json::Value>,
 }
 
 async fn peer_http_get(
@@ -903,21 +904,19 @@ pub async fn fetch_cluster_peers(cookie: Option<&str>, auth: Option<&str>) -> Ve
         }
         let tel = peer_http_get(&node.endpoint, "/api/v1/node/telemetry", cookie, auth, Some(&ctok)).await;
         let online = tel.is_some();
-        let vms = if online {
-            peer_http_get(&node.endpoint, "/api/v1/vms", cookie, auth, Some(&ctok))
-                .await
-                .and_then(|v| v.get("data").and_then(|d| d.as_array()).cloned())
-                .unwrap_or_default()
+        let (vms, containers, pools) = if online {
+            let (vms_res, cts_res, pools_res) = tokio::join!(
+                peer_http_get(&node.endpoint, "/api/v1/vms", cookie, auth, Some(&ctok)),
+                peer_http_get(&node.endpoint, "/api/v1/containers", cookie, auth, Some(&ctok)),
+                peer_http_get(&node.endpoint, "/api/v1/storage/pools", cookie, auth, Some(&ctok)),
+            );
+            (
+                vms_res.and_then(|v| v.get("data").and_then(|d| d.as_array()).cloned()).unwrap_or_default(),
+                cts_res.and_then(|v| v.get("data").and_then(|d| d.as_array()).cloned()).unwrap_or_default(),
+                pools_res.and_then(|v| v.get("data").and_then(|d| d.as_array()).cloned()).unwrap_or_default(),
+            )
         } else {
-            Vec::new()
-        };
-        let containers = if online {
-            peer_http_get(&node.endpoint, "/api/v1/containers", cookie, auth, Some(&ctok))
-                .await
-                .and_then(|v| v.get("data").and_then(|d| d.as_array()).cloned())
-                .unwrap_or_default()
-        } else {
-            Vec::new()
+            (Vec::new(), Vec::new(), Vec::new())
         };
         out.push(ClusterPeerOverview {
             name: node.name,
@@ -927,6 +926,7 @@ pub async fn fetch_cluster_peers(cookie: Option<&str>, auth: Option<&str>) -> Ve
             telemetry: tel.and_then(|v| v.get("telemetry").cloned()),
             vms,
             containers,
+            pools,
         });
     }
     out
@@ -968,8 +968,13 @@ pub async fn proxy_peer_api(
             hdrs.push_str(&h);
         }
     }
+    let max_time = if api_path.contains("/download") || api_path.contains("/oci") || api_path.contains("/updates/upgrade") {
+        "120"
+    } else {
+        "15"
+    };
     let mut cmd = tokio::process::Command::new("curl");
-    cmd.args(["-sk", "--max-time", "15", "-X", m, "-H", "Content-Type: application/json"]);
+    cmd.args(["-sk", "--max-time", max_time, "-X", m, "-H", "Content-Type: application/json"]);
     if !hdrs.is_empty() {
         cmd.args(["-K", "-"]).stdin(std::process::Stdio::piped());
     }

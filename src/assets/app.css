@@ -170,9 +170,9 @@ button:disabled { cursor: not-allowed; opacity: 0.55; }
 
 .tree-item:hover, .ctx-item:hover { background: var(--surface-alt); }
 .tree-item.active, .ctx-item.active { background: rgba(91, 110, 245, 0.16); border-color: var(--indigo); font-weight: 600; }
-.tree-caret { width: 14px; text-align: center; flex-shrink: 0; }
-.tree-indent-1 { padding-left: 22px; }
-.tree-indent-2 { padding-left: 44px; }
+.tree-caret { width: 14px; text-align: center; flex-shrink: 0; cursor: pointer; }
+.tree-indent-1 { padding-left: 16px; }
+.tree-indent-2 { padding-left: 40px; }
 
 .dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
 .dot-online { background: var(--ok); }
@@ -324,6 +324,22 @@ th { font-family: var(--font-mono); font-size: 0.72rem; text-transform: uppercas
 .dock-tab.active { color: var(--accent); border-bottom-color: var(--accent); font-weight: 600; }
 
 .modal-wizard { max-width: 680px; }
+.modal-templates { max-width: 860px; }
+.tpl-filter-bar { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; }
+.tpl-detail-box {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 10px 12px;
+  min-height: 76px;
+  max-height: 140px;
+  overflow-y: auto;
+  font-size: 0.82rem;
+  line-height: 1.45;
+  white-space: pre-wrap;
+}
+tr[data-tpl-select] { cursor: pointer; }
+tr[data-tpl-select]:hover td { background: var(--surface-alt); }
 .wizard-tabs { display: flex; flex-wrap: wrap; gap: 2px; border-bottom: 1px solid var(--border); padding-bottom: 6px; margin-bottom: 4px; }
 .wiz-tab { background: transparent; border: 1px solid transparent; border-radius: 4px; padding: 5px 10px; font-size: 0.8rem; color: var(--text-muted); }
 .wiz-tab:hover { background: var(--surface-alt); color: var(--text); }
