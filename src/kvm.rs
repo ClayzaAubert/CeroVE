@@ -2,7 +2,9 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+#[cfg(unix)]
 use tokio::io::AsyncWriteExt;
+#[cfg(unix)]
 use tokio::net::UnixStream;
 
 pub const DATA_ROOT: &str = "/var/lib/cero-ve";
@@ -487,6 +489,13 @@ pub fn vm_tpm_sock_path(id: u32) -> PathBuf {
 }
 
 pub fn query_qga_ips(id: u32) -> Vec<String> {
+    #[cfg(not(unix))]
+    {
+        let _ = id;
+        return Vec::new();
+    }
+    #[cfg(unix)]
+    {
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream as StdUnixStream;
     use std::time::Duration;
@@ -534,9 +543,17 @@ pub fn query_qga_ips(id: u32) -> Vec<String> {
         }
     }
     ips
+    }
 }
 
 pub async fn qga_fsfreeze(id: u32, freeze: bool) -> bool {
+    #[cfg(not(unix))]
+    {
+        let _ = (id, freeze);
+        return false;
+    }
+    #[cfg(unix)]
+    {
     use tokio::io::AsyncReadExt;
     let path = vm_qga_path(id);
     if !path.exists() {
@@ -558,9 +575,17 @@ pub async fn qga_fsfreeze(id: u32, freeze: bool) -> bool {
         Ok(Ok(n)) if n > 0 => String::from_utf8_lossy(&buf[..n]).contains("\"return\""),
         _ => false,
     }
+    }
 }
 
 pub async fn qmp_live_migrate(id: u32, target_uri: &str) -> Result<(), String> {
+    #[cfg(not(unix))]
+    {
+        let _ = (id, target_uri);
+        return Err("QMP requires Linux".into());
+    }
+    #[cfg(unix)]
+    {
     let mut stream = UnixStream::connect(vm_qmp_path(id))
         .await
         .map_err(|e| format!("QMP connect failed: {e}"))?;
@@ -573,9 +598,17 @@ pub async fn qmp_live_migrate(id: u32, target_uri: &str) -> Result<(), String> {
         .await
         .map_err(|e| format!("QMP migrate send failed: {e}"))?;
     Ok(())
+    }
 }
 
 pub async fn qmp_simple_action(id: u32, action: &str) -> Result<String, String> {
+    #[cfg(not(unix))]
+    {
+        let _ = (id, action);
+        return Err("QMP requires Linux".into());
+    }
+    #[cfg(unix)]
+    {
     if action == "hibernate" {
         let out = qmp_monitor_command(id, "savevm cero-hibernate").await?;
         if out.to_lowercase().contains("error") {
@@ -611,9 +644,17 @@ pub async fn qmp_simple_action(id: u32, action: &str) -> Result<String, String> 
         .await
         .map_err(|e| e.to_string())?;
     Ok(format!("VM {id} {action} executed"))
+    }
 }
 
 pub fn is_vm_paused(id: u32) -> bool {
+    #[cfg(not(unix))]
+    {
+        let _ = id;
+        return false;
+    }
+    #[cfg(unix)]
+    {
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream as StdUnixStream;
     use std::time::Duration;
@@ -642,9 +683,17 @@ pub fn is_vm_paused(id: u32) -> bool {
         return false;
     }
     String::from_utf8_lossy(&buf[..n]).contains("\"paused\"")
+    }
 }
 
 pub async fn qmp_monitor_command(id: u32, command_line: &str) -> Result<String, String> {
+    #[cfg(not(unix))]
+    {
+        let _ = (id, command_line);
+        return Err("QMP requires Linux".into());
+    }
+    #[cfg(unix)]
+    {
     use tokio::io::AsyncReadExt;
     let clean = command_line.trim();
     if clean.is_empty() || clean.len() > 240 || clean.contains('\n') {
@@ -693,6 +742,7 @@ pub async fn qmp_monitor_command(id: u32, command_line: &str) -> Result<String, 
         }
     }
     Ok(collected)
+    }
 }
 
 pub fn vm_serial_path(id: u32) -> PathBuf {
@@ -700,6 +750,13 @@ pub fn vm_serial_path(id: u32) -> PathBuf {
 }
 
 pub async fn qmp_hotplug_memory(id: u32, memory_mb: u64) -> Result<String, String> {
+    #[cfg(not(unix))]
+    {
+        let _ = (id, memory_mb);
+        return Err("QMP requires Linux".into());
+    }
+    #[cfg(unix)]
+    {
     let mb = memory_mb.clamp(256, 524_288);
     let bytes = mb * 1024 * 1024;
     let mut stream = UnixStream::connect(vm_qmp_path(id))
@@ -709,13 +766,16 @@ pub async fn qmp_hotplug_memory(id: u32, memory_mb: u64) -> Result<String, Strin
         "{{\"execute\":\"qmp_capabilities\"}}\n{{\"execute\":\"balloon\",\"arguments\":{{\"value\":{bytes}}}}}\n"
     );
     stream.write_all(cmd.as_bytes()).await.map_err(|e| e.to_string())?;
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut cfg = get_vm_config(id)?;
     cfg.memory_mb = mb;
     let _ = fs::write(vm_config_path(id), serde_json::to_string_pretty(&cfg).unwrap_or_default());
     Ok(format!("Hot-adjusted VM {id} RAM balloon to {mb} MiB"))
+    }
 }
 
 pub async fn qmp_hotplug_vcpu(id: u32, cores: u32) -> Result<String, String> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut cfg = get_vm_config(id)?;
     let target = cores.clamp(1, 128);
     if read_running_pid(id).is_some() && target > cfg.cores {
@@ -827,6 +887,7 @@ pub async fn qmp_hotplug_disk(id: u32, size_gb: u64) -> Result<String, String> {
 
 pub async fn qmp_hotplug_nic(id: u32, bridge: &str, vlan: Option<u16>) -> Result<String, String> {
     let br = sanitize_tag(bridge)?;
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut cfg = get_vm_config(id)?;
     let idx = cfg.extra_nics.len() + 1;
     let spec = if let Some(v) = vlan.filter(|v| (1..=4094).contains(v)) {
@@ -933,6 +994,7 @@ pub fn move_vm_disk_idx_offline(
     if read_running_pid(id).is_some() {
         return Err("Stop VM before offline disk move".into());
     }
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut cfg = get_vm_config(id)?;
     let dst_pool = sanitize_tag(target_storage)?;
     let (src, dst) = if disk_idx == 0 {
@@ -993,6 +1055,7 @@ pub async fn move_vm_disk_live_opts(
     if read_running_pid(id).is_none() {
         return move_vm_disk_idx_offline(id, disk_idx, target_storage, delete_source);
     }
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut cfg = get_vm_config(id)?;
     let dst_pool = sanitize_tag(target_storage)?;
     let (src, dst, drive_id) = if disk_idx == 0 {
@@ -1024,6 +1087,13 @@ pub async fn move_vm_disk_live_opts(
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
+    #[cfg(not(unix))]
+    {
+        let _ = (cfg, dst_pool, src, dst, drive_id, disk_idx, delete_source);
+        return Err("Live disk mirror requires Linux".into());
+    }
+    #[cfg(unix)]
+    {
     use tokio::io::AsyncReadExt;
     let mut stream = UnixStream::connect(vm_qmp_path(id))
         .await
@@ -1126,6 +1196,7 @@ pub async fn move_vm_disk_live_opts(
     fs::write(vm_config_path(id), serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
     Ok(format!("Live-moved VM {id} disk {disk_idx} to '{dst_pool}'"))
+    }
 }
 
 pub fn ensure_dirs() -> Result<(), String> {
@@ -1466,6 +1537,7 @@ pub fn create_vm(req: CreateVmRequest) -> Result<VmView, String> {
 }
 
 pub fn update_vm(id: u32, req: UpdateVmRequest) -> Result<VmConfig, String> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut cfg = get_vm_config(id)?;
     if let Some(name) = req.name {
         let trimmed = name.trim().to_string();
@@ -1656,6 +1728,7 @@ pub fn start_vm_with_incoming(id: u32, incoming_port: Option<u16>) -> Result<(),
     if read_running_pid(id).is_some() {
         return Ok(());
     }
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut cfg = get_vm_config(id)?;
     if cfg.is_template {
         return Err(format!("VM {id} is a template; clone it before starting"));
@@ -2066,6 +2139,8 @@ fn apply_vm_cgroup_and_balloon(id: u32, cfg: &VmConfig) {
 }
 
 pub async fn qmp_shutdown(id: u32) -> Result<(), String> {
+    #[cfg(unix)]
+    {
     let qmp = vm_qmp_path(id);
     if qmp.exists() {
         if let Ok(mut stream) = UnixStream::connect(&qmp).await {
@@ -2074,6 +2149,7 @@ pub async fn qmp_shutdown(id: u32) -> Result<(), String> {
                 .await;
             return Ok(());
         }
+    }
     }
     stop_vm(id, false)
 }
@@ -2341,6 +2417,7 @@ pub fn render_cloudinit_user_data(ci: &CloudInitConfig) -> String {
 
 pub fn generate_cloudinit_iso(id: u32, ci: CloudInitConfig) -> Result<String, String> {
     ensure_dirs()?;
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut cfg = get_vm_config(id)?;
     let work = Path::new(RUN_ROOT).join(format!("ci-{id}"));
     let _ = fs::remove_dir_all(&work);
@@ -2455,6 +2532,7 @@ pub fn convert_to_template(id: u32) -> Result<VmConfig, String> {
     if read_running_pid(id).is_some() {
         return Err("Stop the VM before converting to template".into());
     }
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut cfg = get_vm_config(id)?;
     cfg.is_template = true;
     let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
@@ -2604,6 +2682,7 @@ pub fn add_vm_disk_opts(
     bus: Option<&str>,
 ) -> Result<VmConfig, String> {
     ensure_dirs()?;
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut cfg = get_vm_config(id)?;
     let idx = cfg.extra_disks.len() + 1;
     let chosen_st = storage
@@ -2653,6 +2732,7 @@ pub fn remove_vm_extra_disk(id: u32, idx: usize) -> Result<VmConfig, String> {
     if read_running_pid(id).is_some() {
         return Err(format!("Stop VM {id} before removing an extra disk"));
     }
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut cfg = get_vm_config(id)?;
     if idx >= cfg.extra_disks.len() {
         return Err(format!("Extra disk index {idx} not found on VM {id}"));
@@ -2678,6 +2758,7 @@ pub fn remove_vm_extra_disk(id: u32, idx: usize) -> Result<VmConfig, String> {
 }
 
 pub async fn change_vm_cdrom(id: u32, iso: Option<String>) -> Result<String, String> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut cfg = get_vm_config(id)?;
     let clean_iso = iso
         .as_deref()
@@ -2723,6 +2804,7 @@ pub fn resize_vm_disk(id: u32, add_gb: u64) -> Result<VmConfig, String> {
 
 pub fn resize_vm_disk_idx(id: u32, add_gb: u64, disk_idx: usize) -> Result<VmConfig, String> {
     let add = add_gb.clamp(1, 10240);
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut cfg = get_vm_config(id)?;
     let (disk, drive_id, new_total_gb) = if disk_idx == 0 {
         let node = match cfg.disk_bus.as_str() {
@@ -2801,6 +2883,7 @@ pub fn import_vm_disk(id: u32, source_path: &str) -> Result<VmConfig, String> {
     if !src.starts_with('/') || src.contains("..") || !Path::new(src).exists() {
         return Err(format!("Source disk file not found: {src}"));
     }
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut cfg = get_vm_config(id)?;
     let idx = cfg.extra_disks.len() + 1;
     let dst = vm_extra_disk_path_for(id, idx, &cfg.storage);

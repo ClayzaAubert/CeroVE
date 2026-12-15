@@ -191,6 +191,13 @@ pub async fn create_vm_backup_in(
 }
 
 async fn qmp_run_drive_backup(id: u32, dev_id: &str, dst_path: &Path) -> Result<(), String> {
+    #[cfg(not(unix))]
+    {
+        let _ = (id, dev_id, dst_path);
+        return Err("Live QMP backup requires Linux".into());
+    }
+    #[cfg(unix)]
+    {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut stream = tokio::net::UnixStream::connect(format!("/run/cero-ve/vm-{id}.qmp"))
         .await
@@ -248,6 +255,7 @@ async fn qmp_run_drive_backup(id: u32, dev_id: &str, dst_path: &Path) -> Result<
     let cancel = serde_json::json!({ "execute": "block-job-cancel", "arguments": { "device": dev_id } });
     let _ = stream.write_all(format!("{cancel}\n").as_bytes()).await;
     Err(format!("QMP drive-backup timed out on {dev_id}"))
+    }
 }
 
 pub async fn create_vm_backup_opts(

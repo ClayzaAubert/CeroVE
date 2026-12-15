@@ -3,10 +3,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(unix)]
+use crate::kvm::RUN_ROOT;
 use crate::kvm::{
-    ensure_dirs, list_vms, sanitize_tag, start_vm, vm_config_path, DATA_ROOT, RUN_ROOT,
+    ensure_dirs, list_vms, sanitize_tag, start_vm, vm_config_path, DATA_ROOT,
 };
 use tokio::io::AsyncWriteExt;
+#[cfg(unix)]
 use tokio::net::UnixStream;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -920,6 +923,12 @@ pub async fn migrate_vm_to_peer(vmid: u32, target_node: &str, online: bool) -> R
         if !inc.status.success() {
             return Err(format!("Remote incoming start failed: {}", String::from_utf8_lossy(&inc.stderr).trim()));
         }
+        #[cfg(not(unix))]
+        {
+            return Err(format!("Live migration of VM {vmid} requires Linux"));
+        }
+        #[cfg(unix)]
+        {
         let qmp = Path::new(RUN_ROOT).join(format!("vm-{vmid}.qmp"));
         let mut stream = UnixStream::connect(&qmp)
             .await
@@ -962,6 +971,7 @@ pub async fn migrate_vm_to_peer(vmid: u32, target_node: &str, online: bool) -> R
             let _ = fs::remove_file(src_p);
         }
         return Ok(format!("Live migration completed to {target_node} ({host}:49152)"));
+        }
     }
 
     if list_vms().unwrap_or_default().iter().any(|v| v.config.id == vmid && v.status == "running") {

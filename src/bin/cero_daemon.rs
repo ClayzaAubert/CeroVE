@@ -60,7 +60,7 @@ use cero_core::firewall::{
 };
 use cero_core::kvm::{
     add_vm_disk_opts, change_vm_cdrom, clone_vm_full_opts, convert_to_template, create_snapshot,
-    create_vm, delete_mapping, delete_snapshot, delete_vm, ensure_dirs, generate_cloudinit_iso,
+    create_vm, delete_mapping, delete_snapshot, delete_vm, generate_cloudinit_iso,
     get_vm_config, import_vm_disk, list_mappings, list_pci_devices, list_snapshots,
     list_usb_devices, list_vms, move_vm_disk_live_opts, qmp_hotplug_disk, qmp_hotplug_memory,
     qmp_hotplug_nic, qmp_hotplug_vcpu, qmp_live_rollback, qmp_live_snapshot, qmp_monitor_command,
@@ -796,13 +796,13 @@ async fn handle_vnc_socket(ws: WebSocket, vnc_port: u16) {
     let Ok(tcp) = TcpStream::connect(("127.0.0.1", vnc_port)).await else { return };
     let (mut tcp_read, mut tcp_write) = tcp.into_split();
     let (mut ws_tx, mut ws_rx) = ws.split();
-    let to_ws = tokio::spawn(async move {
+    let mut to_ws = tokio::spawn(async move {
         let mut buf = [0u8; 16384];
         while let Ok(n) = tcp_read.read(&mut buf).await {
             if n == 0 || ws_tx.send(Message::Binary(buf[..n].to_vec().into())).await.is_err() { break; }
         }
     });
-    let to_tcp = tokio::spawn(async move {
+    let mut to_tcp = tokio::spawn(async move {
         while let Some(Ok(msg)) = ws_rx.next().await {
             match msg {
                 Message::Binary(data) => { if tcp_write.write_all(&data).await.is_err() { break; } }
@@ -812,8 +812,8 @@ async fn handle_vnc_socket(ws: WebSocket, vnc_port: u16) {
         }
     });
     tokio::select! {
-        _ = to_ws => { to_tcp.abort(); },
-        _ = to_tcp => { to_ws.abort(); },
+        _ = &mut to_ws => { to_tcp.abort(); },
+        _ = &mut to_tcp => { to_ws.abort(); },
     }
 }
 
@@ -870,12 +870,20 @@ async fn handle_shell_socket(ws: WebSocket, target: String, cols: u16, rows: u16
         let Ok(vid) = vid_str.parse::<u32>() else { return };
         let sock_path = vm_serial_path(vid);
         let (mut ws_tx, mut ws_rx) = ws.split();
+        #[cfg(not(unix))]
+        {
+            let _ = ws_tx.send(Message::Text(format!("Serial0 socket {} unavailable (Linux required).\r\n", sock_path.display()).into())).await;
+            let _ = &mut ws_rx;
+            return;
+        }
+        #[cfg(unix)]
+        {
         let Ok(stream) = tokio::net::UnixStream::connect(&sock_path).await else {
             let _ = ws_tx.send(Message::Text(format!("Serial0 socket {} unavailable (start VM {vid} first).\r\n", sock_path.display()).into())).await;
             return;
         };
         let (mut sr, mut sw) = stream.into_split();
-        let to_ws = tokio::spawn(async move {
+        let mut to_ws = tokio::spawn(async move {
             let mut buf = [0u8; 4096];
             while let Ok(n) = sr.read(&mut buf).await {
                 if n == 0 || ws_tx.send(Message::Text(String::from_utf8_lossy(&buf[..n]).to_string().into())).await.is_err() {
@@ -883,7 +891,7 @@ async fn handle_shell_socket(ws: WebSocket, target: String, cols: u16, rows: u16
                 }
             }
         });
-        let from_ws = tokio::spawn(async move {
+        let mut from_ws = tokio::spawn(async move {
             while let Some(Ok(msg)) = ws_rx.next().await {
                 match msg {
                     Message::Text(txt) => {
@@ -899,10 +907,11 @@ async fn handle_shell_socket(ws: WebSocket, target: String, cols: u16, rows: u16
             }
         });
         tokio::select! {
-            _ = to_ws => { from_ws.abort(); },
-            _ = from_ws => { to_ws.abort(); },
+            _ = &mut to_ws => { from_ws.abort(); },
+            _ = &mut from_ws => { to_ws.abort(); },
         }
         return;
+        }
     }
 
     let shell_cmd = if let Some(ct) = target.strip_prefix("lxc:") {
@@ -939,19 +948,19 @@ async fn handle_shell_socket(ws: WebSocket, target: String, cols: u16, rows: u16
     let ws_tx = std::sync::Arc::new(tokio::sync::Mutex::new(ws_tx));
     let ws_tx_err = ws_tx.clone();
 
-    let out_task = tokio::spawn(async move {
+    let mut out_task = tokio::spawn(async move {
         let mut buf = [0u8; 4096];
         while let Ok(n) = stdout.read(&mut buf).await {
             if n == 0 || ws_tx.lock().await.send(Message::Text(String::from_utf8_lossy(&buf[..n]).to_string().into())).await.is_err() { break; }
         }
     });
-    let err_task = tokio::spawn(async move {
+    let mut err_task = tokio::spawn(async move {
         let mut buf = [0u8; 4096];
         while let Ok(n) = stderr.read(&mut buf).await {
             if n == 0 || ws_tx_err.lock().await.send(Message::Text(String::from_utf8_lossy(&buf[..n]).to_string().into())).await.is_err() { break; }
         }
     });
-    let in_task = tokio::spawn(async move {
+    let mut in_task = tokio::spawn(async move {
         while let Some(Ok(msg)) = ws_rx.next().await {
             match msg {
                 Message::Text(txt) => {
@@ -972,9 +981,9 @@ async fn handle_shell_socket(ws: WebSocket, target: String, cols: u16, rows: u16
         }
     });
     tokio::select! {
-        _ = out_task => { err_task.abort(); in_task.abort(); },
-        _ = err_task => { out_task.abort(); in_task.abort(); },
-        _ = in_task => { out_task.abort(); err_task.abort(); },
+        _ = &mut out_task => { err_task.abort(); in_task.abort(); },
+        _ = &mut err_task => { out_task.abort(); in_task.abort(); },
+        _ = &mut in_task => { out_task.abort(); err_task.abort(); },
     }
     let _ = child.kill().await;
 }
