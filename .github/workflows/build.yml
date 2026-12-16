@@ -138,14 +138,22 @@ jobs:
               echo "### Changes since \`${PREV_TAG}\`"
               git log "${PREV_TAG}..HEAD" --no-merges --pretty=format:"- %s (%h)" || true
             else
-              echo "### Changes"
-              git log -n 15 --no-merges --pretty=format:"- %s (%h)" || true
+              echo "Initial stable release of **Cero VE Native** — a 100% Rust multi-daemon Type-1 hypervisor and built-in NAS on Debian 13 (Trixie)."
+              echo ""
+              echo "### Highlights"
+              echo "- **Native Multi-Daemon Architecture (100% Rust):** \`cero-proxy\` (\`:8006\` HTTPS/HTTP), \`cero-daemon\`, \`cero-statd\`, \`cero-ha\`, \`cero-guests\`, \`cero\` CLI, and offline SquashFS \`cero-installer\` (Graphical & TUI)."
+              echo "- **KVM/QEMU & LXC Virtualization:** SeaBIOS/OVMF UEFI, Secure Boot & vTPM 2.0, Cloud-Init, QEMU Guest Agent, snapshots, full/linked clones, templates, live disk resize, PCIe/GPU VFIO passthrough, unprivileged LXC containers, and 130+ CT template catalog."
+              echo "- **3-Pane Web UI:** Proxmox-style blurred-dashboard login modal, offline bundled Open Sans typography, instant RAM-cached multi-node tree (\`localnetwork\` + storage usage bars), inline noVNC & real PTY \`xterm.js\` web shell, sortable Datacenter tables, and Light/Dark themes."
+              echo "- **Storage, RAID & Built-in NAS:** Directory, NFS, CIFS, ZFS, LVM-Thin, iSCSI, Ceph manager, \`mdadm\`/Btrfs/ZFS RAID, S.M.A.R.T monitoring, HDD spindown, and Samba (SMB) shares."
+              echo "- **Cluster, HA, Backup & Security:** Multi-node cluster mesh with single-pane proxy & live/offline migration, HA failover & maintenance mode, encrypted (\`.enc\`) & scheduled backups with file-level restore, 3-level \`nftables\` firewall, SDN VXLAN, Argon2id auth, 2FA TOTP, OIDC/LDAP realms, multi-user RBAC & API tokens, ACME TLS, and Prometheus \`/metrics\`."
+              echo "- **Clean Host Networking & OTA Updates:** Default \`vmbr0\` bridge on physical NIC (no \`lxcbr0\`), plus official Debian 13 APT repository (\`https://cerosphere.github.io/CeroVE/apt ./\`)."
             fi
             echo ""
             echo ""
             echo "### Artifacts"
             echo "- \`cero-ve-native_${{ needs.build-deb.outputs.version }}_amd64.deb\` (also published to the official APT repo)"
             echo "- \`cero-ve-native-${{ needs.build-deb.outputs.version }}-amd64.iso\` (offline SquashFS installer)"
+            echo "- \`SHA256SUMS\`"
           } > build/RELEASE_NOTES.md
 
       - name: Publish Stable Release
