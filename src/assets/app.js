@@ -910,7 +910,7 @@ function renderRingGauge(title, pctVal, sub, strokeColor) {
       <circle cx="28" cy="28" r="${r}" fill="none" stroke="${strokeColor}" stroke-width="6"
         stroke-dasharray="${c.toFixed(1)}" stroke-dashoffset="${dash.toFixed(1)}"
         stroke-linecap="round" transform="rotate(-90 28 28)"/>
-      <text x="28" y="31" text-anchor="middle" fill="var(--text)" font-family="var(--font-mono)" font-size="11" font-weight="600">${p}%</text>
+      <text x="28" y="31" text-anchor="middle" fill="var(--text)" font-family="var(--font-display)" font-size="11" font-weight="600">${p}%</text>
     </svg>
     <div class="gauge-meta">
       <span class="gauge-title">${esc(title)}</span>
