@@ -2279,11 +2279,10 @@ pub fn sync_ct_network_to_rootfs(name: &str) {
     let extra_vec: Vec<(usize, Option<String>, Option<String>, Option<String>, Option<String>)> =
         extra_map.into_iter().map(|(i, (a, b, c, d))| (i, a, b, c, d)).collect();
     if rootfs_path.ends_with(".raw") {
-        let attached = Command::new("losetup")
-            .args(["-j", &rootfs_path])
-            .output()
-            .map(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty())
-            .unwrap_or(true);
+        if !is_ct_running_live(&clean) {
+            wait_loop_detached(&rootfs_path);
+        }
+        let attached = find_loop_for_file(&rootfs_path).is_some();
         if attached || !Path::new(&rootfs_path).exists() {
             return;
         }
@@ -2519,25 +2518,11 @@ pub fn resize_ct_volume_opts(
         return Ok(format!("CT '{clean}' disk is already {cur_gb} GiB"));
     }
 
-    let active_loop = Command::new("losetup")
-        .args(["-j", &rootfs_path, "-O", "NAME", "--noheadings"])
-        .output()
-        .ok()
-        .and_then(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .next()
-                .map(|s| s.trim().to_string())
-                .filter(|s| s.starts_with("/dev/loop"))
-        });
+    let active_loop = active_ct_loop_device(&clean, &rootfs_path);
 
     if target_gb < cur_gb {
         // Safe offline ext4 shrink: requires CT stopped & loop detached; shrink filesystem FIRST, then truncate file
-        let running = Command::new("lxc-info")
-            .args(["-n", &clean, "-sH"])
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().eq_ignore_ascii_case("RUNNING"))
-            .unwrap_or(false);
+        let running = is_ct_running_live(&clean);
         if running || active_loop.is_some() {
             return Err(format!(
                 "Stop CT '{clean}' first before shrinking disk from {cur_gb} GiB to {target_gb} GiB"
@@ -2605,6 +2590,60 @@ pub fn resize_ct_volume_opts(
     ))
 }
 
+fn find_loop_for_file(img_path: &str) -> Option<String> {
+    Command::new("losetup")
+        .args(["-j", img_path, "-O", "NAME", "--noheadings"])
+        .output()
+        .ok()
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .next()
+                .map(|s| s.trim().to_string())
+                .filter(|s| s.starts_with("/dev/loop"))
+        })
+}
+
+fn is_ct_running_live(clean: &str) -> bool {
+    find_ct_pid(clean).is_some()
+        || Command::new("lxc-info")
+            .args(["-n", clean, "-sH"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().eq_ignore_ascii_case("RUNNING"))
+            .unwrap_or(false)
+}
+
+/// Wait briefly for kernel autoclear teardown of a stopped CT's `.raw` loop device.
+fn wait_loop_detached(img_path: &str) {
+    if !img_path.ends_with(".raw") {
+        return;
+    }
+    for attempt in 0..20 {
+        let Some(dev) = find_loop_for_file(img_path) else {
+            return;
+        };
+        if attempt >= 5 {
+            let _ = Command::new("losetup").args(["-d", &dev]).status();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+fn active_ct_loop_device(clean: &str, img_path: &str) -> Option<String> {
+    if !is_ct_running_live(clean) {
+        wait_loop_detached(img_path);
+        return find_loop_for_file(img_path);
+    }
+    let dev = find_loop_for_file(img_path)?;
+    let size = Command::new("blockdev")
+        .args(["--getsize64", &dev])
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    if size > 0 { Some(dev) } else { None }
+}
+
 fn online_resize_loop_ext4(loop_dev: &str) -> Result<(), String> {
     let _ = Command::new("losetup").args(["-c", loop_dev]).status();
     let direct = Command::new("resize2fs")
@@ -2665,11 +2704,7 @@ fn resize_raw_loop_image(clean: &str, label: &str, img_path: &str, size_gb: u64,
     if target_gb == cur_gb {
         return Ok(format!("CT '{clean}' {label} is already {cur_gb} GiB"));
     }
-    let active_loop = Command::new("losetup")
-        .args(["-j", img_path, "-O", "NAME", "--noheadings"])
-        .output()
-        .ok()
-        .and_then(|o| String::from_utf8_lossy(&o.stdout).lines().next().map(|s| s.trim().to_string()).filter(|s| s.starts_with("/dev/loop")));
+    let active_loop = active_ct_loop_device(clean, img_path);
     if target_gb < cur_gb {
         if find_ct_pid(clean).is_some() || active_loop.is_some() {
             return Err(format!("Stop CT '{clean}' before shrinking {label} from {cur_gb} GiB to {target_gb} GiB"));
@@ -3135,6 +3170,8 @@ pub fn container_action(name: &str, action: &str) -> Result<(), String> {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
     if action == "stop" || action == "kill" {
+        let (_, _, _, _, _, _, _, _, _, _, _, _, _, rpath) = read_ct_config_meta(&clean);
+        wait_loop_detached(&rpath);
         let _ = crate::kvm::run_guest_hookscript(&hook, &clean, "post-stop");
     }
     if action == "start" {
