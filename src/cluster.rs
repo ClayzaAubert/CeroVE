@@ -1128,43 +1128,62 @@ async fn peer_http_get(
 /// Aggregate live telemetry, VMs, and CTs from all remote cluster peers for Single-Pane-of-Glass tree.
 pub async fn fetch_cluster_peers(cookie: Option<&str>, auth: Option<&str>) -> Vec<ClusterPeerOverview> {
     let Some(cl) = load_cluster() else { return Vec::new() };
-    let ctok = cl.join_token.clone();
+    let ctok = std::sync::Arc::new(cl.join_token);
     let local_host = fs::read_to_string("/etc/hostname")
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|_| "cerove".into());
-    let mut out = Vec::new();
-    for node in cl.nodes {
+    let ck = cookie.map(str::to_string);
+    let au = auth.map(str::to_string);
+    let mut set = tokio::task::JoinSet::new();
+    for (idx, node) in cl.nodes.into_iter().enumerate() {
         if node.name == local_host || is_loopback_host(&extract_host(&node.endpoint)) {
             continue;
         }
-        let tel = peer_http_get(&node.endpoint, "/api/v1/node/telemetry", cookie, auth, Some(&ctok)).await;
-        let online = tel.is_some();
-        let (vms, containers, pools) = if online {
-            let (vms_res, cts_res, pools_res) = tokio::join!(
-                peer_http_get(&node.endpoint, "/api/v1/vms", cookie, auth, Some(&ctok)),
-                peer_http_get(&node.endpoint, "/api/v1/containers", cookie, auth, Some(&ctok)),
-                peer_http_get(&node.endpoint, "/api/v1/storage/pools", cookie, auth, Some(&ctok)),
-            );
+        let ck_i = ck.clone();
+        let au_i = au.clone();
+        let tok_i = std::sync::Arc::clone(&ctok);
+        set.spawn(async move {
+            let ck_ref = ck_i.as_deref();
+            let au_ref = au_i.as_deref();
+            let tel = peer_http_get(&node.endpoint, "/api/v1/node/telemetry", ck_ref, au_ref, Some(&tok_i)).await;
+            let online = tel.is_some();
+            let (vms, containers, pools) = if online {
+                let (vms_res, cts_res, pools_res) = tokio::join!(
+                    peer_http_get(&node.endpoint, "/api/v1/vms", ck_ref, au_ref, Some(&tok_i)),
+                    peer_http_get(&node.endpoint, "/api/v1/containers", ck_ref, au_ref, Some(&tok_i)),
+                    peer_http_get(&node.endpoint, "/api/v1/storage/pools", ck_ref, au_ref, Some(&tok_i)),
+                );
+                (
+                    vms_res.and_then(|v| v.get("data").and_then(|d| d.as_array()).cloned()).unwrap_or_default(),
+                    cts_res.and_then(|v| v.get("data").and_then(|d| d.as_array()).cloned()).unwrap_or_default(),
+                    pools_res.and_then(|v| v.get("data").and_then(|d| d.as_array()).cloned()).unwrap_or_default(),
+                )
+            } else {
+                (Vec::new(), Vec::new(), Vec::new())
+            };
             (
-                vms_res.and_then(|v| v.get("data").and_then(|d| d.as_array()).cloned()).unwrap_or_default(),
-                cts_res.and_then(|v| v.get("data").and_then(|d| d.as_array()).cloned()).unwrap_or_default(),
-                pools_res.and_then(|v| v.get("data").and_then(|d| d.as_array()).cloned()).unwrap_or_default(),
+                idx,
+                ClusterPeerOverview {
+                    name: node.name,
+                    endpoint: node.endpoint,
+                    role: node.role,
+                    online,
+                    telemetry: tel.and_then(|v| v.get("telemetry").cloned()),
+                    vms,
+                    containers,
+                    pools,
+                },
             )
-        } else {
-            (Vec::new(), Vec::new(), Vec::new())
-        };
-        out.push(ClusterPeerOverview {
-            name: node.name,
-            endpoint: node.endpoint,
-            role: node.role,
-            online,
-            telemetry: tel.and_then(|v| v.get("telemetry").cloned()),
-            vms,
-            containers,
-            pools,
         });
     }
-    out
+    let mut indexed = Vec::new();
+    while let Some(res) = set.join_next().await {
+        if let Ok(item) = res {
+            indexed.push(item);
+        }
+    }
+    indexed.sort_by_key(|(idx, _)| *idx);
+    indexed.into_iter().map(|(_, v)| v).collect()
 }
 
 /// Forward an API call from the local coordinator to a remote cluster peer node.

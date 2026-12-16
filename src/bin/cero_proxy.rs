@@ -135,10 +135,15 @@ where
         }
     }
 
-    // Serve embedded static UI directly from non-root cero-proxy (no-cache so updates apply instantly)
+    // Serve embedded static UI directly from non-root cero-proxy (no-cache for HTML/CSS/JS; cache immutable media/fonts)
     if let Some((ct, body)) = match_static_asset(first_line) {
+        let cc = if matches!(ct, "font/woff2" | "image/png") {
+            "public, max-age=86400"
+        } else {
+            "no-store, no-cache, must-revalidate"
+        };
         let resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nCache-Control: no-store, no-cache, must-revalidate\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nCache-Control: {cc}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         );
         let _ = client.write_all(resp.as_bytes()).await;

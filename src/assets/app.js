@@ -82,6 +82,7 @@ const state = {
   lastPower: {},
   activeTaskId: "",
   version: "1.0.0",
+  authChecked: false,
   currentUser: "root",
   currentRole: "Administrator",
   tlsCert: null,
@@ -378,6 +379,7 @@ async function api(path, method = "GET", body = null) {
   if (res.status === 401) {
     if (path !== "/auth/login") {
       if (reqEpoch === authEpoch) {
+        state.authChecked = true;
         state.authed = false;
         renderAuth();
       }
@@ -399,6 +401,7 @@ async function refreshAll(silent = false) {
     // Fast core endpoints only (~10ms) so login and 2.5s polling stay instant & ultra-low CPU
     const node = await api("/node/telemetry");
     if (reqEpoch !== authEpoch) return;
+    state.authChecked = true;
     state.authed = true;
     if (node.user) state.currentUser = node.user;
     if (node.role) state.currentRole = node.role;
@@ -410,16 +413,26 @@ async function refreshAll(silent = false) {
     state.telemetry = node.telemetry;
     state.disks = node.disks || [];
 
-    const [vms, cts, tasks, pools, hist, cpeers] = await Promise.all([
+    const [vms, cts, tasks, pools, hist] = await Promise.all([
       api("/vms"),
       api("/containers"),
       api("/tasks"),
       api("/storage/pools").catch(() => ({ data: [] })),
       api(`/node/history?range=${encodeURIComponent(state.historyRange || "hour")}`).catch(() => ({ data: [] })),
-      api("/cluster/peers").catch(() => ({ data: [] })),
     ]);
     if (reqEpoch !== authEpoch) return;
-    state.clusterPeers = cpeers.data || [];
+    if (!silent || !state.lastPeersMs || (Date.now() - state.lastPeersMs > 8000)) {
+      state.lastPeersMs = Date.now();
+      api("/cluster/peers").then((cpeers) => {
+        if (reqEpoch !== authEpoch) return;
+        state.clusterPeers = cpeers.data || [];
+        renderTree();
+        renderTasksDock();
+        if (state.scopeType.startsWith("peer") || (state.scopeType === "datacenter" && ["summary", "cluster", "search"].includes(state.tab))) {
+          renderMain();
+        }
+      }).catch(() => {});
+    }
     const nowMs = Date.now();
     state.vms = vms.data || [];
     for (const v of state.vms) {
@@ -717,12 +730,21 @@ async function refreshAll(silent = false) {
 }
 
 function renderAuth() {
-  $("#login-screen").hidden = state.authed;
-  $("#app-shell").hidden = !state.authed;
+  const showLogin = state.authChecked && !state.authed;
+  $("#login-screen").hidden = !showLogin;
+  const shell = $("#app-shell");
+  if (shell) {
+    shell.hidden = false;
+    shell.inert = !state.authed;
+  }
+  document.body.classList.toggle("auth-locked", showLogin);
+  if ($("#logout-btn")) $("#logout-btn").hidden = !state.authed;
   const pill = $("#user-pill");
-  if (pill && state.authed) {
+  if (pill) {
     const host = state.telemetry?.hostname || "cerove";
-    pill.textContent = `${state.currentUser || "root"}@${host} (${state.currentRole || "Administrator"})`;
+    pill.textContent = state.authed
+      ? `${state.currentUser || "root"}@${host} (${state.currentRole || "Administrator"})`
+      : "Not logged in";
   }
   const role = state.currentRole || "Administrator";
   const canCreate = state.authed && role !== "PVEAuditor";
@@ -3659,6 +3681,7 @@ function bindEvents() {
       if ($("#login-totp")) $("#login-totp").value = "";
       authEpoch += 1;
       state.refreshing = false;
+      state.authChecked = true;
       if (loginRes.username) state.currentUser = loginRes.username;
       if (loginRes.role) state.currentRole = loginRes.role;
       state.authed = true;
@@ -3678,6 +3701,7 @@ function bindEvents() {
   $("#logout-btn").addEventListener("click", async () => {
     authEpoch += 1;
     state.refreshing = false;
+    state.authChecked = true;
     state.authed = false;
     state.scopeType = "datacenter";
     state.scopeId = "datacenter";
@@ -7298,6 +7322,7 @@ async function boot() {
   if (savedUser && $("#login-user")) $("#login-user").value = savedUser;
   bindEvents();
   initSplitters();
+  renderAll();
   fetch("/api/v1/auth/realms-public").then((r) => r.json()).then((j) => {
     if (j.version) {
       state.version = j.version;

@@ -66,10 +66,50 @@ button:not(:disabled), select:not(:disabled) { cursor: pointer; }
 button:disabled { cursor: not-allowed; opacity: 0.55; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 
-/* Login */
-.login-screen { min-height: 100vh; display: grid; place-items: center; padding: 20px; }
-.login-card { width: 100%; max-width: 380px; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 24px; }
-.login-card h1 { margin: 0 0 4px; font-size: 1.2rem; }
+/* Proxmox-style Login Modal over Blurred Dashboard */
+body.auth-locked .pve-shell { filter: blur(3px); pointer-events: none; user-select: none; }
+.login-screen {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background: rgba(9, 13, 22, 0.34);
+  backdrop-filter: blur(3px);
+}
+.login-card {
+  width: 100%;
+  max-width: 440px;
+  background: var(--surface);
+  border: 1px solid var(--border-control);
+  border-radius: 6px;
+  padding: 0;
+  overflow: hidden;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.28);
+}
+.login-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 16px;
+  background: var(--surface-alt);
+  border-bottom: 1px solid var(--border);
+}
+.login-title { margin: 0; font-size: 0.94rem; font-weight: 600; }
+.login-body { padding: 16px 16px 8px; }
+.login-row { display: grid; grid-template-columns: 112px 1fr; align-items: center; gap: 10px; margin-bottom: 10px; }
+.login-row label { font-size: 0.82rem; color: var(--text); font-weight: 500; }
+.login-row input, .login-row select { width: 100%; min-height: 32px; padding: 4px 10px; border: 1px solid var(--border-control); border-radius: 4px; background: var(--bg); }
+.login-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 16px;
+  background: var(--surface-alt);
+  border-top: 1px solid var(--border);
+}
 
 /* 1:1 Proxmox 3-Pane Shell with Drag-Resizable Splitters */
 .pve-shell {
@@ -469,6 +509,9 @@ tr[data-task-view]:hover td { background: var(--surface-alt); }
   .tree-item.tree-indent-1 { padding-left: 58px; }
   .tree-item.tree-indent-2 { padding-left: 74px; }
   .btn, .btn-primary, .btn-secondary, .btn-danger, .btn-sm, .btn-xs, .ctx-menu-item { min-height: 44px; padding: 0 12px; }
+}
+@media (max-width: 480px) {
+  .login-row { grid-template-columns: 1fr; gap: 4px; }
 }
 
 .progress-bar { width: 100%; height: 8px; border-radius: 999px; background: var(--surface-alt); border: 1px solid var(--border); overflow: hidden; margin-bottom: 4px; }
