@@ -7,3 +7,4 @@ build/
 .env.local
 .DS_Store
 Thumbs.db
+anti-slop/
