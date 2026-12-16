@@ -372,6 +372,9 @@ fn execute_install<F: FnMut(u16, &str)>(p: &InstallParams, mut on_progress: F) -
 
     let iface_cfg = render_interfaces_config(&p.nic, p.static_mode, &p.static_ip, &p.gateway);
     fs::write("/target/etc/network/interfaces", iface_cfg).map_err(|e| e.to_string())?;
+    let _ = fs::create_dir_all("/target/etc/default");
+    let _ = fs::write("/target/etc/default/lxc-net", "USE_LXC_BRIDGE=\"false\"\n");
+    let _ = fs::remove_file("/target/etc/systemd/system/multi-user.target.wants/lxc-net.service");
 
     if p.static_mode && !p.dns.is_empty() {
         let _ = fs::write("/target/etc/resolv.conf", format!("nameserver {}\n", p.dns));

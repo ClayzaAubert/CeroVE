@@ -4,7 +4,7 @@ use std::fs;
 use std::net::SocketAddr;
 use std::process::Stdio;
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
 
 use axum::{
     body::Body,
@@ -45,10 +45,10 @@ use cero_core::cluster::{
     evacuate_node_ha_guests, fetch_cluster_peers, get_ha_maintenance, get_watchdog_cfg,
     list_ha_affinity, list_ha_groups, list_ha_resources, load_cluster, migrate_ct_to_peer,
     migrate_vm_to_peer, proxy_peer_api, proxy_peer_download_bytes, proxy_peer_upload,
-    remove_cluster_node, save_watchdog_cfg, set_ha_maintenance, sync_cluster_configs,
-    upsert_ha_affinity, upsert_ha_group, upsert_ha_resource, CreateClusterRequest,
-    HaWatchdogConfig, JoinNodeRequest, UpsertHaAffinityRequest, UpsertHaGroupRequest,
-    UpsertHaRequest,
+    remove_cluster_node, save_watchdog_cfg, seed_cluster_peers_from_config, set_ha_maintenance,
+    sync_cluster_configs, upsert_ha_affinity, upsert_ha_group, upsert_ha_resource,
+    ClusterPeerOverview, CreateClusterRequest, HaWatchdogConfig, JoinNodeRequest,
+    UpsertHaAffinityRequest, UpsertHaGroupRequest, UpsertHaRequest,
 };
 use cero_core::enterprise::{
     add_realm, bootstrap_ceph_mon, ceph_status, create_ceph_osd, create_ceph_pool, create_cephfs,
@@ -134,6 +134,29 @@ struct AppState {
     auth: AuthStore,
     tasks: TaskStore,
     login_failures: Arc<Mutex<HashMap<String, Vec<u64>>>>,
+    peers_cache: Arc<RwLock<Vec<ClusterPeerOverview>>>,
+}
+
+#[derive(Deserialize)]
+struct PeersQuery {
+    fresh: Option<bool>,
+}
+
+async fn refresh_peers_cache_now(cache: Arc<RwLock<Vec<ClusterPeerOverview>>>) {
+    let seeded = seed_cluster_peers_from_config();
+    {
+        let mut guard = cache.write().await;
+        let existing: HashMap<String, ClusterPeerOverview> =
+            guard.drain(..).map(|p| (p.name.clone(), p)).collect();
+        *guard = seeded
+            .into_iter()
+            .map(|p| existing.get(&p.name).cloned().unwrap_or(p))
+            .collect();
+    }
+    tokio::spawn(async move {
+        let fresh = fetch_cluster_peers(None, None).await;
+        *cache.write().await = fresh;
+    });
 }
 
 #[derive(Deserialize)]
@@ -444,10 +467,21 @@ async fn main() {
         .parse()
         .expect("CERO_DAEMON_BIND must be host:port");
 
+    let peers_cache = Arc::new(RwLock::new(seed_cluster_peers_from_config()));
+    let peers_bg = Arc::clone(&peers_cache);
+    tokio::spawn(async move {
+        loop {
+            let fresh = fetch_cluster_peers(None, None).await;
+            *peers_bg.write().await = fresh;
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        }
+    });
+
     let state = AppState {
         auth: AuthStore::new(),
         tasks: TaskStore::new(),
         login_failures: Arc::new(Mutex::new(HashMap::new())),
+        peers_cache,
     };
     if !list_vnets().is_empty() {
         let _ = apply_sdn();
@@ -1876,7 +1910,11 @@ async fn api_create_cluster(State(state): State<AppState>, headers: HeaderMap, J
         }
     }
     match create_cluster(req) {
-        Ok(c) => { state.tasks.record_instant("cluster-create", &c.cluster_name, &Ok(())).await; (StatusCode::CREATED, Json(json!({ "data": c }))).into_response() }
+        Ok(c) => {
+            refresh_peers_cache_now(Arc::clone(&state.peers_cache)).await;
+            state.tasks.record_instant("cluster-create", &c.cluster_name, &Ok(())).await;
+            (StatusCode::CREATED, Json(json!({ "data": c }))).into_response()
+        }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
 }
@@ -1885,7 +1923,11 @@ async fn api_join_cluster(State(state): State<AppState>, headers: HeaderMap, Jso
     if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
     let n = req.name.clone();
     match add_cluster_node(req) {
-        Ok(c) => { state.tasks.record_instant("cluster-join", &n, &Ok(())).await; Json(json!({ "data": c })).into_response() }
+        Ok(c) => {
+            refresh_peers_cache_now(Arc::clone(&state.peers_cache)).await;
+            state.tasks.record_instant("cluster-join", &n, &Ok(())).await;
+            Json(json!({ "data": c })).into_response()
+        }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
 }
@@ -1893,7 +1935,11 @@ async fn api_join_cluster(State(state): State<AppState>, headers: HeaderMap, Jso
 async fn api_remove_cluster_node(State(state): State<AppState>, headers: HeaderMap, Path(name): Path<String>) -> impl IntoResponse {
     if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
     match remove_cluster_node(&name) {
-        Ok(c) => { state.tasks.record_instant("cluster-remove", &name, &Ok(())).await; Json(json!({ "data": c })).into_response() }
+        Ok(c) => {
+            refresh_peers_cache_now(Arc::clone(&state.peers_cache)).await;
+            state.tasks.record_instant("cluster-remove", &name, &Ok(())).await;
+            Json(json!({ "data": c })).into_response()
+        }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
 }
@@ -3637,11 +3683,17 @@ async fn api_smb_del_user(
 
 // --- Phase C Enterprise Handlers ---
 
-async fn api_cluster_peers(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+async fn api_cluster_peers(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<PeersQuery>) -> impl IntoResponse {
     if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
-    let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
-    let auth = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
-    Json(json!({ "data": fetch_cluster_peers(cookie, auth).await })).into_response()
+    if q.fresh == Some(true) {
+        let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
+        let auth = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
+        let fresh = fetch_cluster_peers(cookie, auth).await;
+        *state.peers_cache.write().await = fresh.clone();
+        return Json(json!({ "data": fresh })).into_response();
+    }
+    let cached = state.peers_cache.read().await.clone();
+    Json(json!({ "data": cached })).into_response()
 }
 
 fn peer_proxy_path_allowed(info: &SessionInfo, method: &str, path: &str) -> bool {

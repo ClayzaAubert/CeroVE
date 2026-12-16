@@ -54,9 +54,14 @@ Manage this node via https://<node-ip>:8006 (or http://<node-ip>:8006)
 EOF
 
 if command -v systemctl >/dev/null 2>&1; then
+  mkdir -p /etc/default
+  printf 'USE_LXC_BRIDGE="false"\n' > /etc/default/lxc-net
+  systemctl disable lxc-net.service 2>/dev/null || true
   systemctl enable lxcfs.service 2>/dev/null || true
   systemctl enable cero-daemon.service cero-proxy.service cero-statd.service cero-ha.service cero-guests.service || true
   if [ -d /run/systemd/system ]; then
+    systemctl stop lxc-net.service 2>/dev/null || true
+    ip link delete lxcbr0 2>/dev/null || true
     systemctl start lxcfs.service 2>/dev/null || true
     systemctl disable --now cero-ve.service 2>/dev/null || true
     rm -f /lib/systemd/system/cero-ve.service /usr/bin/cero-ve

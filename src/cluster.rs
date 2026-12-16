@@ -1125,6 +1125,32 @@ async fn peer_http_get(
     serde_json::from_slice(&out.stdout).ok()
 }
 
+/// Seed instant cluster peer placeholders from local config so UI renders multi-node tree before live polling completes.
+pub fn seed_peers_from_nodes(nodes: &[ClusterNode], local_host: &str) -> Vec<ClusterPeerOverview> {
+    nodes
+        .iter()
+        .filter(|node| node.name != local_host && !is_loopback_host(&extract_host(&node.endpoint)))
+        .map(|node| ClusterPeerOverview {
+            name: node.name.clone(),
+            endpoint: node.endpoint.clone(),
+            role: node.role.clone(),
+            online: false,
+            telemetry: None,
+            vms: Vec::new(),
+            containers: Vec::new(),
+            pools: Vec::new(),
+        })
+        .collect()
+}
+
+pub fn seed_cluster_peers_from_config() -> Vec<ClusterPeerOverview> {
+    let Some(cl) = load_cluster() else { return Vec::new() };
+    let local_host = fs::read_to_string("/etc/hostname")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "cerove".into());
+    seed_peers_from_nodes(&cl.nodes, &local_host)
+}
+
 /// Aggregate live telemetry, VMs, and CTs from all remote cluster peers for Single-Pane-of-Glass tree.
 pub async fn fetch_cluster_peers(cookie: Option<&str>, auth: Option<&str>) -> Vec<ClusterPeerOverview> {
     let Some(cl) = load_cluster() else { return Vec::new() };
@@ -2545,5 +2571,45 @@ mod tests {
 
         let ha: HaResource = serde_json::from_str(r#"{"vmid":100,"desired_state":"started","max_restart":3,"enabled":true}"#).unwrap();
         assert_eq!(ha.max_relocate, 1);
+    }
+
+    #[test]
+    fn seeds_cluster_peers_skipping_local_and_loopback() {
+        let nodes = vec![
+            ClusterNode {
+                name: "cero1".into(),
+                endpoint: "https://192.168.56.11:8006".into(),
+                role: "primary".into(),
+                status: "online".into(),
+                added_at: 1,
+            },
+            ClusterNode {
+                name: "looppeer".into(),
+                endpoint: "https://127.0.0.1:8006".into(),
+                role: "node".into(),
+                status: "online".into(),
+                added_at: 2,
+            },
+            ClusterNode {
+                name: "cero2".into(),
+                endpoint: "https://192.168.56.12:8006".into(),
+                role: "node".into(),
+                status: "online".into(),
+                added_at: 3,
+            },
+            ClusterNode {
+                name: "cero3".into(),
+                endpoint: "https://192.168.56.13:8006".into(),
+                role: "node".into(),
+                status: "online".into(),
+                added_at: 4,
+            },
+        ];
+        let seeded = seed_peers_from_nodes(&nodes, "cero1");
+        assert_eq!(seeded.len(), 2);
+        assert_eq!(seeded[0].name, "cero2");
+        assert_eq!(seeded[1].name, "cero3");
+        assert!(!seeded[0].online);
+        assert!(seeded[0].vms.is_empty());
     }
 }

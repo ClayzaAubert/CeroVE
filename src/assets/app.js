@@ -92,6 +92,8 @@ const state = {
   snippets: [],
   dcSearch: "",
   dcSearchKind: "",
+  dcNodesSort: { col: "name", dir: 1 },
+  dcSearchSort: { col: "id", dir: 1 },
   editingNet: null,
   editingPool: null,
   historyRange: "hour",
@@ -381,6 +383,8 @@ async function api(path, method = "GET", body = null) {
       if (reqEpoch === authEpoch) {
         state.authChecked = true;
         state.authed = false;
+        state.clusterPeers = [];
+        try { sessionStorage.removeItem("cero-cluster-peers"); } catch {}
         renderAuth();
       }
       throw new Error("AUTH_REQUIRED");
@@ -413,25 +417,18 @@ async function refreshAll(silent = false) {
     state.telemetry = node.telemetry;
     state.disks = node.disks || [];
 
-    const [vms, cts, tasks, pools, hist] = await Promise.all([
+    const [vms, cts, tasks, pools, hist, cpeers] = await Promise.all([
       api("/vms"),
       api("/containers"),
       api("/tasks"),
       api("/storage/pools").catch(() => ({ data: [] })),
       api(`/node/history?range=${encodeURIComponent(state.historyRange || "hour")}`).catch(() => ({ data: [] })),
+      api("/cluster/peers").catch(() => null),
     ]);
     if (reqEpoch !== authEpoch) return;
-    if (!silent || !state.lastPeersMs || (Date.now() - state.lastPeersMs > 8000)) {
-      state.lastPeersMs = Date.now();
-      api("/cluster/peers").then((cpeers) => {
-        if (reqEpoch !== authEpoch) return;
-        state.clusterPeers = cpeers.data || [];
-        renderTree();
-        renderTasksDock();
-        if (state.scopeType.startsWith("peer") || (state.scopeType === "datacenter" && ["summary", "cluster", "search"].includes(state.tab))) {
-          renderMain();
-        }
-      }).catch(() => {});
+    if (cpeers) {
+      state.clusterPeers = cpeers.data || [];
+      try { sessionStorage.setItem("cero-cluster-peers", JSON.stringify(state.clusterPeers)); } catch {}
     }
     const nowMs = Date.now();
     state.vms = vms.data || [];
@@ -785,6 +782,7 @@ const ICONS = {
   permissions: '<circle cx="9" cy="8" r="3.5"/><path d="M3 20c0-3.3 2.7-6 6-6s6 2.7 6 6"/><path d="M16 11h5M18.5 8.5v5"/>',
   shell: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 10 3 2-3 2M12 14h5"/>',
   network: '<path d="M5 12h14M12 5v14"/><circle cx="12" cy="12" r="9"/>',
+  localnetwork: '<rect x="3" y="3" width="4" height="4" rx=".5"/><rect x="10" y="3" width="4" height="4" rx=".5"/><rect x="17" y="3" width="4" height="4" rx=".5"/><rect x="3" y="10" width="4" height="4" rx=".5"/><rect x="10" y="10" width="4" height="4" rx=".5"/><rect x="17" y="10" width="4" height="4" rx=".5"/><rect x="3" y="17" width="4" height="4" rx=".5"/><rect x="10" y="17" width="4" height="4" rx=".5"/><rect x="17" y="17" width="4" height="4" rx=".5"/>',
   pci: '<rect x="4" y="6" width="16" height="12" rx="1.5"/><path d="M8 6V3M12 6V3M16 6V3M8 21v-3M12 21v-3M16 21v-3"/>',
   disks: '<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="2.5"/>',
   hardware: '<rect x="6" y="6" width="12" height="12" rx="1"/><path d="M9 3v3M15 3v3M9 18v3M15 18v3M3 9h3M3 15h3M18 9h3M18 15h3"/>',
@@ -1026,6 +1024,29 @@ function renderTagPills(tags = []) {
   }).join("");
 }
 
+function renderStorageBar(pool, fallbackPct = 0) {
+  const uPct = pool?.total_bytes > 0
+    ? Math.min(100, Math.round((pool.used_bytes / pool.total_bytes) * 100))
+    : Math.min(100, Math.max(0, Math.round(fallbackPct || 0)));
+  const cls = uPct >= 90 ? " crit" : (uPct >= 80 ? " warn" : "");
+  return `<span class="tree-usage" title="${uPct}% used"><span class="tree-usage-fill${cls}" style="height:${uPct}%"></span></span>`;
+}
+
+function sortRows(list, sortState, getters) {
+  const get = getters[sortState?.col] || Object.values(getters)[0];
+  const dir = sortState?.dir === -1 ? -1 : 1;
+  return [...list].sort((a, b) => {
+    const va = get(a);
+    const vb = get(b);
+    if (typeof va === "number" && typeof vb === "number") return (va - vb) * dir;
+    return String(va ?? "").localeCompare(String(vb ?? ""), undefined, { numeric: true }) * dir;
+  });
+}
+
+function sortArrow(sortState, col) {
+  return sortState?.col === col ? (sortState.dir === -1 ? " ▼" : " ▲") : "";
+}
+
 function renderTree() {
   const host = state.telemetry?.hostname || "cerove";
   const q = state.search.toLowerCase();
@@ -1050,6 +1071,12 @@ function renderTree() {
   ].sort((a, b) => a.name.localeCompare(b.name));
 
   const isActive = (t, id) => state.scopeType === t && String(state.scopeId) === String(id);
+  const poolBar = (nd, p) => renderStorageBar(
+    p,
+    p.id === "local"
+      ? pct(nd.isLocal ? state.telemetry?.disk_used_bytes : nd.telemetry?.disk_used_bytes, nd.isLocal ? state.telemetry?.disk_total_bytes : nd.telemetry?.disk_total_bytes)
+      : 0,
+  );
   const items = [
     `<div class="tree-row ${isActive("datacenter", "datacenter") ? "active" : ""}">
        <button type="button" class="tree-caret" data-toggle-dc="1" aria-expanded="${!state.dcCollapsed}" aria-label="Toggle Datacenter">${ico(state.dcCollapsed ? "chevRight" : "chevDown", "ico-caret")}</button>
@@ -1069,7 +1096,7 @@ function renderTree() {
         const sc = nd.isLocal ? "storage" : "peerstorage";
         const id = nd.isLocal ? p.id : `${nd.name}::${p.id}`;
         items.push(`<button type="button" class="tree-item tree-indent-1 ${isActive(sc, id) ? "active" : ""}" data-scope="${sc}" data-id="${esc(id)}">
-          ${ico("storage", "ico-ok")}<span>${esc(p.id)} (${esc(nd.name)})</span>
+          ${ico("storage", "ico-muted")}${poolBar(nd, p)}<span>${esc(p.id)} (${esc(nd.name)})</span>
         </button>`);
       }
     }
@@ -1139,7 +1166,7 @@ function renderTree() {
       for (const p of nd.pools || []) {
         const sc = nd.isLocal ? "storage" : "peerstorage";
         const id = nd.isLocal ? p.id : `${nd.name}::${p.id}`;
-        items.push(`<button type="button" class="tree-item tree-indent-2 ${isActive(sc, id) ? "active" : ""}" data-scope="${sc}" data-id="${esc(id)}">${ico("storage", "ico-indigo")}<span>${esc(p.id)} (${esc(nd.name)})</span></button>`);
+        items.push(`<button type="button" class="tree-item tree-indent-2 ${isActive(sc, id) ? "active" : ""}" data-scope="${sc}" data-id="${esc(id)}">${ico("storage", "ico-muted")}${poolBar(nd, p)}<span>${esc(p.id)} (${esc(nd.name)})</span></button>`);
       }
     }
   } else if (state.treeView === "pool") {
@@ -1171,7 +1198,7 @@ function renderTree() {
     for (const nd of allNodes) {
       const nodeSc = nd.isLocal ? "node" : "peernode";
       const collapsed = Boolean(state.collapsedNodes?.[nd.name]);
-      items.push(`<div class="tree-row tree-indent-1 ${isActive(nodeSc, nd.name) ? "active" : ""}">
+      items.push(`<div class="tree-row tree-indent-1 ${isActive(nodeSc, nd.name) && state.tab !== "network" ? "active" : ""}">
         <button type="button" class="tree-caret" data-toggle-node="${esc(nd.name)}" aria-expanded="${!collapsed}" aria-label="Toggle ${esc(nd.name)}">${ico(collapsed ? "chevRight" : "chevDown", "ico-caret")}</button>
         <button type="button" class="tree-item-btn" data-scope="${nodeSc}" data-id="${esc(nd.name)}">${ico("node", nd.online ? "ico-ok" : "ico-muted")}<span>${esc(nd.name)}${nd.online ? "" : " (offline)"}</span></button>
       </div>`);
@@ -1190,11 +1217,16 @@ function renderTree() {
             ${ico(iconName, iconCls)}<span>${g.numId} (${esc(g.name)})${stBadge}${renderTagPills(g.tags)}</span>
           </button>`);
         }
+        if (nd.online && (!q || `localnetwork ${nd.name}`.toLowerCase().includes(q))) {
+          items.push(`<button type="button" class="tree-item tree-indent-2 ${isActive(nodeSc, nd.name) && state.tab === "network" ? "active" : ""}" data-scope="${nodeSc}" data-id="${esc(nd.name)}" data-target-tab="network">
+            ${ico("localnetwork", "ico-muted")}<span>localnetwork (${esc(nd.name)})</span>
+          </button>`);
+        }
         for (const p of nd.pools || []) {
           const stSc = nd.isLocal ? "storage" : "peerstorage";
           const stId = nd.isLocal ? p.id : `${nd.name}::${p.id}`;
           items.push(`<button type="button" class="tree-item tree-indent-2 ${isActive(stSc, stId) ? "active" : ""}" data-scope="${stSc}" data-id="${esc(stId)}">
-            ${ico("storage", "ico-indigo")}<span>${esc(p.id)} (${esc(nd.name)})</span>
+            ${ico("storage", "ico-muted")}${poolBar(nd, p)}<span>${esc(p.id)} (${esc(nd.name)})</span>
           </button>`);
         }
       }
@@ -1434,11 +1466,36 @@ function renderMain() {
       const memPct = pct(t?.mem_used_bytes, t?.mem_total_bytes);
       const memPctAll = pct(memUsedAll, memTotAll);
       const diskPctAll = pct(diskUsedAll, diskTotAll);
-      const peerRows = (state.clusterPeers || []).map((p) => {
-        const pt = p.telemetry || {};
-        const pMemPct = pt.mem_total_bytes ? pct(pt.mem_used_bytes, pt.mem_total_bytes) : 0;
-        return `<tr data-scope="peernode" data-id="${esc(p.name)}" tabindex="0" style="cursor:pointer;"><td><strong>${esc(p.name)}</strong></td><td><span class="status-tag status-${p.online ? "running" : "stopped"}">${p.online ? "Online" : "Offline"}</span></td><td>${p.online ? `${(pt.cpu_usage_pct || 0).toFixed(1)}% (${pt.cpu_cores || 0}C)` : "-"}</td><td>${p.online ? `${pMemPct}%` : "-"}</td><td>${p.online ? formatUptime(pt.uptime_secs || 0) : "-"}</td></tr>`;
-      }).join("");
+      const dcNodeRows = sortRows([
+        {
+          name: host,
+          scope: "node",
+          online: true,
+          cpuPct: Number(t?.cpu_usage_pct || 0),
+          cpuText: `${t?.cpu_usage_pct || 0}% (${t?.cpu_cores || 0}C)`,
+          memPct,
+          uptimeSecs: Number(t?.uptime_secs || 0),
+        },
+        ...(state.clusterPeers || []).map((p) => {
+          const pt = p.telemetry || {};
+          const pMemPct = pt.mem_total_bytes ? pct(pt.mem_used_bytes, pt.mem_total_bytes) : 0;
+          return {
+            name: p.name,
+            scope: "peernode",
+            online: Boolean(p.online),
+            cpuPct: p.online ? Number(pt.cpu_usage_pct || 0) : -1,
+            cpuText: p.online ? `${(pt.cpu_usage_pct || 0).toFixed(1)}% (${pt.cpu_cores || 0}C)` : "-",
+            memPct: p.online ? pMemPct : -1,
+            uptimeSecs: p.online ? Number(pt.uptime_secs || 0) : -1,
+          };
+        }),
+      ], state.dcNodesSort, {
+        name: (r) => r.name,
+        status: (r) => (r.online ? 1 : 0),
+        cpu: (r) => r.cpuPct,
+        mem: (r) => r.memPct,
+        uptime: (r) => r.uptimeSecs,
+      }).map((r) => `<tr data-scope="${r.scope}" data-id="${esc(r.name)}" tabindex="0" style="cursor:pointer;"><td><strong>${esc(r.name)}</strong></td><td><span class="status-tag status-${r.online ? "running" : "stopped"}">${r.online ? "Online" : "Offline"}</span></td><td>${r.cpuText}</td><td>${r.online ? `${r.memPct}%` : "-"}</td><td>${r.online ? formatUptime(r.uptimeSecs) : "-"}</td></tr>`).join("");
       html = `
         <section class="panel">
           <div class="panel-head"><h2>Health &amp; Resources</h2><span class="status-tag status-running">${state.cluster ? `Cluster: ${esc(state.cluster.cluster_name)} (${1 + onlinePeers.length} online)` : "Standalone Node"}</span></div>
@@ -1461,8 +1518,8 @@ function renderMain() {
               <button type="button" class="btn-secondary btn-sm" data-open-bulk="1">Bulk Actions</button>
             </div>
           </div>
-          <div class="table-wrap" style="margin-bottom:10px;"><table><thead><tr><th>Name</th><th>Status</th><th>CPU</th><th>Memory</th><th>Uptime</th></tr></thead>
-          <tbody><tr data-scope="node" data-id="${esc(host)}" tabindex="0" style="cursor:pointer;"><td><strong>${esc(host)}</strong></td><td><span class="status-tag status-running">Online</span></td><td>${t?.cpu_usage_pct || 0}% (${t?.cpu_cores || 0}C)</td><td>${memPct}%</td><td>${formatUptime(t?.uptime_secs)}</td></tr>${peerRows}</tbody></table></div>
+          <div class="table-wrap" style="margin-bottom:10px;"><table><thead><tr><th class="sortable-th" data-sort-table="dcNodes" data-sort-col="name">Name${sortArrow(state.dcNodesSort, "name")}</th><th class="sortable-th" data-sort-table="dcNodes" data-sort-col="status">Status${sortArrow(state.dcNodesSort, "status")}</th><th class="sortable-th" data-sort-table="dcNodes" data-sort-col="cpu">CPU${sortArrow(state.dcNodesSort, "cpu")}</th><th class="sortable-th" data-sort-table="dcNodes" data-sort-col="mem">Memory${sortArrow(state.dcNodesSort, "mem")}</th><th class="sortable-th" data-sort-table="dcNodes" data-sort-col="uptime">Uptime${sortArrow(state.dcNodesSort, "uptime")}</th></tr></thead>
+          <tbody>${dcNodeRows}</tbody></table></div>
           <form id="tag-color-form" class="field-row" style="align-items:end;border-top:1px solid var(--border);padding-top:10px;">
             <div class="field-group" style="margin:0;flex:1;"><label>Tag Colors (tag:#hex, comma-separated)</label><input name="tag_colors" value="${esc(state.notes["cero-tag-colors"] ?? localStorage.getItem("cero-tag-colors") ?? "")}" placeholder="prod:#dc2626,dev:#2563eb,db:#16a34a" /></div>
             <button type="submit" class="btn-secondary btn-sm">Save Tag Styles</button>
@@ -1497,14 +1554,21 @@ function renderMain() {
           ];
         }),
       ].filter((it) => (!sk || it.type === sk) && (!stg || it.tags.includes(stg)) && (!sq || it.name.toLowerCase().includes(sq) || it.id.toLowerCase().includes(sq) || it.node.toLowerCase().includes(sq) || it.tags.join(",").toLowerCase().includes(sq)));
-      html = `<section class="panel"><div class="panel-head"><h2>Datacenter Search (${items.length} resources)</h2></div>
+      const sortedItems = sortRows(items, state.dcSearchSort, {
+        type: (x) => x.type,
+        id: (x) => (/^\d+$/.test(x.id) ? Number(x.id) : x.id),
+        name: (x) => x.name,
+        node: (x) => x.node,
+        status: (x) => x.status,
+      });
+      html = `<section class="panel"><div class="panel-head"><h2>Datacenter Search (${sortedItems.length} resources)</h2></div>
         <div class="field-row" style="margin-bottom:8px;align-items:end;">
           <div class="field-group" style="margin:0;flex:1;"><label>Filter by Name, ID, or Tag</label><input id="dc-search-input" value="${esc(state.dcSearch || "")}" placeholder="Search VM, CT, storage, node, or tag..." /></div>
           <div class="field-group" style="margin:0;"><label>Type</label><select id="dc-search-kind"><option value="">All Types</option><option value="qemu" ${sk === "qemu" ? "selected" : ""}>VM (qemu)</option><option value="lxc" ${sk === "lxc" ? "selected" : ""}>CT (lxc)</option><option value="node" ${sk === "node" ? "selected" : ""}>Node</option><option value="storage" ${sk === "storage" ? "selected" : ""}>Storage</option></select></div>
         </div>
         ${allTags.length ? `<div class="action-row" style="margin-bottom:10px;flex-wrap:wrap;"><span class="helper-text" style="margin:0;">Tag Filter:</span><button type="button" class="${!stg ? "btn-primary" : "btn-secondary"} btn-xs" data-search-tag="">All</button>${allTags.map((tg) => `<button type="button" class="${stg === tg ? "btn-primary" : "btn-secondary"} btn-xs" data-search-tag="${esc(tg)}">${esc(tg)}</button>`).join("")}</div>` : ""}
-        <div class="table-wrap"><table><thead><tr><th>Type</th><th>ID</th><th>Name</th><th>Node</th><th>Status</th><th>Tags</th><th>Details</th></tr></thead>
-        <tbody>${items.map((it) => `<tr data-scope="${esc(it.scope)}" data-id="${esc(it.scopeId)}" tabindex="0" style="cursor:pointer;"><td><code>${esc(it.type)}</code></td><td><code>${esc(it.id)}</code></td><td><strong>${esc(it.name)}</strong></td><td>${esc(it.node)}</td><td><span class="status-tag status-${it.status === "running" || it.status === "online" || it.status === "available" ? "running" : (it.status === "paused" ? "paused" : "stopped")}">${esc(it.status)}</span></td><td>${renderTagPills(it.tags)}</td><td><code>${esc(it.info)}</code></td></tr>`).join("") || `<tr><td colspan="7">No matching resources.</td></tr>`}</tbody></table></div></section>`;
+        <div class="table-wrap"><table><thead><tr><th class="sortable-th" data-sort-table="dcSearch" data-sort-col="type">Type${sortArrow(state.dcSearchSort, "type")}</th><th class="sortable-th" data-sort-table="dcSearch" data-sort-col="id">ID${sortArrow(state.dcSearchSort, "id")}</th><th class="sortable-th" data-sort-table="dcSearch" data-sort-col="name">Name${sortArrow(state.dcSearchSort, "name")}</th><th class="sortable-th" data-sort-table="dcSearch" data-sort-col="node">Node${sortArrow(state.dcSearchSort, "node")}</th><th class="sortable-th" data-sort-table="dcSearch" data-sort-col="status">Status${sortArrow(state.dcSearchSort, "status")}</th><th>Tags</th><th>Details</th></tr></thead>
+        <tbody>${sortedItems.map((it) => `<tr data-scope="${esc(it.scope)}" data-id="${esc(it.scopeId)}" tabindex="0" style="cursor:pointer;"><td><code>${esc(it.type)}</code></td><td><code>${esc(it.id)}</code></td><td><strong>${esc(it.name)}</strong></td><td>${esc(it.node)}</td><td><span class="status-tag status-${it.status === "running" || it.status === "online" || it.status === "available" ? "running" : (it.status === "paused" ? "paused" : "stopped")}">${esc(it.status)}</span></td><td>${renderTagPills(it.tags)}</td><td><code>${esc(it.info)}</code></td></tr>`).join("") || `<tr><td colspan="7">No matching resources.</td></tr>`}</tbody></table></div></section>`;
     } else if (state.tab === "cluster") {
       const c = state.cluster;
       const fp = state.tlsCert?.sha256 || state.tlsCert?.fingerprint || "-";
@@ -2303,7 +2367,17 @@ function renderMain() {
       const isPaused = vm.status === "paused";
       const isHibernated = vm.status === "hibernated";
       toolbar.innerHTML = (isRunning || isPaused)
-        ? `<button type="button" class="btn-primary btn-sm" data-vm-vnc="${vm.id}" data-vm-name="${esc(vm.name)}">Console</button>
+        ? `<span class="btn-split">
+             <button type="button" class="btn-primary btn-sm" data-vm-vnc="${vm.id}" data-vm-name="${esc(vm.name)}">Console</button>
+             <details class="btn-menu">
+               <summary class="btn-primary btn-sm btn-menu-caret" aria-label="Console options">▾</summary>
+               <div class="btn-menu-pop">
+                 <button type="button" class="ctx-menu-item" data-vm-vnc="${vm.id}" data-vm-name="${esc(vm.name)}">noVNC</button>
+                 <button type="button" class="ctx-menu-item" data-vm-serial="${vm.id}">xterm.js (Serial0)</button>
+                 <button type="button" class="ctx-menu-item" data-popout-vnc="${vm.id}">Pop-out noVNC</button>
+               </div>
+             </details>
+           </span>
            <button type="button" class="btn-secondary btn-sm" data-edit-tags="vm|${vm.id}">Tags</button>
            ${isPaused ? `<button type="button" class="btn-primary btn-sm" data-vm-act="resume" data-vm-id="${vm.id}">Resume</button>` : `<button type="button" class="btn-secondary btn-sm" data-vm-act="pause" data-vm-id="${vm.id}">Pause</button>`}
            <button type="button" class="btn-secondary btn-sm" data-vm-act="reset" data-vm-id="${vm.id}">Reset</button>
@@ -3709,6 +3783,8 @@ function bindEvents() {
     state.lastCreatedToken = "";
     state.lastTotpSecret = "";
     state.lastRecoveryCodes = [];
+    state.clusterPeers = [];
+    try { sessionStorage.removeItem("cero-cluster-peers"); } catch {}
     closeActiveConsoles();
     renderAuth();
     await api("/auth/logout", "POST").catch(() => {});
@@ -4733,6 +4809,22 @@ function bindEvents() {
       return;
     }
 
+    document.querySelectorAll("details.btn-menu[open]").forEach((d) => {
+      if (!d.contains(e.target) || e.target.closest(".btn-menu-pop button")) d.open = false;
+    });
+
+    const sortTh = e.target.closest("[data-sort-table]");
+    if (sortTh) {
+      const key = `${sortTh.dataset.sortTable}Sort`;
+      const col = sortTh.dataset.sortCol;
+      if (state[key] && col) {
+        state[key].dir = state[key].col === col ? -state[key].dir : 1;
+        state[key].col = col;
+        renderMain();
+      }
+      return;
+    }
+
     const toggleDc = e.target.closest("[data-toggle-dc]");
     if (toggleDc) {
       e.stopPropagation();
@@ -4765,7 +4857,7 @@ function bindEvents() {
       state.error = "";
       state.scopeType = scopeBtn.dataset.scope;
       state.scopeId = scopeBtn.dataset.id;
-      state.tab = "summary";
+      state.tab = scopeBtn.dataset.targetTab || "summary";
       state.openDrawer = "";
       state.editingCtMpIdx = null;
       state.editingCtNicIdx = null;
@@ -5854,9 +5946,14 @@ function bindEvents() {
 
     const vmSer = e.target.closest("[data-vm-serial]");
     if (vmSer) {
-      const target = `serial:${vmSer.dataset.vmSerial}`;
+      const vmId = String(vmSer.dataset.vmSerial);
+      const target = `serial:${vmId}`;
+      closeActiveConsoles();
+      state.scopeType = "vm";
+      state.scopeId = vmId;
+      state.tab = "console";
       state.shellTarget = target;
-      renderMain();
+      renderAll();
       connectShell(target);
       return;
     }
@@ -7320,6 +7417,10 @@ async function boot() {
   $("#toggle-theme-btn").textContent = saved === "dark" ? "Light" : "Dark";
   const savedUser = localStorage.getItem("cero-saved-user");
   if (savedUser && $("#login-user")) $("#login-user").value = savedUser;
+  try {
+    const cachedPeers = JSON.parse(sessionStorage.getItem("cero-cluster-peers") || "null");
+    if (Array.isArray(cachedPeers)) state.clusterPeers = cachedPeers;
+  } catch {}
   bindEvents();
   initSplitters();
   renderAll();

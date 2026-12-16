@@ -256,6 +256,18 @@ body.auth-locked .pve-shell { filter: blur(3px); pointer-events: none; user-sele
 .dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
 .dot-online { background: var(--ok); }
 .dot-stopped { background: var(--text-muted); }
+.tree-usage { width: 6px; height: 13px; border: 1px solid var(--text-muted); border-radius: 1px; background: var(--surface); display: inline-flex; align-items: flex-end; flex-shrink: 0; overflow: hidden; margin-left: -2px; }
+.tree-usage-fill { width: 100%; background: var(--text-muted); }
+.tree-usage-fill.warn { background: var(--warn); }
+.tree-usage-fill.crit { background: var(--danger); }
+.sortable-th { cursor: pointer; user-select: none; }
+.sortable-th:hover { color: var(--text); }
+.btn-split { display: inline-flex; align-items: stretch; }
+.btn-split > button:first-child { border-radius: 5px 0 0 5px; }
+.btn-menu { position: relative; display: inline-flex; }
+.btn-menu > summary { list-style: none; cursor: pointer; display: inline-flex; align-items: center; border-left: 1px solid rgba(255,255,255,0.25); border-radius: 0 5px 5px 0; padding: 0 7px; }
+.btn-menu > summary::-webkit-details-marker { display: none; }
+.btn-menu-pop { position: absolute; top: calc(100% + 4px); right: 0; min-width: 155px; background: var(--surface); border: 1px solid var(--border); border-radius: 5px; box-shadow: 0 6px 18px rgba(0,0,0,0.16); padding: 4px; z-index: 80; }
 
 /* Right Main Workspace */
 .pve-main-pane {
