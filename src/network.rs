@@ -404,11 +404,22 @@ pub fn update_interface(name: &str, req: UpdateInterfaceRequest) -> Result<(), S
             continue;
         }
         if in_target_v6 {
+            if t.is_empty() {
+                in_target_v6 = false;
+                continue;
+            }
+            if t.starts_with("auto ") || t.starts_with("iface ") || t.starts_with("source") {
+                in_target_v6 = false;
+                if t.starts_with(&format!("iface {clean} ")) {
+                    in_target = true;
+                    old_block.push(line.to_string());
+                } else {
+                    kept_lines.push(line.to_string());
+                }
+                continue;
+            }
             if req.ipv6_cidr.is_none() {
                 kept_lines.push(line.to_string());
-            }
-            if t.is_empty() || t.starts_with("auto ") || t.starts_with("iface ") || t.starts_with("source") {
-                in_target_v6 = false;
             }
             continue;
         }

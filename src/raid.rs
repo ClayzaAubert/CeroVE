@@ -339,14 +339,7 @@ pub fn mount_physical_disk(
 }
 
 pub fn format_physical_disk(device: &str, fstype: &str) -> Result<String, String> {
-    let dev = validate_dev_path(device)?;
-    let disks = list_disks_detailed();
-    if disks
-        .iter()
-        .any(|d| d.path == dev && d.mountpoint != "-" && !d.mountpoint.is_empty())
-    {
-        return Err(format!("Device {dev} is currently mounted; unmount it first"));
-    }
+    let dev = ensure_disk_safe_to_wipe(device)?;
     let (bin, args): (&str, Vec<&str>) = match fstype.trim() {
         "ext4" => ("mkfs.ext4", vec!["-F", &dev]),
         "btrfs" => ("mkfs.btrfs", vec!["-f", &dev]),
@@ -445,17 +438,9 @@ pub fn create_raid_array(req: CreateRaidRequest) -> Result<String, String> {
     if req.devices.len() < 2 {
         return Err("Select at least 2 disks to create a RAID array".into());
     }
-    let mounted = list_disks_detailed();
     let mut devs = Vec::new();
     for raw in &req.devices {
-        let d = validate_dev_path(raw)?;
-        if mounted
-            .iter()
-            .any(|m| m.path == d && m.mountpoint != "-" && !m.mountpoint.is_empty())
-        {
-            return Err(format!("Disk {d} is mounted; cannot include in new RAID"));
-        }
-        devs.push(d);
+        devs.push(ensure_disk_safe_to_wipe(raw)?);
     }
 
     match req.engine.trim() {
@@ -558,7 +543,7 @@ pub fn is_lsblk_output_safe_to_wipe(raw: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn ensure_disk_safe_to_wipe(device: &str) -> Result<String, String> {
+pub(crate) fn ensure_disk_safe_to_wipe(device: &str) -> Result<String, String> {
     let dev = validate_dev_path(device)?;
     let out = Command::new("lsblk")
         .args(["-rnpo", "NAME,TYPE,MOUNTPOINT,FSTYPE", &dev])

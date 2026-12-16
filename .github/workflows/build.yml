@@ -54,7 +54,7 @@ jobs:
             fi
           else
             VERSION="${CARGO_VER}"
-            RELEASE_TAG="v${CARGO_VER%.0}"
+            RELEASE_TAG="v${CARGO_VER}"
           fi
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"

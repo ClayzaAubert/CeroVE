@@ -301,8 +301,24 @@ pub fn list_sdn_ipam() -> Vec<SdnIpamEntry> {
         "sdn-dhcp".into()
     };
 
-    for lease_file in ["/var/lib/misc/dnsmasq.leases", "/var/lib/dnsmasq/dnsmasq.leases"] {
-        if let Ok(raw) = fs::read_to_string(lease_file) {
+    let mut lease_files: Vec<std::path::PathBuf> = vec![
+        std::path::PathBuf::from("/var/lib/misc/dnsmasq.leases"),
+        std::path::PathBuf::from("/var/lib/dnsmasq/dnsmasq.leases"),
+    ];
+    if let Ok(entries) = fs::read_dir("/run/cero-ve") {
+        for ent in entries.flatten() {
+            let p = ent.path();
+            if p.file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.starts_with("dnsmasq-") && n.ends_with(".leases"))
+                .unwrap_or(false)
+            {
+                lease_files.push(p);
+            }
+        }
+    }
+    for lease_file in lease_files {
+        if let Ok(raw) = fs::read_to_string(&lease_file) {
             for line in raw.lines() {
                 let cols: Vec<&str> = line.split_whitespace().collect();
                 if cols.len() >= 4 {

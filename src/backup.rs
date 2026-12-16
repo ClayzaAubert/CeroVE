@@ -428,6 +428,9 @@ pub async fn create_vm_backup_opts(
     }
     for (z_idx, _) in vm_cfg.extra_disks.iter().enumerate() {
         let d_idx = z_idx + 1;
+        if vm_cfg.extra_disk_meta.get(z_idx).map(|m| !m.backup).unwrap_or(false) {
+            continue;
+        }
         let (st, _) = crate::kvm::extra_disk_storage_and_bus(&vm_cfg, z_idx);
         let src_extra = crate::kvm::vm_extra_disk_path_for(id, d_idx, &st);
         let staged_extra = stage.join(format!("images/vm-{id}-disk-{d_idx}.qcow2"));
@@ -936,8 +939,11 @@ pub async fn restore_backup_opts_ext(
         if let Some(par) = dst_primary.parent() {
             let _ = fs::create_dir_all(par);
         }
-        if src_primary.exists() && fs::rename(&src_primary, &dst_primary).is_err() {
-            fs::copy(&src_primary, &dst_primary).map_err(|e| format!("copy primary disk failed: {e}"))?;
+        if src_primary.exists() {
+            cfg.volume_uri.clear();
+            if fs::rename(&src_primary, &dst_primary).is_err() {
+                fs::copy(&src_primary, &dst_primary).map_err(|e| format!("copy primary disk failed: {e}"))?;
+            }
         }
         for (z_idx, _) in cfg.extra_disks.iter().enumerate() {
             let d_idx = z_idx + 1;
@@ -949,6 +955,9 @@ pub async fn restore_backup_opts_ext(
                 }
                 if fs::rename(&src_ext, &dst_ext).is_err() {
                     let _ = fs::copy(&src_ext, &dst_ext);
+                }
+                if let Some(m) = cfg.extra_disk_meta.get_mut(z_idx) {
+                    m.volume_uri.clear();
                 }
             }
             if let Some(m) = cfg.extra_disk_meta.get_mut(z_idx) {
@@ -2496,20 +2505,31 @@ pub async fn list_backup_files(storage: Option<&str>, name: &str) -> Result<Vec<
         .collect())
 }
 
+pub fn validate_archive_inner_path(inner_path: &str) -> Result<&str, String> {
+    let inner = inner_path.trim();
+    if inner.is_empty()
+        || inner.contains("..")
+        || inner.starts_with('/')
+        || inner.starts_with('-')
+        || inner.contains('\\')
+        || inner.contains('\0')
+    {
+        return Err("Invalid file path inside backup archive".into());
+    }
+    Ok(inner)
+}
+
 /// File-Level Restore: extract a single file from a backup archive into memory for download.
 pub async fn extract_backup_file(storage: Option<&str>, name: &str, inner_path: &str) -> Result<Vec<u8>, String> {
     let clean = sanitize_filename(name)?;
-    let inner = inner_path.trim();
-    if inner.is_empty() || inner.contains("..") || inner.starts_with('/') {
-        return Err("Invalid file path inside backup archive".into());
-    }
+    let inner = validate_archive_inner_path(inner_path)?;
     let path = backups_dir_for(storage).join(&clean);
     if !path.exists() {
         return Err(format!("Backup '{clean}' not found"));
     }
     let zflag = if clean.ends_with(".gz") { "-z" } else { "--zstd" };
     let out = tokio::process::Command::new("tar")
-        .args([zflag, "-xOf", &path.to_string_lossy(), inner])
+        .args([zflag, "-xOf", &path.to_string_lossy(), "--", inner])
         .output()
         .await
         .map_err(|e| format!("tar extract failed: {e}"))?;
@@ -2650,5 +2670,15 @@ mod tests {
         assert!(!schedule_is_due(day0 + 86400 + 7200, day0 + 7205, 168, "02:00"));
         assert!(schedule_is_due(day0 + 7 * 86400 + 7200, day0 + 7205, 168, "02:00"));
         assert!(schedule_is_due(day0 + 6 * 3600, day0, 6, "02:00"));
+    }
+
+    #[test]
+    fn rejects_tar_option_injection_and_traversal() {
+        assert!(validate_archive_inner_path("--to-command=id").is_err());
+        assert!(validate_archive_inner_path("-x").is_err());
+        assert!(validate_archive_inner_path("../etc/passwd").is_err());
+        assert!(validate_archive_inner_path("/etc/passwd").is_err());
+        assert!(validate_archive_inner_path("etc\\passwd").is_err());
+        assert_eq!(validate_archive_inner_path("./etc/hostname").unwrap(), "./etc/hostname");
     }
 }

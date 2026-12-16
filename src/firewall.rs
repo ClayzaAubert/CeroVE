@@ -151,6 +151,12 @@ pub struct UpdateFirewallRuleRequest {
     pub action: Option<String>,
     pub protocol: Option<String>,
     pub port: Option<String>,
+    #[serde(default)]
+    pub src_ip: Option<String>,
+    #[serde(default)]
+    pub src_port: Option<String>,
+    #[serde(default)]
+    pub log_level: Option<String>,
     pub comment: Option<String>,
     pub enabled: Option<bool>,
     #[serde(default)]
@@ -202,6 +208,21 @@ pub fn update_rule(id: u32, req: UpdateFirewallRuleRequest) -> Result<Vec<Firewa
     }
     if let Some(ref pt) = req.port {
         rule.port = pt.trim().to_string();
+    }
+    if let Some(ref sip) = req.src_ip {
+        let t = sip.trim();
+        if t.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '/' | '-' | '_' | '+')) {
+            rule.src_ip = t.to_string();
+        }
+    }
+    if let Some(ref spt) = req.src_port {
+        rule.src_port = spt.trim().to_string();
+    }
+    if let Some(ref ll) = req.log_level {
+        let l = ll.trim().to_ascii_lowercase();
+        if l.is_empty() || matches!(l.as_str(), "nolog" | "emerg" | "alert" | "crit" | "err" | "warning" | "notice" | "info" | "debug") {
+            rule.log_level = l;
+        }
     }
     if let Some(ref sc) = req.scope {
         let s = sc.trim();
@@ -622,6 +643,18 @@ fn format_nft_rule(r: &FirewallRule, prefix: &str, any_addr: bool, is_v6: bool, 
     };
     let port: String = r.port.chars().filter(|c| !c.is_whitespace()).collect();
     let sport: String = r.src_port.chars().filter(|c| !c.is_whitespace()).collect();
+    let sip = r.src_ip.trim();
+    let sip_clause = if !sip.is_empty() && sip != "any" && sip.chars().all(|c| c.is_ascii_hexdigit() || matches!(c, '.' | ':' | '/')) {
+        if sip.contains(':') {
+            if is_v6 || any_addr { format!("ip6 saddr {sip} ") } else { String::new() }
+        } else if !is_v6 || any_addr {
+            format!("ip saddr {sip} ")
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
     let sp_clause = if (r.protocol == "tcp" || r.protocol == "udp")
         && !sport.is_empty()
         && sport != "any"
@@ -636,13 +669,13 @@ fn format_nft_rule(r: &FirewallRule, prefix: &str, any_addr: bool, is_v6: bool, 
         && port != "any"
         && port.chars().all(|c| c.is_ascii_digit() || c == ',' || c == '-')
     {
-        format!("    {prefix}{sp_clause}{} dport {{ {} }} {log_prefix}{verdict}\n", r.protocol, port)
+        format!("    {prefix}{sip_clause}{sp_clause}{} dport {{ {} }} {log_prefix}{verdict}\n", r.protocol, port)
     } else if r.protocol == "icmp" {
-        format!("    {prefix}ip protocol icmp {log_prefix}{verdict}\n")
+        format!("    {prefix}{sip_clause}ip protocol icmp {log_prefix}{verdict}\n")
     } else if r.protocol == "icmpv6" {
-        format!("    {prefix}ip6 nexthdr icmpv6 {log_prefix}{verdict}\n")
+        format!("    {prefix}{sip_clause}ip6 nexthdr icmpv6 {log_prefix}{verdict}\n")
     } else {
-        format!("    {prefix}{sp_clause}meta l4proto {} {log_prefix}{verdict}\n", r.protocol)
+        format!("    {prefix}{sip_clause}{sp_clause}meta l4proto {} {log_prefix}{verdict}\n", r.protocol)
     }
 }
 
@@ -1234,5 +1267,31 @@ mod tests {
         );
         assert!(disabled.contains("delete table inet cero_fw"));
         assert!(disabled.contains("delete table bridge cero_fw_bridge"));
+    }
+
+    #[test]
+    fn updates_and_renders_src_ip_and_src_port_in_nft_rule() {
+        let r = FirewallRule {
+            id: 99,
+            scope: "datacenter".into(),
+            target_ip: "".into(),
+            iface: "".into(),
+            security_group: "".into(),
+            macro_name: "".into(),
+            direction: "IN".into(),
+            action: "ACCEPT".into(),
+            protocol: "tcp".into(),
+            port: "443".into(),
+            src_ip: "192.168.56.0/24".into(),
+            src_port: "1024-65535".into(),
+            log_level: "info".into(),
+            comment: "allow lan".into(),
+            enabled: true,
+        };
+        let line = format_nft_rule(&r, "", true, false, false);
+        assert!(line.contains("ip saddr 192.168.56.0/24 "));
+        assert!(line.contains("tcp sport { 1024-65535 } "));
+        assert!(line.contains("tcp dport { 443 } "));
+        assert!(line.contains("log prefix "));
     }
 }

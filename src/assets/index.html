@@ -41,13 +41,6 @@
               <option value="pam">Linux PAM / Local</option>
             </select>
           </div>
-          <div class="field-group" style="margin:0;">
-            <label for="login-lang">Language</label>
-            <select id="login-lang" name="lang">
-              <option value="en">English</option>
-              <option value="id">Bahasa Indonesia</option>
-            </select>
-          </div>
         </div>
         <label class="check-row" style="margin:6px 0 10px;"><input type="checkbox" id="login-save-user" checked /> Save User name</label>
         <p class="error-inline" id="login-error" hidden></p>
@@ -64,10 +57,10 @@
           <div class="brand">
             <img src="/assets/logo.png" alt="CeroSphere" width="28" height="22" class="brand-logo" />
             <span class="brand-name"><strong>cero</strong><span>ve</span></span>
-            <span class="version-tag">v1.2.15</span>
+            <span class="version-tag">v1.0.0</span>
           </div>
           <div class="pve-search">
-            <input type="search" id="tree-search" placeholder="Search VM, CT, ID, tag, or node..." autocomplete="off" />
+            <input type="search" id="tree-search" aria-label="Search VM, CT, ID, tag, or node" placeholder="Search VM, CT, ID, tag, or node..." autocomplete="off" />
             <div id="global-search-popover" class="search-popover" hidden></div>
           </div>
         </div>
@@ -177,7 +170,6 @@
           </div>
           <div class="field-row" style="border-top:1px solid var(--border);padding-top:10px;">
             <div class="field-group" style="margin:0;"><label for="vm-ostype">Guest OS Type</label><select id="vm-ostype" name="os_type"><option value="linux">Linux</option><option value="windows">Microsoft Windows</option><option value="other">Other</option></select></div>
-            <div class="field-group" style="margin:0;"><label for="vm-osver">Version</label><select id="vm-osver" name="os_ver"><option value="l26">6.x - 2.6 Kernel</option><option value="l24">2.4 Kernel</option></select></div>
           </div>
         </div>
         <div class="wiz-panel" data-wiz-panel="2" hidden>
@@ -485,7 +477,7 @@
         </div>
         <div class="field-row">
           <div class="field-group"><label for="bm-action">Action</label><select id="bm-action" name="action"><option value="start">Bulk Start</option><option value="shutdown">Bulk Shutdown</option><option value="stop">Bulk Stop (Force)</option><option value="backup">Bulk Backup (zstd)</option><option value="migrate">Bulk Migrate</option></select></div>
-          <div class="field-group" id="bm-target-wrap" hidden><label for="bm-target">Target Cluster Peer</label><input id="bm-target" name="target_node" placeholder="cerove-02" /></div>
+          <div class="field-group" id="bm-target-wrap" hidden><label for="bm-target">Target Cluster Peer</label><select id="bm-target" name="target_node"></select></div>
         </div>
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
           <span class="helper-text" style="margin:0;">Select VMs / Containers:</span>

@@ -22,6 +22,7 @@ async fn main() {
         .map(VecDeque::from)
         .unwrap_or_else(|| VecDeque::with_capacity(1440));
     let mut last_persist_ts: u64 = persistent.back().map(|p| p.ts).unwrap_or(0);
+    let mut last_10s_ts: u64 = 0;
     let (mut prev_rx, mut prev_tx) = read_net_totals();
     let mut interval = tokio::time::interval(Duration::from_secs(2));
 
@@ -52,6 +53,7 @@ async fn main() {
             net_tx_kbs: (tx_kbs * 10.0).round() / 10.0,
             iowait_pct: snap.cpu_iowait_pct,
             load1: (snap.load_avg[0] * 100.0).round() / 100.0,
+            power_watts: snap.power_watts,
         };
         if history.len() >= 60 {
             history.pop_front();
@@ -84,9 +86,13 @@ async fn main() {
                 let _ = fs::rename(&tmp, HISTORY_CACHE_PATH);
             }
         }
-        if ts % 10 == 0 {
-            record_guest_rrd_samples();
-            cero_core::system::push_external_metrics(&snap, ts);
+        if ts.saturating_sub(last_10s_ts) >= 10 {
+            last_10s_ts = ts;
+            let snap_bg = snap.clone();
+            tokio::task::spawn_blocking(move || {
+                record_guest_rrd_samples();
+                cero_core::system::push_external_metrics(&snap_bg, ts);
+            });
         }
     }
 }

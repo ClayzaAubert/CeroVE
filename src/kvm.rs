@@ -542,6 +542,36 @@ pub struct UpdateVmRequest {
     pub hookscript: Option<String>,
 }
 
+impl UpdateVmRequest {
+    /// Returns true only when `iso` is set and every other field is `None`.
+    pub fn is_cdrom_only(&self) -> bool {
+        let Self {
+            name, sockets, cores, cpu_type, memory_mb, balloon_min_mb, numa,
+            cpu_limit, cpu_units, iso, bridge, vlan, net0_rate_mbps, bios,
+            onboot, extra_nics, pci_devices, tpm2, agent, boot_order, display,
+            usb_devices, virtiofs_shares, discard, io_mbps, io_iops, disk_cache,
+            iothread, nic_model, mac_addr, startup_order, startup_delay, tags,
+            clear_pending, remove_cloudinit, remove_virtiofs_idx, os_type,
+            secure_boot, protection, rng, tablet, localtime, hookscript,
+        } = self;
+        iso.is_some()
+            && name.is_none() && sockets.is_none() && cores.is_none() && cpu_type.is_none()
+            && memory_mb.is_none() && balloon_min_mb.is_none() && numa.is_none()
+            && cpu_limit.is_none() && cpu_units.is_none() && bridge.is_none()
+            && vlan.is_none() && net0_rate_mbps.is_none() && bios.is_none()
+            && onboot.is_none() && extra_nics.is_none() && pci_devices.is_none()
+            && tpm2.is_none() && agent.is_none() && boot_order.is_none() && display.is_none()
+            && usb_devices.is_none() && virtiofs_shares.is_none() && discard.is_none()
+            && io_mbps.is_none() && io_iops.is_none() && disk_cache.is_none()
+            && iothread.is_none() && nic_model.is_none() && mac_addr.is_none()
+            && startup_order.is_none() && startup_delay.is_none() && tags.is_none()
+            && clear_pending.is_none() && remove_cloudinit.is_none()
+            && remove_virtiofs_idx.is_none() && os_type.is_none() && secure_boot.is_none()
+            && protection.is_none() && rng.is_none() && tablet.is_none()
+            && localtime.is_none() && hookscript.is_none()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SnapshotInfo {
     pub id: String,
@@ -1175,13 +1205,20 @@ pub async fn qmp_hotplug_vcpu(id: u32, cores: u32) -> Result<String, String> {
     let cur_total = sockets.saturating_mul(cfg.cores);
     let dst_total = sockets.saturating_mul(target).min(sockets.saturating_mul(max_cores));
     if read_running_pid(id).is_some() {
+        let model = resolve_qemu_cpu_model(&cfg.cpu_type);
+        let base = model.split(',').next().unwrap_or("host");
+        let cpu_dev = if base == "host" && !Path::new("/dev/kvm").exists() {
+            "qemu64-x86_64-cpu".to_string()
+        } else {
+            format!("{base}-x86_64-cpu")
+        };
         if dst_total > cur_total {
             for idx in cur_total..dst_total {
                 let s_id = idx / max_cores;
                 let c_id = idx % max_cores;
                 let _ = qmp_monitor_command(
                     id,
-                    &format!("device_add host-x86_64-cpu,id=cpu{idx},socket-id={s_id},core-id={c_id},thread-id=0"),
+                    &format!("device_add {cpu_dev},id=cpu{idx},socket-id={s_id},core-id={c_id},thread-id=0"),
                 )
                 .await;
             }
@@ -3103,6 +3140,22 @@ pub fn sanitize_tag(raw: &str) -> Result<String, String> {
     Ok(s.to_string())
 }
 
+/// Validates a Cloud-Init `cicustom` snippet filename so only single-component filenames under `snippets_dir` are permitted.
+pub fn resolve_cicustom_snippet_path(snippets_dir: &Path, raw: &str) -> Result<std::path::PathBuf, String> {
+    let trimmed = raw.trim().strip_prefix("local:snippets/").unwrap_or(raw.trim());
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed.contains("..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+    {
+        return Err("Invalid cicustom snippet path".into());
+    }
+    Ok(snippets_dir.join(trimmed))
+}
+
 pub fn render_cloudinit_user_data(ci: &CloudInitConfig) -> String {
     let clean_user: String = ci
         .user
@@ -3129,13 +3182,17 @@ pub fn render_cloudinit_user_data(ci: &CloudInitConfig) -> String {
         out.push_str("package_upgrade: true\n");
     }
     if !ci.cicustom.trim().is_empty() {
-        let raw_path = ci.cicustom.trim().trim_start_matches("local:snippets/");
-        let snip = Path::new("/var/lib/cero-ve/snippets").join(raw_path);
-        if !raw_path.contains("..") && snip.is_file() {
-            if let Ok(snippet_txt) = fs::read_to_string(&snip) {
-                out.push('\n');
-                out.push_str(snippet_txt.trim());
-                out.push('\n');
+        if let Ok(snip) = resolve_cicustom_snippet_path(Path::new("/var/lib/cero-ve/snippets"), &ci.cicustom) {
+            if let Ok(canon_base) = fs::canonicalize("/var/lib/cero-ve/snippets") {
+                if let Ok(canon_snip) = fs::canonicalize(&snip) {
+                    if canon_snip.starts_with(&canon_base) && canon_snip.is_file() {
+                        if let Ok(snippet_txt) = fs::read_to_string(&canon_snip) {
+                            out.push('\n');
+                            out.push_str(snippet_txt.trim());
+                            out.push('\n');
+                        }
+                    }
+                }
             }
         }
     }
@@ -3411,7 +3468,13 @@ pub fn clone_vm_full_opts(
                 let _ = Command::new("qemu-img").args(["convert", "-O", "qcow2", &src_ext_in, &dst_e.to_string_lossy()]).status();
             }
         }
-        new_meta.push(ExtraDiskMeta { storage: ed_dst_st, bus: bus_i, volume_uri: new_vol_uri, ..Default::default() });
+        let base_meta = src.extra_disk_meta.get(idx).cloned().unwrap_or_default();
+        new_meta.push(ExtraDiskMeta {
+            storage: ed_dst_st,
+            bus: bus_i,
+            volume_uri: new_vol_uri,
+            ..base_meta
+        });
     }
     cloned.extra_disk_meta = new_meta;
     let src_efi_q = vm_efivars_path(source_id);
@@ -3849,5 +3912,26 @@ mod tests {
         assert!(raw.to_string_lossy().ends_with("vm-102-efivars.fd"));
         assert!(efivars_drive_spec(&q).starts_with("if=pflash,format=qcow2,file="));
         assert!(efivars_drive_spec(&raw).starts_with("if=pflash,format=raw,file="));
+    }
+
+    #[test]
+    fn rejects_cicustom_traversal_and_enforces_is_cdrom_only() {
+        let dir = Path::new("/var/lib/cero-ve/snippets");
+        assert!(resolve_cicustom_snippet_path(dir, "/etc/shadow").is_err());
+        assert!(resolve_cicustom_snippet_path(dir, "local:snippets//etc/shadow").is_err());
+        assert!(resolve_cicustom_snippet_path(dir, "../secret.yaml").is_err());
+        assert!(resolve_cicustom_snippet_path(dir, "sub/user.yaml").is_err());
+        assert_eq!(
+            resolve_cicustom_snippet_path(dir, "local:snippets/user.yaml").unwrap(),
+            dir.join("user.yaml")
+        );
+
+        let mut req: UpdateVmRequest = serde_json::from_str(r#"{"iso":"ubuntu.iso"}"#).unwrap();
+        assert!(req.is_cdrom_only());
+        req.onboot = Some(true);
+        assert!(!req.is_cdrom_only());
+
+        let req2: UpdateVmRequest = serde_json::from_str(r#"{"iso":"ubuntu.iso","hookscript":"/tmp/pwn"}"#).unwrap();
+        assert!(!req2.is_cdrom_only());
     }
 }

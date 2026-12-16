@@ -194,14 +194,31 @@ pub fn curl_cfg_header(name: &str, value: &str) -> Option<String> {
 pub fn validate_peer_proxy_path(path: &str) -> Result<(), String> {
     if !path.starts_with("/api/v1/")
         || path.contains("..")
-        || path.contains('%')
         || path.contains('\\')
-        || path.contains('@')
         || !path
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '.' | '?' | '=' | '&' | ':'))
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '.' | '?' | '=' | '&' | ':' | '%' | '@' | '+'))
     {
         return Err("Invalid peer proxy path".into());
+    }
+    let bytes = path.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len()
+                || !bytes[i + 1].is_ascii_hexdigit()
+                || !bytes[i + 2].is_ascii_hexdigit()
+            {
+                return Err("Invalid percent encoding in peer proxy path".into());
+            }
+            let hex = &path[i + 1..i + 3];
+            if matches!(hex.to_ascii_lowercase().as_str(), "2e" | "2f" | "5c" | "00") {
+                return Err("Disallowed encoded sequence in peer proxy path".into());
+            }
+            i += 3;
+            continue;
+        }
+        i += 1;
     }
     Ok(())
 }
@@ -486,7 +503,9 @@ pub fn save_watchdog_cfg(cfg: HaWatchdogConfig) -> Result<HaWatchdogConfig, Stri
     let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
     fs::write("/etc/cero-ve/ha-watchdog.json", json).map_err(|e| e.to_string())?;
     if cfg.softdog_enabled {
-        let _ = std::process::Command::new("modprobe").arg("softdog").status();
+        let _ = std::process::Command::new("modprobe")
+            .args(["softdog", "soft_margin=30"])
+            .status();
     }
     Ok(cfg)
 }
@@ -701,6 +720,27 @@ pub async fn run_ha_watchdog() {
             )
             .collect();
 
+        for ha in ha_list.iter().filter(|h| h.enabled && h.desired_state == "stopped") {
+            let is_mine = ha.owner_node.is_empty() || ha.owner_node == local_host;
+            if !is_mine {
+                continue;
+            }
+            if ha.resource_type == "vm" {
+                if vms.iter().any(|v| v.config.id == ha.vmid && v.status == "running") {
+                    let _ = crate::kvm::stop_vm(ha.vmid, false);
+                }
+            } else if ha.resource_type == "ct" {
+                let target_ct = if !ha.ct_name.is_empty() {
+                    cts.iter().find(|c| c.name == ha.ct_name)
+                } else {
+                    cts.iter().find(|c| c.ctid == ha.vmid)
+                };
+                if let Some(ct) = target_ct.filter(|c| c.state == "running") {
+                    let _ = crate::lxc::container_action(&ct.name, "stop");
+                }
+            }
+        }
+
         for ha in ha_list.iter().filter(|h| h.enabled && h.desired_state == "started") {
             let group_ref = groups.iter().find(|g| g.name == ha.group);
             let group_allows = group_ref
@@ -903,6 +943,38 @@ pub async fn run_ha_watchdog() {
                     }
                 }
             } else if is_failover && ha.resource_type == "ct" && !ha.ct_name.is_empty() {
+                // Split-brain check: verify no alive non-fenced peer already has this CT running
+                let mut ct_running_on: Option<String> = None;
+                for peer in &cluster_nodes {
+                    if peer.name == local_host || fenced_peers.contains(&peer.name) || is_loopback_host(&extract_host(&peer.endpoint)) {
+                        continue;
+                    }
+                    if let Some(v) = peer_http_get(&peer.endpoint, "/api/v1/containers", None, None, Some(&cluster_token)).await {
+                        let running_here = v
+                            .get("data")
+                            .and_then(|d| d.as_array())
+                            .map(|arr| {
+                                arr.iter().any(|item| {
+                                    (item.get("ctid").and_then(|x| x.as_u64()) == Some(ha.vmid as u64)
+                                        || item.get("name").and_then(|x| x.as_str()) == Some(ha.ct_name.as_str()))
+                                        && item.get("state").and_then(|s| s.as_str()) == Some("running")
+                                })
+                            })
+                            .unwrap_or(false);
+                        if running_here {
+                            ct_running_on = Some(peer.name.clone());
+                            break;
+                        }
+                    }
+                }
+                if let Some(live_owner) = ct_running_on {
+                    let mut updated = list_ha_resources();
+                    if let Some(ent) = updated.iter_mut().find(|r| r.vmid == ha.vmid && r.resource_type == "ct") {
+                        ent.owner_node = live_owner;
+                        let _ = fs::write(ha_path(), serde_json::to_string_pretty(&updated).unwrap_or_default());
+                    }
+                    continue;
+                }
                 let shadow_ct_cfg = ha_config_cache_dir().join(format!("ct-{}.conf", ha.vmid));
                 let Ok(raw_ct_cfg) = fs::read_to_string(&shadow_ct_cfg) else { continue };
                 let rootfs_line = raw_ct_cfg
@@ -1447,11 +1519,18 @@ pub async fn migrate_vm_to_peer(vmid: u32, target_node: &str, online: bool) -> R
         .map(|c| c.storage.clone())
         .unwrap_or_else(|| "local".into());
     let disk = crate::kvm::vm_disk_path_for(vmid, &vm_storage);
-    let primary_is_rbd = vm_cfg.as_ref().map(|c| c.volume_uri.starts_with("rbd:")).unwrap_or(false);
+    let primary_vol_uri = vm_cfg
+        .as_ref()
+        .map(|c| c.volume_uri.trim().to_string())
+        .unwrap_or_default();
+    let primary_is_rbd = primary_vol_uri.starts_with("rbd:");
+    let primary_has_block = !primary_vol_uri.is_empty() && !primary_is_rbd;
     let primary_shared = primary_is_rbd
         || crate::storage_pools::is_shared_storage(&vm_storage)
         || crate::storage_pools::is_shared_volume_path(&disk.to_string_lossy());
-    if !cfg.exists() || (!primary_is_rbd && !disk.exists()) {
+    if !cfg.exists() || (!primary_is_rbd && !primary_has_block && !disk.exists())
+        || (primary_has_block && !Path::new(&primary_vol_uri).exists())
+    {
         return Err(format!("VM {vmid} files not found"));
     }
 
@@ -1464,17 +1543,23 @@ pub async fn migrate_vm_to_peer(vmid: u32, target_node: &str, online: bool) -> R
     .to_string();
     let mut disk_transfers: Vec<(std::path::PathBuf, String, bool, String)> = Vec::new();
     if !primary_is_rbd {
-        disk_transfers.push((
-            disk.clone(),
-            disk.to_string_lossy().to_string(),
-            primary_shared,
-            primary_drive_id,
-        ));
+        let src_p = if primary_has_block {
+            std::path::PathBuf::from(&primary_vol_uri)
+        } else {
+            disk.clone()
+        };
+        let dst_p = src_p.to_string_lossy().to_string();
+        disk_transfers.push((src_p, dst_p, primary_shared, primary_drive_id));
     }
     if let Some(ref c) = vm_cfg {
         for (idx, _) in c.extra_disks.iter().enumerate() {
             let (st, _) = crate::kvm::extra_disk_storage_and_bus(c, idx);
-            let p = crate::kvm::vm_extra_disk_path_for(vmid, idx + 1, &st);
+            let vol = c.extra_disk_meta.get(idx).map(|m| m.volume_uri.trim()).unwrap_or("");
+            let p = if !vol.is_empty() && !vol.starts_with("rbd:") {
+                std::path::PathBuf::from(vol)
+            } else {
+                crate::kvm::vm_extra_disk_path_for(vmid, idx + 1, &st)
+            };
             if p.exists() {
                 let ps = p.to_string_lossy().to_string();
                 let is_sh = crate::storage_pools::is_shared_storage(&st)
@@ -1482,6 +1567,10 @@ pub async fn migrate_vm_to_peer(vmid: u32, target_node: &str, online: bool) -> R
                 disk_transfers.push((p, ps, is_sh, format!("drive-extra{}", idx + 1)));
             }
         }
+    }
+
+    if !online && list_vms().unwrap_or_default().iter().any(|v| v.config.id == vmid && v.status == "running") {
+        return Err(format!("Stop VM {vmid} before offline migration or enable Online migration"));
     }
 
     if disk_transfers.iter().any(|(_, _, sh, _)| *sh) {
@@ -1566,14 +1655,14 @@ pub async fn migrate_vm_to_peer(vmid: u32, target_node: &str, online: bool) -> R
             .status()
             .await;
     }
-    let tpm_dir = Path::new(DATA_ROOT).join("vms").join(format!("tpm-{vmid}"));
+    let tpm_dir = Path::new(DATA_ROOT).join("tpm").join(format!("vm-{vmid}"));
     if tpm_dir.exists() {
         let _ = tokio::process::Command::new("rsync")
             .args([
                 "-a",
                 "-e", "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new",
                 &format!("{}/", tpm_dir.to_string_lossy()),
-                &format!("root@{host}:/var/lib/cero-ve/vms/tpm-{vmid}/"),
+                &format!("root@{host}:/var/lib/cero-ve/tpm/vm-{vmid}/"),
             ])
             .status()
             .await;
@@ -1970,7 +2059,7 @@ async fn cleanup_remote_vm_migration(host: &str, vmid: u32, remote_disks: &[Stri
             "-o", "StrictHostKeyChecking=accept-new",
             &format!("root@{host}"),
             &format!(
-                "cero vm stop {vmid} >/dev/null 2>&1 || true; rm -f {} && rm -rf '/var/lib/cero-ve/vms/tpm-{vmid}'",
+                "cero vm stop {vmid} >/dev/null 2>&1 || true; rm -f {} && rm -rf '/var/lib/cero-ve/tpm/vm-{vmid}'",
                 rm_parts.join(" ")
             ),
         ])
@@ -2205,6 +2294,7 @@ pub async fn sync_cluster_configs() -> Result<usize, String> {
             }
             let ok = tokio::process::Command::new("scp")
                 .args([
+                    "-p",
                     "-o", "BatchMode=yes",
                     "-o", "ConnectTimeout=5",
                     "-o", "StrictHostKeyChecking=accept-new",
@@ -2226,7 +2316,7 @@ pub async fn sync_cluster_configs() -> Result<usize, String> {
                     "-o", "ConnectTimeout=5",
                     "-o", "StrictHostKeyChecking=accept-new",
                     &format!("root@{host}"),
-                    "chmod 600 /etc/cero-ve/cifs-*.cred 2>/dev/null || true; cero cluster apply-synced >/dev/null 2>&1 || cero storage sync-mounts >/dev/null 2>&1 || true",
+                    "chmod 600 /etc/cero-ve/*.json /etc/cero-ve/admin.conf /etc/cero-ve/cifs-*.cred /etc/corosync/authkey 2>/dev/null || true; cero cluster apply-synced >/dev/null 2>&1 || cero storage sync-mounts >/dev/null 2>&1 || true",
                 ])
                 .status()
                 .await;
@@ -2248,7 +2338,11 @@ mod tests {
         );
         assert_eq!(curl_cfg_header("Cookie", "bad\nurl = http://evil"), None);
         assert!(validate_peer_proxy_path("/api/v1/vms/101/start").is_ok());
+        assert!(validate_peer_proxy_path("/api/v1/tasks/cero2%3A101%3Abackup").is_ok());
+        assert!(validate_peer_proxy_path("/api/v1/node/services/systemd-journald@cero1/restart").is_ok());
         assert!(validate_peer_proxy_path("/api/v1/vms/101/%2e%2e/%2e%2e/users").is_err());
+        assert!(validate_peer_proxy_path("/api/v1/vms/101/%2fetc%2fpasswd").is_err());
+        assert!(validate_peer_proxy_path("/api/v1/vms/101/%00bad").is_err());
         assert!(validate_peer_proxy_path("/api/v1/vms/101/../users").is_err());
         assert!(validate_peer_proxy_path("/api/v1/vms/101/start evil").is_err());
     }

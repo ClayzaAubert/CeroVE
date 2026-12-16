@@ -5,6 +5,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+KillMode=process
 EnvironmentFile=-/etc/default/cero-ve
 ExecStart=/usr/bin/cero-daemon
 Restart=on-failure

@@ -606,10 +606,13 @@ pub fn push_external_metrics(snap: &crate::telemetry::NodeTelemetry, ts: u64) {
         }
         let _ = cmd.output();
     } else if cfg.kind == "graphite" {
-        if let Some((h, p)) = cfg.url.split_once(':') {
-            if let Ok(port) = p.parse::<u16>() {
-                if let Ok(mut sock) = std::net::TcpStream::connect((h, port)) {
-                    use std::io::Write;
+        use std::io::Write;
+        use std::net::ToSocketAddrs;
+        let timeout = std::time::Duration::from_secs(2);
+        if let Ok(mut addrs) = cfg.url.to_socket_addrs() {
+            if let Some(addr) = addrs.next() {
+                if let Ok(mut sock) = std::net::TcpStream::connect_timeout(&addr, timeout) {
+                    let _ = sock.set_write_timeout(Some(timeout));
                     let pfx = if cfg.prefix.trim().is_empty() { "cerove" } else { cfg.prefix.trim() };
                     let payload = format!(
                         "{pfx}.{}.cpu {} {ts}\n{pfx}.{}.mem_used {} {ts}\n",

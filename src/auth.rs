@@ -952,7 +952,7 @@ pub fn verify_password(plain: &str, stored: &str) -> bool {
             .is_ok()
     } else {
         // Backward compatibility for initial admin.conf written by installer
-        plain == stored
+        constant_time_eq(plain, stored)
     }
 }
 

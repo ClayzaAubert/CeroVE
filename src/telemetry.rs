@@ -115,6 +115,8 @@ pub struct HistoryPoint {
     pub iowait_pct: f64,
     #[serde(default)]
     pub load1: f64,
+    #[serde(default)]
+    pub power_watts: Option<f64>,
 }
 
 pub fn load_history_range(range: &str) -> Vec<HistoryPoint> {
@@ -179,6 +181,12 @@ pub struct NodeTelemetry {
     #[serde(default)]
     pub boot_mode: String,
     pub bridges: Vec<String>,
+    #[serde(default)]
+    pub power_watts: Option<f64>,
+    #[serde(default)]
+    pub energy_kwh: Option<f64>,
+    #[serde(default)]
+    pub power_source: Option<String>,
 }
 
 pub fn collect_telemetry() -> NodeTelemetry {
@@ -204,6 +212,7 @@ pub fn collect_telemetry() -> NodeTelemetry {
     let (cpu_model, cpu_sockets) = read_cpuinfo();
     let boot_mode = detect_boot_mode();
     let bridges = detect_bridges();
+    let (power_watts, energy_kwh, power_source) = read_power_usage();
 
     NodeTelemetry {
         hostname,
@@ -224,6 +233,9 @@ pub fn collect_telemetry() -> NodeTelemetry {
         uptime_secs,
         boot_mode,
         bridges,
+        power_watts,
+        energy_kwh,
+        power_source,
     }
 }
 
@@ -395,6 +407,223 @@ fn read_root_disk() -> (u64, u64) {
     (0, 0)
 }
 
+#[derive(Clone)]
+struct PowerSample {
+    ts: std::time::Instant,
+    packages: std::collections::BTreeMap<String, (u64, Option<u64>)>,
+    cumulative_uj: u64,
+    watts: Option<f64>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PersistedPowerState {
+    unix_ts: u64,
+    cumulative_uj: u64,
+    watts: Option<f64>,
+}
+
+const POWER_STATE_PATH: &str = "/run/cero-ve/power-state.json";
+
+static PREV_POWER_SAMPLE: OnceLock<Mutex<Option<PowerSample>>> = OnceLock::new();
+
+pub fn compute_rapl_packages_delta(
+    prev: &std::collections::BTreeMap<String, (u64, Option<u64>)>,
+    cur: &std::collections::BTreeMap<String, (u64, Option<u64>)>,
+) -> Option<u64> {
+    let mut sum = 0u64;
+    let mut matched = false;
+    for (pkg, &(cur_uj, max_uj)) in cur {
+        if let Some(&(prev_uj, prev_max)) = prev.get(pkg) {
+            if let Some(d) = compute_rapl_delta_uj(prev_uj, cur_uj, max_uj.or(prev_max)) {
+                sum = sum.saturating_add(d);
+                matched = true;
+            }
+        }
+    }
+    if matched { Some(sum) } else { None }
+}
+
+pub fn uj_to_kwh(total_uj: u64) -> f64 {
+    ((total_uj as f64 / 3_600_000_000_000.0) * 1000.0).round() / 1000.0
+}
+
+pub fn compute_rapl_delta_uj(
+    prev_uj: u64,
+    cur_uj: u64,
+    max_range_uj: Option<u64>,
+) -> Option<u64> {
+    if cur_uj >= prev_uj {
+        Some(cur_uj - prev_uj)
+    } else if let Some(max_uj) = max_range_uj.filter(|&m| m > prev_uj) {
+        Some((max_uj - prev_uj).saturating_add(cur_uj))
+    } else {
+        None
+    }
+}
+
+pub fn compute_rapl_watts(
+    prev_uj: u64,
+    cur_uj: u64,
+    max_range_uj: Option<u64>,
+    dt_secs: f64,
+) -> Option<f64> {
+    if dt_secs < 0.5 || !dt_secs.is_finite() {
+        return None;
+    }
+    let delta_uj = compute_rapl_delta_uj(prev_uj, cur_uj, max_range_uj)?;
+    let watts = (delta_uj as f64 / 1_000_000.0 / dt_secs).clamp(0.0, 5000.0);
+    Some((watts * 10.0).round() / 10.0)
+}
+
+fn read_uw_power_file(path: &Path) -> Option<f64> {
+    let raw = fs::read_to_string(path).ok()?;
+    let uw = raw.trim().parse::<u64>().ok()?;
+    if uw == 0 || uw >= 5_000_000_000 {
+        return None;
+    }
+    Some(((uw as f64 / 1_000_000.0) * 10.0).round() / 10.0)
+}
+
+fn scan_rapl_packages(root: &Path) -> Option<std::collections::BTreeMap<String, (u64, Option<u64>)>> {
+    let entries = fs::read_dir(root).ok()?;
+    let mut map = std::collections::BTreeMap::new();
+
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else { continue };
+        // Track top-level package domains independently (intel-rapl:0, intel-rapl:1) so per-socket wraparound never corrupts delta.
+        if !name_str.starts_with("intel-rapl:") || name_str.matches(':').count() != 1 {
+            continue;
+        }
+        let dir = entry.path();
+        let Ok(raw) = fs::read_to_string(dir.join("energy_uj")) else { continue };
+        let Ok(val) = raw.trim().parse::<u64>() else { continue };
+        let max_uj = fs::read_to_string(dir.join("max_energy_range_uj"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&m| m > 0);
+        map.insert(name_str.to_string(), (val, max_uj));
+    }
+
+    if map.is_empty() { None } else { Some(map) }
+}
+
+fn read_power_usage() -> (Option<f64>, Option<f64>, Option<String>) {
+    // 1. hwmon real-time power sensors (prefer CPU / platform power drivers over GPU/NIC peripherals)
+    let mut fallback_hwmon: Option<f64> = None;
+    if let Ok(entries) = fs::read_dir("/sys/class/hwmon") {
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            let drv = fs::read_to_string(dir.join("name"))
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            let watts = read_uw_power_file(&dir.join("power1_input"))
+                .or_else(|| read_uw_power_file(&dir.join("power1_average")));
+            let Some(w) = watts else { continue };
+            let is_cpu_or_sys = [
+                "power_meter",
+                "acpi",
+                "coretemp",
+                "k10temp",
+                "zenpower",
+                "fam15h_power",
+                "amd_energy",
+                "rapl",
+                "dell_smm",
+            ]
+            .iter()
+            .any(|k| drv.contains(k));
+            if is_cpu_or_sys {
+                return (Some(w), None, Some("hwmon".into()));
+            }
+            let is_peripheral = ["amdgpu", "nouveau", "nvidia", "radeon", "i915", "xe", "iwlwifi", "r8169", "igb", "ixgbe", "mlx"]
+                .iter()
+                .any(|k| drv.contains(k));
+            if !is_peripheral && fallback_hwmon.is_none() {
+                fallback_hwmon = Some(w);
+            }
+        }
+    }
+    if let Some(w) = fallback_hwmon {
+        return (Some(w), None, Some("hwmon".into()));
+    }
+
+    // 2. Intel / AMD RAPL energy counter (/sys/class/powercap)
+    let rapl = scan_rapl_packages(Path::new("/sys/class/powercap"))
+        .or_else(|| scan_rapl_packages(Path::new("/sys/class/powercap/intel-rapl")));
+    if let Some(pkgs) = rapl {
+        let now = std::time::Instant::now();
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let hw_sum_uj: u64 = pkgs.values().fold(0u64, |acc, (u, _)| acc.saturating_add(*u));
+        let lock = PREV_POWER_SAMPLE.get_or_init(|| Mutex::new(None));
+        let (watts, cumulative_uj) = if let Ok(mut prev) = lock.lock() {
+            match prev.as_ref() {
+                Some(sample) => {
+                    let dt = now.duration_since(sample.ts).as_secs_f64();
+                    if dt >= 0.5 {
+                        let (cum, w) = if let Some(delta) = compute_rapl_packages_delta(&sample.packages, &pkgs) {
+                            let c = sample.cumulative_uj.saturating_add(delta);
+                            let calc = (delta as f64 / 1_000_000.0 / dt).clamp(0.0, 5000.0);
+                            (c, Some((calc * 10.0).round() / 10.0))
+                        } else {
+                            (sample.cumulative_uj, sample.watts)
+                        };
+                        *prev = Some(PowerSample {
+                            ts: now,
+                            packages: pkgs,
+                            cumulative_uj: cum,
+                            watts: w,
+                        });
+                        if let Ok(pj) = serde_json::to_string(&PersistedPowerState {
+                            unix_ts: now_unix,
+                            cumulative_uj: cum,
+                            watts: w,
+                        }) {
+                            let _ = fs::write(POWER_STATE_PATH, pj);
+                        }
+                        (w, cum)
+                    } else {
+                        (sample.watts, sample.cumulative_uj)
+                    }
+                }
+                None => {
+                    let restored = fs::read_to_string(POWER_STATE_PATH)
+                        .ok()
+                        .and_then(|s| serde_json::from_str::<PersistedPowerState>(&s).ok())
+                        .filter(|p| now_unix.saturating_sub(p.unix_ts) < 3600);
+                    let cum = restored.as_ref().map(|p| p.cumulative_uj).unwrap_or(hw_sum_uj);
+                    let w = restored.and_then(|p| p.watts);
+                    *prev = Some(PowerSample {
+                        ts: now,
+                        packages: pkgs,
+                        cumulative_uj: cum,
+                        watts: w,
+                    });
+                    (w, cum)
+                }
+            }
+        } else {
+            (None, hw_sum_uj)
+        };
+        return (watts, Some(uj_to_kwh(cumulative_uj)), Some("rapl".into()));
+    }
+
+    // 3. ACPI power_supply fallback (e.g. battery/PSU power_now in microWatts)
+    if let Ok(entries) = fs::read_dir("/sys/class/power_supply") {
+        for entry in entries.flatten() {
+            if let Some(w) = read_uw_power_file(&entry.path().join("power_now")) {
+                return (Some(w), None, Some("acpi".into()));
+            }
+        }
+    }
+
+    (None, None, None)
+}
+
 fn detect_bridges() -> Vec<String> {
     let mut bridges = Vec::new();
     if let Ok(entries) = fs::read_dir("/sys/class/net") {
@@ -496,5 +725,49 @@ mod tests {
         assert_eq!(s.len(), 120);
         assert_eq!(s.first().unwrap().ts, 15);
         assert_eq!(s.last().unwrap().ts, 134);
+    }
+
+    #[test]
+    fn computes_rapl_watts_and_wraparound() {
+        assert_eq!(compute_rapl_delta_uj(990_000_000, 10_000_000, Some(1_000_000_000)), Some(20_000_000));
+        assert_eq!(compute_rapl_watts(10_000_000, 35_000_000, None, 2.0), Some(12.5));
+        assert_eq!(compute_rapl_watts(10_000_000, 12_000_000, None, 0.2), None);
+        assert_eq!(
+            compute_rapl_watts(990_000_000, 10_000_000, Some(1_000_000_000), 2.0),
+            Some(10.0)
+        );
+        assert_eq!(compute_rapl_watts(500, 100, None, 2.0), None);
+    }
+
+    #[test]
+    fn converts_microjoules_to_kwh() {
+        assert!((uj_to_kwh(3_600_000_000_000) - 1.0).abs() < f64::EPSILON);
+        assert!((uj_to_kwh(450_000_000_000) - 0.125).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn computes_multisocket_rapl_delta_independently() {
+        let mut prev = std::collections::BTreeMap::new();
+        prev.insert("intel-rapl:0".into(), (990_000_000, Some(1_000_000_000)));
+        prev.insert("intel-rapl:1".into(), (500_000_000, Some(1_000_000_000)));
+        let mut cur = std::collections::BTreeMap::new();
+        cur.insert("intel-rapl:0".into(), (10_000_000, Some(1_000_000_000)));
+        cur.insert("intel-rapl:1".into(), (520_000_000, Some(1_000_000_000)));
+        assert_eq!(compute_rapl_packages_delta(&prev, &cur), Some(40_000_000));
+    }
+
+    #[test]
+    fn deserializes_legacy_telemetry_without_power_fields() {
+        let json = r#"{
+            "hostname":"cero1","kernel":"6.12","kvm_available":true,"cpu_cores":4,
+            "cpu_usage_pct":12.5,"load_avg":[0.1,0.1,0.1],
+            "mem_used_bytes":100,"mem_total_bytes":1000,
+            "disk_used_bytes":200,"disk_total_bytes":2000,
+            "uptime_secs":60,"bridges":["vmbr0"]
+        }"#;
+        let t: NodeTelemetry = serde_json::from_str(json).expect("legacy telemetry");
+        assert_eq!(t.power_watts, None);
+        assert_eq!(t.energy_kwh, None);
+        assert_eq!(t.power_source, None);
     }
 }

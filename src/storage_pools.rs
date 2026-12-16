@@ -557,10 +557,7 @@ pub fn create_zfs_pool_opts(name: &str, raid_level: &str, devices: &[String], as
         _ => {}
     }
     for d in devices {
-        if !d.starts_with("/dev/") || d.contains("..") {
-            return Err(format!("Invalid device path: {d}"));
-        }
-        args.push(d.clone());
+        args.push(crate::raid::ensure_disk_safe_to_wipe(d)?);
     }
     let out = Command::new("zpool")
         .args(&args)
@@ -606,14 +603,12 @@ pub fn list_lvm_thin() -> Vec<LvmThinView> {
 
 pub fn create_lvm_thin(name: &str, device: &str) -> Result<String, String> {
     let clean = sanitize_tag(name)?;
-    if !device.starts_with("/dev/") || device.contains("..") {
-        return Err("Invalid block device".into());
-    }
-    let pv = Command::new("pvcreate").args(["-f", "-y", device]).output().map_err(|e| format!("pvcreate failed: {e}"))?;
+    let device = crate::raid::ensure_disk_safe_to_wipe(device)?;
+    let pv = Command::new("pvcreate").args(["-f", "-y", &device]).output().map_err(|e| format!("pvcreate failed: {e}"))?;
     if !pv.status.success() {
         return Err(String::from_utf8_lossy(&pv.stderr).trim().to_string());
     }
-    let vg = Command::new("vgcreate").args([&clean, device]).output().map_err(|e| format!("vgcreate failed: {e}"))?;
+    let vg = Command::new("vgcreate").args([&clean, &device]).output().map_err(|e| format!("vgcreate failed: {e}"))?;
     if !vg.status.success() {
         return Err(String::from_utf8_lossy(&vg.stderr).trim().to_string());
     }
