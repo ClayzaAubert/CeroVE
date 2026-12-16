@@ -33,7 +33,7 @@ chmod 0644 /etc/qemu/bridge.conf
 # Configure Cero VE official APT repository + Debian 13 Security/Updates (no subscription)
 # shortcut: trusted=yes avoids GPG private key management in CI; upgrade to Signed-By keyring for public mirrors
 if [ -d /etc/apt/sources.list.d ]; then
-  echo "deb [trusted=yes] https://cerosphere.github.io/Cero-VE/apt ./" > /etc/apt/sources.list.d/cero-ve.list
+  echo "deb [trusted=yes] https://cerosphere.github.io/CeroVE/apt ./" > /etc/apt/sources.list.d/cero-ve.list
 fi
 if [ -f /etc/apt/sources.list ] && ! grep -q 'trixie-security' /etc/apt/sources.list 2>/dev/null; then
   cat <<'APT_EOF' > /etc/apt/sources.list

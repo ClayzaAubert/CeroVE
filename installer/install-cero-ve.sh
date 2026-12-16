@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Cero VE Installer for Debian 13 (Trixie) amd64
-REPO="cerosphere/Cero-VE"
+REPO="cerosphere/CeroVE"
 KEYRING="/usr/share/keyrings/proxmox-archive-keyring.gpg"
 KEY_URL="https://enterprise.proxmox.com/debian/proxmox-archive-keyring-trixie.gpg"
 

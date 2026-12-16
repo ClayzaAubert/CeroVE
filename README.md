@@ -3,11 +3,11 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/cerosphere/Cero-VE/releases">
-    <img src="https://img.shields.io/github/v/release/cerosphere/Cero-VE?style=flat-square&color=818CF8&label=Latest%20Release" alt="Latest Release">
+  <a href="https://github.com/cerosphere/CeroVE/releases">
+    <img src="https://img.shields.io/github/v/release/cerosphere/CeroVE?style=flat-square&color=818CF8&label=Latest%20Release" alt="Latest Release">
   </a>
-  <a href="https://github.com/cerosphere/Cero-VE/releases">
-    <img src="https://img.shields.io/github/downloads/cerosphere/Cero-VE/total?style=flat-square&color=00E5A3&label=Downloads" alt="Downloads">
+  <a href="https://github.com/cerosphere/CeroVE/releases">
+    <img src="https://img.shields.io/github/downloads/cerosphere/CeroVE/total?style=flat-square&color=00E5A3&label=Downloads" alt="Downloads">
   </a>
   <a href="LICENSE">
     <img src="https://img.shields.io/badge/License-AGPL--3.0-blue?style=flat-square" alt="License">
@@ -107,7 +107,7 @@ Cero VE runs on almost any standard 64-bit x86_64 machine with hardware virtuali
 
 ### 2. Download Cero VE ISO
 
-Download the latest offline installer image (`cero-ve-native-*.iso`) from the **[GitHub Releases](https://github.com/cerosphere/Cero-VE/releases)** page.
+Download the latest offline installer image (`cero-ve-native-*.iso`) from the **[GitHub Releases](https://github.com/cerosphere/CeroVE/releases)** page.
 
 *(Optional)* Verify file integrity against the published `SHA256SUMS` file.
 
@@ -152,7 +152,7 @@ apt-get update && apt-get upgrade --with-new-pkgs -y
 To add the repository manually on an existing Debian 13 (Trixie) host:
 
 ```bash
-echo "deb [trusted=yes] https://cerosphere.github.io/Cero-VE/apt ./" | sudo tee /etc/apt/sources.list.d/cero-ve.list
+echo "deb [trusted=yes] https://cerosphere.github.io/CeroVE/apt ./" | sudo tee /etc/apt/sources.list.d/cero-ve.list
 sudo apt-get update && sudo apt-get install -y cero-ve-native
 ```
 
@@ -169,7 +169,7 @@ Cero VE is completely free, open-source, and has **zero subscription paywalls**.
 
 ## Community & Feedback
 
-- **Bug Reports & Feature Requests:** [GitHub Issues](https://github.com/cerosphere/Cero-VE/issues)
+- **Bug Reports & Feature Requests:** [GitHub Issues](https://github.com/cerosphere/CeroVE/issues)
 - **Telegram Community:** [t.me/cerooschat](https://t.me/cerooschat)
 
 ---
