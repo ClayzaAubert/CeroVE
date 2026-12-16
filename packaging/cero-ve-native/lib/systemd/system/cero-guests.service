@@ -1,11 +1,12 @@
 [Unit]
 Description=Cero VE Guest Auto-Start and Graceful Shutdown (Proxmox pve-guests equivalent)
-After=network-online.target cero-daemon.service
+After=network-online.target remote-fs.target zfs.target cero-daemon.service
 Wants=network-online.target
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+KillMode=process
 ExecStart=/usr/bin/cero-guests start
 ExecStop=/usr/bin/cero-guests stop
 TimeoutStopSec=120

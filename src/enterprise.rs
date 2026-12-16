@@ -116,10 +116,7 @@ pub async fn install_ceph() -> Result<(), String> {
 }
 
 pub fn create_ceph_osd(device: &str) -> Result<String, String> {
-    let dev = device.trim();
-    if !dev.starts_with("/dev/") || dev.contains(' ') || dev.contains('\n') {
-        return Err("Device must be a valid /dev/... path".into());
-    }
+    let dev = crate::raid::ensure_disk_safe_to_wipe(device)?;
     let keyring_ok = fs::read_to_string("/var/lib/ceph/bootstrap-osd/ceph.keyring")
         .map(|s| s.contains("key ="))
         .unwrap_or(false);
@@ -153,7 +150,7 @@ pub fn create_ceph_osd(device: &str) -> Result<String, String> {
         let _ = Command::new("chown").args(["-R", "ceph:ceph", "/var/lib/ceph/bootstrap-osd"]).status();
     }
     let out = Command::new("ceph-volume")
-        .args(["lvm", "create", "--data", dev])
+        .args(["lvm", "create", "--data", &dev])
         .output()
         .map_err(|e| format!("ceph-volume failed: {e}"))?;
     if !out.status.success() {
@@ -459,7 +456,7 @@ pub fn quorum_status() -> QuorumStatus {
 pub fn render_corosync_conf() -> Result<String, String> {
     let cluster = load_cluster().ok_or_else(|| "Create a cluster first".to_string())?;
     let mut conf = format!(
-        "totem {{\n  version: 2\n  cluster_name: {}\n  transport: knet\n}}\n\nnodelist {{\n",
+        "totem {{\n  version: 2\n  cluster_name: {}\n  transport: knet\n  crypto_cipher: aes256\n  crypto_hash: sha256\n}}\n\nnodelist {{\n",
         cluster.cluster_name
     );
     for (idx, n) in cluster.nodes.iter().enumerate() {
@@ -578,24 +575,25 @@ pub fn save_acme_config(mut cfg: AcmeConfig) -> Result<AcmeConfig, String> {
 
 pub async fn renew_acme_cert() -> Result<String, String> {
     let cfg = get_acme_config();
-    if cfg.domain.trim().is_empty() || cfg.email.trim().is_empty() {
-        return Err("Configure ACME domain and email first".into());
+    let domain = cfg.domain.trim();
+    let email = cfg.email.trim();
+    if domain.is_empty() || email.is_empty() || !email.contains('@') || email.starts_with('-') || domain.starts_with('-') {
+        return Err("Configure valid ACME domain and email first".into());
     }
     let mut args: Vec<String> = vec![
         "certonly".into(),
         "--non-interactive".into(),
         "--agree-tos".into(),
         "-m".into(),
-        cfg.email.trim().into(),
+        email.into(),
         "-d".into(),
-        cfg.domain.trim().into(),
+        domain.into(),
     ];
     if cfg.challenge_type == "dns-01" {
         let cred_file = "/etc/cero-ve/acme-dns.ini";
         match cfg.dns_provider.trim().to_lowercase().as_str() {
             "cloudflare" => {
-                let _ = fs::write(cred_file, format!("dns_cloudflare_api_token = {}\n", cfg.dns_api_token.trim()));
-                let _ = Command::new("chmod").args(["600", cred_file]).status();
+                crate::auth::write_secret_file(std::path::Path::new(cred_file), &format!("dns_cloudflare_api_token = {}\n", cfg.dns_api_token.trim()))?;
                 args.extend([
                     "--dns-cloudflare".to_string(),
                     "--dns-cloudflare-credentials".to_string(),
@@ -603,8 +601,7 @@ pub async fn renew_acme_cert() -> Result<String, String> {
                 ]);
             }
             "digitalocean" => {
-                let _ = fs::write(cred_file, format!("dns_digitalocean_token = {}\n", cfg.dns_api_token.trim()));
-                let _ = Command::new("chmod").args(["600", cred_file]).status();
+                crate::auth::write_secret_file(std::path::Path::new(cred_file), &format!("dns_digitalocean_token = {}\n", cfg.dns_api_token.trim()))?;
                 args.extend([
                     "--dns-digitalocean".to_string(),
                     "--dns-digitalocean-credentials".to_string(),
@@ -615,8 +612,7 @@ pub async fn renew_acme_cert() -> Result<String, String> {
                 args.push("--dns-route53".into());
             }
             "rfc2136" => {
-                let _ = fs::write(cred_file, format!("{}\n", cfg.dns_api_token.trim()));
-                let _ = Command::new("chmod").args(["600", cred_file]).status();
+                crate::auth::write_secret_file(std::path::Path::new(cred_file), &format!("{}\n", cfg.dns_api_token.trim()))?;
                 args.extend([
                     "--dns-rfc2136".to_string(),
                     "--dns-rfc2136-credentials".to_string(),
@@ -648,9 +644,13 @@ pub async fn renew_acme_cert() -> Result<String, String> {
     let _ = Command::new("chown")
         .args(["-R", "cero:cero", "/etc/cero-ve/tls"])
         .status();
-    let _ = Command::new("systemctl")
-        .args(["restart", "cero-proxy"])
-        .status();
+    tokio::spawn(async {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let _ = tokio::process::Command::new("systemctl")
+            .args(["restart", "--no-block", "cero-proxy"])
+            .status()
+            .await;
+    });
     Ok(format!("ACME ({}) certificate renewed for {}", cfg.challenge_type, cfg.domain))
 }
 

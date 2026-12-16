@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::RwLock;
+use tokio::task::AbortHandle;
 
 static TASK_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -34,7 +35,8 @@ pub struct TaskEntry {
 #[derive(Clone)]
 pub struct TaskStore {
     entries: Arc<RwLock<VecDeque<TaskEntry>>>,
-     persist_enabled: bool,
+    handles: Arc<RwLock<HashMap<String, AbortHandle>>>,
+    persist_enabled: bool,
 }
 
 impl TaskStore {
@@ -59,6 +61,7 @@ impl TaskStore {
         };
         Self {
             entries: Arc::new(RwLock::new(initial)),
+            handles: Arc::new(RwLock::new(HashMap::new())),
             persist_enabled,
         }
     }
@@ -134,7 +137,12 @@ impl TaskStore {
         }
     }
 
+    pub async fn attach_abort_handle(&self, id: &str, handle: AbortHandle) {
+        self.handles.write().await.insert(id.to_string(), handle);
+    }
+
     pub async fn finish(&self, id: &str, ok: bool, output: String) {
+        self.handles.write().await.remove(id);
         self.append_log(id, &format!("Task {}: {}", if ok { "OK" } else { "ERROR" }, output));
         let mut guard = self.entries.write().await;
         if let Some(entry) = guard.iter_mut().find(|e| e.id == id) {
@@ -149,12 +157,16 @@ impl TaskStore {
     }
 
     pub async fn cancel(&self, id: &str) -> Result<String, String> {
+        let handle = self.handles.write().await.remove(id);
         let mut guard = self.entries.write().await;
         let Some(entry) = guard.iter_mut().find(|e| e.id == id) else {
             return Err("Task not found".into());
         };
         if entry.status != "running" {
             return Err(format!("Task is already {}", entry.status));
+        }
+        if let Some(h) = handle {
+            h.abort();
         }
         if let Some(pid) = entry.pid.take() {
             let _ = Command::new("kill").args(["-15", &pid.to_string()]).status();
@@ -216,7 +228,12 @@ mod tests {
         assert_eq!(list[0].output, "Saved archive");
 
         let id2 = store.start("migrate", "vm-101").await;
+        let jh = tokio::spawn(async {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        });
+        store.attach_abort_handle(&id2, jh.abort_handle()).await;
         assert!(store.cancel(&id2).await.is_ok());
+        assert!(jh.await.unwrap_err().is_cancelled());
         let (det, _) = store.get_detail(&id2).await.unwrap();
         assert_eq!(det.status, "cancelled");
     }

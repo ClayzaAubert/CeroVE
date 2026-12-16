@@ -314,8 +314,8 @@ pub fn add_pool(req: AddPoolRequest) -> Result<StoragePool, String> {
         "nfs" => {
             let mp = format!("/mnt/cero-storage/{id}");
             fs::create_dir_all(&mp).map_err(|e| e.to_string())?;
-            let out = Command::new("mount")
-                .args(["-t", "nfs", &target, &mp])
+            let out = Command::new("timeout")
+                .args(["15", "mount", "-t", "nfs", "-o", "soft,timeo=50,retrans=2", &target, &mp])
                 .output()
                 .map_err(|e| format!("mount nfs failed: {e}"))?;
             if !out.status.success() {
@@ -338,21 +338,16 @@ pub fn add_pool(req: AddPoolRequest) -> Result<StoragePool, String> {
                     {
                         return Err("CIFS credentials cannot contain newlines, commas in username, or whitespace in username".into());
                     }
-                    let _ = fs::create_dir_all("/etc/cero-ve");
                     let cf = format!("/etc/cero-ve/cifs-{id}.cred");
-                    fs::write(&cf, format!("username={u}\npassword={p}\n")).map_err(|e| e.to_string())?;
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        let _ = fs::set_permissions(&cf, fs::Permissions::from_mode(0o600));
-                    }
+                    crate::auth::write_secret_file(Path::new(&cf), &format!("username={u}\npassword={p}\n"))
+                        .map_err(|e| e.to_string())?;
                     cred_file = Some(cf.clone());
                     format!("credentials={cf}")
                 }
                 _ => "guest".into(),
             };
-            let out = Command::new("mount")
-                .args(["-t", "cifs", &target, &mp, "-o", &opts])
+            let out = Command::new("timeout")
+                .args(["15", "mount", "-t", "cifs", &target, &mp, "-o", &opts])
                 .output()
                 .map_err(|e| format!("mount cifs failed: {e}"))?;
             if !out.status.success() {
@@ -364,7 +359,17 @@ pub fn add_pool(req: AddPoolRequest) -> Result<StoragePool, String> {
             persist_fstab_pool(&id, &format!("{target} {mp} cifs {opts},_netdev 0 0 # cero-pool:{id}"));
             mp
         }
-        "zfs" => format!("/{target}"),
+        "zfs" => {
+            let zpool = target.trim_matches('/');
+            Command::new("zfs")
+                .args(["get", "-H", "-o", "value", "mountpoint", zpool])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|m| !m.is_empty() && m != "none" && m != "-")
+                .unwrap_or_else(|| format!("/{zpool}"))
+        }
         "rbd" => format!("rbd:{target}"),
         "cephfs" => {
             fs::create_dir_all(&target).map_err(|e| format!("Failed creating CephFS dir {target}: {e}"))?;
@@ -653,9 +658,22 @@ pub fn list_iscsi_sessions() -> Vec<IscsiSessionView> {
         .collect()
 }
 
+fn validate_iscsi_iqn(raw: &str) -> Result<String, String> {
+    let t = raw.trim();
+    let valid_prefix = t.starts_with("iqn.") || t.starts_with("eui.") || t.starts_with("naa.");
+    if !valid_prefix
+        || t.starts_with('-')
+        || t.len() > 223
+        || !t.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '-' | '_'))
+    {
+        return Err("Invalid iSCSI IQN (expected iqn./eui./naa. prefix without spaces)".into());
+    }
+    Ok(t.to_string())
+}
+
 pub fn login_iscsi(portal: &str, iqn: Option<&str>) -> Result<String, String> {
     let p = portal.trim();
-    if p.is_empty() || !p.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '-')) {
+    if p.is_empty() || p.starts_with('-') || !p.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '-')) {
         return Err("Invalid iSCSI portal (e.g. 192.168.1.50:3260)".into());
     }
     let disc = Command::new("iscsiadm")
@@ -666,18 +684,16 @@ pub fn login_iscsi(portal: &str, iqn: Option<&str>) -> Result<String, String> {
         return Err(String::from_utf8_lossy(&disc.stderr).trim().to_string());
     }
     let discovered = String::from_utf8_lossy(&disc.stdout).to_string();
-    let target = iqn
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .or_else(|| {
-            discovered
-                .lines()
-                .next()
-                .and_then(|l| l.split_whitespace().nth(1))
-                .map(String::from)
-        })
-        .ok_or_else(|| "No iSCSI targets discovered on portal".to_string())?;
+    let target = match iqn.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => validate_iscsi_iqn(raw)?,
+        None => discovered
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .map(validate_iscsi_iqn)
+            .transpose()?
+            .ok_or_else(|| "No iSCSI targets discovered on portal".to_string())?,
+    };
     let login = Command::new("iscsiadm")
         .args(["-m", "node", "-T", &target, "-p", p, "--login"])
         .output()
@@ -689,8 +705,13 @@ pub fn login_iscsi(portal: &str, iqn: Option<&str>) -> Result<String, String> {
 }
 
 pub fn logout_iscsi(portal: &str, iqn: &str) -> Result<(), String> {
+    let p = portal.trim();
+    if p.is_empty() || p.starts_with('-') || !p.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '-')) {
+        return Err("Invalid iSCSI portal".into());
+    }
+    let target = validate_iscsi_iqn(iqn)?;
     let out = Command::new("iscsiadm")
-        .args(["-m", "node", "-T", iqn.trim(), "-p", portal.trim(), "--logout"])
+        .args(["-m", "node", "-T", &target, "-p", p, "--logout"])
         .output()
         .map_err(|e| format!("iscsiadm logout failed: {e}"))?;
     if !out.status.success() {

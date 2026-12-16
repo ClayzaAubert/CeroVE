@@ -201,16 +201,71 @@ fn detect_disks() -> Vec<DiskInfo> {
     disks
 }
 
+#[derive(Clone, Debug)]
+struct NicCandidate {
+    name: String,
+    has_device: bool,
+    is_bridge: bool,
+    is_wireless: bool,
+    is_eth: bool,
+    is_up: bool,
+}
+
+fn is_virtual_nic_name(name: &str) -> bool {
+    name == "lo"
+        || [
+            "vmbr", "lxcbr", "virbr", "docker", "br-", "veth", "tap", "tun", "wg", "sit", "gre",
+            "dummy", "bond",
+        ]
+        .iter()
+        .any(|p| name.starts_with(p))
+}
+
+fn pick_primary_nic(candidates: &[NicCandidate]) -> String {
+    let mut phys: Vec<&NicCandidate> = candidates
+        .iter()
+        .filter(|c| c.has_device && !c.is_bridge && c.is_eth && !is_virtual_nic_name(&c.name))
+        .collect();
+    phys.sort_by(|a, b| a.name.cmp(&b.name));
+    phys.iter()
+        .find(|c| !c.is_wireless && c.is_up)
+        .or_else(|| phys.iter().find(|c| !c.is_wireless))
+        .or_else(|| phys.iter().find(|c| c.is_up))
+        .or_else(|| phys.first())
+        .map(|c| c.name.clone())
+        .unwrap_or_else(|| "enp0s3".to_string())
+}
+
 fn detect_primary_nic() -> String {
+    let mut candidates = Vec::new();
     if let Ok(entries) = fs::read_dir("/sys/class/net") {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
-            if name != "lo" && !name.starts_with("vmbr") && !name.starts_with("docker") {
-                return name;
-            }
+            let base = format!("/sys/class/net/{name}");
+            let has_device = Path::new(&format!("{base}/device")).exists();
+            let is_bridge = Path::new(&format!("{base}/bridge")).is_dir();
+            let is_wireless =
+                Path::new(&format!("{base}/wireless")).exists() || name.starts_with("wl");
+            let is_eth = fs::read_to_string(format!("{base}/type"))
+                .map(|s| s.trim() == "1")
+                .unwrap_or(true);
+            let is_up = fs::read_to_string(format!("{base}/operstate"))
+                .map(|s| s.trim() == "up")
+                .unwrap_or(false)
+                || fs::read_to_string(format!("{base}/carrier"))
+                    .map(|s| s.trim() == "1")
+                    .unwrap_or(false);
+            candidates.push(NicCandidate {
+                name,
+                has_device,
+                is_bridge,
+                is_wireless,
+                is_eth,
+                is_up,
+            });
         }
     }
-    "enp0s3".to_string()
+    pick_primary_nic(&candidates)
 }
 
 pub fn render_interfaces_config(
@@ -219,7 +274,9 @@ pub fn render_interfaces_config(
     ip_cidr: &str,
     gateway: &str,
 ) -> String {
-    let mut out = format!("auto lo\niface lo inet loopback\n\niface {nic} inet manual\n\nauto vmbr0\n");
+    let mut out = format!(
+        "auto lo\niface lo inet loopback\n\nauto {nic}\niface {nic} inet manual\n\nauto vmbr0\n"
+    );
     if mode_static {
         out.push_str(&format!(
             "iface vmbr0 inet static\n    address {ip_cidr}\n    gateway {gateway}\n    bridge-ports {nic}\n    bridge-stp off\n    bridge-fd 0\n"
@@ -233,7 +290,7 @@ pub fn render_interfaces_config(
 }
 
 fn partition_suffix(dev: &str, num: u8) -> String {
-    if dev.contains("nvme") || dev.contains("mmcblk") {
+    if dev.chars().last().is_some_and(|c| c.is_ascii_digit()) {
         format!("{dev}p{num}")
     } else {
         format!("{dev}{num}")
@@ -341,12 +398,11 @@ fn execute_install<F: FnMut(u16, &str)>(p: &InstallParams, mut on_progress: F) -
     }
 
     fs::create_dir_all("/target/etc/cero-ve").map_err(|e| e.to_string())?;
-    fs::write(
-        "/target/etc/cero-ve/admin.conf",
-        format!("user=root\npass={}\n", p.password),
-    )
-    .map_err(|e| e.to_string())?;
-    let _ = run_cmd("chmod", &["0600", "/target/etc/cero-ve/admin.conf"]);
+    let admin_hash = cero_core::auth::hash_password(&p.password)?;
+    cero_core::auth::write_secret_file(
+        Path::new("/target/etc/cero-ve/admin.conf"),
+        &format!("user=root\npass={admin_hash}\n"),
+    )?;
 
     on_progress(88, "Installing GRUB bootloader (BIOS + UEFI)...");
     for bind in ["dev", "proc", "sys", "run"] {
@@ -824,7 +880,55 @@ mod tests {
     #[test]
     fn static_bridge_config_includes_cidr_and_gateway() {
         let cfg = render_interfaces_config("ens18", true, "10.0.0.10/24", "10.0.0.1");
+        assert!(cfg.contains("auto ens18\niface ens18 inet manual"));
         assert!(cfg.contains("address 10.0.0.10/24"));
         assert!(cfg.contains("gateway 10.0.0.1"));
+    }
+
+    #[test]
+    fn primary_nic_skips_lxcbr0_and_virtual_bridges() {
+        let candidates = vec![
+            NicCandidate {
+                name: "lxcbr0".into(),
+                has_device: false,
+                is_bridge: true,
+                is_wireless: false,
+                is_eth: true,
+                is_up: true,
+            },
+            NicCandidate {
+                name: "vmbr0".into(),
+                has_device: false,
+                is_bridge: true,
+                is_wireless: false,
+                is_eth: true,
+                is_up: true,
+            },
+            NicCandidate {
+                name: "docker0".into(),
+                has_device: false,
+                is_bridge: true,
+                is_wireless: false,
+                is_eth: true,
+                is_up: true,
+            },
+            NicCandidate {
+                name: "wlp2s0".into(),
+                has_device: true,
+                is_bridge: false,
+                is_wireless: true,
+                is_eth: true,
+                is_up: true,
+            },
+            NicCandidate {
+                name: "ens3".into(),
+                has_device: true,
+                is_bridge: false,
+                is_wireless: false,
+                is_eth: true,
+                is_up: false,
+            },
+        ];
+        assert_eq!(pick_primary_nic(&candidates), "ens3");
     }
 }

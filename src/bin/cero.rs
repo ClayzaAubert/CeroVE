@@ -3,12 +3,16 @@ use std::process::{Command, ExitCode};
 
 use cero_core::auth::list_audit_log;
 use cero_core::backup::{create_ct_backup, create_vm_backup, list_backups, restore_backup};
-use cero_core::cluster::{load_cluster, migrate_ct_to_peer, migrate_vm_to_peer};
+use cero_core::cluster::{list_ha_resources, load_cluster, migrate_ct_to_peer, migrate_vm_to_peer};
 use cero_core::kvm::{
-    list_vms, move_vm_disk, qmp_hotplug_memory, qmp_hotplug_vcpu, qmp_nbd_export, qmp_nbd_stop,
-    qmp_shutdown, qmp_simple_action, start_vm, start_vm_with_incoming, stop_vm,
+    clone_vm, create_snapshot, delete_vm, list_vms, move_vm_disk, qmp_hotplug_memory,
+    qmp_hotplug_vcpu, qmp_nbd_export, qmp_nbd_stop, qmp_shutdown, qmp_simple_action, start_vm,
+    start_vm_with_incoming, stop_vm,
 };
-use cero_core::lxc::{clone_container, container_action, list_containers, resize_ct_disk};
+use cero_core::lxc::{
+    clone_container, container_action, create_ct_snapshot_named, delete_ct_snapshot,
+    list_containers, list_ct_snapshots, resize_ct_disk,
+};
 use cero_core::raid::list_disks_detailed;
 use cero_core::storage_pools::{ensure_remote_pools_mounted, list_pools};
 use cero_core::telemetry::collect_telemetry;
@@ -54,12 +58,39 @@ async fn main() -> ExitCode {
             } else {
                 match load_cluster() {
                     Some(c) => {
-                        println!("Cluster: {} ({} nodes)", c.cluster_name, c.nodes.len());
+                        let qs = cero_core::enterprise::quorum_status();
+                        println!(
+                            "Cluster: {} ({} nodes, quorate={}, corosync={})",
+                            c.cluster_name,
+                            c.nodes.len(),
+                            qs.quorate,
+                            qs.corosync_installed
+                        );
                         for n in c.nodes {
-                            println!("  - {} ({})", n.name, n.endpoint);
+                            println!("  - {} ({}, {})", n.name, n.role, n.endpoint);
                         }
                     }
                     None => println!("Standalone node (no cluster configured)"),
+                }
+            }
+            Ok(())
+        }
+        "ha" => {
+            let list = list_ha_resources();
+            if list.is_empty() {
+                println!("No HA resources configured");
+            } else {
+                println!("{:<6} {:<6} {:<16} {:<10} {:<10} {}", "ID", "TYPE", "OWNER", "STATE", "GROUP", "ENABLED");
+                for r in list {
+                    println!(
+                        "{:<6} {:<6} {:<16} {:<10} {:<10} {}",
+                        r.vmid,
+                        r.resource_type,
+                        if r.owner_node.is_empty() { "-" } else { &r.owner_node },
+                        r.desired_state,
+                        if r.group.is_empty() { "-" } else { &r.group },
+                        r.enabled
+                    );
                 }
             }
             Ok(())
@@ -157,6 +188,27 @@ async fn handle_vm(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
+        Some("delete") => {
+            let id = parse_id(args.get(1))?;
+            delete_vm(id)?;
+            println!("Deleted VM {id}");
+            Ok(())
+        }
+        Some("snapshot") => {
+            let id = parse_id(args.get(1))?;
+            let snap = args.get(2).ok_or("Usage: cero vm snapshot <vmid> <snapname>")?;
+            create_snapshot(id, snap)?;
+            println!("Created snapshot '{snap}' on VM {id}");
+            Ok(())
+        }
+        Some("clone") => {
+            let id = parse_id(args.get(1))?;
+            let new_name = args.get(2).ok_or("Usage: cero vm clone <vmid> <new_name> [target_vmid]")?;
+            let tid = args.get(3).and_then(|s| s.parse::<u32>().ok());
+            let v = clone_vm(id, new_name, tid)?;
+            println!("Cloned VM {id} -> {} ({})", v.config.id, v.config.name);
+            Ok(())
+        }
         Some("migrate") => {
             let id = parse_id(args.get(1))?;
             let node = args.get(2).ok_or("Usage: cero vm migrate <vmid> <node> [--online]")?;
@@ -170,7 +222,7 @@ async fn handle_vm(args: &[String]) -> Result<(), String> {
             println!("Created backup: {f}");
             Ok(())
         }
-        _ => Err("Usage: cero vm [list|start|stop|shutdown|pause|resume|reset|hibernate|move-disk|backup]".into()),
+        _ => Err("Usage: cero vm [list|start|stop|shutdown|pause|resume|reset|hibernate|move-disk|delete|snapshot|clone|migrate|backup]".into()),
     }
 }
 
@@ -183,11 +235,40 @@ async fn handle_ct(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
-        Some(act @ ("start" | "stop" | "reboot" | "kill" | "destroy")) => {
+        Some(act @ ("start" | "stop" | "reboot" | "kill" | "destroy" | "delete")) => {
             let name = args.get(1).ok_or("Missing container name")?;
-            container_action(name, act)?;
-            println!("CT '{name}' {act} ok");
+            let real_act = if act == "delete" { "destroy" } else { act };
+            container_action(name, real_act)?;
+            println!("CT '{name}' {real_act} ok");
             Ok(())
+        }
+        Some("snapshot") => {
+            let name = args.get(1).ok_or("Usage: cero ct snapshot <name> [list|create <snap>|delete <snap>]")?;
+            match args.get(2).map(String::as_str) {
+                None | Some("list") => {
+                    for s in list_ct_snapshots(name) {
+                        println!("{s}");
+                    }
+                    Ok(())
+                }
+                Some("delete") => {
+                    let sid = args.get(3).ok_or("Usage: cero ct snapshot <name> delete <snap>")?;
+                    delete_ct_snapshot(name, sid)?;
+                    println!("Deleted snapshot '{sid}' on CT '{name}'");
+                    Ok(())
+                }
+                Some("create") => {
+                    let sid = args.get(3).map(String::as_str);
+                    create_ct_snapshot_named(name, sid)?;
+                    println!("Created snapshot on CT '{name}'");
+                    Ok(())
+                }
+                Some(sid) => {
+                    create_ct_snapshot_named(name, Some(sid))?;
+                    println!("Created snapshot '{sid}' on CT '{name}'");
+                    Ok(())
+                }
+            }
         }
         Some("enter") => {
             let name = args.get(1).ok_or("Usage: cero ct enter <name>")?;
@@ -288,11 +369,12 @@ fn print_help() {
         "cero v{} - Official Cero VE Administration CLI (replaces qm/pct/pvesm/pvecm)\n\n\
          Commands:\n\
          \x20 cero status\n\
-         \x20 cero vm [list|start|stop|shutdown|pause|resume|reset|hibernate|move-disk|backup] ...\n\
-         \x20 cero ct [list|start|stop|reboot|enter|resize|clone|backup|destroy] ...\n\
-         \x20 cero storage [list|disks]\n\
+         \x20 cero vm [list|start|stop|shutdown|pause|resume|reset|hibernate|move-disk|delete|snapshot|clone|migrate|backup] ...\n\
+         \x20 cero ct [list|start|stop|reboot|enter|resize|clone|snapshot|migrate|backup|delete] ...\n\
+         \x20 cero storage [list|disks|sync-mounts]\n\
          \x20 cero backup [list|restore <archive>]\n\
-         \x20 cero cluster",
+         \x20 cero cluster [status|apply-synced]\n\
+         \x20 cero ha status",
         env!("CARGO_PKG_VERSION")
     );
 }

@@ -289,6 +289,7 @@ th { font-family: var(--font-mono); font-size: 0.72rem; text-transform: uppercas
 .status-running { background: var(--ok-bg); color: var(--ok); }
 .status-paused { background: rgba(234, 179, 8, 0.16); color: var(--warn); }
 .status-hibernated { background: rgba(99, 102, 241, 0.16); color: var(--indigo); }
+.status-error { background: var(--danger-bg); color: var(--danger); }
 .status-stopped { background: var(--surface-alt); color: var(--text-muted); }
 
 .btn-primary, .btn-secondary, .btn-danger, .icon-btn {
@@ -409,9 +410,11 @@ tr[data-tpl-select]:hover td { background: var(--surface-alt); }
 .dd-standby { border-top: 1px solid var(--border); padding-top: 12px; margin-top: 12px; }
 
 .tag-pill { display: inline-flex; align-items: center; padding: 1px 7px; border-radius: 999px; font-family: var(--font-mono); font-size: 0.7rem; font-weight: 600; margin-left: 4px; background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent); border: 1px solid color-mix(in srgb, var(--accent) 36%, transparent); }
-.tag-pill.t1 { background: rgba(37, 99, 235, 0.14); color: #2563eb; border-color: rgba(37, 99, 235, 0.35); }
+.tag-pill.t1 { background: rgba(96, 165, 250, 0.16); color: #60a5fa; border-color: rgba(96, 165, 250, 0.4); }
 .tag-pill.t2 { background: rgba(217, 119, 6, 0.15); color: var(--warn); border-color: rgba(217, 119, 6, 0.35); }
-.tag-pill.t3 { background: rgba(124, 58, 237, 0.14); color: #7c3aed; border-color: rgba(124, 58, 237, 0.35); }
+.tag-pill.t3 { background: rgba(192, 132, 252, 0.16); color: #c084fc; border-color: rgba(192, 132, 252, 0.4); }
+[data-theme="light"] .tag-pill.t1 { background: rgba(37, 99, 235, 0.12); color: #1d4ed8; border-color: rgba(37, 99, 235, 0.35); }
+[data-theme="light"] .tag-pill.t3 { background: rgba(124, 58, 237, 0.12); color: #6d28d9; border-color: rgba(124, 58, 237, 0.35); }
 .notes-md { padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); font-size: 0.86rem; line-height: 1.5; min-height: 76px; }
 .notes-md h1, .notes-md h2, .notes-md h3 { margin: 4px 0 6px; font-size: 0.96rem; }
 .notes-md ul { margin: 4px 0 6px 18px; }
@@ -437,7 +440,10 @@ tr[data-task-view]:hover td { background: var(--surface-alt); }
   .pve-body { grid-template-columns: 1fr; }
   .splitter-v, .splitter-h { display: none; }
   .mobile-only { display: inline-flex; align-items: center; justify-content: center; }
-  .pve-search { display: none; }
+  .pve-search { width: 100%; order: 3; margin-top: 2px; }
+  .pve-search input { width: 100%; min-height: 40px; }
+  .vnc-screen { height: min(440px, 60vh); }
+  .xterm-host { height: min(440px, 58vh); min-height: 260px; }
   .pve-tree-pane {
     position: fixed; inset: 0 auto 0 0; width: 260px; z-index: 30;
     transform: translateX(-100%); transition: transform 0.18s ease;
@@ -454,7 +460,7 @@ tr[data-task-view]:hover td { background: var(--surface-alt); }
   .tree-caret { min-width: 36px; min-height: 44px; }
   .tree-item.tree-indent-1 { padding-left: 58px; }
   .tree-item.tree-indent-2 { padding-left: 74px; }
-  .btn-sm, .btn-xs { min-height: 44px; padding: 0 12px; }
+  .btn, .btn-primary, .btn-secondary, .btn-danger, .btn-sm, .btn-xs, .ctx-menu-item { min-height: 44px; padding: 0 12px; }
 }
 
 .progress-bar { width: 100%; height: 8px; border-radius: 999px; background: var(--surface-alt); border: 1px solid var(--border); overflow: hidden; margin-bottom: 4px; }
@@ -463,9 +469,88 @@ tr[data-task-view]:hover td { background: var(--surface-alt); }
 .badge { display: inline-flex; align-items: center; padding: 2px 7px; border-radius: 999px; font-family: var(--font-mono); font-size: 0.72rem; font-weight: 600; background: var(--surface-alt); border: 1px solid var(--border); }
 .badge.warn { background: color-mix(in srgb, var(--warn) 16%, transparent); color: var(--warn); border-color: color-mix(in srgb, var(--warn) 45%, transparent); }
 body.role-auditor .btn-danger,
-body.role-auditor button[type="submit"]:not(#login-form button),
+body.role-auditor button[type="submit"]:not(#login-form button):not(#cero-dialog button),
+body.role-auditor form.drawer-form,
 body.role-auditor [data-open-bulk],
-body.role-auditor [data-node-power] { display: none !important; }
+body.role-auditor [data-node-power],
+body.role-auditor [data-toggle-drawer],
+body.role-auditor [data-vm-act],
+body.role-auditor [data-vm-clone],
+body.role-auditor [data-vm-tpl],
+body.role-auditor [data-vm-migrate],
+body.role-auditor [data-vm-backup],
+body.role-auditor [data-vm-edit],
+body.role-auditor [data-vm-qga],
+body.role-auditor [data-ct-act],
+body.role-auditor [data-ct-clone],
+body.role-auditor [data-ct-tpl],
+body.role-auditor [data-ct-migrate],
+body.role-auditor [data-ct-backup],
+body.role-auditor [data-ct-edit-mp],
+body.role-auditor [data-ct-edit-nic],
+body.role-auditor [data-edit-tags],
+body.role-auditor [data-bak-restore],
+body.role-auditor [data-bak-lock],
+body.role-auditor [data-bak-note],
+body.role-auditor [data-bak-enc],
+body.role-auditor [data-bak-sync],
+body.role-auditor [data-snap-rb],
+body.role-auditor [data-ct-snap-rb],
+body.role-auditor [data-fw-move],
+body.role-auditor [data-fw-edit],
+body.role-auditor [data-fw-toggle],
+body.role-auditor [data-ha-maint],
+body.role-auditor [data-zfs-scrub],
+body.role-auditor [data-zfs-snap-act],
+body.role-auditor [data-svc-act],
+body.role-auditor [data-disk-mount],
+body.role-auditor [data-disk-gpt],
+body.role-auditor [data-net-edit],
+body.role-auditor [data-pool-edit],
+body.role-auditor [data-user-edit],
+body.role-auditor [data-user-tfa],
+body.role-auditor [data-repo-toggle],
+body.role-auditor [data-apt-preset],
+body.role-auditor [data-sched-run],
+body.role-auditor [data-peer-path],
+body.role-auditor [data-ctx-peer-vm],
+body.role-auditor [data-ctx-peer-ct],
+body.role-auditor #ctx-create-vm,
+body.role-auditor #ctx-create-ct,
+body.role-auditor #open-vm-modal-btn,
+body.role-auditor #open-ct-modal-btn,
+body.role-auditor #apply-fw-btn,
+body.role-auditor #apply-sdn-btn,
+body.role-auditor #apply-net-btn,
+body.role-auditor #revert-net-btn,
+body.role-auditor #sync-cluster-btn,
+body.role-auditor #corosync-init-btn,
+body.role-auditor #upgrade-apt-btn,
+body.role-auditor #refresh-apt-btn,
+body.role-auditor #acme-renew-btn,
+body.role-auditor #notif-test-btn,
+body.role-auditor #toggle-ksm-btn,
+body.role-auditor #smb-install-btn,
+body.role-auditor #ceph-install-btn,
+body.role-auditor #ceph-boot-btn,
+body.role-auditor #ceph-join-btn,
+body.role-auditor #open-ct-tpl-modal,
+body.role-auditor #tv-stop-btn { display: none !important; }
+body.role-vmuser [data-node-power],
+body.role-vmuser [data-disk-mount],
+body.role-vmuser [data-disk-gpt],
+body.role-vmuser [data-disk-wipe],
+body.role-vmuser [data-disk-fmt],
+body.role-vmuser #apply-net-btn,
+body.role-vmuser #revert-net-btn,
+body.role-vmuser #sync-cluster-btn,
+body.role-vmuser #corosync-init-btn,
+body.role-vmuser #upgrade-apt-btn,
+body.role-vmuser #acme-renew-btn,
+body.role-vmuser #smb-install-btn,
+body.role-vmuser #ceph-install-btn,
+body.role-vmuser #ceph-boot-btn,
+body.role-vmuser #ceph-join-btn { display: none !important; }
 .muted, .muted-text { color: var(--text-muted); }
 .search-hit:hover { background: var(--surface-alt); }
 body.popout-mode .pve-shell { grid-template-rows: 46px 1fr 0 0; }

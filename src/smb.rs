@@ -143,9 +143,6 @@ pub fn apply_smb_config() -> Result<(), String> {
     let shares = list_shares();
     for s in &shares {
         let _ = fs::create_dir_all(&s.path);
-        if s.guest_ok {
-            let _ = Command::new("chmod").args(["0777", &s.path]).status();
-        }
     }
     let _ = fs::create_dir_all("/etc/samba");
     fs::write("/etc/samba/smb.conf", render_smb_conf(&shares))
@@ -157,17 +154,51 @@ pub fn apply_smb_config() -> Result<(), String> {
     Ok(())
 }
 
+fn is_forbidden_smb_path(raw: &str) -> bool {
+    let norm = raw.trim().trim_end_matches('/');
+    let forbidden = [
+        "", "/etc", "/var/lib/cero-ve", "/var", "/usr", "/bin", "/sbin",
+        "/boot", "/root", "/proc", "/sys", "/dev", "/lib", "/lib64",
+    ];
+    let check = |p: &str| {
+        let t = p.trim_end_matches('/');
+        forbidden.contains(&t)
+            || t == "/etc"
+            || t.starts_with("/etc/")
+            || t == "/var/lib/cero-ve"
+            || t.starts_with("/var/lib/cero-ve/")
+            || t == "/root"
+            || t.starts_with("/root/")
+            || t == "/boot"
+            || t.starts_with("/boot/")
+            || t == "/proc"
+            || t.starts_with("/proc/")
+            || t == "/sys"
+            || t.starts_with("/sys/")
+            || t == "/dev"
+            || t.starts_with("/dev/")
+    };
+    if check(norm) {
+        return true;
+    }
+    if let Ok(canon) = fs::canonicalize(norm) {
+        if check(&canon.to_string_lossy()) {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn add_share(req: AddShareRequest) -> Result<SmbShare, String> {
     let name = sanitize_tag(&req.name)?;
     let path = req.path.trim().to_string();
-    let norm = path.trim_end_matches('/');
     if !path.starts_with('/')
         || path.contains('\n')
         || path.contains('\r')
         || path.contains("..")
-        || matches!(norm, "" | "/etc" | "/var" | "/usr" | "/bin" | "/sbin" | "/boot" | "/root" | "/proc" | "/sys" | "/dev" | "/lib" | "/lib64")
+        || is_forbidden_smb_path(&path)
     {
-        return Err("Share path must be a dedicated absolute path (not a system root directory)".into());
+        return Err("Share path must be a dedicated non-system absolute path".into());
     }
     let vu = req.valid_users.unwrap_or_default().trim().to_string();
     if vu.contains('\n') || vu.contains('\r') || vu.contains('[') || vu.contains(']') {

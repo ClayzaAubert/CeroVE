@@ -10,10 +10,16 @@ fi
 
 # Generate self-signed TLS certificate for native HTTPS on :8006
 if [ ! -f /etc/cero-ve/tls/cert.pem ] && command -v openssl >/dev/null 2>&1; then
+  HOST_SAN="DNS:cerove,DNS:localhost,IP:127.0.0.1"
+  HN=$(hostname -s 2>/dev/null || true)
+  [ -n "$HN" ] && [ "$HN" != "cerove" ] && HOST_SAN="${HOST_SAN},DNS:${HN}"
+  PRIMARY_IP=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
+  [ -n "$PRIMARY_IP" ] && HOST_SAN="${HOST_SAN},IP:${PRIMARY_IP}"
   openssl req -x509 -newkey rsa:2048 -nodes \
     -keyout /etc/cero-ve/tls/key.pem \
     -out /etc/cero-ve/tls/cert.pem \
-    -days 3650 -subj "/CN=cerove/O=CeroSphere/OU=Cero VE" >/dev/null 2>&1 || true
+    -days 3650 -subj "/CN=cerove/O=CeroSphere/OU=Cero VE" \
+    -addext "subjectAltName=${HOST_SAN}" >/dev/null 2>&1 || true
   chown -R cero:cero /etc/cero-ve/tls || true
   chmod 0600 /etc/cero-ve/tls/key.pem || true
   chmod 0644 /etc/cero-ve/tls/cert.pem || true
@@ -31,9 +37,9 @@ if [ -d /etc/apt/sources.list.d ]; then
 fi
 if [ -f /etc/apt/sources.list ] && ! grep -q 'trixie-security' /etc/apt/sources.list 2>/dev/null; then
   cat <<'APT_EOF' > /etc/apt/sources.list
-deb http://deb.debian.org/debian trixie main contrib non-free-firmware
-deb http://deb.debian.org/debian trixie-updates main contrib non-free-firmware
-deb http://security.debian.org/debian-security trixie-security main contrib non-free-firmware
+deb https://deb.debian.org/debian trixie main contrib non-free-firmware
+deb https://deb.debian.org/debian trixie-updates main contrib non-free-firmware
+deb https://security.debian.org/debian-security trixie-security main contrib non-free-firmware
 APT_EOF
 fi
 

@@ -335,6 +335,26 @@ pub fn get_ksm_status() -> KsmStatus {
     }
 }
 
+pub fn apply_saved_ksm() {
+    let Ok(raw) = fs::read_to_string("/etc/cero-ve/ksm.conf") else {
+        return;
+    };
+    let mut en = false;
+    let mut pts = None;
+    let mut ms = None;
+    for l in raw.lines() {
+        if let Some((k, v)) = l.split_once('=') {
+            match k.trim() {
+                "enabled" => en = v.trim() == "1",
+                "pages_to_scan" => pts = v.trim().parse::<u64>().ok(),
+                "sleep_millisecs" => ms = v.trim().parse::<u64>().ok(),
+                _ => {}
+            }
+        }
+    }
+    let _ = set_ksm(en, pts, ms);
+}
+
 pub fn set_ksm(
     enabled: bool,
     pages_to_scan: Option<u64>,
@@ -352,7 +372,18 @@ pub fn set_ksm(
     if let Some(ms) = sleep_millisecs {
         let _ = fs::write(base.join("sleep_millisecs"), format!("{}\n", ms.clamp(10, 5000)));
     }
-    Ok(get_ksm_status())
+    let st = get_ksm_status();
+    let _ = fs::create_dir_all("/etc/cero-ve");
+    let _ = fs::write(
+        "/etc/cero-ve/ksm.conf",
+        format!(
+            "enabled={}\npages_to_scan={}\nsleep_millisecs={}\n",
+            if st.run { 1 } else { 0 },
+            st.pages_to_scan,
+            st.sleep_millisecs
+        ),
+    );
+    Ok(st)
 }
 
 pub fn get_notification_config() -> NotificationConfig {
@@ -409,12 +440,25 @@ pub async fn dispatch_notification(title: &str, message: &str) -> Result<Vec<Str
     }
 
     if !cfg.gotify_url.trim().is_empty() && !cfg.gotify_token.trim().is_empty() {
-        let url = format!("{}/message?token={}", cfg.gotify_url.trim().trim_end_matches('/'), cfg.gotify_token.trim());
+        use tokio::io::AsyncWriteExt;
+        let url = format!("{}/message", cfg.gotify_url.trim().trim_end_matches('/'));
         let body = serde_json::json!({ "title": title, "message": message, "priority": 5 }).to_string();
-        let out = tokio::process::Command::new("curl")
-            .args(["-sf", "--max-time", "6", "-X", "POST", "-H", "Content-Type: application/json", "-d", &body, &url])
-            .output()
-            .await;
+        let hdr_cfg = crate::cluster::curl_cfg_header("X-Gotify-Key", cfg.gotify_token.trim()).unwrap_or_default();
+        let out = match tokio::process::Command::new("curl")
+            .args(["-sf", "--max-time", "6", "-X", "POST", "-K", "-", "-H", "Content-Type: application/json", "-d", &body, &url])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+        {
+            Ok(mut child) => {
+                if let Some(mut sin) = child.stdin.take() {
+                    let _ = sin.write_all(hdr_cfg.as_bytes()).await;
+                }
+                child.wait_with_output().await
+            }
+            Err(e) => Err(e),
+        };
         match out {
             Ok(o) if o.status.success() => delivered.push("gotify".into()),
             Ok(o) => errors.push(format!("gotify: {}", String::from_utf8_lossy(&o.stderr).trim())),
@@ -425,7 +469,11 @@ pub async fn dispatch_notification(title: &str, message: &str) -> Result<Vec<Str
     if !cfg.smtp_host.trim().is_empty() && !cfg.smtp_to.trim().is_empty() {
         let port = if cfg.smtp_port == 0 { 587 } else { cfg.smtp_port };
         let scheme = if port == 465 { "smtps" } else { "smtp" };
-        let from = if cfg.smtp_from.trim().is_empty() { "cerove@localhost" } else { cfg.smtp_from.trim() };
+        let sanitize_hdr = |s: &str| s.chars().filter(|c| !matches!(c, '\r' | '\n' | '\0')).collect::<String>();
+        let raw_from = if cfg.smtp_from.trim().is_empty() { "cerove@localhost" } else { cfg.smtp_from.trim() };
+        let safe_from = sanitize_hdr(raw_from);
+        let safe_to = sanitize_hdr(cfg.smtp_to.trim());
+        let safe_title = sanitize_hdr(title);
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -433,7 +481,7 @@ pub async fn dispatch_notification(title: &str, message: &str) -> Result<Vec<Str
         let _ = fs::create_dir_all("/run/cero-ve");
         let mail_path = format!("/run/cero-ve/notify-{}-{stamp}.eml", std::process::id());
         let netrc_path = format!("/run/cero-ve/notify-{}-{stamp}.netrc", std::process::id());
-        let eml = format!("From: {from}\r\nTo: {}\r\nSubject: [Cero VE] {title}\r\n\r\n{message}\r\n", cfg.smtp_to.trim());
+        let eml = format!("From: {safe_from}\r\nTo: {safe_to}\r\nSubject: [Cero VE] {safe_title}\r\n\r\n{message}\r\n");
         let _ = fs::write(&mail_path, eml);
         #[cfg(unix)]
         {
@@ -448,9 +496,9 @@ pub async fn dispatch_notification(title: &str, message: &str) -> Result<Vec<Str
             "--url",
             &format!("{scheme}://{}:{port}", cfg.smtp_host.trim()),
             "--mail-from",
-            from,
+            &safe_from,
             "--mail-rcpt",
-            cfg.smtp_to.trim(),
+            &safe_to,
             "--upload-file",
             &mail_path,
         ]);
@@ -489,8 +537,15 @@ pub async fn dispatch_notification(title: &str, message: &str) -> Result<Vec<Str
     Ok(delivered)
 }
 
+fn escape_prom_label(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")
+}
+
 pub fn render_prometheus_metrics() -> String {
-    let t = collect_telemetry();
+    let t = fs::read_to_string(crate::telemetry::TELEMETRY_CACHE_PATH)
+        .ok()
+        .and_then(|s| serde_json::from_str::<crate::telemetry::NodeTelemetry>(&s).ok())
+        .unwrap_or_else(collect_telemetry);
     let vms = list_vms().unwrap_or_default();
     let cts = list_containers().unwrap_or_default();
     let vms_running = vms.iter().filter(|v| v.status == "running").count();
@@ -525,19 +580,22 @@ pub fn render_prometheus_metrics() -> String {
         cts.len(),
         cts_running
     );
+    out.push_str("# HELP cero_guest_up Guest power state (1=running, 0=stopped)\n# TYPE cero_guest_up gauge\n");
     out.push_str("# HELP cero_guest_mem_used_bytes Guest used memory bytes\n# TYPE cero_guest_mem_used_bytes gauge\n");
     for v in &vms {
         let state = if v.status == "running" { 1 } else { 0 };
+        let lbl = escape_prom_label(&v.config.name);
         out.push_str(&format!(
-            "cero_guest_up{{kind=\"vm\",id=\"{}\",name=\"{}\"}} {}\ncero_guest_mem_used_bytes{{kind=\"vm\",id=\"{}\",name=\"{}\"}} {}\n",
-            v.config.id, v.config.name, state, v.config.id, v.config.name, v.mem_used_bytes
+            "cero_guest_up{{kind=\"vm\",id=\"{}\",name=\"{lbl}\"}} {}\ncero_guest_mem_used_bytes{{kind=\"vm\",id=\"{}\",name=\"{lbl}\"}} {}\n",
+            v.config.id, state, v.config.id, v.mem_used_bytes
         ));
     }
     for c in &cts {
         let state = if c.state == "running" { 1 } else { 0 };
+        let lbl = escape_prom_label(&c.name);
         out.push_str(&format!(
-            "cero_guest_up{{kind=\"ct\",id=\"{}\",name=\"{}\"}} {}\ncero_guest_mem_used_bytes{{kind=\"ct\",id=\"{}\",name=\"{}\"}} {}\n",
-            c.ctid, c.name, state, c.ctid, c.name, c.memory_used_bytes
+            "cero_guest_up{{kind=\"ct\",id=\"{}\",name=\"{lbl}\"}} {}\ncero_guest_mem_used_bytes{{kind=\"ct\",id=\"{}\",name=\"{lbl}\"}} {}\n",
+            c.ctid, state, c.ctid, c.memory_used_bytes
         ));
     }
     out
@@ -589,6 +647,7 @@ pub fn push_external_metrics(snap: &crate::telemetry::NodeTelemetry, ts: u64) {
         return;
     }
     if cfg.kind == "influxdb" && (cfg.url.starts_with("http://") || cfg.url.starts_with("https://")) {
+        use std::io::Write;
         let ep = format!(
             "{}/api/v2/write?org={}&bucket={}&precision=s",
             cfg.url.trim_end_matches('/'),
@@ -601,10 +660,20 @@ pub fn push_external_metrics(snap: &crate::telemetry::NodeTelemetry, ts: u64) {
         );
         let mut cmd = std::process::Command::new("curl");
         cmd.args(["-s", "--max-time", "2", "-X", "POST", &ep, "-d", &body]);
-        if !cfg.token.trim().is_empty() {
-            cmd.args(["-H", &format!("Authorization: Token {}", cfg.token.trim())]);
+        let hdr_cfg = if !cfg.token.trim().is_empty() {
+            crate::cluster::curl_cfg_header("Authorization", &format!("Token {}", cfg.token.trim()))
+        } else {
+            None
+        };
+        if hdr_cfg.is_some() {
+            cmd.args(["-K", "-"]).stdin(std::process::Stdio::piped());
         }
-        let _ = cmd.output();
+        if let Ok(mut child) = cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn() {
+            if let (Some(cfg_str), Some(mut sin)) = (hdr_cfg, child.stdin.take()) {
+                let _ = sin.write_all(cfg_str.as_bytes());
+            }
+            let _ = child.wait();
+        }
     } else if cfg.kind == "graphite" {
         use std::io::Write;
         use std::net::ToSocketAddrs;
@@ -718,12 +787,7 @@ pub fn upload_custom_tls_cert(cert_pem: &str, key_pem: &str) -> Result<TlsCertIn
         let _ = fs::remove_file(tmp_cert);
         let _ = fs::remove_file(tmp_key);
     };
-    fs::write(tmp_key, format!("{key}\n")).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(tmp_key, fs::Permissions::from_mode(0o600));
-    }
+    crate::auth::write_secret_file(std::path::Path::new(tmp_key), &format!("{key}\n"))?;
     fs::write(tmp_cert, format!("{cert}\n")).map_err(|e| {
         cleanup();
         e.to_string()
@@ -767,7 +831,10 @@ pub fn upload_custom_tls_cert(cert_pem: &str, key_pem: &str) -> Result<TlsCertIn
         let _ = fs::set_permissions(TLS_CERT_PATH, fs::Permissions::from_mode(0o644));
     }
     let _ = Command::new("chown").args(["-R", "cero:cero", "/etc/cero-ve/tls"]).status();
-    let _ = Command::new("systemctl").args(["try-restart", "cero-proxy"]).status();
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let _ = Command::new("systemctl").args(["try-restart", "--no-block", "cero-proxy"]).status();
+    });
     Ok(get_tls_cert_info())
 }
 
@@ -1102,15 +1169,15 @@ pub fn add_apt_repo_preset(preset: &str) -> Result<Vec<AptRepoEntry>, String> {
     let (fname, body) = match preset.trim() {
         "debian-security" => (
             "cero-debian-security.sources",
-            "Types: deb\nURIs: http://security.debian.org/debian-security\nSuites: trixie-security\nComponents: main contrib non-free-firmware\nEnabled: yes\nSigned-By: /usr/share/keyrings/debian-archive-keyring.gpg\n",
+            "Types: deb\nURIs: https://security.debian.org/debian-security\nSuites: trixie-security\nComponents: main contrib non-free-firmware\nEnabled: yes\nSigned-By: /usr/share/keyrings/debian-archive-keyring.gpg\n",
         ),
         "debian-updates" => (
             "cero-debian-updates.sources",
-            "Types: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie-updates\nComponents: main contrib non-free-firmware\nEnabled: yes\nSigned-By: /usr/share/keyrings/debian-archive-keyring.gpg\n",
+            "Types: deb\nURIs: https://deb.debian.org/debian\nSuites: trixie-updates\nComponents: main contrib non-free-firmware\nEnabled: yes\nSigned-By: /usr/share/keyrings/debian-archive-keyring.gpg\n",
         ),
         "debian-backports" => (
             "cero-debian-backports.sources",
-            "Types: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie-backports\nComponents: main contrib non-free-firmware\nEnabled: yes\nSigned-By: /usr/share/keyrings/debian-archive-keyring.gpg\n",
+            "Types: deb\nURIs: https://deb.debian.org/debian\nSuites: trixie-backports\nComponents: main contrib non-free-firmware\nEnabled: yes\nSigned-By: /usr/share/keyrings/debian-archive-keyring.gpg\n",
         ),
         _ => return Err("Unknown APT preset (expected debian-security, debian-updates, or debian-backports)".into()),
     };

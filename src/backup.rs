@@ -370,13 +370,31 @@ pub async fn create_vm_backup_opts(
         let _ = crate::kvm::qmp_simple_action(id, "pause").await;
     }
 
-    let stage = PathBuf::from(format!("/tmp/cero-bak-vm-{id}-{ts}"));
+    let stage = PathBuf::from(format!("/var/tmp/cero-bak-vm-{id}-{ts}"));
     let _ = fs::create_dir_all(stage.join("vms"));
     let _ = fs::create_dir_all(stage.join("images"));
     let _ = fs::copy(&cfg_path, stage.join(format!("vms/{id}.json")));
     let staged_qcow2 = stage.join(format!("images/vm-{id}.qcow2"));
 
-    // Live point-in-time QMP drive-backup when VM is running in snapshot mode
+    let mut extra_targets: Vec<(usize, PathBuf, PathBuf)> = Vec::new();
+    for (z_idx, _) in vm_cfg.extra_disks.iter().enumerate() {
+        let d_idx = z_idx + 1;
+        if vm_cfg.extra_disk_meta.get(z_idx).map(|m| !m.backup).unwrap_or(false) {
+            continue;
+        }
+        let meta = vm_cfg.extra_disk_meta.get(z_idx);
+        let src_extra = if let Some(uri) = meta.map(|m| m.volume_uri.trim()).filter(|s| !s.is_empty()) {
+            PathBuf::from(uri)
+        } else {
+            let (st, _) = crate::kvm::extra_disk_storage_and_bus(&vm_cfg, z_idx);
+            crate::kvm::vm_extra_disk_path_for(id, d_idx, &st)
+        };
+        if src_extra.exists() {
+            extra_targets.push((d_idx, src_extra, stage.join(format!("images/vm-{id}-disk-{d_idx}.qcow2"))));
+        }
+    }
+
+    // Live point-in-time QMP drive-backup when VM is running in snapshot mode (single quiesce across primary + extra disks)
     let mut used_qmp_backup = false;
     if was_running && mode == "snapshot" {
         let frozen = qga_fsfreeze(id, true).await;
@@ -386,26 +404,56 @@ pub async fn create_vm_backup_opts(
             _ => "drive-virtio0",
         };
         let qmp_res = qmp_run_drive_backup(id, dev_id, &staged_qcow2).await;
+        let mut extra_res: Result<(), String> = Ok(());
+        if qmp_res.is_ok() {
+            for (d_idx, _, staged_extra) in &extra_targets {
+                let extra_dev = format!("drive-extra{d_idx}");
+                if let Err(e) = qmp_run_drive_backup(id, &extra_dev, staged_extra).await {
+                    extra_res = Err(format!("Live QMP backup failed on extra disk {d_idx}: {e}"));
+                    break;
+                }
+            }
+        }
         if frozen {
             let _ = qga_fsfreeze(id, false).await;
         }
         qmp_res?;
+        extra_res?;
         used_qmp_backup = true;
     }
 
     if !used_qmp_backup {
-        let conv = tokio::process::Command::new("qemu-img")
-            .args([
-                "convert",
-                "-O",
-                "qcow2",
-                &disk.to_string_lossy(),
-                &staged_qcow2.to_string_lossy(),
-            ])
-            .output()
-            .await;
-        if !conv.map(|o| o.status.success()).unwrap_or(false) && disk.exists() {
-            let _ = fs::copy(&disk, &staged_qcow2);
+        if disk.exists() {
+            let conv = tokio::process::Command::new("qemu-img")
+                .args([
+                    "convert",
+                    "-O",
+                    "qcow2",
+                    &disk.to_string_lossy(),
+                    &staged_qcow2.to_string_lossy(),
+                ])
+                .output()
+                .await
+                .map_err(|e| format!("qemu-img convert primary failed: {e}"))?;
+            if !conv.status.success() {
+                let _ = fs::remove_dir_all(&stage);
+                return Err(String::from_utf8_lossy(&conv.stderr).trim().to_string());
+            }
+        }
+        for (d_idx, src_extra, staged_extra) in &extra_targets {
+            let conv = tokio::process::Command::new("qemu-img")
+                .args([
+                    "convert", "-O", "qcow2",
+                    &src_extra.to_string_lossy(),
+                    &staged_extra.to_string_lossy(),
+                ])
+                .output()
+                .await
+                .map_err(|e| format!("qemu-img convert extra disk {d_idx} failed: {e}"))?;
+            if !conv.status.success() {
+                let _ = fs::remove_dir_all(&stage);
+                return Err(format!("Backup conversion failed on extra disk {d_idx}: {}", String::from_utf8_lossy(&conv.stderr).trim()));
+            }
         }
     }
 
@@ -426,36 +474,9 @@ pub async fn create_vm_backup_opts(
             tar_members.push(member);
         }
     }
-    for (z_idx, _) in vm_cfg.extra_disks.iter().enumerate() {
-        let d_idx = z_idx + 1;
-        if vm_cfg.extra_disk_meta.get(z_idx).map(|m| !m.backup).unwrap_or(false) {
-            continue;
-        }
-        let (st, _) = crate::kvm::extra_disk_storage_and_bus(&vm_cfg, z_idx);
-        let src_extra = crate::kvm::vm_extra_disk_path_for(id, d_idx, &st);
-        let staged_extra = stage.join(format!("images/vm-{id}-disk-{d_idx}.qcow2"));
-        if src_extra.exists() {
-            let mut extra_ok = false;
-            if was_running && mode == "snapshot" {
-                let extra_dev = format!("drive-extra{d_idx}");
-                extra_ok = qmp_run_drive_backup(id, &extra_dev, &staged_extra).await.is_ok();
-            }
-            if !extra_ok {
-                let conv = tokio::process::Command::new("qemu-img")
-                    .args([
-                        "convert", "-O", "qcow2",
-                        &src_extra.to_string_lossy(),
-                        &staged_extra.to_string_lossy(),
-                    ])
-                    .output()
-                    .await;
-                if !conv.map(|o| o.status.success()).unwrap_or(false) {
-                    let _ = fs::copy(&src_extra, &staged_extra);
-                }
-            }
-            if staged_extra.exists() {
-                tar_members.push(format!("images/vm-{id}-disk-{d_idx}.qcow2"));
-            }
+    for (d_idx, _, staged_extra) in &extra_targets {
+        if staged_extra.exists() {
+            tar_members.push(format!("images/vm-{id}-disk-{d_idx}.qcow2"));
         }
     }
 
@@ -682,56 +703,52 @@ pub async fn create_ct_backup_opts(
     let archive_name = format!("vzdump-lxc-{clean}-{ts}.{ext}");
     let archive_path = bdir.join(&archive_name);
 
-    let meta_stage = PathBuf::from(format!("/tmp/cero-ctbak-meta-{clean}-{ts}"));
+    let meta_stage = PathBuf::from(format!("/var/tmp/cero-ctbak-meta-{clean}-{ts}"));
     let _ = fs::create_dir_all(meta_stage.join("etc/vzdump"));
     let _ = fs::write(meta_stage.join("etc/vzdump/pct.conf"), pct_conf);
 
     let mut tmp_mnt: Option<PathBuf> = None;
-    let mut running_ct = false;
+    let pid_opt = tokio::process::Command::new("lxc-info")
+        .args(["-n", &clean, "-pH"])
+        .output()
+        .await
+        .ok()
+        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u32>().ok())
+        .filter(|p| *p > 1 && Path::new(&format!("/proc/{p}/root")).exists());
+    let running_ct = pid_opt.is_some();
     let mut mounted_mps: Vec<PathBuf> = Vec::new();
-    let src_root = if rootfs_path.ends_with(".raw") {
-        // Check if CT is running (tar /proc/<pid>/root) or stopped (mount -o loop,ro)
-        let pid_opt = tokio::process::Command::new("lxc-info")
-            .args(["-n", &clean, "-pH"])
-            .output()
+    let src_root = if let Some(pid) = pid_opt {
+        PathBuf::from(format!("/proc/{pid}/root"))
+    } else if rootfs_path.ends_with(".raw") {
+        let mnt = PathBuf::from(format!("/var/tmp/cero-ctbak-mnt-{clean}-{ts}"));
+        let _ = fs::create_dir_all(&mnt);
+        let mnt_str = mnt.to_string_lossy().to_string();
+        let st = tokio::process::Command::new("mount")
+            .args(["-o", "loop,ro", rootfs_path.as_str(), mnt_str.as_str()])
+            .status()
             .await
-            .ok()
-            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u32>().ok())
-            .filter(|p| *p > 1 && Path::new(&format!("/proc/{p}/root")).exists());
-        if let Some(pid) = pid_opt {
-            running_ct = true;
-            PathBuf::from(format!("/proc/{pid}/root"))
-        } else {
-            let mnt = PathBuf::from(format!("/tmp/cero-ctbak-mnt-{clean}-{ts}"));
-            let _ = fs::create_dir_all(&mnt);
-            let mnt_str = mnt.to_string_lossy().to_string();
-            let st = tokio::process::Command::new("mount")
-                .args(["-o", "loop,ro", rootfs_path.as_str(), mnt_str.as_str()])
-                .status()
-                .await
-                .map_err(|e| format!("mount raw for backup failed: {e}"))?;
-            if !st.success() {
-                let _ = fs::remove_dir_all(&meta_stage);
-                let _ = fs::remove_dir(&mnt);
-                return Err(format!("Failed mounting {rootfs_path} read-only for CT backup"));
-            }
-            for (mp_src, mp_rel) in &raw_mps {
-                let mp_mnt = mnt.join(mp_rel);
-                if mp_mnt.is_dir() && Path::new(mp_src).is_file() {
-                    if tokio::process::Command::new("mount")
-                        .args(["-o", "loop,ro", mp_src.as_str(), &mp_mnt.to_string_lossy()])
-                        .status()
-                        .await
-                        .map(|s| s.success())
-                        .unwrap_or(false)
-                    {
-                        mounted_mps.push(mp_mnt);
-                    }
+            .map_err(|e| format!("mount raw for backup failed: {e}"))?;
+        if !st.success() {
+            let _ = fs::remove_dir_all(&meta_stage);
+            let _ = fs::remove_dir(&mnt);
+            return Err(format!("Failed mounting {rootfs_path} read-only for CT backup"));
+        }
+        for (mp_src, mp_rel) in &raw_mps {
+            let mp_mnt = mnt.join(mp_rel);
+            if mp_mnt.is_dir() && Path::new(mp_src).is_file() {
+                if tokio::process::Command::new("mount")
+                    .args(["-o", "loop,ro", mp_src.as_str(), &mp_mnt.to_string_lossy()])
+                    .status()
+                    .await
+                    .map(|s| s.success())
+                    .unwrap_or(false)
+                {
+                    mounted_mps.push(mp_mnt);
                 }
             }
-            tmp_mnt = Some(mnt.clone());
-            mnt
         }
+        tmp_mnt = Some(mnt.clone());
+        mnt
     } else {
         PathBuf::from(&rootfs_path)
     };
@@ -791,6 +808,8 @@ pub struct RestoreOptions {
     pub bridge: Option<String>,
     #[serde(default)]
     pub disk_gb: Option<u64>,
+    #[serde(default)]
+    pub force: Option<bool>,
 }
 
 pub async fn restore_backup(name: &str) -> Result<String, String> {
@@ -827,27 +846,37 @@ pub async fn restore_backup_opts_ext(
             return Err("Encrypted backup requires Backup Encryption Key configured under Datacenter -> Backup".into());
         }
         let stem_base = clean.trim_end_matches(".enc");
-        let tmp_name = format!("cero-dec-{}-{}-{stem_base}", now_secs(), std::process::id());
-        let target_copy = backups_dir_for(storage).join(&tmp_name);
+        let tmp_dec = PathBuf::from(format!("/var/tmp/cero-dec-{}-{}.tmp", now_secs(), std::process::id()));
         let out = tokio::process::Command::new("openssl")
             .env("CERO_BAK_KEY", pass.trim())
             .args([
                 "enc", "-d", "-aes-256-cbc", "-pbkdf2",
                 "-in", &archive_path.to_string_lossy(),
-                "-out", &target_copy.to_string_lossy(),
+                "-out", &tmp_dec.to_string_lossy(),
                 "-pass", "env:CERO_BAK_KEY",
             ])
             .output()
             .await
             .map_err(|e| format!("openssl decrypt failed: {e}"))?;
         if !out.status.success() {
-            let _ = fs::remove_file(&target_copy);
+            let _ = fs::remove_file(&tmp_dec);
             return Err("Backup decryption failed (wrong encryption key?)".into());
         }
-        let res = Box::pin(restore_backup_opts_ext(storage, &tmp_name, opts)).await;
-        let _ = fs::remove_file(&target_copy);
+        let res = restore_backup_from_path(&tmp_dec, stem_base, opts).await;
+        let _ = fs::remove_file(&tmp_dec);
         return res;
     }
+
+    restore_backup_from_path(&archive_path, &clean, opts).await
+}
+
+async fn restore_backup_from_path(
+    archive_path_ref: &Path,
+    logical_name: &str,
+    opts: RestoreOptions,
+) -> Result<(String, Option<u32>), String> {
+    let archive_path = archive_path_ref.to_path_buf();
+    let clean = logical_name.to_string();
 
     if clean.ends_with(".vma") || clean.ends_with(".vma.zst") || clean.ends_with(".vma.gz") || clean.ends_with(".vma.lzo") {
         let msg = restore_proxmox_vma(&archive_path, &clean, opts.target_id).await?;
@@ -877,7 +906,7 @@ pub async fn restore_backup_opts_ext(
     let zflag = if clean.ends_with(".gz") { "-z" } else { "--zstd" };
     if clean.starts_with("cero-backup-vm-") {
         let ts = now_secs();
-        let stage = PathBuf::from(format!("/tmp/cero-vmrest-{ts}"));
+        let stage = PathBuf::from(format!("/var/tmp/cero-vmrest-{ts}"));
         fs::create_dir_all(&stage).map_err(|e| format!("mkdir stage failed: {e}"))?;
         let out = tokio::process::Command::new("tar")
             .args([zflag, "-xf", &archive_path.to_string_lossy(), "-C", &stage.to_string_lossy()])
@@ -907,17 +936,17 @@ pub async fn restore_backup_opts_ext(
             return Err(format!("No VM config found in {clean}"));
         };
         let orig_id = cfg.id;
-        let new_id = if let Some(tid) = opts.target_id {
-            if tid != orig_id {
-                if let Some(owner) = crate::kvm::guest_id_in_use(tid) {
-                    let _ = fs::remove_dir_all(&stage);
-                    return Err(format!("Target VM ID {tid} is already used by {owner}"));
-                }
+        let new_id = opts.target_id.unwrap_or(orig_id);
+        if crate::kvm::read_running_pid(new_id).is_some() {
+            let _ = fs::remove_dir_all(&stage);
+            return Err(format!("Stop running VM {new_id} before restoring over it"));
+        }
+        if !opts.force.unwrap_or(false) {
+            if let Some(owner) = crate::kvm::guest_id_in_use(new_id) {
+                let _ = fs::remove_dir_all(&stage);
+                return Err(format!("Target VM ID {new_id} is already used by {owner} (enable force overwrite or choose another ID)"));
             }
-            tid
-        } else {
-            orig_id
-        };
+        }
         if let Some(n) = opts.target_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             cfg.name = n.to_string();
         }
@@ -940,24 +969,53 @@ pub async fn restore_backup_opts_ext(
             let _ = fs::create_dir_all(par);
         }
         if src_primary.exists() {
-            cfg.volume_uri.clear();
-            if fs::rename(&src_primary, &dst_primary).is_err() {
-                fs::copy(&src_primary, &dst_primary).map_err(|e| format!("copy primary disk failed: {e}"))?;
+            if let Some(blk_uri) = crate::storage_pools::provision_block_volume(&dst_storage, &format!("vm-{new_id}-disk-0"), cfg.disk_gb.max(1))? {
+                let conv = tokio::process::Command::new("qemu-img")
+                    .args(["convert", "-O", "raw", &src_primary.to_string_lossy(), &blk_uri])
+                    .output()
+                    .await
+                    .map_err(|e| format!("restore primary block volume failed: {e}"))?;
+                if !conv.status.success() {
+                    crate::storage_pools::destroy_block_volume(&blk_uri);
+                    let _ = fs::remove_dir_all(&stage);
+                    return Err(String::from_utf8_lossy(&conv.stderr).trim().to_string());
+                }
+                cfg.volume_uri = blk_uri;
+            } else {
+                cfg.volume_uri.clear();
+                if fs::rename(&src_primary, &dst_primary).is_err() {
+                    fs::copy(&src_primary, &dst_primary).map_err(|e| format!("copy primary disk failed: {e}"))?;
+                }
             }
         }
-        for (z_idx, _) in cfg.extra_disks.iter().enumerate() {
+        for (z_idx, sz_gb) in cfg.extra_disks.clone().into_iter().enumerate() {
             let d_idx = z_idx + 1;
             let src_ext = stage.join(format!("images/vm-{orig_id}-disk-{d_idx}.qcow2"));
             if src_ext.exists() {
-                let dst_ext = crate::kvm::vm_extra_disk_path_for(new_id, d_idx, &dst_storage);
-                if let Some(par) = dst_ext.parent() {
-                    let _ = fs::create_dir_all(par);
-                }
-                if fs::rename(&src_ext, &dst_ext).is_err() {
-                    let _ = fs::copy(&src_ext, &dst_ext);
-                }
-                if let Some(m) = cfg.extra_disk_meta.get_mut(z_idx) {
-                    m.volume_uri.clear();
+                if let Some(blk_uri) = crate::storage_pools::provision_block_volume(&dst_storage, &format!("vm-{new_id}-disk-{d_idx}"), sz_gb.max(1))? {
+                    let conv = tokio::process::Command::new("qemu-img")
+                        .args(["convert", "-O", "raw", &src_ext.to_string_lossy(), &blk_uri])
+                        .output()
+                        .await
+                        .map_err(|e| format!("restore extra block volume failed: {e}"))?;
+                    if conv.status.success() {
+                        if let Some(m) = cfg.extra_disk_meta.get_mut(z_idx) {
+                            m.volume_uri = blk_uri;
+                        }
+                    } else {
+                        crate::storage_pools::destroy_block_volume(&blk_uri);
+                    }
+                } else {
+                    let dst_ext = crate::kvm::vm_extra_disk_path_for(new_id, d_idx, &dst_storage);
+                    if let Some(par) = dst_ext.parent() {
+                        let _ = fs::create_dir_all(par);
+                    }
+                    if fs::rename(&src_ext, &dst_ext).is_err() {
+                        let _ = fs::copy(&src_ext, &dst_ext);
+                    }
+                    if let Some(m) = cfg.extra_disk_meta.get_mut(z_idx) {
+                        m.volume_uri.clear();
+                    }
                 }
             }
             if let Some(m) = cfg.extra_disk_meta.get_mut(z_idx) {
@@ -1084,13 +1142,27 @@ pub async fn restore_backup_opts_ext(
         .unwrap_or_default();
     let _ = fs::remove_dir_all(target_extract_dir.join("etc/vzdump"));
 
-    // Shift rootfs UIDs by +100000 when restoring an unprivileged LXC vzdump archive
+    // Shift rootfs UIDs by +100000 only if not already unprivileged-shifted (< 100000)
     let is_unpriv_pct = pct_raw.lines().any(|l| {
         let t = l.trim();
         t == "unprivileged: 1" || t.starts_with("lxc.idmap")
     });
     if is_unpriv_pct {
-        crate::lxc::shift_dir_uids(&target_extract_dir, 100_000);
+        #[cfg(unix)]
+        let needs_shift = {
+            use std::os::unix::fs::MetadataExt;
+            let probe = if target_extract_dir.join("etc").exists() {
+                target_extract_dir.join("etc")
+            } else {
+                target_extract_dir.clone()
+            };
+            fs::metadata(&probe).map(|m| m.uid() < 100_000).unwrap_or(true)
+        };
+        #[cfg(not(unix))]
+        let needs_shift = true;
+        if needs_shift {
+            crate::lxc::shift_dir_uids(&target_extract_dir, 100_000);
+        }
     }
 
     // Extract pct.conf mp0..mp7 directories into separate allocated .raw loop volumes before packing rootfs
@@ -1451,7 +1523,8 @@ pub fn build_lxc_config_from_pct(ct_name: &str, pct_conf: &str) -> String {
                                     tag_v = Some(tg);
                                 }
                             }
-                            extra_nets.push(format!("lxc.net.{idx}.type = veth\nlxc.net.{idx}.name = {iface}\nlxc.net.{idx}.link = {br}\nlxc.net.{idx}.flags = up"));
+                            let veth_id = ctid_hint.unwrap_or(100);
+                            extra_nets.push(format!("lxc.net.{idx}.type = veth\nlxc.net.{idx}.name = {iface}\nlxc.net.{idx}.link = {br}\nlxc.net.{idx}.flags = up\nlxc.net.{idx}.veth.pair = veth{veth_id}i{idx}"));
                             if let Some(ip) = ip4 { extra_nets.push(format!("lxc.net.{idx}.ipv4.address = {ip}")); }
                             if let Some(gw) = gw4 { extra_nets.push(format!("lxc.net.{idx}.ipv4.gateway = {gw}")); }
                             if let Some(mac) = hw { extra_nets.push(format!("lxc.net.{idx}.hwaddr = {mac}")); }
@@ -1581,7 +1654,7 @@ pub fn build_lxc_config_from_pct(ct_name: &str, pct_conf: &str) -> String {
         cfg.push_str("lxc.apparmor.allow_nesting = 1\n");
     }
     if keyctl {
-        cfg.push_str("lxc.seccomp.profile =\n");
+        cfg.push_str("# cero-features-keyctl: 1\n");
     }
     if fuse {
         cfg.push_str("lxc.cgroup2.devices.allow = c 10:229 rwm\nlxc.mount.entry = /dev/fuse dev/fuse none bind,optional,create=file\n");
@@ -1968,11 +2041,14 @@ async fn execute_schedule(sched: &BackupSchedule, rcfg: &RemoteBackupConfig) -> 
     for mut f in created_files {
         if rcfg.auto_encrypt && !rcfg.encryption_key.trim().is_empty() {
             if let Ok(enc) = encrypt_backup_in(st, &f).await {
+                let _ = delete_backup_in(st, &f);
                 f = enc;
             }
         }
         if rcfg.auto_sync {
-            let _ = sync_backup_to_remote(st, &f).await;
+            if let Err(e) = sync_backup_to_remote(st, &f).await {
+                errors.push(format!("Remote sync {f}: {e}"));
+            }
         }
     }
     if crate::system::get_notification_config().notify_on_backup {
@@ -2362,6 +2438,7 @@ fn parse_vma_qemu_conf(vmid: u32, filename: &str, conf: &str, disk_bytes: u64) -
         localtime: false,
         extra_disk_meta: Vec::new(),
         hookscript: String::new(),
+        pending_orig: None,
     }
 }
 
@@ -2437,6 +2514,9 @@ pub async fn sync_backup_to_remote(storage: Option<&str>, name: &str) -> Result<
     let src = backups_dir_for(storage).join(&clean);
     if !src.exists() {
         return Err(format!("Backup '{clean}' not found"));
+    }
+    if cfg.bucket_or_path.trim().starts_with('-') || cfg.endpoint.trim().starts_with('-') {
+        return Err("Remote backup bucket/path/endpoint cannot start with '-'".into());
     }
     match cfg.kind.as_str() {
         "s3" => {

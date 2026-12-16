@@ -5,12 +5,6 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Cero VE</title>
     <link rel="icon" type="image/png" href="/assets/logo.png" />
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link
-      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&display=swap"
-      rel="stylesheet"
-    />
     <link rel="stylesheet" href="/assets/app.css" />
   </head>
   <body>
@@ -83,6 +77,7 @@
               <option value="folder">Folder View</option>
               <option value="storage">Storage View</option>
               <option value="pool">Pool View</option>
+              <option value="tag">Tag View</option>
             </select>
             <button type="button" class="icon-btn mobile-only" id="close-tree-btn" aria-label="Close">&times;</button>
           </div>
@@ -417,6 +412,7 @@
             <button type="button" class="btn-secondary btn-sm" id="vnc-cad-btn">Ctrl+Alt+Del</button>
             <button type="button" class="btn-secondary btn-sm" id="vnc-clip-btn">Clipboard</button>
             <button type="button" class="btn-secondary btn-sm" id="vnc-scale-btn">Scale</button>
+            <button type="button" class="btn-secondary btn-sm" id="vnc-popout-btn">Pop-out</button>
             <button type="button" class="btn-secondary btn-sm" id="vnc-fs-btn">Fullscreen</button>
             <button type="button" class="icon-btn" id="vnc-close-btn" aria-label="Close">&times;</button>
           </div>
@@ -476,7 +472,7 @@
           <button type="button" class="icon-btn" data-close-modal="bulk-modal" aria-label="Close">&times;</button>
         </div>
         <div class="field-row">
-          <div class="field-group"><label for="bm-action">Action</label><select id="bm-action" name="action"><option value="start">Bulk Start</option><option value="shutdown">Bulk Shutdown</option><option value="stop">Bulk Stop (Force)</option><option value="backup">Bulk Backup (zstd)</option><option value="migrate">Bulk Migrate</option></select></div>
+          <div class="field-group"><label for="bm-action">Action</label><select id="bm-action" name="action"><option value="start">Bulk Start</option><option value="shutdown">Bulk Shutdown</option><option value="stop">Bulk Stop (Force)</option><option value="reboot">Bulk Restart / Reboot</option><option value="pause">Bulk Suspend / Pause</option><option value="resume">Bulk Resume</option><option value="backup">Bulk Backup (zstd)</option><option value="migrate">Bulk Migrate</option></select></div>
           <div class="field-group" id="bm-target-wrap" hidden><label for="bm-target">Target Cluster Peer</label><select id="bm-target" name="target_node"></select></div>
         </div>
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
@@ -609,6 +605,26 @@
           <button type="button" class="btn-secondary" data-close-modal="fw-edit-modal">Cancel</button>
           <div class="spacer"></div>
           <button type="submit" class="btn-primary">Save Rule</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- Reusable Confirm / Prompt / Alert Dialog (Replaces native window dialogs) -->
+    <dialog class="modal" id="cero-dialog" aria-labelledby="cero-dialog-title">
+      <form method="dialog" class="modal-card" id="cero-dialog-form">
+        <div class="modal-header">
+          <h2 id="cero-dialog-title">Confirm</h2>
+          <button type="button" class="icon-btn" id="cero-dialog-x" aria-label="Close">&times;</button>
+        </div>
+        <p id="cero-dialog-msg" style="margin:0;white-space:pre-wrap;"></p>
+        <div class="field-group" id="cero-dialog-input-wrap" hidden>
+          <label for="cero-dialog-input" id="cero-dialog-input-lbl">Value</label>
+          <input id="cero-dialog-input" type="text" autocomplete="off" />
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn-secondary" id="cero-dialog-cancel">Cancel</button>
+          <div class="spacer"></div>
+          <button type="submit" class="btn-primary" id="cero-dialog-ok">OK</button>
         </div>
       </form>
     </dialog>

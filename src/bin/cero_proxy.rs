@@ -27,6 +27,7 @@ async fn main() {
 
     let daemon_addr = env::var("CERO_DAEMON_ADDR").unwrap_or_else(|_| "127.0.0.1:85".into());
     let tls_enabled = env::var("CERO_PROXY_TLS").map(|v| v != "0").unwrap_or(true);
+    let allow_http = env::var("CERO_PROXY_ALLOW_HTTP").map(|v| v == "1").unwrap_or(false);
     let cert_path = env::var("CERO_TLS_CERT").unwrap_or_else(|_| DEFAULT_CERT.into());
     let key_path = env::var("CERO_TLS_KEY").unwrap_or_else(|_| DEFAULT_KEY.into());
 
@@ -47,7 +48,7 @@ async fn main() {
     );
 
     loop {
-        let Ok((stream, _)) = listener.accept().await else {
+        let Ok((stream, peer_addr)) = listener.accept().await else {
             continue;
         };
         let target = daemon_addr.clone();
@@ -64,13 +65,15 @@ async fn main() {
                 {
                     if first[0] == 0x16 {
                         if let Ok(tls_stream) = acc.accept(stream).await {
-                            handle_stream(tls_stream, &target).await;
+                            handle_stream(tls_stream, &target, peer_addr, true, false).await;
                         }
                         return;
                     }
                 }
+                handle_stream(stream, &target, peer_addr, false, !allow_http && !peer_addr.ip().is_loopback()).await;
+                return;
             }
-            handle_stream(stream, &target).await;
+            handle_stream(stream, &target, peer_addr, false, false).await;
         });
     }
 }
@@ -88,6 +91,7 @@ fn load_tls_acceptor(cert_path: &str, key_path: &str) -> Result<TlsAcceptor, Str
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "No private key found in PEM".to_string())?;
 
+    #[allow(deprecated)]
     let cfg = ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(certs, key)
@@ -95,12 +99,12 @@ fn load_tls_acceptor(cert_path: &str, key_path: &str) -> Result<TlsAcceptor, Str
     Ok(TlsAcceptor::from(Arc::new(cfg)))
 }
 
-async fn handle_stream<S>(mut client: S, target: &str)
+async fn handle_stream<S>(mut client: S, target: &str, peer_addr: SocketAddr, is_tls: bool, redirect_https: bool)
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let mut buf = [0u8; 4096];
-    let Ok(n) = client.read(&mut buf).await else {
+    let Ok(Ok(n)) = tokio::time::timeout(std::time::Duration::from_secs(15), client.read(&mut buf)).await else {
         return;
     };
     if n == 0 {
@@ -109,6 +113,26 @@ where
 
     let head = String::from_utf8_lossy(&buf[..n]);
     let first_line = head.lines().next().unwrap_or("");
+
+    if redirect_https && !is_tls {
+        let uri = first_line.split_whitespace().nth(1).unwrap_or("/");
+        let host = head
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim().eq_ignore_ascii_case("host").then(|| v.trim())
+            })
+            .filter(|h| !h.is_empty() && !h.chars().any(|c| c.is_ascii_control() || c.is_whitespace()));
+        if let Some(h) = host {
+            let clean_uri: String = uri.chars().filter(|c| !c.is_ascii_control()).collect();
+            let resp = format!(
+                "HTTP/1.1 301 Moved Permanently\r\nLocation: https://{h}{clean_uri}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = client.write_all(resp.as_bytes()).await;
+            let _ = client.shutdown().await;
+            return;
+        }
+    }
 
     // Serve embedded static UI directly from non-root cero-proxy (no-cache so updates apply instantly)
     if let Some((ct, body)) = match_static_asset(first_line) {
@@ -122,10 +146,14 @@ where
         return;
     }
 
+    let proto = if is_tls { "https" } else { "http" };
+    let peer_ip = peer_addr.ip().to_string();
+    let forward_buf = inject_forwarded_headers(&buf[..n], &peer_ip, proto);
+
     // Transparently splice HTTP API, streaming ISO uploads, and WebSockets to cero-daemon
     match TcpStream::connect(target).await {
         Ok(mut upstream) => {
-            if upstream.write_all(&buf[..n]).await.is_err() {
+            if upstream.write_all(&forward_buf).await.is_err() {
                 return;
             }
             let _ = copy_bidirectional(&mut client, &mut upstream).await;
@@ -138,6 +166,18 @@ where
             );
             let _ = client.write_all(resp.as_bytes()).await;
         }
+    }
+}
+
+fn inject_forwarded_headers(raw: &[u8], peer_ip: &str, proto: &str) -> Vec<u8> {
+    if let Some(pos) = raw.windows(2).position(|w| w == b"\r\n") {
+        let mut out = Vec::with_capacity(raw.len() + 64);
+        out.extend_from_slice(&raw[..pos]);
+        out.extend_from_slice(format!("\r\nX-Forwarded-For: {peer_ip}\r\nX-Forwarded-Proto: {proto}").as_bytes());
+        out.extend_from_slice(&raw[pos..]);
+        out
+    } else {
+        raw.to_vec()
     }
 }
 

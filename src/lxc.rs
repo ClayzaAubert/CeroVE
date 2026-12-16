@@ -576,7 +576,7 @@ pub fn parse_ct_extended_meta_from_str(cfg: &str) -> (bool, bool, bool, String, 
         if let Some((k, v)) = t.split_once('=') {
             let k = k.trim();
             let v = v.trim();
-            if k == "lxc.seccomp.profile" && v.is_empty() {
+            if k == "lxc.seccomp.profile" && (v.is_empty() || v == "/etc/cero-ve/seccomp-keyctl.conf") {
                 keyctl = true;
             } else if k == "lxc.mount.entry" && v.starts_with("/dev/fuse") {
                 fuse = true;
@@ -1807,7 +1807,12 @@ pub fn update_container(name: &str, req: UpdateContainerRequest) -> Result<(), S
     if let Some(kctl) = req.features_keyctl {
         lines.retain(|l| !l.trim().starts_with("lxc.seccomp.profile"));
         if kctl {
-            lines.push("lxc.seccomp.profile =".into());
+            if let Some(prof) = ensure_seccomp_keyctl_profile() {
+                lines.push(format!("lxc.seccomp.profile = {prof}"));
+            } else {
+                // Keep default seccomp intact rather than disabling syscall filtering entirely.
+                lines.push("# cero-features-keyctl: requested".into());
+            }
         }
     }
     if let Some(fuse_en) = req.features_fuse {
@@ -1820,8 +1825,8 @@ pub fn update_container(name: &str, req: UpdateContainerRequest) -> Result<(), S
     if let Some(mknod_en) = req.features_mknod {
         lines.retain(|l| !l.trim().starts_with("# cero-features-mknod:") && !l.trim().starts_with("lxc.cap.keep = mknod"));
         if mknod_en {
+            // Track intent only; never grant raw mknod capability via lxc.cap.keep.
             lines.push("# cero-features-mknod: 1".into());
-            lines.push("lxc.cap.keep = mknod".into());
         }
     }
     if let Some(ref fm) = req.features_mount {
@@ -1830,11 +1835,16 @@ pub fn update_container(name: &str, req: UpdateContainerRequest) -> Result<(), S
             .map(str::trim)
             .filter(|s| matches!(*s, "nfs" | "cifs"))
             .collect();
-        lines.retain(|l| !l.trim().starts_with("# cero-features-mount:"));
+        lines.retain(|l| {
+            let t = l.trim();
+            !t.starts_with("# cero-features-mount:")
+                && !(t.starts_with("lxc.apparmor.raw") && t.contains("mount fstype="))
+                && t != "lxc.apparmor.profile = unconfined"
+        });
         if !allowed.is_empty() {
             lines.push(format!("# cero-features-mount: {}", allowed.join(",")));
-            if !lines.iter().any(|l| l.trim().starts_with("lxc.apparmor.profile")) {
-                lines.push("lxc.apparmor.profile = unconfined".into());
+            for fstype in &allowed {
+                lines.push(format!("lxc.apparmor.raw = mount fstype={fstype},"));
             }
         }
     }
@@ -1854,15 +1864,12 @@ pub fn update_container(name: &str, req: UpdateContainerRequest) -> Result<(), S
         lines.retain(|l| !l.trim().starts_with("lxc.cgroup2.io.max"));
         if mbps > 0 {
             let bps = mbps.min(100_000) * 1_048_576;
-            // Detect root block device major:minor (fallback 8:0)
-            let dev_mm = fs::read_to_string("/proc/self/mountinfo")
-                .ok()
-                .and_then(|s| {
-                    s.lines()
-                        .find(|l| l.split_whitespace().nth(4) == Some("/"))
-                        .and_then(|l| l.split_whitespace().nth(2).map(String::from))
-                })
-                .unwrap_or_else(|| "8:0".into());
+            let rootfs = lines
+                .iter()
+                .find_map(|l| l.trim().strip_prefix("lxc.rootfs.path"))
+                .and_then(|r| r.split_once('=').map(|(_, v)| v.trim().strip_prefix("loop:").or_else(|| v.trim().strip_prefix("dir:")).unwrap_or(v.trim())))
+                .unwrap_or("/");
+            let dev_mm = resolve_mount_maj_min(rootfs).unwrap_or_else(|| "8:0".into());
             lines.push(format!("lxc.cgroup2.io.max = {dev_mm} rbps={bps} wbps={bps}"));
         }
     }
@@ -2422,6 +2429,28 @@ pub fn resize_ct_volume_opts(
     let exact = mode.eq_ignore_ascii_case("set");
 
     let (_, _, _, _, _, _, _, _, _, _, _, _, _, rootfs_path) = read_ct_config_meta(&clean);
+
+    // Native ZFS subvol resize via zfs refquota when rootfs sits on a ZFS dataset.
+    if !rootfs_path.ends_with(".raw") {
+        if let Some(zfs_ds) = zfs_dataset_for_mountpoint(&rootfs_path) {
+            let cur_gb = read_ct_disk_usage(&rootfs_path).0.max(1);
+            let used_gb = cached_dir_usage_bytes(&rootfs_path)
+                .unwrap_or(0)
+                .div_ceil(1024 * 1024 * 1024)
+                .max(1);
+            let target_gb = compute_ct_target_gb(cur_gb, used_gb, size_gb, exact, false)?;
+            let out = Command::new("zfs")
+                .args(["set", &format!("refquota={target_gb}G"), &zfs_ds])
+                .output()
+                .map_err(|e| format!("zfs set refquota failed: {e}"))?;
+            if !out.status.success() {
+                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+            }
+            return Ok(format!(
+                "Resized ZFS subvol '{zfs_ds}' for CT '{clean}' to {target_gb} GiB"
+            ));
+        }
+    }
 
     // If CT currently uses directory rootfs (e.g. older restore), convert to a resizable .raw loop image when stopped
     if !rootfs_path.ends_with(".raw") {
@@ -3009,6 +3038,9 @@ pub fn move_ct_volume_opts(
 
 pub fn convert_ct_to_template(name: &str) -> Result<String, String> {
     let clean = sanitize_tag(name)?;
+    if is_ct_running_live(&clean) {
+        return Err(format!("Stop CT '{clean}' before converting it to a template"));
+    }
     let cfg_path = format!("/var/lib/lxc/{clean}/config");
     let mut cfg = fs::read_to_string(&cfg_path).map_err(|_| format!("Container '{clean}' not found"))?;
     if !cfg.lines().any(|l| l.trim() == "# cero-template") {
@@ -3125,22 +3157,29 @@ pub fn container_action(name: &str, action: &str) -> Result<(), String> {
         _ => return Err("Unsupported container action".into()),
     };
 
-    let (destroy_ctid, destroy_files): (Option<u32>, Vec<String>) = if action == "destroy" {
+    let (destroy_ctid, destroy_files, destroy_zfs): (Option<u32>, Vec<String>, Vec<String>) = if action == "destroy" {
         let (cid_opt, _, _, _, _, _, _, _, _, mounts, _, _, _, rpath) = read_ct_config_meta(&clean);
         let mut files = Vec::new();
+        let mut zfs_datasets = Vec::new();
         if rpath.ends_with(".raw") {
             files.push(rpath);
+        } else if let Some(ds) = zfs_dataset_for_mountpoint(&rpath) {
+            zfs_datasets.push(ds);
         }
         for m in mounts {
             if let Some(src) = m.split_whitespace().next() {
                 if src.starts_with('/') && src.ends_with(".raw") && src.contains("-mp") {
                     files.push(src.to_string());
+                } else if src.starts_with('/') {
+                    if let Some(ds) = zfs_dataset_for_mountpoint(src) {
+                        zfs_datasets.push(ds);
+                    }
                 }
             }
         }
-        (cid_opt, files)
+        (cid_opt, files, zfs_datasets)
     } else {
-        (None, Vec::new())
+        (None, Vec::new(), Vec::new())
     };
 
     if action == "stop" || action == "kill" {
@@ -3174,7 +3213,7 @@ pub fn container_action(name: &str, action: &str) -> Result<(), String> {
         wait_loop_detached(&rpath);
         let _ = crate::kvm::run_guest_hookscript(&hook, &clean, "post-stop");
     }
-    if action == "start" {
+    if action == "start" || action == "reboot" {
         let _ = crate::kvm::run_guest_hookscript(&hook, &clean, "post-start");
         let (ctid_opt, _, _, _, bridge, _, _, _, _, _, _, _, _, _) = read_ct_config_meta(&clean);
         let (vlan, rate_mbps, _) = read_ct_net_extras(&clean);
@@ -3242,6 +3281,9 @@ pub fn container_action(name: &str, action: &str) -> Result<(), String> {
     }
     for img in destroy_files {
         let _ = fs::remove_file(img);
+    }
+    for ds in destroy_zfs {
+        let _ = Command::new("zfs").args(["destroy", "-r", &ds]).status();
     }
     if action == "destroy" {
         let _ = fs::remove_dir_all(ct_snaps_dir(&clean));
@@ -3864,6 +3906,75 @@ pub async fn download_lxc_template_in(storage: Option<&str>, dist: &str, release
     Ok(dest.to_string_lossy().to_string())
 }
 
+fn ensure_seccomp_keyctl_profile() -> Option<String> {
+    let dst = "/etc/cero-ve/seccomp-keyctl.conf";
+    let src = "/usr/share/lxc/config/common.seccomp";
+    if let Ok(raw) = fs::read_to_string(src) {
+        let filtered: Vec<&str> = raw
+            .lines()
+            .filter(|l| {
+                let first = l.split_whitespace().next().unwrap_or("");
+                first != "keyctl"
+            })
+            .collect();
+        let _ = fs::create_dir_all("/etc/cero-ve");
+        if fs::write(dst, format!("{}\n", filtered.join("\n"))).is_ok() {
+            return Some(dst.into());
+        }
+    }
+    Path::new(dst).exists().then(|| dst.into())
+}
+
+fn resolve_mount_maj_min(target_path: &str) -> Option<String> {
+    let mountinfo = fs::read_to_string("/proc/self/mountinfo").ok()?;
+    let mut best_len = 0usize;
+    let mut best_mm = None;
+    for line in mountinfo.lines() {
+        let mut cols = line.split_whitespace();
+        let _id = cols.next()?;
+        let _parent = cols.next()?;
+        let maj_min = cols.next()?;
+        let _root = cols.next()?;
+        let mp = cols.next()?;
+        let matches = mp == "/"
+            || target_path == mp
+            || target_path.starts_with(&format!("{}/", mp.trim_end_matches('/')));
+        if matches && mp.len() >= best_len {
+            best_len = mp.len();
+            best_mm = Some(maj_min.to_string());
+        }
+    }
+    best_mm
+}
+
+pub(crate) fn parse_zfs_dataset_mountpoint(tsv: &str, mp: &str) -> Option<String> {
+    let target = mp.trim().trim_end_matches('/');
+    if target.is_empty() {
+        return None;
+    }
+    tsv.lines().find_map(|line| {
+        let (ds, mnt) = line.split_once('\t')?;
+        let ds = ds.trim();
+        let mnt = mnt.trim().trim_end_matches('/');
+        if !ds.is_empty() && !mnt.is_empty() && mnt != "none" && mnt != "-" && mnt == target {
+            Some(ds.to_string())
+        } else {
+            None
+        }
+    })
+}
+
+fn zfs_dataset_for_mountpoint(mp: &str) -> Option<String> {
+    let out = Command::new("zfs")
+        .args(["list", "-H", "-o", "name,mountpoint"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_zfs_dataset_mountpoint(&String::from_utf8_lossy(&out.stdout), mp)
+}
+
 fn ct_snaps_dir(clean: &str) -> std::path::PathBuf {
     Path::new(DATA_ROOT).join("snapshots").join(format!("ct-{clean}"))
 }
@@ -3873,6 +3984,26 @@ pub fn list_ct_snapshots(name: &str) -> Vec<String> {
         return Vec::new();
     };
     let mut snaps = Vec::new();
+    let (_, _, _, _, _, _, _, _, _, _, _, _, _, rootfs_path) = read_ct_config_meta(&clean);
+    if !rootfs_path.ends_with(".raw") {
+        if let Some(ds) = zfs_dataset_for_mountpoint(&rootfs_path) {
+            if let Ok(out) = Command::new("zfs")
+                .args(["list", "-H", "-t", "snapshot", "-o", "name,used", &ds])
+                .output()
+            {
+                if out.status.success() {
+                    for l in String::from_utf8_lossy(&out.stdout).lines() {
+                        let mut parts = l.split('\t');
+                        if let (Some(full), Some(used)) = (parts.next(), parts.next()) {
+                            if let Some((_, sid)) = full.trim().split_once('@') {
+                                snaps.push(format!("{sid} (ZFS {})", used.trim()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     let sdir = ct_snaps_dir(&clean);
     if let Ok(entries) = fs::read_dir(&sdir) {
         let mut dirs: Vec<(u64, String, u64)> = Vec::new();
@@ -3912,6 +4043,22 @@ pub fn create_ct_snapshot(name: &str) -> Result<(), String> {
 pub fn create_ct_snapshot_named(name: &str, snap_name: Option<&str>) -> Result<(), String> {
     let clean = sanitize_tag(name)?;
     let (_, _, _, _, _, _, _, _, _, _, _, _, _, rootfs_path) = read_ct_config_meta(&clean);
+    if !rootfs_path.ends_with(".raw") {
+        if let Some(ds) = zfs_dataset_for_mountpoint(&rootfs_path) {
+            let sid = match snap_name.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(raw) => sanitize_tag(raw)?,
+                None => format!("snap{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)),
+            };
+            let out = Command::new("zfs")
+                .args(["snapshot", &format!("{ds}@{sid}")])
+                .output()
+                .map_err(|e| format!("zfs snapshot failed: {e}"))?;
+            if !out.status.success() {
+                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+            }
+            return Ok(());
+        }
+    }
     if rootfs_path.ends_with(".raw") && Path::new(&rootfs_path).exists() {
         let sroot = ct_snaps_dir(&clean);
         fs::create_dir_all(&sroot).map_err(|e| e.to_string())?;
@@ -3994,6 +4141,18 @@ pub fn create_ct_snapshot_named(name: &str, snap_name: Option<&str>) -> Result<(
 pub fn delete_ct_snapshot(name: &str, snap_id: &str) -> Result<(), String> {
     let clean = sanitize_tag(name)?;
     let sid = sanitize_tag(snap_id)?;
+    let (_, _, _, _, _, _, _, _, _, _, _, _, _, rootfs_path) = read_ct_config_meta(&clean);
+    if !rootfs_path.ends_with(".raw") {
+        if let Some(ds) = zfs_dataset_for_mountpoint(&rootfs_path) {
+            let out = Command::new("zfs")
+                .args(["destroy", &format!("{ds}@{sid}")])
+                .output()
+                .map_err(|e| format!("zfs destroy snapshot failed: {e}"))?;
+            if out.status.success() {
+                return Ok(());
+            }
+        }
+    }
     let sdir = ct_snaps_dir(&clean).join(&sid);
     if sdir.exists() {
         fs::remove_dir_all(&sdir).map_err(|e| format!("Failed removing CT snapshot '{sid}': {e}"))?;
@@ -4015,6 +4174,19 @@ pub fn rollback_ct_snapshot(name: &str, snap_id: &str) -> Result<String, String>
     if find_ct_pid(&clean).is_some() {
         let _ = Command::new("lxc-stop").args(["-n", &clean, "-k"]).status();
     }
+    let (_, _, _, _, _, _, _, _, _, _, _, _, _, cur_rootfs_path) = read_ct_config_meta(&clean);
+    wait_loop_detached(&cur_rootfs_path);
+    if !cur_rootfs_path.ends_with(".raw") {
+        if let Some(ds) = zfs_dataset_for_mountpoint(&cur_rootfs_path) {
+            let out = Command::new("zfs")
+                .args(["rollback", "-r", &format!("{ds}@{sid}")])
+                .output()
+                .map_err(|e| format!("zfs rollback failed: {e}"))?;
+            if out.status.success() {
+                return Ok(format!("Rolled back CT '{clean}' to ZFS snapshot '{sid}'"));
+            }
+        }
+    }
     let sdir = ct_snaps_dir(&clean).join(&sid);
     let snap_raw = sdir.join("rootfs.raw");
     if snap_raw.is_file() {
@@ -4033,11 +4205,11 @@ pub fn rollback_ct_snapshot(name: &str, snap_id: &str) -> Result<String, String>
         } else {
             None
         };
-        let (_, _, _, _, _, _, _, _, _, _, _, _, _, cur_rootfs_path) = read_ct_config_meta(&clean);
         let rootfs_path = snap_rootfs_path.unwrap_or(cur_rootfs_path);
         if !rootfs_path.ends_with(".raw") {
             return Err(format!("CT '{clean}' rootfs is not a .raw image ({rootfs_path})"));
         }
+        wait_loop_detached(&rootfs_path);
         if let Some(p) = Path::new(&rootfs_path).parent() {
             let _ = fs::create_dir_all(p);
         }

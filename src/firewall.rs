@@ -67,6 +67,58 @@ pub fn list_rules() -> Vec<FirewallRule> {
         .unwrap_or_default()
 }
 
+fn is_valid_fw_addr_or_ref(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("any") {
+        return true;
+    }
+    if let Some(ipset) = t.strip_prefix('+') {
+        return crate::kvm::sanitize_tag(ipset).is_ok();
+    }
+    if t.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    if let Some((ip_s, mask_s)) = t.split_once('/') {
+        if let (Ok(ip), Ok(mask)) = (ip_s.parse::<std::net::IpAddr>(), mask_s.parse::<u8>()) {
+            return match ip {
+                std::net::IpAddr::V4(_) => mask <= 32,
+                std::net::IpAddr::V6(_) => mask <= 128,
+            };
+        }
+    }
+    crate::kvm::sanitize_tag(t).is_ok()
+}
+
+fn is_valid_fw_ports(s: &str) -> bool {
+    let t: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+    if t.is_empty() || t.eq_ignore_ascii_case("any") {
+        return true;
+    }
+    t.split(',').all(|part| {
+        if let Some((a, b)) = part.split_once('-') {
+            matches!((a.parse::<u16>(), b.parse::<u16>()), (Ok(x), Ok(y)) if x > 0 && x <= y)
+        } else {
+            matches!(part.parse::<u16>(), Ok(x) if x > 0)
+        }
+    })
+}
+
+fn is_strict_ip_or_cidr(s: &str) -> bool {
+    let t = s.trim();
+    if t.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    if let Some((ip_s, mask_s)) = t.split_once('/') {
+        if let (Ok(ip), Ok(mask)) = (ip_s.parse::<std::net::IpAddr>(), mask_s.parse::<u8>()) {
+            return match ip {
+                std::net::IpAddr::V4(_) => mask <= 32,
+                std::net::IpAddr::V6(_) => mask <= 128,
+            };
+        }
+    }
+    false
+}
+
 pub fn add_rule(req: AddFirewallRuleRequest) -> Result<Vec<FirewallRule>, String> {
     ensure_dirs()?;
     let dir = match req.direction.to_lowercase().as_str() {
@@ -110,6 +162,25 @@ pub fn add_rule(req: AddFirewallRuleRequest) -> Result<Vec<FirewallRule>, String
         .as_deref()
         .and_then(|g| crate::kvm::sanitize_tag(g).ok())
         .unwrap_or_default();
+    if !is_valid_fw_addr_or_ref(&target_ip) {
+        return Err("Invalid Dest/Target IP, CIDR, Alias, or +IPSet".into());
+    }
+    let src_ip = req.src_ip.unwrap_or_default().trim().to_string();
+    if !is_valid_fw_addr_or_ref(&src_ip) {
+        return Err("Invalid Source IP/CIDR".into());
+    }
+    let port = req.port.unwrap_or_else(|| "any".into()).trim().to_string();
+    if !is_valid_fw_ports(&port) {
+        return Err("Invalid destination port specification".into());
+    }
+    let src_port = req.src_port.unwrap_or_default().trim().to_string();
+    if !is_valid_fw_ports(&src_port) {
+        return Err("Invalid source port specification".into());
+    }
+    let log_level = req.log_level.unwrap_or_default().trim().to_ascii_lowercase();
+    if !log_level.is_empty() && !matches!(log_level.as_str(), "nolog" | "emerg" | "alert" | "crit" | "err" | "warning" | "notice" | "info" | "debug") {
+        return Err("Invalid firewall log_level".into());
+    }
     let macro_name = req
         .macro_name
         .as_deref()
@@ -127,10 +198,10 @@ pub fn add_rule(req: AddFirewallRuleRequest) -> Result<Vec<FirewallRule>, String
         direction: dir,
         action: act,
         protocol: proto,
-        port: req.port.unwrap_or_else(|| "any".into()),
-        src_ip: req.src_ip.unwrap_or_default().trim().to_string(),
-        src_port: req.src_port.unwrap_or_default().trim().to_string(),
-        log_level: req.log_level.unwrap_or_default().trim().to_string(),
+        port,
+        src_ip,
+        src_port,
+        log_level,
         comment: req.comment.unwrap_or_default(),
         enabled: true,
     });
@@ -207,16 +278,25 @@ pub fn update_rule(id: u32, req: UpdateFirewallRuleRequest) -> Result<Vec<Firewa
         }
     }
     if let Some(ref pt) = req.port {
-        rule.port = pt.trim().to_string();
+        let p = pt.trim();
+        if !is_valid_fw_ports(p) {
+            return Err("Invalid destination port specification".into());
+        }
+        rule.port = p.to_string();
     }
     if let Some(ref sip) = req.src_ip {
         let t = sip.trim();
-        if t.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '/' | '-' | '_' | '+')) {
-            rule.src_ip = t.to_string();
+        if !is_valid_fw_addr_or_ref(t) {
+            return Err("Invalid Source IP/CIDR".into());
         }
+        rule.src_ip = t.to_string();
     }
     if let Some(ref spt) = req.src_port {
-        rule.src_port = spt.trim().to_string();
+        let sp = spt.trim();
+        if !is_valid_fw_ports(sp) {
+            return Err("Invalid source port specification".into());
+        }
+        rule.src_port = sp.to_string();
     }
     if let Some(ref ll) = req.log_level {
         let l = ll.trim().to_ascii_lowercase();
@@ -463,14 +543,31 @@ pub fn render_nftables_ruleset_v3(
     let mut guest_chains: std::collections::BTreeMap<(bool, String, String, String), Vec<String>> = std::collections::BTreeMap::new();
 
     let mut out = format!(
-        "table inet cero_fw\ndelete table inet cero_fw\ntable bridge cero_fw_bridge\ndelete table bridge cero_fw_bridge\ntable inet cero_fw {{\n  chain input {{\n    type filter hook input priority 0; policy {policy_in_base};\n    iif \"lo\" accept\n    ct state established,related accept\n    tcp dport {{ 22, 8006 }} accept\n"
+        "table inet cero_fw\ndelete table inet cero_fw\ntable bridge cero_fw_bridge\ndelete table bridge cero_fw_bridge\ntable inet cero_fw {{\n  chain input {{\n    type filter hook input priority 0; policy {policy_in_base};\n    iif \"lo\" accept\n    ct state established,related accept\n"
     );
+    let mut blocks_mgmt_22 = false;
+    let mut blocks_mgmt_8006 = false;
     for raw in rules.iter().filter(|r| r.enabled && (r.scope == "datacenter" || r.scope == "node")) {
         for r in expand_rules(raw).into_iter().filter(|r| r.direction == "IN") {
-            for (addr_p, is_v6) in expand_addr_prefixes(&r.target_ip, "saddr", aliases, ipsets) {
+            let p_str = r.port.replace(' ', "");
+            let p_list: Vec<&str> = p_str.split(',').collect();
+            if p_list.contains(&"22") { blocks_mgmt_22 = true; }
+            if p_list.contains(&"8006") { blocks_mgmt_8006 = true; }
+            let dir_kw = if !r.src_ip.trim().is_empty() && !r.src_ip.trim().eq_ignore_ascii_case("any") { "daddr" } else { "saddr" };
+            for (addr_p, is_v6) in expand_addr_prefixes(&r.target_ip, dir_kw, aliases, ipsets) {
                 let any_addr = addr_p.is_empty();
                 out.push_str(&format_nft_rule(&r, &addr_p, any_addr, is_v6, log_drop));
             }
+        }
+    }
+    if !blocks_mgmt_22 && !blocks_mgmt_8006 {
+        out.push_str("    tcp dport { 22, 8006 } accept\n");
+    } else {
+        if !blocks_mgmt_22 {
+            out.push_str("    tcp dport 22 accept\n");
+        }
+        if !blocks_mgmt_8006 {
+            out.push_str("    tcp dport 8006 accept\n");
         }
     }
     if opts.policy_in == "REJECT" {
@@ -487,7 +584,13 @@ pub fn render_nftables_ruleset_v3(
             }
         }
         for r in expand_rules(raw) {
-            let dir_kw = if r.direction == "IN" { "saddr" } else { "daddr" };
+            let dir_kw = if !r.src_ip.trim().is_empty() && !r.src_ip.trim().eq_ignore_ascii_case("any") {
+                "daddr"
+            } else if r.direction == "IN" {
+                "saddr"
+            } else {
+                "daddr"
+            };
             let match_if: String = r.iface.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '*')).collect();
             let chain_if = match_if.replace('*', "all");
             let is_wild = match_if.contains('*');
@@ -506,39 +609,41 @@ pub fn render_nftables_ruleset_v3(
             }
         }
     }
-    let resolve_guest_net0_mac = |scope: &str| -> Option<(String, String)> {
+    let resolve_guest_macs = |scope: &str| -> Vec<(String, String)> {
+        let mut pairs = Vec::new();
         if let Some(vmid_s) = scope.strip_prefix("vm:") {
             if let Ok(vid) = vmid_s.parse::<u32>() {
                 if let Ok(cfg) = crate::kvm::get_vm_config(vid) {
-                    let mac = if cfg.mac_addr.is_empty() {
-                        crate::kvm::default_mac_for_id(vid, 0)
-                    } else {
-                        cfg.mac_addr
-                    };
-                    return Some((format!("tap{vid}i0"), mac));
+                    let mac0 = if cfg.mac_addr.is_empty() { crate::kvm::default_mac_for_id(vid, 0) } else { cfg.mac_addr };
+                    pairs.push((format!("tap{vid}i0"), mac0));
+                    for (idx, nic) in cfg.extra_nics.iter().enumerate() {
+                        let m = nic
+                            .split([';', ','])
+                            .find_map(|kv| kv.trim().strip_prefix("mac=").or_else(|| kv.trim().strip_prefix("hwaddr=")))
+                            .filter(|s| s.len() == 17)
+                            .map(String::from)
+                            .unwrap_or_else(|| crate::kvm::default_mac_for_id(vid, (idx + 1) as u8));
+                        pairs.push((format!("tap{vid}i{}", idx + 1), m));
+                    }
                 }
             }
         } else if let Some(ct_ref) = scope.strip_prefix("ct:") {
             if let Ok(cfg) = fs::read_to_string(format!("/var/lib/lxc/{ct_ref}/config")) {
-                let cid = cfg
-                    .lines()
-                    .find_map(|l| l.trim().strip_prefix("# cero-ctid:").map(|s| s.trim().to_string()))
-                    .filter(|s| s.chars().all(|c| c.is_ascii_digit()))?;
-                let mac = cfg
-                    .lines()
-                    .find_map(|l| {
-                        l.trim()
-                            .split_once('=')
-                            .filter(|(k, _)| k.trim() == "lxc.net.0.hwaddr")
-                            .map(|(_, v)| v.trim().to_string())
-                    })
-                    .unwrap_or_else(|| crate::kvm::default_mac_for_id(cid.parse().unwrap_or(100), 0));
-                if mac.len() == 17 {
-                    return Some((format!("veth{cid}i0"), mac));
+                if let Some(cid) = cfg.lines().find_map(|l| l.trim().strip_prefix("# cero-ctid:").map(|s| s.trim().to_string())).filter(|s| s.chars().all(|c| c.is_ascii_digit())) {
+                    for nic_idx in 0..8usize {
+                        let key = format!("lxc.net.{nic_idx}.hwaddr");
+                        if let Some(mac) = cfg.lines().find_map(|l| l.trim().split_once('=').filter(|(k, _)| k.trim() == key).map(|(_, v)| v.trim().to_string())) {
+                            if mac.len() == 17 {
+                                pairs.push((format!("veth{cid}i{nic_idx}"), mac));
+                            }
+                        } else if nic_idx == 0 {
+                            pairs.push((format!("veth{cid}i0"), crate::kvm::default_mac_for_id(cid.parse().unwrap_or(100), 0)));
+                        }
+                    }
                 }
             }
         }
-        None
+        pairs
     };
 
     for (scope, gopt) in guest_opts {
@@ -548,9 +653,9 @@ pub fn render_nftables_ruleset_v3(
         if let Some(match_if) = scope_iface_pattern(scope) {
             let chain_if = match_if.replace('*', "all");
             if gopt.macfilter {
-                if let Some((if0, mac0)) = resolve_guest_net0_mac(scope) {
-                    let entry = guest_chains.entry((true, match_if.clone(), chain_if.clone(), "out".into())).or_default();
-                    entry.insert(0, format!("    iifname \"{if0}\" ether saddr != {} drop\n", mac0.to_lowercase()));
+                let entry = guest_chains.entry((true, match_if.clone(), chain_if.clone(), "out".into())).or_default();
+                for (ifn, macn) in resolve_guest_macs(scope).into_iter().rev() {
+                    entry.insert(0, format!("    iifname \"{ifn}\" ether saddr != {} drop\n", macn.to_lowercase()));
                 }
             }
             if gopt.policy_in != "ACCEPT" {
@@ -637,14 +742,14 @@ fn format_nft_rule(r: &FirewallRule, prefix: &str, any_addr: bool, is_v6: bool, 
     let rule_log = r.log_level.trim();
     let log_active = if !rule_log.is_empty() { rule_log != "nolog" } else { log_drop && matches!(verdict.as_str(), "drop" | "reject") };
     let log_prefix = if log_active {
-        "limit rate 5/second log prefix \"cero_fw DROP: \" "
+        format!("limit rate 5/second log prefix \"cero_fw {}: \" ", verdict.to_uppercase())
     } else {
-        ""
+        String::new()
     };
     let port: String = r.port.chars().filter(|c| !c.is_whitespace()).collect();
     let sport: String = r.src_port.chars().filter(|c| !c.is_whitespace()).collect();
     let sip = r.src_ip.trim();
-    let sip_clause = if !sip.is_empty() && sip != "any" && sip.chars().all(|c| c.is_ascii_hexdigit() || matches!(c, '.' | ':' | '/')) {
+    let sip_clause = if is_strict_ip_or_cidr(sip) {
         if sip.contains(':') {
             if is_v6 || any_addr { format!("ip6 saddr {sip} ") } else { String::new() }
         } else if !is_v6 || any_addr {
@@ -1293,5 +1398,12 @@ mod tests {
         assert!(line.contains("tcp sport { 1024-65535 } "));
         assert!(line.contains("tcp dport { 443 } "));
         assert!(line.contains("log prefix "));
+
+        assert!(is_valid_fw_ports("22,80,8000-8010"));
+        assert!(!is_valid_fw_ports("80; rm -rf /"));
+        assert!(is_strict_ip_or_cidr("10.0.0.1/24"));
+        assert!(!is_strict_ip_or_cidr("10.0.0.999"));
+        let dual_line = format_nft_rule(&r, "iifname \"eth0\" ", false, false, false);
+        assert!(dual_line.contains("ip saddr 192.168.56.0/24"));
     }
 }

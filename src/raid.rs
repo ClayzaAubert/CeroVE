@@ -189,31 +189,7 @@ pub fn get_disk_detail(device: &str) -> Result<DiskDetailView, String> {
         },
     };
 
-    // Parse S.M.A.R.T JSON if smartctl is installed
-    let mut health = "Unknown".to_string();
-    let mut power_on_hours = None;
-    let mut temperature_c = None;
-    if let Ok(out) = Command::new("smartctl").args(["-j", "-a", &dev]).output() {
-        if let Ok(j) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
-            if let Some(passed) = j.pointer("/smart_status/passed").and_then(|v| v.as_bool()) {
-                health = if passed { "Healthy".into() } else { "Failed".into() };
-            }
-            power_on_hours = j.pointer("/power_on_time/hours").and_then(|v| v.as_u64());
-            temperature_c = j.pointer("/temperature/current").and_then(|v| v.as_i64());
-            if model == "-" {
-                if let Some(m) = j.get("model_name").and_then(|v| v.as_str()) {
-                    model = m.to_string();
-                }
-            }
-            if serial == "-" {
-                if let Some(s) = j.get("serial_number").and_then(|v| v.as_str()) {
-                    serial = s.to_string();
-                }
-            }
-        }
-    }
-
-    // Check HDD standby state via hdparm -C
+    // Check HDD standby state BEFORE querying SMART so sleeping drives are not spun up
     let standby_state = if disk_type == "NVMe" {
         "N/A (NVMe)".into()
     } else {
@@ -233,6 +209,30 @@ pub fn get_disk_detail(device: &str) -> Result<DiskDetailView, String> {
             })
             .unwrap_or_else(|| "N/A".into())
     };
+
+    // Parse S.M.A.R.T JSON if smartctl is installed (-n standby avoids waking sleeping HDDs)
+    let mut health = "Unknown".to_string();
+    let mut power_on_hours = None;
+    let mut temperature_c = None;
+    if let Ok(out) = Command::new("smartctl").args(["-n", "standby", "-j", "-a", &dev]).output() {
+        if let Ok(j) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+            if let Some(passed) = j.pointer("/smart_status/passed").and_then(|v| v.as_bool()) {
+                health = if passed { "Healthy".into() } else { "Failed".into() };
+            }
+            power_on_hours = j.pointer("/power_on_time/hours").and_then(|v| v.as_u64());
+            temperature_c = j.pointer("/temperature/current").and_then(|v| v.as_i64());
+            if model == "-" {
+                if let Some(m) = j.get("model_name").and_then(|v| v.as_str()) {
+                    model = m.to_string();
+                }
+            }
+            if serial == "-" {
+                if let Some(s) = j.get("serial_number").and_then(|v| v.as_str()) {
+                    serial = s.to_string();
+                }
+            }
+        }
+    }
 
     let idle_timeout_mins = load_spindown_map().get(&dev).copied().unwrap_or(0);
 
@@ -273,6 +273,25 @@ pub fn set_disk_spindown(device: &str, timeout_mins: u32) -> Result<String, Stri
     } else {
         format!("Standby timeout set to {timeout_mins} minutes for {dev}")
     })
+}
+
+pub fn apply_saved_spindown() -> usize {
+    let mut applied = 0usize;
+    for (dev, mins) in load_spindown_map() {
+        if mins == 0 || validate_dev_path(&dev).is_err() {
+            continue;
+        }
+        let code = minutes_to_hdparm_code(mins);
+        if Command::new("hdparm")
+            .args(["-S", &code.to_string(), &dev])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
+            applied += 1;
+        }
+    }
+    applied
 }
 
 pub fn sleep_disk_now(device: &str) -> Result<String, String> {
@@ -339,7 +358,7 @@ pub fn mount_physical_disk(
 }
 
 pub fn format_physical_disk(device: &str, fstype: &str) -> Result<String, String> {
-    let dev = ensure_disk_safe_to_wipe(device)?;
+    let dev = ensure_device_safe_to_wipe(device, true)?;
     let (bin, args): (&str, Vec<&str>) = match fstype.trim() {
         "ext4" => ("mkfs.ext4", vec!["-F", &dev]),
         "btrfs" => ("mkfs.btrfs", vec!["-f", &dev]),
@@ -409,10 +428,37 @@ pub fn list_raid_arrays() -> Vec<RaidArrayView> {
     out
 }
 
+fn persist_mdadm_conf() {
+    let Ok(out) = Command::new("mdadm").args(["--detail", "--scan"]).output() else {
+        return;
+    };
+    if !out.status.success() {
+        return;
+    }
+    let scan = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if scan.is_empty() {
+        return;
+    }
+    let _ = fs::create_dir_all("/etc/mdadm");
+    let existing = fs::read_to_string("/etc/mdadm/mdadm.conf").unwrap_or_default();
+    let kept: Vec<&str> = existing
+        .lines()
+        .filter(|l| !l.trim().starts_with("ARRAY "))
+        .collect();
+    let mut body = kept.join("\n");
+    if !body.is_empty() && !body.ends_with('\n') {
+        body.push('\n');
+    }
+    body.push_str(&scan);
+    body.push('\n');
+    let _ = fs::write("/etc/mdadm/mdadm.conf", body);
+}
+
 pub fn scan_and_import_raid() -> Result<String, String> {
     let mut notes = Vec::new();
     if let Ok(o) = Command::new("mdadm").args(["--assemble", "--scan"]).output() {
         if o.status.success() {
+            persist_mdadm_conf();
             notes.push("mdadm scan ok");
         }
     }
@@ -469,6 +515,7 @@ pub fn create_raid_array(req: CreateRaidRequest) -> Result<String, String> {
             if !out.status.success() {
                 return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
             }
+            persist_mdadm_conf();
             Ok(format!("Created mdadm {level_num} array {md_dev}"))
         }
         "btrfs" => {
@@ -516,13 +563,23 @@ pub fn create_raid_array(req: CreateRaidRequest) -> Result<String, String> {
 }
 
 pub fn is_lsblk_output_safe_to_wipe(raw: &str) -> Result<(), String> {
+    is_lsblk_output_safe_for(raw, false)
+}
+
+pub fn is_lsblk_output_safe_for(raw: &str, allow_raid: bool) -> Result<(), String> {
     let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
     if lines.is_empty() {
         return Err("Target block device not found".into());
     }
     let first_cols: Vec<&str> = lines[0].split_whitespace().collect();
-    if first_cols.get(1).copied() != Some("disk") {
-        return Err("Only whole physical disks (type=disk) can be wiped or initialized".into());
+    let kind = first_cols.get(1).copied().unwrap_or("");
+    let kind_ok = kind == "disk" || (allow_raid && kind.starts_with("raid"));
+    if !kind_ok {
+        return Err(if allow_raid {
+            "Only whole disks or /dev/md* RAID arrays can be formatted".into()
+        } else {
+            "Only whole physical disks (type=disk) can be wiped or initialized".into()
+        });
     }
     for line in &lines {
         let cols: Vec<&str> = line.split_whitespace().collect();
@@ -544,7 +601,14 @@ pub fn is_lsblk_output_safe_to_wipe(raw: &str) -> Result<(), String> {
 }
 
 pub(crate) fn ensure_disk_safe_to_wipe(device: &str) -> Result<String, String> {
+    ensure_device_safe_to_wipe(device, false)
+}
+
+fn ensure_device_safe_to_wipe(device: &str, allow_raid: bool) -> Result<String, String> {
     let dev = validate_dev_path(device)?;
+    if dev.starts_with("/dev/loop") {
+        return Err(format!("Refusing loop device {dev}"));
+    }
     let out = Command::new("lsblk")
         .args(["-rnpo", "NAME,TYPE,MOUNTPOINT,FSTYPE", &dev])
         .output()
@@ -552,7 +616,7 @@ pub(crate) fn ensure_disk_safe_to_wipe(device: &str) -> Result<String, String> {
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
-    is_lsblk_output_safe_to_wipe(&String::from_utf8_lossy(&out.stdout))?;
+    is_lsblk_output_safe_for(&String::from_utf8_lossy(&out.stdout), allow_raid)?;
     let base = dev.trim_start_matches("/dev/");
     let is_dev_or_part = |cand: &str, root: &str| -> bool {
         cand == root
@@ -571,12 +635,14 @@ pub(crate) fn ensure_disk_safe_to_wipe(device: &str) -> Result<String, String> {
             return Err(format!("Refusing: {dev} or a partition is active in /proc/mounts"));
         }
     }
-    if let Ok(mdstat) = fs::read_to_string("/proc/mdstat") {
-        if mdstat.split_whitespace().any(|tok| {
-            let member = tok.split('[').next().unwrap_or("");
-            is_dev_or_part(member, base)
-        }) {
-            return Err(format!("Refusing: {dev} is active in /proc/mdstat"));
+    if !allow_raid {
+        if let Ok(mdstat) = fs::read_to_string("/proc/mdstat") {
+            if mdstat.split_whitespace().any(|tok| {
+                let member = tok.split('[').next().unwrap_or("");
+                is_dev_or_part(member, base)
+            }) {
+                return Err(format!("Refusing: {dev} is active in /proc/mdstat"));
+            }
         }
     }
     Ok(dev)

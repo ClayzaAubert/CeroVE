@@ -14,6 +14,8 @@ pub struct NetInterfaceView {
     pub ipv4: Vec<String>,
     pub ipv6: Vec<String>,
     pub gateway: String,
+    pub ipv6_gateway: String,
+    pub dhcp: bool,
     pub ports: String,
     pub autostart: bool,
     pub vlan_aware: bool,
@@ -68,6 +70,8 @@ pub struct CreateVlanRequest {
 struct IfaceConfigMeta {
     autostart: bool,
     gateway: String,
+    ipv6_gateway: String,
+    dhcp: bool,
     ports: String,
     vlan_aware: bool,
     mtu: Option<u32>,
@@ -75,9 +79,12 @@ struct IfaceConfigMeta {
 }
 
 fn parse_interfaces_meta() -> std::collections::HashMap<String, IfaceConfigMeta> {
+    parse_interfaces_meta_str(&read_staged_or_active())
+}
+
+fn parse_interfaces_meta_str(raw: &str) -> std::collections::HashMap<String, IfaceConfigMeta> {
     let mut map: std::collections::HashMap<String, IfaceConfigMeta> = std::collections::HashMap::new();
-    let raw = read_staged_or_active();
-    let mut current: Option<String> = None;
+    let mut current: Option<(String, bool)> = None;
     for line in raw.lines() {
         let t = line.trim();
         if t.is_empty() {
@@ -90,9 +97,16 @@ fn parse_interfaces_meta() -> std::collections::HashMap<String, IfaceConfigMeta>
             continue;
         }
         if let Some(rest) = t.strip_prefix("iface ") {
-            if let Some(iface) = rest.split_whitespace().next() {
-                current = Some(iface.to_string());
-                map.entry(iface.to_string()).or_default();
+            let mut cols = rest.split_whitespace();
+            if let Some(iface) = cols.next() {
+                let family = cols.next().unwrap_or("");
+                let method = cols.next().unwrap_or("");
+                let is_v6 = family == "inet6";
+                let entry = map.entry(iface.to_string()).or_default();
+                if !is_v6 && method == "dhcp" {
+                    entry.dhcp = true;
+                }
+                current = Some((iface.to_string(), is_v6));
             }
             continue;
         }
@@ -100,10 +114,14 @@ fn parse_interfaces_meta() -> std::collections::HashMap<String, IfaceConfigMeta>
             current = None;
             continue;
         }
-        if let Some(ref cur) = current {
+        if let Some((ref cur, is_v6)) = current {
             let meta = map.entry(cur.clone()).or_default();
             if let Some(v) = t.strip_prefix("gateway ") {
-                meta.gateway = v.trim().to_string();
+                if is_v6 {
+                    meta.ipv6_gateway = v.trim().to_string();
+                } else {
+                    meta.gateway = v.trim().to_string();
+                }
             } else if let Some(v) = t.strip_prefix("bridge-ports ").or_else(|| t.strip_prefix("bond-slaves ")) {
                 meta.ports = v.trim().to_string();
             } else if let Some(v) = t.strip_prefix("bridge-vlan-aware ") {
@@ -173,6 +191,8 @@ pub fn list_interfaces() -> Vec<NetInterfaceView> {
             ipv4,
             ipv6,
             gateway: meta.map(|m| m.gateway.clone()).unwrap_or_default(),
+            ipv6_gateway: meta.map(|m| m.ipv6_gateway.clone()).unwrap_or_default(),
+            dhcp: meta.map(|m| m.dhcp).unwrap_or(false),
             ports: meta.map(|m| m.ports.clone()).unwrap_or_default(),
             autostart: meta.map(|m| m.autostart).unwrap_or(false),
             vlan_aware: meta.map(|m| m.vlan_aware).unwrap_or(false),
@@ -464,17 +484,25 @@ pub fn update_interface(name: &str, req: UpdateInterfaceRequest) -> Result<(), S
         new_stanza.push_str(&format!("    mtu {mtu}\n"));
     }
     if is_bridge {
+        let old_ports = old_block
+            .iter()
+            .find_map(|l| l.trim().strip_prefix("bridge-ports ").map(|s| s.trim().to_string()));
+        let old_vlan_aware = old_block
+            .iter()
+            .any(|l| l.trim().starts_with("bridge-vlan-aware ") && l.trim().ends_with("yes"));
         let ports = req
             .ports
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("none");
-        if !valid_token(ports) {
+            .map(String::from)
+            .or(old_ports)
+            .unwrap_or_else(|| "none".into());
+        if !valid_token(&ports) {
             return Err("Invalid bridge ports value".into());
         }
         new_stanza.push_str(&format!("    bridge-ports {ports}\n    bridge-stp off\n    bridge-fd 0\n"));
-        if req.vlan_aware.unwrap_or(false) {
+        if req.vlan_aware.unwrap_or(old_vlan_aware) {
             new_stanza.push_str("    bridge-vlan-aware yes\n    bridge-vids 2-4094\n");
         }
     } else if is_bond {
@@ -547,16 +575,55 @@ pub fn delete_interface(name: &str) -> Result<(), String> {
 }
 
 pub fn apply_network() -> Result<(), String> {
-    if std::path::Path::new(NET_STAGED).exists() {
+    let bak_path = "/etc/network/interfaces.cero.bak";
+    let had_bak = if std::path::Path::new(NET_STAGED).exists() {
+        let backed = std::path::Path::new(NET_ACTIVE).exists() && fs::copy(NET_ACTIVE, bak_path).is_ok();
         fs::copy(NET_STAGED, NET_ACTIVE).map_err(|e| format!("Failed promoting {NET_STAGED}: {e}"))?;
         let _ = fs::remove_file(NET_STAGED);
-    }
+        backed
+    } else {
+        false
+    };
     let out = Command::new("ifreload")
         .arg("-a")
         .output()
         .map_err(|e| format!("ifreload failed: {e}"))?;
     if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if had_bak {
+            let _ = fs::copy(bak_path, NET_ACTIVE);
+            let _ = Command::new("ifreload").arg("-a").output();
+        }
+        return Err(err);
     }
+    let _ = fs::remove_file(bak_path);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_ipv4_and_ipv6_gateways_and_dhcp_without_clobber() {
+        let ifaces = "\
+auto vmbr0
+iface vmbr0 inet static
+    address 192.168.100.10/24
+    gateway 192.168.100.1
+    bridge-ports eth0
+
+iface vmbr0 inet6 static
+    address fd00::10/64
+    gateway fd00::1
+
+iface eth1 inet dhcp
+";
+        let meta = parse_interfaces_meta_str(ifaces);
+        let vmbr0 = meta.get("vmbr0").unwrap();
+        assert_eq!(vmbr0.gateway, "192.168.100.1");
+        assert_eq!(vmbr0.ipv6_gateway, "fd00::1");
+        assert!(!vmbr0.dhcp);
+        assert!(meta.get("eth1").unwrap().dhcp);
+    }
 }

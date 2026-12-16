@@ -86,6 +86,68 @@ fn save_vnets(list: &[SdnVnet]) -> Result<(), String> {
     fs::write(SDN_FILE, json).map_err(|e| e.to_string())
 }
 
+fn validate_dhcp_range(raw: &str) -> Result<String, String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return Ok(String::new());
+    }
+    let parts: Vec<&str> = t.split(',').map(str::trim).collect();
+    if parts.len() != 2
+        || parts[0].parse::<std::net::Ipv4Addr>().is_err()
+        || parts[1].parse::<std::net::Ipv4Addr>().is_err()
+    {
+        return Err("SDN dhcp_range must be 'start_ip,end_ip' (e.g. 10.10.0.50,10.10.0.200)".into());
+    }
+    let a = u32::from(parts[0].parse::<std::net::Ipv4Addr>().unwrap());
+    let b = u32::from(parts[1].parse::<std::net::Ipv4Addr>().unwrap());
+    if a > b {
+        return Err("SDN dhcp_range start IP must be <= end IP".into());
+    }
+    Ok(format!("{},{}", parts[0], parts[1]))
+}
+
+pub(crate) fn qinq_ifnames(raw: &str, s_vlan: u16, c_vlan: u32) -> (String, String) {
+    let base: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .take(5)
+        .collect();
+    let tag = if base.is_empty() { "br".to_string() } else { base };
+    let outer = format!("{tag}s{s_vlan}");
+    let outer_bounded: String = outer.chars().take(15).collect();
+    let hash_num = (u32::from(s_vlan) * 4099 + c_vlan) % 10_000;
+    let mut inner = format!("{outer_bounded}.{c_vlan}");
+    if inner.len() > 15 {
+        inner = format!("q{s_vlan}.{c_vlan}");
+    }
+    if inner.len() > 15 {
+        inner = format!("q{hash_num:04x}.{c_vlan}");
+    }
+    if inner.len() > 15 {
+        let trunc: String = inner.chars().take(15).collect();
+        inner = trunc;
+    }
+    (outer_bounded, inner)
+}
+
+pub(crate) fn ip_matches_cidr(ip_str: &str, cidr_str: &str) -> bool {
+    let ip_only = ip_str.split('/').next().unwrap_or(ip_str).trim();
+    let Ok(ip) = ip_only.parse::<std::net::Ipv4Addr>() else {
+        return false;
+    };
+    let Some((net_s, pfx_s)) = cidr_str.trim().split_once('/') else {
+        return false;
+    };
+    let (Ok(net), Ok(pfx)) = (net_s.parse::<std::net::Ipv4Addr>(), pfx_s.parse::<u32>()) else {
+        return false;
+    };
+    if pfx > 32 {
+        return false;
+    }
+    let mask = if pfx == 0 { 0 } else { !0u32 << (32 - pfx) };
+    (u32::from(ip) & mask) == (u32::from(net) & mask)
+}
+
 pub fn add_vnet(req: AddVnetRequest) -> Result<SdnVnet, String> {
     let name = sanitize_tag(&req.name)?;
     let zone_kind = match req.zone_kind.as_deref().unwrap_or("vxlan") {
@@ -124,6 +186,7 @@ pub fn add_vnet(req: AddVnetRequest) -> Result<SdnVnet, String> {
     {
         return Err("Invalid SDN peers/uplink value".into());
     }
+    let dhcp_range = validate_dhcp_range(req.dhcp_range.as_deref().unwrap_or(""))?;
     let item = SdnVnet {
         name,
         zone: req
@@ -135,7 +198,7 @@ pub fn add_vnet(req: AddVnetRequest) -> Result<SdnVnet, String> {
         s_vlan,
         peers: peers_s,
         cidr: cidr_s,
-        dhcp_range: req.dhcp_range.unwrap_or_default().trim().to_string(),
+        dhcp_range,
         snat: req.snat.unwrap_or(false),
     };
     list.push(item.clone());
@@ -156,6 +219,9 @@ pub fn delete_vnet(name: &str) -> Result<(), String> {
             let _ = Command::new("ip").args(["link", "del", &format!("{raw}.{}", v.vni)]).status();
         }
         if v.zone_kind == "qinq" && v.s_vlan > 0 {
+            let (outer, inner) = qinq_ifnames(raw, v.s_vlan, v.vni);
+            let _ = Command::new("ip").args(["link", "del", &inner]).status();
+            let _ = Command::new("ip").args(["link", "del", &outer]).status();
             let _ = Command::new("ip").args(["link", "del", &format!("{raw}.s{}.{}", v.s_vlan, v.vni)]).status();
             let _ = Command::new("ip").args(["link", "del", &format!("{raw}.s{}", v.s_vlan)]).status();
         }
@@ -171,14 +237,29 @@ pub fn delete_vnet(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn run_sdn_cmd(bin: &str, args: &[&str], errs: &mut Vec<String>, ignore_exists: bool) {
+    match Command::new(bin).args(args).output() {
+        Ok(o) if o.status.success() => {}
+        Ok(o) => {
+            let msg = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            if ignore_exists && (msg.contains("File exists") || msg.contains("RTNETLINK answers: File exists")) {
+                return;
+            }
+            errs.push(format!("{bin} {}: {msg}", args.join(" ")));
+        }
+        Err(e) => errs.push(format!("{bin} {}: {e}", args.join(" "))),
+    }
+}
+
 pub fn apply_sdn() -> Result<(), String> {
     let vnets = list_vnets();
     let mut nat_rules = Vec::new();
+    let mut errs = Vec::new();
     for v in &vnets {
-        let _ = Command::new("ip").args(["link", "add", &v.name, "type", "bridge"]).status();
-        let _ = Command::new("ip").args(["link", "set", &v.name, "up"]).status();
+        run_sdn_cmd("ip", &["link", "add", &v.name, "type", "bridge"], &mut errs, true);
+        run_sdn_cmd("ip", &["link", "set", &v.name, "up"], &mut errs, false);
         if !v.cidr.is_empty() {
-            let _ = Command::new("ip").args(["addr", "replace", &v.cidr, "dev", &v.name]).status();
+            run_sdn_cmd("ip", &["addr", "replace", &v.cidr, "dev", &v.name], &mut errs, false);
         }
         match v.zone_kind.as_str() {
             "simple" => {
@@ -191,85 +272,80 @@ pub fn apply_sdn() -> Result<(), String> {
                     }
                 }
                 if !v.dhcp_range.is_empty() {
+                    let valid_range = validate_dhcp_range(&v.dhcp_range)?;
                     let pidf = format!("/run/cero-dnsmasq-{}.pid", v.name);
                     if let Ok(old_pid) = fs::read_to_string(&pidf) {
                         let _ = Command::new("kill").arg(old_pid.trim()).status();
                     }
                     let leasef = format!("/run/cero-ve/dnsmasq-{}.leases", v.name);
                     let _ = fs::create_dir_all("/run/cero-ve");
-                    let _ = Command::new("dnsmasq")
-                        .args([
+                    run_sdn_cmd(
+                        "dnsmasq",
+                        &[
                             &format!("--interface={}", v.name),
                             "--bind-interfaces",
                             "--except-interface=lo",
                             "--port=0",
                             &format!("--dhcp-leasefile={leasef}"),
-                            &format!("--dhcp-range={},12h", v.dhcp_range),
+                            &format!("--dhcp-range={valid_range},12h"),
                             &format!("--pid-file={pidf}"),
-                        ])
-                        .status();
+                        ],
+                        &mut errs,
+                        false,
+                    );
                 }
             }
             "vlan" => {
                 let raw = if v.peers.is_empty() { "vmbr0" } else { v.peers.as_str() };
                 let sub = format!("{raw}.{}", v.vni);
-                let _ = Command::new("ip")
-                    .args(["link", "add", "link", raw, "name", &sub, "type", "vlan", "id", &v.vni.to_string()])
-                    .status();
-                let _ = Command::new("ip").args(["link", "set", &sub, "master", &v.name]).status();
-                let _ = Command::new("ip").args(["link", "set", &sub, "up"]).status();
+                let vni_s = v.vni.to_string();
+                run_sdn_cmd("ip", &["link", "add", "link", raw, "name", &sub, "type", "vlan", "id", &vni_s], &mut errs, true);
+                run_sdn_cmd("ip", &["link", "set", &sub, "master", &v.name], &mut errs, false);
+                run_sdn_cmd("ip", &["link", "set", &sub, "up"], &mut errs, false);
             }
             "qinq" => {
                 let raw = if v.peers.is_empty() { "vmbr0" } else { v.peers.as_str() };
-                let outer = format!("{raw}.s{}", v.s_vlan);
-                let inner = format!("{raw}.s{}.{}", v.s_vlan, v.vni);
-                let _ = Command::new("ip")
-                    .args([
-                        "link",
-                        "add",
-                        "link",
-                        raw,
-                        "name",
-                        &outer,
-                        "type",
-                        "vlan",
-                        "protocol",
-                        "802.1ad",
-                        "id",
-                        &v.s_vlan.to_string(),
-                    ])
-                    .status();
-                let _ = Command::new("ip").args(["link", "set", &outer, "up"]).status();
-                let _ = Command::new("ip")
-                    .args([
-                        "link",
-                        "add",
-                        "link",
-                        &outer,
-                        "name",
-                        &inner,
-                        "type",
-                        "vlan",
-                        "protocol",
-                        "802.1q",
-                        "id",
-                        &v.vni.to_string(),
-                    ])
-                    .status();
-                let _ = Command::new("ip").args(["link", "set", &inner, "master", &v.name]).status();
-                let _ = Command::new("ip").args(["link", "set", &inner, "up"]).status();
+                let (outer, inner) = qinq_ifnames(raw, v.s_vlan, v.vni);
+                let svlan_s = v.s_vlan.to_string();
+                let vni_s = v.vni.to_string();
+                run_sdn_cmd(
+                    "ip",
+                    &["link", "add", "link", raw, "name", &outer, "type", "vlan", "protocol", "802.1ad", "id", &svlan_s],
+                    &mut errs,
+                    true,
+                );
+                run_sdn_cmd("ip", &["link", "set", &outer, "up"], &mut errs, false);
+                run_sdn_cmd(
+                    "ip",
+                    &["link", "add", "link", &outer, "name", &inner, "type", "vlan", "protocol", "802.1q", "id", &vni_s],
+                    &mut errs,
+                    true,
+                );
+                run_sdn_cmd("ip", &["link", "set", &inner, "master", &v.name], &mut errs, false);
+                run_sdn_cmd("ip", &["link", "set", &inner, "up"], &mut errs, false);
             }
             _ => {
                 let vx = format!("vxlan{}", v.vni);
-                let _ = Command::new("ip")
-                    .args(["link", "add", &vx, "type", "vxlan", "id", &v.vni.to_string(), "dstport", "4789"])
-                    .status();
-                let _ = Command::new("ip").args(["link", "set", &vx, "master", &v.name]).status();
-                let _ = Command::new("ip").args(["link", "set", &vx, "up"]).status();
-                for peer in v.peers.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                    let _ = Command::new("bridge")
-                        .args(["fdb", "append", "00:00:00:00:00:00", "dev", &vx, "dst", peer])
-                        .status();
+                let vni_s = v.vni.to_string();
+                run_sdn_cmd("ip", &["link", "add", &vx, "type", "vxlan", "id", &vni_s, "dstport", "4789"], &mut errs, true);
+                run_sdn_cmd("ip", &["link", "set", &vx, "master", &v.name], &mut errs, false);
+                run_sdn_cmd("ip", &["link", "set", &vx, "up"], &mut errs, false);
+                let desired_peers: Vec<&str> = v.peers.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+                if let Ok(fdb_out) = Command::new("bridge").args(["fdb", "show", "dev", &vx]).output() {
+                    for line in String::from_utf8_lossy(&fdb_out.stdout).lines() {
+                        if line.contains("00:00:00:00:00:00") && line.contains(" dst ") {
+                            if let Some(dst_ip) = line.split(" dst ").nth(1).and_then(|s| s.split_whitespace().next()) {
+                                if !desired_peers.contains(&dst_ip) {
+                                    let _ = Command::new("bridge")
+                                        .args(["fdb", "del", "00:00:00:00:00:00", "dev", &vx, "dst", dst_ip])
+                                        .status();
+                                }
+                            }
+                        }
+                    }
+                }
+                for peer in desired_peers {
+                    run_sdn_cmd("bridge", &["fdb", "replace", "00:00:00:00:00:00", "dev", &vx, "dst", peer], &mut errs, true);
                 }
             }
         }
@@ -280,10 +356,13 @@ pub fn apply_sdn() -> Result<(), String> {
             nat_rules.join("")
         );
         let _ = fs::write("/etc/cero-ve/sdn-nat.nft", nft);
-        let _ = Command::new("nft").args(["-f", "/etc/cero-ve/sdn-nat.nft"]).status();
+        run_sdn_cmd("nft", &["-f", "/etc/cero-ve/sdn-nat.nft"], &mut errs, false);
     } else {
         let _ = fs::write("/etc/cero-ve/sdn-nat.nft", "table ip cero_sdn_nat\ndelete table ip cero_sdn_nat\n");
         let _ = Command::new("nft").args(["-f", "/etc/cero-ve/sdn-nat.nft"]).status();
+    }
+    if !errs.is_empty() {
+        return Err(errs.join("; "));
     }
     Ok(())
 }
@@ -292,11 +371,8 @@ pub fn list_sdn_ipam() -> Vec<SdnIpamEntry> {
     let mut out = Vec::new();
     let vnets = list_vnets();
     let match_vnet_by_ip = |ip: &str| -> String {
-        let prefix: String = ip.split('.').take(3).collect::<Vec<_>>().join(".");
-        if !prefix.is_empty() {
-            if let Some(v) = vnets.iter().find(|v| v.cidr.starts_with(&prefix)) {
-                return v.name.clone();
-            }
+        if let Some(v) = vnets.iter().find(|v| !v.cidr.is_empty() && ip_matches_cidr(ip, &v.cidr)) {
+            return v.name.clone();
         }
         "sdn-dhcp".into()
     };
@@ -486,6 +562,9 @@ pub async fn run_due_replications() {
                 for old in prev_snaps {
                     let _ = tokio::process::Command::new("zfs").args(["destroy", &old]).status().await;
                 }
+            } else {
+                // Clean up unsent snapshot on failure so incremental replication does not wedge
+                let _ = tokio::process::Command::new("zfs").args(["destroy", &snap]).status().await;
             }
             job.last_status = if ok { "ok".into() } else { "error".into() };
         } else {
@@ -517,5 +596,15 @@ mod tests {
         let b = args("vnet1", "10.20.0.10,10.20.0.100");
         assert!(a.contains(&"--port=0".to_string()));
         assert_ne!(a[4], b[4]);
+    }
+
+    #[test]
+    fn enforces_qinq_ifnames_and_ipam_cidr() {
+        let (outer, inner) = super::qinq_ifnames("vmbr0longname", 4094, 4094);
+        assert!(outer.len() <= 15, "outer {outer} > 15");
+        assert!(inner.len() <= 15, "inner {inner} > 15");
+        assert!(super::ip_matches_cidr("10.0.0.1", "10.0.0.1/32"));
+        assert!(!super::ip_matches_cidr("10.0.0.10", "10.0.0.1/32"));
+        assert!(super::ip_matches_cidr("10.10.20.55/24", "10.10.20.0/24"));
     }
 }

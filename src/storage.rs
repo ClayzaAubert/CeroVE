@@ -150,17 +150,14 @@ pub fn images_dir_for(storage: Option<&str>) -> std::path::PathBuf {
 }
 
 pub fn list_pool_volumes_in(storage: Option<&str>) -> Vec<PoolVolumeEntry> {
-    let Ok(root) = crate::storage_pools::pool_root_checked(storage) else {
-        return Vec::new();
-    };
-    let dir = root.join("images");
-    let _ = fs::create_dir_all(&dir);
     let mut owners: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let pool_id = storage.unwrap_or("local");
+    let images_dir = crate::storage_pools::pool_root(storage).join("images");
     for v in crate::kvm::list_vms().unwrap_or_default() {
         let vm_lbl = format!("VM {} ({})", v.config.id, v.config.name);
         if v.config.storage == pool_id {
             owners.insert(format!("vm-{}.qcow2", v.config.id), vm_lbl.clone());
+            owners.insert(format!("vm-{}-disk-0", v.config.id), vm_lbl.clone());
         }
         if pool_id == "local" {
             owners.insert(format!("vm-{}-cloudinit.iso", v.config.id), vm_lbl.clone());
@@ -171,13 +168,14 @@ pub fn list_pool_volumes_in(storage: Option<&str>) -> Vec<PoolVolumeEntry> {
             let (st, _) = crate::kvm::extra_disk_storage_and_bus(&v.config, idx);
             if st == pool_id {
                 owners.insert(format!("vm-{}-disk-{}.qcow2", v.config.id, idx + 1), vm_lbl.clone());
+                owners.insert(format!("vm-{}-disk-{}", v.config.id, idx + 1), vm_lbl.clone());
             }
         }
     }
     for c in crate::lxc::list_containers().unwrap_or_default() {
         let ct_lbl = format!("CT {} ({})", c.ctid, c.name);
         let rp = std::path::Path::new(&c.rootfs_path);
-        if rp.parent() == Some(dir.as_path()) {
+        if rp.parent() == Some(images_dir.as_path()) {
             if let Some(fnm) = rp.file_name().and_then(|s| s.to_str()) {
                 owners.insert(fnm.to_string(), ct_lbl.clone());
             }
@@ -185,7 +183,7 @@ pub fn list_pool_volumes_in(storage: Option<&str>) -> Vec<PoolVolumeEntry> {
         for row in c.mp_volumes {
             if let Some(p) = row.split('|').nth(1) {
                 let mp_p = std::path::Path::new(p);
-                if mp_p.parent() == Some(dir.as_path()) {
+                if mp_p.parent() == Some(images_dir.as_path()) {
                     if let Some(fnm) = mp_p.file_name().and_then(|s| s.to_str()) {
                         owners.insert(fnm.to_string(), ct_lbl.clone());
                     }
@@ -193,6 +191,76 @@ pub fn list_pool_volumes_in(storage: Option<&str>) -> Vec<PoolVolumeEntry> {
             }
         }
     }
+    let Some(pool) = crate::storage_pools::get_pool(pool_id) else {
+        let Ok(root) = crate::storage_pools::pool_root_checked(storage) else {
+            return Vec::new();
+        };
+        return list_dir_pool_volumes(&root, &owners);
+    };
+    if pool.kind == "zfs" && !pool.target.trim_matches('/').is_empty() {
+        let mut zout = Vec::new();
+        if let Ok(o) = Command::new("zfs")
+            .args(["list", "-H", "-p", "-t", "volume", "-o", "name,volsize", "-r", pool.target.trim_matches('/')])
+            .output()
+        {
+            if o.status.success() {
+                for line in String::from_utf8_lossy(&o.stdout).lines() {
+                    let mut cols = line.split('\t');
+                    if let (Some(ds), Some(sz)) = (cols.next(), cols.next()) {
+                        let name = ds.trim().rsplit('/').next().unwrap_or(ds.trim()).to_string();
+                        zout.push(PoolVolumeEntry {
+                            filename: name.clone(),
+                            size_bytes: sz.trim().parse::<u64>().unwrap_or(0),
+                            format: "zvol".into(),
+                            owner: owners.get(&format!("{name}.qcow2")).cloned().or_else(|| owners.get(&name).cloned()),
+                        });
+                    }
+                }
+            }
+        }
+        let dir_vols = list_dir_pool_volumes(std::path::Path::new(&pool.mountpoint), &owners);
+        zout.extend(dir_vols);
+        zout.sort_by(|a, b| a.filename.cmp(&b.filename));
+        return zout;
+    }
+    if pool.kind == "lvmthin" && !pool.target.trim_matches('/').is_empty() {
+        let mut lout = Vec::new();
+        let vg = pool.target.trim_matches('/');
+        if let Ok(o) = Command::new("lvs")
+            .args(["--noheadings", "--units", "b", "--nosuffix", "-o", "lv_name,lv_size", vg])
+            .output()
+        {
+            if o.status.success() {
+                for line in String::from_utf8_lossy(&o.stdout).lines() {
+                    let cols: Vec<&str> = line.split_whitespace().collect();
+                    if cols.len() >= 2 && cols[0] != "data" && cols[0] != "thinpool" {
+                        let name = cols[0].to_string();
+                        let sz = cols[1].trim_end_matches('.').parse::<u64>().unwrap_or(0);
+                        lout.push(PoolVolumeEntry {
+                            filename: name.clone(),
+                            size_bytes: sz,
+                            format: "lvmthin".into(),
+                            owner: owners.get(&format!("{name}.qcow2")).cloned().or_else(|| owners.get(&name).cloned()),
+                        });
+                    }
+                }
+            }
+        }
+        lout.sort_by(|a, b| a.filename.cmp(&b.filename));
+        return lout;
+    }
+    let Ok(root) = crate::storage_pools::pool_root_checked(storage) else {
+        return Vec::new();
+    };
+    list_dir_pool_volumes(&root, &owners)
+}
+
+fn list_dir_pool_volumes(
+    root: &std::path::Path,
+    owners: &std::collections::HashMap<String, String>,
+) -> Vec<PoolVolumeEntry> {
+    let dir = root.join("images");
+    let _ = fs::create_dir_all(&dir);
     let mut out = Vec::new();
     if let Ok(entries) = fs::read_dir(&dir) {
         for e in entries.flatten() {
