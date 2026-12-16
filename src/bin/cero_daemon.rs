@@ -459,6 +459,7 @@ async fn main() {
         .route("/assets/app.css", get(|| async { ([(header::CONTENT_TYPE, "text/css; charset=utf-8"), (header::CACHE_CONTROL, "no-store, no-cache, must-revalidate")], include_bytes!("../assets/app.css").as_slice()) }))
         .route("/assets/app.js", get(|| async { ([(header::CONTENT_TYPE, "application/javascript; charset=utf-8"), (header::CACHE_CONTROL, "no-store, no-cache, must-revalidate")], include_bytes!("../assets/app.js").as_slice()) }))
         .route("/assets/logo.png", get(|| async { ([(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "no-store, no-cache, must-revalidate")], include_bytes!("../assets/logo.png").as_slice()) }))
+        .route("/assets/open-sans-latin.woff2", get(|| async { ([(header::CONTENT_TYPE, "font/woff2"), (header::CACHE_CONTROL, "public, max-age=31536000, immutable")], include_bytes!("../assets/open-sans-latin.woff2").as_slice()) }))
         .route("/novnc/{*path}", get(serve_novnc_asset))
         .route("/xterm/{*path}", get(serve_xterm_asset))
         .route("/metrics", get(api_prometheus_metrics))

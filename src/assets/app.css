@@ -1,5 +1,13 @@
+@font-face {
+  font-family: "Open Sans";
+  src: url("/assets/open-sans-latin.woff2") format("woff2");
+  font-weight: 300 800;
+  font-style: normal;
+  font-display: swap;
+}
+
 :root {
-  --font-display: "Space Grotesk", "Segoe UI", system-ui, sans-serif;
+  --font-display: "Open Sans", "Helvetica Neue", Helvetica, Arial, sans-serif;
   --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   /* CeroSphere Brand Guidelines v1.1 */
   --bg: #090d16;
