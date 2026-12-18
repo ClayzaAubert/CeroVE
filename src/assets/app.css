@@ -502,8 +502,10 @@ tr[data-tpl-select]:hover td { background: var(--surface-alt); }
 .notes-md a { color: var(--accent); text-decoration: underline; }
 .pending-box { margin-top: 10px; padding: 10px 12px; border-radius: 6px; border: 1px solid color-mix(in srgb, var(--warn) 50%, transparent); background: color-mix(in srgb, var(--warn) 10%, transparent); color: var(--warn); font-size: 0.82rem; }
 .pending-val { color: var(--warn); font-weight: 600; }
-tr[data-hw-row] { cursor: pointer; }
-tr.hw-row-selected td { background: color-mix(in srgb, var(--accent) 12%, transparent); }
+tr[data-hw-row], tr[data-row-edit], tr[data-fw-row-edit], tr[data-net-row-edit] { cursor: pointer; }
+tr[data-row-edit]:hover td, tr[data-fw-row-edit]:hover td, tr[data-net-row-edit]:hover td { background: color-mix(in srgb, var(--accent) 6%, transparent); }
+tr.hw-row-selected td, tr.hw-row-selected:hover td { background: color-mix(in srgb, var(--accent) 12%, transparent); }
+.rem-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px; }
 tr[data-task-view] { cursor: pointer; }
 tr[data-task-view]:hover td { background: var(--surface-alt); }
 .pve-search { position: relative; }

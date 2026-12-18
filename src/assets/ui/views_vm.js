@@ -110,8 +110,12 @@ export function renderVmView(t, host, toolbar) {
       } else if (state.tab === "options") {
         const cpuOpts = ["host","x86-64-v2-AES","x86-64-v2","x86-64-v3","x86-64-v4","kvm64","qemu64","max","EPYC","EPYC-Rome","EPYC-Milan","Skylake-Client","Cascadelake-Server","SapphireRapids"];
         if (vm.cpu_type && !cpuOpts.includes(vm.cpu_type)) cpuOpts.unshift(vm.cpu_type);
+        const vmOptEditable = ["vm-opt-name", "vm-opt-os_type", "vm-opt-protection", "vm-opt-onboot", "vm-opt-startup", "vm-opt-hookscript", "vm-opt-tags", "vm-opt-boot_order", "vm-opt-tablet_rtc", "vm-opt-display", "vm-opt-cpu_type", "vm-opt-agent_rng"].includes(state.selectedHwRow);
         html = `<section class="panel"><div class="panel-head"><h2>VM Options</h2>
-          <button type="button" class="btn-secondary btn-sm" data-toggle-drawer="vm-opt">Edit</button></div>
+          <div class="action-row">
+            <button type="button" class="btn-primary btn-sm" data-edit-selected ${vmOptEditable ? "" : "disabled"}>Edit</button>
+            <button type="button" class="btn-secondary btn-sm" data-toggle-drawer="vm-opt">Edit All</button>
+          </div></div>
           ${state.openDrawer === "vm-opt" ? `<form id="vm-options-form" class="drawer-form field-row" style="align-items:end;">
             <div class="field-group" style="margin:0;"><label>Name</label><input name="name" value="${esc(vm.name)}" required /></div>
             <div class="field-group" style="margin:0;"><label>OS Type</label><select name="os_type"><option value="linux" ${(vm.os_type || "linux") === "linux" ? "selected" : ""}>Linux</option><option value="windows" ${vm.os_type === "windows" ? "selected" : ""}>Windows (Hyper-V)</option><option value="other" ${vm.os_type === "other" ? "selected" : ""}>Other</option></select></div>
@@ -132,27 +136,29 @@ export function renderVmView(t, host, toolbar) {
             <button type="submit" class="btn-primary">Save</button>
           </form>` : ""}
           <div class="table-wrap"><table class="kv-table"><tbody>
-            <tr><td>Name</td><td><strong>${esc(vm.name)}</strong></td></tr>
-            <tr><td>OS Type</td><td><code>${esc(vm.os_type || "linux")}</code></td></tr>
-            <tr><td>Protection</td><td>${vm.protection ? "Yes (Locked)" : "No"}</td></tr>
-            <tr><td>Start at boot</td><td>${vm.onboot ? "Yes" : "No"}</td></tr>
-            <tr><td>Start/Shutdown order</td><td><code>order=${vm.startup_order || "any"},up=${vm.startup_delay || 0}s</code></td></tr>
-            <tr><td>Hookscript</td><td><code>${esc(vm.hookscript || "-")}</code></td></tr>
-            <tr><td>Tags</td><td>${(vm.tags && vm.tags.length) ? renderTagPills(vm.tags) : "-"}</td></tr>
-            <tr><td>Boot Order</td><td><code>${esc(vm.boot_order || "dc")}</code></td></tr>
-            <tr><td>Use tablet / RTC localtime</td><td>Tablet: ${vm.tablet !== false ? "Yes" : "No"} · RTC: ${vm.localtime || vm.os_type === "windows" ? "Localtime" : "UTC"}</td></tr>
-            <tr><td>Display</td><td><code>${esc(vm.display || "std")}</code></td></tr>
-            <tr><td>CPU Type</td><td><code>${esc(vm.cpu_type)}</code></td></tr>
+            <tr data-hw-row="vm-opt-name" data-row-edit="vm-opt|name" class="${state.selectedHwRow === "vm-opt-name" ? "hw-row-selected" : ""}"><td>Name</td><td><strong>${esc(vm.name)}</strong></td></tr>
+            <tr data-hw-row="vm-opt-os_type" data-row-edit="vm-opt|os_type" class="${state.selectedHwRow === "vm-opt-os_type" ? "hw-row-selected" : ""}"><td>OS Type</td><td><code>${esc(vm.os_type || "linux")}</code></td></tr>
+            <tr data-hw-row="vm-opt-protection" data-row-edit="vm-opt|protection" class="${state.selectedHwRow === "vm-opt-protection" ? "hw-row-selected" : ""}"><td>Protection</td><td>${vm.protection ? "Yes (Locked)" : "No"}</td></tr>
+            <tr data-hw-row="vm-opt-onboot" data-row-edit="vm-opt|onboot" class="${state.selectedHwRow === "vm-opt-onboot" ? "hw-row-selected" : ""}"><td>Start at boot</td><td>${vm.onboot ? "Yes" : "No"}</td></tr>
+            <tr data-hw-row="vm-opt-startup" data-row-edit="vm-opt|startup" class="${state.selectedHwRow === "vm-opt-startup" ? "hw-row-selected" : ""}"><td>Start/Shutdown order</td><td><code>order=${vm.startup_order || "any"},up=${vm.startup_delay || 0}s</code></td></tr>
+            <tr data-hw-row="vm-opt-hookscript" data-row-edit="vm-opt|hookscript" class="${state.selectedHwRow === "vm-opt-hookscript" ? "hw-row-selected" : ""}"><td>Hookscript</td><td><code>${esc(vm.hookscript || "-")}</code></td></tr>
+            <tr data-hw-row="vm-opt-tags" data-row-edit="vm-opt|tags" class="${state.selectedHwRow === "vm-opt-tags" ? "hw-row-selected" : ""}"><td>Tags</td><td>${(vm.tags && vm.tags.length) ? renderTagPills(vm.tags) : "-"}</td></tr>
+            <tr data-hw-row="vm-opt-boot_order" data-row-edit="vm-opt|boot_order" class="${state.selectedHwRow === "vm-opt-boot_order" ? "hw-row-selected" : ""}"><td>Boot Order</td><td><code>${esc(vm.boot_order || "dc")}</code></td></tr>
+            <tr data-hw-row="vm-opt-tablet_rtc" data-row-edit="vm-opt|tablet_rtc" class="${state.selectedHwRow === "vm-opt-tablet_rtc" ? "hw-row-selected" : ""}"><td>Use tablet / RTC localtime</td><td>Tablet: ${vm.tablet !== false ? "Yes" : "No"} · RTC: ${vm.localtime || vm.os_type === "windows" ? "Localtime" : "UTC"}</td></tr>
+            <tr data-hw-row="vm-opt-display" data-row-edit="vm-opt|display" class="${state.selectedHwRow === "vm-opt-display" ? "hw-row-selected" : ""}"><td>Display</td><td><code>${esc(vm.display || "std")}</code></td></tr>
+            <tr data-hw-row="vm-opt-cpu_type" data-row-edit="vm-opt|cpu_type" class="${state.selectedHwRow === "vm-opt-cpu_type" ? "hw-row-selected" : ""}"><td>CPU Type</td><td><code>${esc(vm.cpu_type)}</code></td></tr>
             <tr><td>Machine / BIOS</td><td><code>${esc(vm.machine)} / ${esc(vm.bios)}${vm.secure_boot ? " (Secure Boot)" : ""}</code></td></tr>
-            <tr><td>QEMU Guest Agent / TPM / RNG</td><td>${vm.agent !== false ? "QGA On" : "QGA Off"} · ${vm.tpm2 ? "TPM 2.0 On" : "TPM Off"} · ${vm.rng !== false ? "VirtIO RNG (/dev/urandom)" : "RNG Off"}</td></tr>
+            <tr data-hw-row="vm-opt-agent_rng" data-row-edit="vm-opt|agent_rng" class="${state.selectedHwRow === "vm-opt-agent_rng" ? "hw-row-selected" : ""}"><td>QEMU Guest Agent / TPM / RNG</td><td>${vm.agent !== false ? "QGA On" : "QGA Off"} · ${vm.tpm2 ? "TPM 2.0 On" : "TPM Off"} · ${vm.rng !== false ? "VirtIO RNG (/dev/urandom)" : "RNG Off"}</td></tr>
             <tr><td>Template</td><td>${vm.is_template ? "Yes (Read-Only)" : "No"}</td></tr>
           </tbody></table></div></section>`;
       } else if (state.tab === "hardware") {
         const bridges = t?.bridges || ["vmbr0"];
         const poolsList = state.pools.length ? state.pools : [{ id: "local", kind: "dir" }];
+        const vmHwEditable = ["mem", "cpu", "bios", "iso", "disk0", "net0", "rng0"].includes(state.selectedHwRow);
         html = `<section class="panel"><div class="panel-head"><h2>Hardware</h2>
           <div class="action-row">
-            <button type="button" class="btn-primary btn-sm" data-toggle-drawer="vm-hw">Edit</button>
+            <button type="button" class="btn-primary btn-sm" data-edit-selected ${vmHwEditable ? "" : "disabled"}>Edit</button>
+            <button type="button" class="btn-secondary btn-sm" data-toggle-drawer="vm-hw">Edit All</button>
             <button type="button" class="btn-secondary btn-sm" data-toggle-drawer="vm-cdrom">CD/DVD ISO (Live)</button>
             ${vm.status === "running" ? `<button type="button" class="btn-secondary btn-sm" data-toggle-drawer="vm-hotplug">Live Hotplug</button>` : ""}
             <button type="button" class="btn-secondary btn-sm" data-toggle-drawer="vm-disk">Add Disk</button>
@@ -232,19 +238,19 @@ export function renderVmView(t, host, toolbar) {
             <button type="submit" class="btn-primary">Convert &amp; Attach</button>
           </form>` : ""}
           <div class="table-wrap"><table class="kv-table"><tbody>
-            <tr data-hw-row="mem" class="${state.selectedHwRow === "mem" ? "hw-row-selected" : ""}"><td>Memory</td><td><strong>${vm.memory_mb} MiB</strong>${vm.balloon_min_mb ? ` (balloon min ${vm.balloon_min_mb} MiB)` : ""}${vm.numa ? " · NUMA" : ""}</td></tr>
-            <tr data-hw-row="cpu" class="${state.selectedHwRow === "cpu" ? "hw-row-selected" : ""}"><td>Processors</td><td>${(vm.sockets || 1) * vm.cores} (${vm.sockets || 1} sockets, ${vm.cores} cores) [<code>${esc(vm.cpu_type)}</code>]${vm.cpu_limit ? ` · limit=${vm.cpu_limit}` : ""}</td></tr>
-            <tr data-hw-row="bios" class="${state.selectedHwRow === "bios" ? "hw-row-selected" : ""}"><td>BIOS / Machine</td><td>${vm.bios === "ovmf" ? `OVMF (UEFI${vm.secure_boot ? " + Secure Boot" : ""})` : "Default (SeaBIOS)"} · <code>${esc(vm.machine)}</code></td></tr>
-            <tr data-hw-row="iso" class="${state.selectedHwRow === "iso" ? "hw-row-selected" : ""}"><td>CD/DVD Drive (ide2)</td><td><code>${esc(vm.iso || "none")}</code></td></tr>
+            <tr data-hw-row="mem" data-row-edit="vm-hw|mem" class="${state.selectedHwRow === "mem" ? "hw-row-selected" : ""}"><td>Memory</td><td><strong>${vm.memory_mb} MiB</strong>${vm.balloon_min_mb ? ` (balloon min ${vm.balloon_min_mb} MiB)` : ""}${vm.numa ? " · NUMA" : ""}</td></tr>
+            <tr data-hw-row="cpu" data-row-edit="vm-hw|cpu" class="${state.selectedHwRow === "cpu" ? "hw-row-selected" : ""}"><td>Processors</td><td>${(vm.sockets || 1) * vm.cores} (${vm.sockets || 1} sockets, ${vm.cores} cores) [<code>${esc(vm.cpu_type)}</code>]${vm.cpu_limit ? ` · limit=${vm.cpu_limit}` : ""}</td></tr>
+            <tr data-hw-row="bios" data-row-edit="vm-hw|bios" class="${state.selectedHwRow === "bios" ? "hw-row-selected" : ""}"><td>BIOS / Machine</td><td>${vm.bios === "ovmf" ? `OVMF (UEFI${vm.secure_boot ? " + Secure Boot" : ""})` : "Default (SeaBIOS)"} · <code>${esc(vm.machine)}</code></td></tr>
+            <tr data-hw-row="iso" data-row-edit="vm-hw|iso" class="${state.selectedHwRow === "iso" ? "hw-row-selected" : ""}"><td>CD/DVD Drive (ide2)</td><td><code>${esc(vm.iso || "none")}</code></td></tr>
             ${vm.cloudinit ? `<tr data-hw-row="ci"><td>Cloud-Init Drive (ide0)</td><td><code>${esc(vm.storage || "local")}:vm-${vm.id}-cloudinit.iso</code> (user=${esc(vm.cloudinit.user || "ubuntu")}) <button type="button" class="btn-danger btn-xs" data-vm-rm-ci="${vm.id}">Remove</button></td></tr>` : ""}
-            <tr data-hw-row="disk0" class="${state.selectedHwRow === "disk0" ? "hw-row-selected" : ""}"><td>Hard Disk (${esc(vm.disk_bus)}0)</td><td><code>${esc(vm.volume_uri || `${vm.storage || "local"}:vm-${vm.id}.qcow2`)},size=${vm.disk_gb}G${vm.disk_cache ? `,cache=${esc(vm.disk_cache)}` : ""}${vm.iothread ? ",iothread=1" : ""}${vm.discard !== false ? ",discard=on" : ""}${vm.io_mbps ? `,mbps=${vm.io_mbps}` : ""}</code></td></tr>
+            <tr data-hw-row="disk0" data-row-edit="vm-hw|disk0" class="${state.selectedHwRow === "disk0" ? "hw-row-selected" : ""}"><td>Hard Disk (${esc(vm.disk_bus)}0)</td><td><code>${esc(vm.volume_uri || `${vm.storage || "local"}:vm-${vm.id}.qcow2`)},size=${vm.disk_gb}G${vm.disk_cache ? `,cache=${esc(vm.disk_cache)}` : ""}${vm.iothread ? ",iothread=1" : ""}${vm.discard !== false ? ",discard=on" : ""}${vm.io_mbps ? `,mbps=${vm.io_mbps}` : ""}</code></td></tr>
             ${(vm.extra_disks || []).map((sz, i) => { const em = (vm.extra_disk_meta || [])[i] || {}; const est = em.storage || vm.storage || "local"; const ebus = em.bus || "virtio"; return `<tr data-hw-row="disk${i + 1}" class="${state.selectedHwRow === `disk${i + 1}` ? "hw-row-selected" : ""}"><td>Hard Disk (${esc(ebus)}${i + 1})</td><td><code>${esc(est)}:vm-${vm.id}-disk-${i + 1}.qcow2,size=${sz}G</code> <button type="button" class="btn-danger btn-xs" data-vm-rm-disk="${i}">Detach</button></td></tr>`; }).join("")}
-            <tr data-hw-row="net0" class="${state.selectedHwRow === "net0" ? "hw-row-selected" : ""}"><td>Network Device (net0)</td><td><code>${vm.net_mode === "none" ? "none (No NIC)" : vm.net_mode === "nat" ? `${esc(vm.nic_model || "virtio")}=${esc(vm.mac_addr || "auto")},mode=nat (user)` : `${esc(vm.nic_model || "virtio")}=${esc(vm.mac_addr || "auto")},bridge=${esc(vm.bridge)}${vm.vlan ? `,tag=${vm.vlan}` : ""}${vm.net0_rate_mbps ? `,rate=${vm.net0_rate_mbps}` : ""}`}</code></td></tr>
+            <tr data-hw-row="net0" data-row-edit="vm-hw|net0" class="${state.selectedHwRow === "net0" ? "hw-row-selected" : ""}"><td>Network Device (net0)</td><td><code>${vm.net_mode === "none" ? "none (No NIC)" : vm.net_mode === "nat" ? `${esc(vm.nic_model || "virtio")}=${esc(vm.mac_addr || "auto")},mode=nat (user)` : `${esc(vm.nic_model || "virtio")}=${esc(vm.mac_addr || "auto")},bridge=${esc(vm.bridge)}${vm.vlan ? `,tag=${vm.vlan}` : ""}${vm.net0_rate_mbps ? `,rate=${vm.net0_rate_mbps}` : ""}`}</code></td></tr>
             ${(vm.extra_nics || []).map((spec, i) => `<tr data-hw-row="net${i + 1}"><td>Network Device (net${i + 1})</td><td><code>${esc(spec.includes("=") ? spec : `${vm.nic_model || "virtio"},bridge=${spec}`)}</code> <button type="button" class="btn-danger btn-xs" data-vm-rm-nic="${i}">Detach</button></td></tr>`).join("")}
             ${(vm.pci_devices || []).map((bdf, i) => `<tr data-hw-row="pci${i}"><td>PCI Device (hostpci${i})</td><td><code>vfio-pci,host=${esc(bdf)}</code> <button type="button" class="btn-danger btn-xs" data-vm-rm-pci="${i}">Detach</button></td></tr>`).join("")}
             ${(vm.usb_devices || []).map((usb, i) => `<tr data-hw-row="usb${i}"><td>USB Device (usb${i})</td><td><code>usb-host,${esc(usb)}</code> <button type="button" class="btn-danger btn-xs" data-vm-rm-usb="${i}">Detach</button></td></tr>`).join("")}
             ${(vm.virtiofs_shares || []).map((fs, i) => `<tr data-hw-row="fs${i}"><td>VirtIO-FS (share${i})</td><td><code>${esc(fs)}</code> <button type="button" class="btn-danger btn-xs" data-vm-rm-fs="${i}">Detach</button></td></tr>`).join("")}
-            <tr data-hw-row="rng0"><td>VirtIO RNG (rng0)</td><td><code>${vm.rng !== false ? "/dev/urandom,max_bytes=1024,period=1000" : "Disabled"}</code></td></tr>
+            <tr data-hw-row="rng0" data-row-edit="vm-hw|rng0" class="${state.selectedHwRow === "rng0" ? "hw-row-selected" : ""}"><td>VirtIO RNG (rng0)</td><td><code>${vm.rng !== false ? "/dev/urandom,max_bytes=1024,period=1000" : "Disabled"}</code></td></tr>
           </tbody></table></div>
           ${vm.pending && Object.keys(vm.pending).length ? `<div class="pending-box"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;"><strong>Pending Hardware Changes (applied on next Cold Stop -> Start):</strong><div class="action-row"><button type="button" class="btn-secondary btn-xs" id="revert-vm-pending-btn">Revert Pending</button><button type="button" class="btn-secondary btn-xs" id="clear-vm-pending-btn">Acknowledge / Clear</button></div></div><div style="margin-top:4px;font-family:var(--font-mono);">${Object.entries(vm.pending).map(([k, v]) => `${esc(k)}: ${esc(v)}`).join(" | ")}</div></div>` : ""}
           </section>`;

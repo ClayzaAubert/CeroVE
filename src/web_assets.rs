@@ -14,6 +14,7 @@ pub fn lookup(path: &str) -> Option<(&'static str, &'static [u8], bool)> {
         "/assets/ui/views_vm.js" => Some(("application/javascript; charset=utf-8", include_bytes!("assets/ui/views_vm.js"), false)),
         "/assets/ui/views_ct.js" => Some(("application/javascript; charset=utf-8", include_bytes!("assets/ui/views_ct.js"), false)),
         "/assets/ui/views_storage.js" => Some(("application/javascript; charset=utf-8", include_bytes!("assets/ui/views_storage.js"), false)),
+        "/assets/ui/row_editor.js" => Some(("application/javascript; charset=utf-8", include_bytes!("assets/ui/row_editor.js"), false)),
         "/assets/logo.png" => Some(("image/png", include_bytes!("assets/logo.png"), true)),
         "/assets/open-sans-latin.woff2" => Some(("font/woff2", include_bytes!("assets/open-sans-latin.woff2"), true)),
         _ => None,
@@ -37,6 +38,7 @@ mod tests {
             "/assets/ui/views_vm.js",
             "/assets/ui/views_ct.js",
             "/assets/ui/views_storage.js",
+            "/assets/ui/row_editor.js",
         ];
         for p in js_paths {
             let (ct, body, imm) = lookup(p).expect("missing js asset");

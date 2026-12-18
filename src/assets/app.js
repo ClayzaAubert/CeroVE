@@ -6,6 +6,7 @@ import { renderNodeView, renderPeerView } from "./ui/views_node.js";
 import { renderVmView } from "./ui/views_vm.js";
 import { renderCtView } from "./ui/views_ct.js";
 import { renderStorageView } from "./ui/views_storage.js";
+import { handleRowEditSubmit, openRowEditor } from "./ui/row_editor.js";
 
 setAuthErrCallback(renderAuth);
 setRenderMainCallback(renderMain);
@@ -1005,6 +1006,10 @@ function bindEvents() {
       const fid = f?.getAttribute("id");
       if (fid === "create-vm-form" || fid === "edit-vm-form") syncVmNetModeFields(f);
       if (fid === "create-ct-form" || fid === "ct-edit-form") syncCtNetModeFields(f);
+      if (fid === "row-edit-form") {
+        if (f.dataset.rowKind === "vm-hw") syncVmNetModeFields(f);
+        else if (f.dataset.rowKind === "ct-net") syncCtNetModeFields(f);
+      }
       return;
     }
     if (e.target.name === "ct_ip4_mode") {
@@ -1484,10 +1489,24 @@ function bindEvents() {
       } catch (err) { state.error = err.message; renderMain(); }
       return;
     }
+    const editSelBtn = e.target.closest("[data-edit-selected]");
+    if (editSelBtn) {
+      const sel = $("#main-content")?.querySelector("tr.hw-row-selected[data-row-edit]");
+      if (sel) {
+        const [kind, key] = sel.dataset.rowEdit.split("|");
+        openRowEditor(kind, key);
+      }
+      return;
+    }
     const hwRow = e.target.closest("[data-hw-row]");
     if (hwRow && !e.target.closest("button,a,input,select")) {
       state.selectedHwRow = hwRow.dataset.hwRow;
-      renderMain();
+      const mainEl = $("#main-content");
+      mainEl?.querySelectorAll("tr[data-hw-row]").forEach((r) => {
+        r.classList.toggle("hw-row-selected", r.dataset.hwRow === state.selectedHwRow);
+      });
+      const editBtn = hwRow.closest("section.panel")?.querySelector("[data-edit-selected]");
+      if (editBtn) editBtn.disabled = !hwRow.hasAttribute("data-row-edit");
       return;
     }
     if (e.target.id === "clear-vm-pending-btn") {
@@ -2744,8 +2763,33 @@ function bindEvents() {
     }
   });
 
+  $("#main-content")?.addEventListener("dblclick", (e) => {
+    if (e.target.closest("button,a,input,select,textarea")) return;
+    const tr = e.target.closest("tr[data-row-edit]");
+    if (tr) {
+      const [kind, key] = tr.dataset.rowEdit.split("|");
+      openRowEditor(kind, key);
+      return;
+    }
+    const fwTr = e.target.closest("tr[data-fw-row-edit]");
+    if (fwTr) {
+      fwTr.querySelector("[data-fw-edit]")?.click();
+      return;
+    }
+    const netTr = e.target.closest("tr[data-net-row-edit]");
+    if (netTr) {
+      netTr.querySelector("[data-net-edit]")?.click();
+    }
+  });
+
   document.addEventListener("submit", async (e) => {
     const formId = e.target?.getAttribute?.("id") || "";
+    if (formId === "row-edit-form") {
+      e.preventDefault();
+      try { await handleRowEditSubmit(e.target, refreshAll); }
+      catch (err) { flash(err.message, true); }
+      return;
+    }
     if (formId === "shell-input-form") {
       e.preventDefault();
       const inp = $("#shell-cmd-input");

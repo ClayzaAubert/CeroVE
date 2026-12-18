@@ -30,9 +30,11 @@ export function renderCtView(t, host, toolbar) {
       const memMax = ct?.memory_max_mb || 512;
       const swapMax = ct?.swap_max_mb || 0;
       const cores = ct?.cores || 1;
+      const ctResEditable = ["ct-mem", "ct-swap", "ct-cores", "ct-rootfs"].includes(state.selectedHwRow);
       html = `<section class="panel"><div class="panel-head"><h2>Container Resources</h2>
         <div class="action-row">
-          <button type="button" class="btn-secondary btn-sm" data-toggle-drawer="ct-res">Edit</button>
+          <button type="button" class="btn-primary btn-sm" data-edit-selected ${ctResEditable ? "" : "disabled"}>Edit</button>
+          <button type="button" class="btn-secondary btn-sm" data-toggle-drawer="ct-res">Edit All</button>
           <button type="button" class="btn-secondary btn-sm" data-toggle-drawer="ct-mp">Add Mount Point / GPU</button>
           <button type="button" class="btn-secondary btn-sm" data-toggle-drawer="ct-resize">Resize Disk</button>
           <button type="button" class="btn-secondary btn-sm" data-toggle-drawer="ct-move-vol">Move Volume</button>
@@ -71,10 +73,10 @@ export function renderCtView(t, host, toolbar) {
           <button type="submit" class="btn-primary" id="ct-resize-submit-btn" ${state.ctResizing ? "disabled" : ""}>${state.ctResizing ? "Resizing..." : "Resize"}</button>
         </form>` : ""}
         <div class="table-wrap"><table><thead><tr><th>Resource</th><th>Value</th></tr></thead><tbody>
-          <tr data-hw-row="ct-mem" class="${state.selectedHwRow === "ct-mem" ? "hw-row-selected" : ""}"><td>Memory</td><td><strong>${memMax} MiB</strong></td></tr>
-          <tr data-hw-row="ct-swap" class="${state.selectedHwRow === "ct-swap" ? "hw-row-selected" : ""}"><td>Swap</td><td>${swapMax} MiB</td></tr>
-          <tr data-hw-row="ct-cores" class="${state.selectedHwRow === "ct-cores" ? "hw-row-selected" : ""}"><td>Cores</td><td><strong>${cores}</strong>${ct?.cpu_limit ? ` (limit=${ct.cpu_limit})` : ""} · units=${ct?.cpu_units || 1024}</td></tr>
-          <tr data-hw-row="ct-rootfs" class="${state.selectedHwRow === "ct-rootfs" ? "hw-row-selected" : ""}"><td>Root Disk</td><td><code>${esc(ct?.rootfs_path || `/var/lib/lxc/${state.scopeId}/rootfs`)}</code>${ct?.disk_gb ? ` (${ct.disk_gb} GiB)` : ""}</td></tr>
+          <tr data-hw-row="ct-mem" data-row-edit="ct-res|ct-mem" class="${state.selectedHwRow === "ct-mem" ? "hw-row-selected" : ""}"><td>Memory</td><td><strong>${memMax} MiB</strong></td></tr>
+          <tr data-hw-row="ct-swap" data-row-edit="ct-res|ct-swap" class="${state.selectedHwRow === "ct-swap" ? "hw-row-selected" : ""}"><td>Swap</td><td>${swapMax} MiB</td></tr>
+          <tr data-hw-row="ct-cores" data-row-edit="ct-res|ct-cores" class="${state.selectedHwRow === "ct-cores" ? "hw-row-selected" : ""}"><td>Cores</td><td><strong>${cores}</strong>${ct?.cpu_limit ? ` (limit=${ct.cpu_limit})` : ""} · units=${ct?.cpu_units || 1024}</td></tr>
+          <tr data-hw-row="ct-rootfs" data-row-edit="ct-res|ct-rootfs" class="${state.selectedHwRow === "ct-rootfs" ? "hw-row-selected" : ""}"><td>Root Disk</td><td><code>${esc(ct?.rootfs_path || `/var/lib/lxc/${state.scopeId}/rootfs`)}</code>${ct?.disk_gb ? ` (${ct.disk_gb} GiB)` : ""}</td></tr>
           ${(ct?.mp_volumes || []).map((r) => { const [id, volPath, mp, gb, st] = r.split("|"); return `<tr data-hw-row="ct-mpvol-${esc(id)}" class="${state.selectedHwRow === `ct-mpvol-${id}` ? "hw-row-selected" : ""}"><td>Volume (${esc(id)})</td><td><code>/${esc(mp || "")}</code> &larr; <code>${esc(volPath || "")}</code> (${esc(gb || "?")} GiB${st ? ` on ${esc(st)}` : ""})</td></tr>`; }).join("")}
           ${(ct?.mounts || []).map((m, i) => `<tr data-hw-row="ct-mp${i}" class="${state.selectedHwRow === `ct-mp${i}` ? "hw-row-selected" : ""}"><td>Bind Mount (mp${i})</td><td><code>${esc(m)}</code> <button type="button" class="btn-secondary btn-xs" data-ct-edit-mp="${i}">Edit</button> <button type="button" class="btn-danger btn-xs" data-ct-rm-mp="${i}">Detach</button></td></tr>`).join("")}
           ${(ct?.devices || []).map((d, i) => `<tr data-hw-row="ct-dev${i}" class="${state.selectedHwRow === `ct-dev${i}` ? "hw-row-selected" : ""}"><td>Device Passthrough (dev${i})</td><td><code>${esc(d)}</code> <button type="button" class="btn-danger btn-xs" data-ct-rm-dev="${i}">Detach</button></td></tr>`).join("")}
@@ -90,6 +92,7 @@ export function renderCtView(t, host, toolbar) {
       }).join("");
       html = `<section class="panel"><div class="panel-head"><h2>Container Network</h2>
         <div class="action-row">
+          <button type="button" class="btn-primary btn-sm" data-edit-selected ${state.selectedHwRow === "ct-net0" ? "" : "disabled"}>Edit</button>
           <button type="button" class="btn-secondary btn-sm" data-toggle-drawer="ct-net">Edit net0</button>
           <button type="button" class="btn-secondary btn-sm" data-toggle-drawer="ct-add-nic">Add Network (netN)</button>
         </div></div>
@@ -122,11 +125,12 @@ export function renderCtView(t, host, toolbar) {
           <button type="submit" class="btn-primary">Save</button>
         </form>` : ""}
         <div class="table-wrap"><table><thead><tr><th>ID</th><th>Name</th><th>Bridge / VLAN</th><th>MAC</th><th>IPv4 / IPv6</th><th>Rate</th><th>State / Action</th></tr></thead><tbody>
-          <tr data-hw-row="ct-net0" class="${state.selectedHwRow === "ct-net0" ? "hw-row-selected" : ""}"><td><code>net0</code></td><td><code>${ct?.net_mode === "none" ? "-" : "eth0"}</code></td><td><code>${ct?.net_mode === "none" ? "none (No NIC)" : ct?.net_mode === "nat" ? "NAT (ceronat0)" : `${esc(ct?.bridge || "vmbr0")}${ct?.vlan ? ` (VLAN ${ct.vlan})` : ""}`}</code></td><td><code>${ct?.net_mode === "none" ? "-" : esc(ct?.mac_addr || "auto")}</code></td><td><code>${ct?.net_mode === "none" ? "-" : `${esc(ct?.ipv4 || "DHCP")}${ct?.gw4 ? ` gw ${esc(ct.gw4)}` : ""}${ct?.ipv6 && ct.ipv6 !== "-" ? ` · ${esc(ct.ipv6)}` : ""}${ct?.gw6 ? ` gw6 ${esc(ct.gw6)}` : ""}`}</code></td><td><code>${ct?.net_mode === "none" ? "-" : (ct?.rate_mbps ? `${ct.rate_mbps} MB/s` : "unlimited")}</code></td><td><span class="status-tag status-${ct?.state === "running" && ct?.net_mode !== "none" ? "running" : "stopped"}">${ct?.net_mode === "none" ? "disabled" : (ct?.state === "running" ? "up" : "down")}</span></td></tr>
+          <tr data-hw-row="ct-net0" data-row-edit="ct-net|ct-net0" class="${state.selectedHwRow === "ct-net0" ? "hw-row-selected" : ""}"><td><code>net0</code></td><td><code>${ct?.net_mode === "none" ? "-" : "eth0"}</code></td><td><code>${ct?.net_mode === "none" ? "none (No NIC)" : ct?.net_mode === "nat" ? "NAT (ceronat0)" : `${esc(ct?.bridge || "vmbr0")}${ct?.vlan ? ` (VLAN ${ct.vlan})` : ""}`}</code></td><td><code>${ct?.net_mode === "none" ? "-" : esc(ct?.mac_addr || "auto")}</code></td><td><code>${ct?.net_mode === "none" ? "-" : `${esc(ct?.ipv4 || "DHCP")}${ct?.gw4 ? ` gw ${esc(ct.gw4)}` : ""}${ct?.ipv6 && ct.ipv6 !== "-" ? ` · ${esc(ct.ipv6)}` : ""}${ct?.gw6 ? ` gw6 ${esc(ct.gw6)}` : ""}`}</code></td><td><code>${ct?.net_mode === "none" ? "-" : (ct?.rate_mbps ? `${ct.rate_mbps} MB/s` : "unlimited")}</code></td><td><span class="status-tag status-${ct?.state === "running" && ct?.net_mode !== "none" ? "running" : "stopped"}">${ct?.net_mode === "none" ? "disabled" : (ct?.state === "running" ? "up" : "down")}</span></td></tr>
           ${extraRows}
         </tbody></table></div></section>`;
     } else if (state.tab === "dns") {
-      html = `<section class="panel"><div class="panel-head"><h2>DNS &amp; Hostname Settings</h2><button type="button" class="btn-secondary btn-sm" data-toggle-drawer="ct-dns">Edit</button></div>
+      const ctDnsEditable = ["ct-dns-host", "ct-dns-domain", "ct-dns-servers"].includes(state.selectedHwRow);
+      html = `<section class="panel"><div class="panel-head"><h2>DNS &amp; Hostname Settings</h2><div class="action-row"><button type="button" class="btn-primary btn-sm" data-edit-selected ${ctDnsEditable ? "" : "disabled"}>Edit</button><button type="button" class="btn-secondary btn-sm" data-toggle-drawer="ct-dns">Edit All</button></div></div>
         ${state.openDrawer === "ct-dns" ? `<form id="ct-edit-form" class="drawer-form field-row" style="align-items:end;">
           <div class="field-group" style="margin:0;"><label>Hostname</label><input name="hostname" value="${esc(ct?.hostname || ct?.name || state.scopeId)}" required /></div>
           <div class="field-group" style="margin:0;"><label>DNS Search Domain</label><input name="searchdomain" value="${esc(ct?.searchdomain || "")}" placeholder="home.arpa" /></div>
@@ -134,12 +138,13 @@ export function renderCtView(t, host, toolbar) {
           <button type="submit" class="btn-primary">Save</button>
         </form>` : ""}
         <table class="kv-table"><tbody>
-          <tr><td>Hostname</td><td><strong>${esc(ct?.hostname || ct?.name || state.scopeId)}</strong></td></tr>
-          <tr><td>DNS Domain</td><td><code>${esc(ct?.searchdomain || "use host settings")}</code></td></tr>
-          <tr><td>DNS Servers</td><td><code>${esc(ct?.dns || "use host settings")}</code></td></tr>
+          <tr data-hw-row="ct-dns-host" data-row-edit="ct-dns|ct-dns-host" class="${state.selectedHwRow === "ct-dns-host" ? "hw-row-selected" : ""}"><td>Hostname</td><td><strong>${esc(ct?.hostname || ct?.name || state.scopeId)}</strong></td></tr>
+          <tr data-hw-row="ct-dns-domain" data-row-edit="ct-dns|ct-dns-domain" class="${state.selectedHwRow === "ct-dns-domain" ? "hw-row-selected" : ""}"><td>DNS Domain</td><td><code>${esc(ct?.searchdomain || "use host settings")}</code></td></tr>
+          <tr data-hw-row="ct-dns-servers" data-row-edit="ct-dns|ct-dns-servers" class="${state.selectedHwRow === "ct-dns-servers" ? "hw-row-selected" : ""}"><td>DNS Servers</td><td><code>${esc(ct?.dns || "use host settings")}</code></td></tr>
         </tbody></table></section>`;
     } else if (state.tab === "options") {
-      html = `<section class="panel"><div class="panel-head"><h2>Container Options</h2><button type="button" class="btn-secondary btn-sm" data-toggle-drawer="ct-opt">Edit</button></div>
+      const ctOptEditable = ["ct-opt-protection", "ct-opt-onboot", "ct-opt-hookscript", "ct-opt-tags", "ct-opt-features", "ct-opt-console", "ct-opt-entry"].includes(state.selectedHwRow);
+      html = `<section class="panel"><div class="panel-head"><h2>Container Options</h2><div class="action-row"><button type="button" class="btn-primary btn-sm" data-edit-selected ${ctOptEditable ? "" : "disabled"}>Edit</button><button type="button" class="btn-secondary btn-sm" data-toggle-drawer="ct-opt">Edit All</button></div></div>
         ${state.openDrawer === "ct-opt" ? `<form id="ct-edit-form" class="drawer-form field-row" style="align-items:end;">
           <div class="field-group" style="margin:0;"><label>Start at Boot</label><select name="onboot"><option value="1" ${ct?.autostart ? "selected" : ""}>Yes</option><option value="0" ${!ct?.autostart ? "selected" : ""}>No</option></select></div>
           <div class="field-group" style="margin:0;"><label>Start Order</label><input name="startup_order" type="number" min="0" value="${ct?.startup_order || 0}" /></div>
@@ -159,15 +164,15 @@ export function renderCtView(t, host, toolbar) {
           </form>` : ""}
           <table class="kv-table"><tbody>
             <tr><td>CT ID</td><td><code>${ct?.ctid || 100}</code> (veth: <code>veth${ct?.ctid || 100}i0</code>)</td></tr>
-            <tr><td>Protection</td><td>${ct?.protection ? "Yes (Locked)" : "No"}</td></tr>
-            <tr><td>Start at boot</td><td>${ct?.autostart ? "Yes" : "No"} (order: <code>${ct?.startup_order || "any"}</code>)</td></tr>
-            <tr><td>Hookscript</td><td><code>${esc(ct?.hookscript || "-")}</code></td></tr>
-          <tr><td>Tags</td><td>${(ct?.tags && ct.tags.length) ? renderTagPills(ct.tags) : "-"}</td></tr>
+            <tr data-hw-row="ct-opt-protection" data-row-edit="ct-opt|ct-opt-protection" class="${state.selectedHwRow === "ct-opt-protection" ? "hw-row-selected" : ""}"><td>Protection</td><td>${ct?.protection ? "Yes (Locked)" : "No"}</td></tr>
+            <tr data-hw-row="ct-opt-onboot" data-row-edit="ct-opt|ct-opt-onboot" class="${state.selectedHwRow === "ct-opt-onboot" ? "hw-row-selected" : ""}"><td>Start at boot</td><td>${ct?.autostart ? "Yes" : "No"} (order: <code>${ct?.startup_order || "any"}</code>)</td></tr>
+            <tr data-hw-row="ct-opt-hookscript" data-row-edit="ct-opt|ct-opt-hookscript" class="${state.selectedHwRow === "ct-opt-hookscript" ? "hw-row-selected" : ""}"><td>Hookscript</td><td><code>${esc(ct?.hookscript || "-")}</code></td></tr>
+          <tr data-hw-row="ct-opt-tags" data-row-edit="ct-opt|ct-opt-tags" class="${state.selectedHwRow === "ct-opt-tags" ? "hw-row-selected" : ""}"><td>Tags</td><td>${(ct?.tags && ct.tags.length) ? renderTagPills(ct.tags) : "-"}</td></tr>
           <tr><td>Architecture</td><td><code>${esc(ct?.arch || "amd64")}</code></td></tr>
           <tr><td>Unprivileged container</td><td>${ct?.unprivileged ? "Yes" : "No"}</td></tr>
-          <tr><td>Features</td><td>Nesting=${ct?.nesting ? "1" : "0"}, Keyctl=${ct?.features_keyctl ? "1" : "0"}, FUSE=${ct?.features_fuse ? "1" : "0"}, Mknod=${ct?.features_mknod ? "1" : "0"}${ct?.features_mount ? `, Mount=${esc(ct.features_mount)}` : ""}</td></tr>
-          <tr><td>Console / TTYs</td><td><code>${ct?.console_mode === "shell" ? "/bin/bash (Direct Shell)" : "/bin/login (TTY)"}</code> · ${ct?.tty ?? 2} TTY(s)</td></tr>
-          <tr><td>Entrypoint / Env</td><td><code>${esc(ct?.entrypoint || "/sbin/init")}</code>${(ct?.env_vars || []).length ? ` · <code>${esc(ct.env_vars.join(" "))}</code>` : ""}</td></tr>
+          <tr data-hw-row="ct-opt-features" data-row-edit="ct-opt|ct-opt-features" class="${state.selectedHwRow === "ct-opt-features" ? "hw-row-selected" : ""}"><td>Features</td><td>Nesting=${ct?.nesting ? "1" : "0"}, Keyctl=${ct?.features_keyctl ? "1" : "0"}, FUSE=${ct?.features_fuse ? "1" : "0"}, Mknod=${ct?.features_mknod ? "1" : "0"}${ct?.features_mount ? `, Mount=${esc(ct.features_mount)}` : ""}</td></tr>
+          <tr data-hw-row="ct-opt-console" data-row-edit="ct-opt|ct-opt-console" class="${state.selectedHwRow === "ct-opt-console" ? "hw-row-selected" : ""}"><td>Console / TTYs</td><td><code>${ct?.console_mode === "shell" ? "/bin/bash (Direct Shell)" : "/bin/login (TTY)"}</code> · ${ct?.tty ?? 2} TTY(s)</td></tr>
+          <tr data-hw-row="ct-opt-entry" data-row-edit="ct-opt|ct-opt-entry" class="${state.selectedHwRow === "ct-opt-entry" ? "hw-row-selected" : ""}"><td>Entrypoint / Env</td><td><code>${esc(ct?.entrypoint || "/sbin/init")}</code>${(ct?.env_vars || []).length ? ` · <code>${esc(ct.env_vars.join(" "))}</code>` : ""}</td></tr>
           <tr><td>Config Path</td><td><code>/var/lib/lxc/${esc(state.scopeId)}/config</code></td></tr>
         </tbody></table></section>`;
     } else if (state.tab === "tasks") {

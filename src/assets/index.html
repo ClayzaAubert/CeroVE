@@ -615,6 +615,22 @@
       </form>
     </dialog>
 
+    <!-- Proxmox-style Single-Property / Per-Row Editor Modal -->
+    <dialog class="modal modal-wizard" id="row-edit-modal" aria-labelledby="rem-title">
+      <form id="row-edit-form" class="modal-card">
+        <div class="modal-header">
+          <h2 id="rem-title">Edit Setting</h2>
+          <button type="button" class="icon-btn" data-close-modal="row-edit-modal" aria-label="Close">&times;</button>
+        </div>
+        <div id="rem-fields" class="rem-fields"></div>
+        <div class="modal-footer">
+          <button type="button" class="btn-secondary" data-close-modal="row-edit-modal">Cancel</button>
+          <div class="spacer"></div>
+          <button type="submit" class="btn-primary" id="rem-submit">OK</button>
+        </div>
+      </form>
+    </dialog>
+
     <!-- Reusable Confirm / Prompt / Alert Dialog (Replaces native window dialogs) -->
     <dialog class="modal" id="cero-dialog" aria-labelledby="cero-dialog-title">
       <form method="dialog" class="modal-card" id="cero-dialog-form">
