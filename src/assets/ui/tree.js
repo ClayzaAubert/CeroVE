@@ -401,11 +401,15 @@ export function renderContextNav() {
 }
 
 export function renderTasksDock() {
-  document.querySelectorAll("[data-dock-tab]").forEach((b) => {
-    b.classList.toggle("active", b.dataset.dockTab === state.dockTab);
-  });
   const localHost = state.telemetry?.hostname || "cerove";
   const list = (state.clusterTasks && state.clusterTasks.length) ? state.clusterTasks : state.tasks;
+  const runningCount = list.filter((t) => String(t.status || "").toLowerCase() === "running").length;
+  document.querySelectorAll("[data-dock-tab]").forEach((b) => {
+    b.classList.toggle("active", b.dataset.dockTab === state.dockTab);
+    if (b.dataset.dockTab === "tasks") {
+      b.textContent = runningCount > 0 ? `Tasks (${runningCount} running)` : "Tasks";
+    }
+  });
   if (state.dockTab === "log") {
     const logs = list.slice(0, 20).map(
       (t) => `<tr><td>${formatTime(t.started_at)}</td><td>${esc(t.node || localHost)}</td><td>cero-daemon</td><td><code>${esc(t.action)}</code> on <code>${esc(t.target)}</code> -> ${esc(t.status)} ${esc(t.output || "")}</td></tr>`

@@ -1,4 +1,4 @@
-import { api, esc, formatBytes, formatTabTitle, formatUptime, ico, pct, renderFwRuleForm, renderFwRuleRows, renderNotesPanel, renderObjectAclSection, renderTagPills, state } from "./core.js";
+import { api, esc, filterTaskList, formatBytes, formatTabTitle, formatUptime, ico, pct, renderFwRuleForm, renderFwRuleRows, renderNotesPanel, renderObjectAclSection, renderTagPills, renderTaskFilterBar, state } from "./core.js";
 import { renderSvgChart } from "./charts.js";
 import { renderShellPane } from "./console.js";
 
@@ -176,8 +176,8 @@ export function renderCtView(t, host, toolbar) {
           <tr><td>Config Path</td><td><code>/var/lib/lxc/${esc(state.scopeId)}/config</code></td></tr>
         </tbody></table></section>`;
     } else if (state.tab === "tasks") {
-      const ctTasks = state.tasks.filter((tk) => tk.target === state.scopeId || (tk.output || tk.message || "").includes(state.scopeId));
-      html = `<section class="panel"><div class="panel-head"><h2>Task History (Click row to inspect UPID log)</h2></div>
+      const ctTasks = filterTaskList(state.tasks.filter((tk) => tk.target === state.scopeId || (tk.output || tk.message || "").includes(state.scopeId)));
+      html = `<section class="panel"><div class="panel-head"><h2>Task History (Click row to inspect UPID log)</h2>${renderTaskFilterBar()}</div>
         <div class="table-wrap"><table><thead><tr><th>Time</th><th>Action</th><th>Status</th><th>Message</th></tr></thead><tbody>
           ${ctTasks.map((tk) => `<tr data-task-view="${esc(tk.id)}" tabindex="0" style="cursor:pointer;"><td>${new Date((tk.started_at || 0) * 1000).toLocaleTimeString()}</td><td><code>${esc(tk.action || tk.kind || "")}</code></td><td><span class="status-tag status-${tk.status === "ok" || tk.status === "running" ? "running" : (tk.status === "error" || tk.status === "failed" ? "error" : "stopped")}">${esc(tk.status)}</span></td><td>${esc(tk.output || tk.message || "")}</td></tr>`).join("") || `<tr><td colspan="4">No task history for CT ${esc(state.scopeId)}.</td></tr>`}
         </tbody></table></div></section>`;

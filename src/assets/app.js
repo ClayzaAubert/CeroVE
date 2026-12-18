@@ -440,6 +440,9 @@ async function openTaskViewer(taskId, taskNode = "") {
   const body = $("#tv-body");
   const stopBtn = $("#tv-stop-btn");
   if (!modal || !body) return;
+  document.querySelectorAll("[data-tv-tab]").forEach((b) => {
+    b.classList.toggle("active", b.dataset.tvTab === (state.taskViewerTab || "output"));
+  });
   if (!modal.open) {
     body.innerHTML = "Loading UPID task metadata &amp; output log...";
     if (stopBtn) stopBtn.hidden = true;
@@ -452,18 +455,37 @@ async function openTaskViewer(taskId, taskNode = "") {
         : await api(`/tasks/${encodeURIComponent(taskId)}`);
       const tk = res.data || {};
       const lines = res.log || [];
+      state.taskLogText = lines.join("\n") || tk.output || "";
       if (stopBtn) stopBtn.hidden = tk.status !== "running";
       const dur = tk.finished_at && tk.started_at ? `${Math.max(0, tk.finished_at - tk.started_at)}s` : (tk.status === "running" ? "running..." : "-");
-      body.innerHTML = `
-        <div class="table-wrap" style="margin-bottom:10px;"><table class="kv-table"><tbody>
-          <tr><td>UPID</td><td><code>${esc(tk.id || taskId)}</code></td></tr>
-          <tr><td>Node / User</td><td><strong>${esc(tk.node || effectiveNode || localHost)}</strong> &middot; <code>${esc(tk.user || "root")}</code></td></tr>
-          <tr><td>Action / Target</td><td><code>${esc(tk.action || "-")}</code> on <code>${esc(tk.target || "-")}</code></td></tr>
-          <tr><td>Status / Duration</td><td><span class="status-tag status-${tk.status === "ok" || tk.status === "running" ? "running" : "stopped"}">${esc(tk.status || "-")}</span> (${dur})</td></tr>
-          <tr><td>Start Time</td><td>${tk.started_at ? new Date(tk.started_at * 1000).toLocaleString() : "-"}</td></tr>
-        </tbody></table></div>
-        <div class="metric-label"><span>Task Output Log</span></div>
-        <div class="shell-box" style="height:260px;">${esc(lines.join("\n") || tk.output || "No output lines recorded.")}</div>`;
+      const prevLogBox = body.querySelector('[data-scroll-key="tv-log"]');
+      const wasAtBottom = !prevLogBox || (prevLogBox.scrollTop + prevLogBox.clientHeight >= prevLogBox.scrollHeight - 24);
+      const prevTop = prevLogBox ? prevLogBox.scrollTop : 0;
+      const tab = state.taskViewerTab || "output";
+      document.querySelectorAll("[data-tv-tab]").forEach((b) => b.classList.toggle("active", b.dataset.tvTab === tab));
+      if (tab === "status") {
+        body.innerHTML = `
+          <div class="table-wrap"><table class="kv-table"><tbody>
+            <tr><td>UPID</td><td><code>${esc(tk.id || taskId)}</code></td></tr>
+            <tr><td>Node</td><td><strong>${esc(tk.node || effectiveNode || localHost)}</strong></td></tr>
+            <tr><td>User</td><td><code>${esc(tk.user || "root")}</code></td></tr>
+            <tr><td>Action</td><td><code>${esc(tk.action || "-")}</code></td></tr>
+            <tr><td>Target</td><td><code>${esc(tk.target || "-")}</code></td></tr>
+            <tr><td>Status</td><td><span class="status-tag status-${tk.status === "ok" || tk.status === "running" ? "running" : "stopped"}">${esc(tk.status || "-")}</span></td></tr>
+            <tr><td>Duration</td><td>${dur}</td></tr>
+            <tr><td>Start Time</td><td>${tk.started_at ? new Date(tk.started_at * 1000).toLocaleString() : "-"}</td></tr>
+            <tr><td>End Time</td><td>${tk.finished_at ? new Date(tk.finished_at * 1000).toLocaleString() : "-"}</td></tr>
+          </tbody></table></div>`;
+      } else {
+        body.innerHTML = `
+          <div class="metric-label" style="margin-bottom:6px;">
+            <span><code>${esc(tk.action || "-")}</code> &middot; <code>${esc(tk.target || "-")}</code></span>
+            <span><span class="status-tag status-${tk.status === "ok" || tk.status === "running" ? "running" : "stopped"}">${esc(tk.status || "-")}</span> (${dur})</span>
+          </div>
+          <div class="shell-box" data-scroll-key="tv-log" data-auto-follow="1" style="height:320px;">${esc(state.taskLogText || "No output lines recorded.")}</div>`;
+        const logBox = body.querySelector('[data-scroll-key="tv-log"]');
+        if (logBox) logBox.scrollTop = wasAtBottom ? logBox.scrollHeight : prevTop;
+      }
       if (tk.status === "running" && modal.open && state.activeTaskId === taskId) {
         state.taskPollTimer = setTimeout(renderTaskBody, 1500);
       } else {
@@ -1001,6 +1023,11 @@ function bindEvents() {
   });
 
   document.addEventListener("change", (e) => {
+    if (e.target.id === "task-filter-status") {
+      state.taskFilterStatus = e.target.value || "all";
+      renderMain();
+      return;
+    }
     if (e.target.name === "net_mode") {
       const f = e.target.closest("form");
       const fid = f?.getAttribute("id");
@@ -1222,6 +1249,13 @@ function bindEvents() {
     if (e.target.id === "scope-notes") {
       localStorage.setItem(getNotesKey(), e.target.value);
     }
+    if (e.target.id === "task-filter-query") {
+      state.taskFilterQuery = e.target.value;
+      const pos = e.target.selectionStart ?? e.target.value.length;
+      renderMain();
+      const inp = $("#task-filter-query");
+      if (inp) { inp.focus(); inp.setSelectionRange(pos, pos); }
+    }
   });
 
   $("#create-vm-form").addEventListener("submit", async (e) => {
@@ -1379,6 +1413,25 @@ function bindEvents() {
     const taskRow = e.target.closest("[data-task-view]");
     if (taskRow && taskRow.dataset.taskView) {
       await openTaskViewer(taskRow.dataset.taskView, taskRow.dataset.taskNode || "");
+      return;
+    }
+    const tvTabBtn = e.target.closest("[data-tv-tab]");
+    if (tvTabBtn) {
+      state.taskViewerTab = tvTabBtn.dataset.tvTab || "output";
+      if (state.activeTaskId) await openTaskViewer(state.activeTaskId, state.activeTaskNode);
+      return;
+    }
+    if (e.target.id === "tv-download-btn") {
+      const safeId = String(state.activeTaskId || "task").replace(/[^a-zA-Z0-9_.-]+/g, "_");
+      const blob = new Blob([state.taskLogText || "No output lines recorded."], { type: "text/plain;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${safeId}.log`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
       return;
     }
     if (e.target.id === "tv-stop-btn" && state.activeTaskId) {

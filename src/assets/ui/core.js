@@ -128,6 +128,10 @@ export const state = {
   lastRecoveryCodes: [],
   taskPollTimer: null,
   activeTaskNode: "",
+  taskViewerTab: "output",
+  taskLogText: "",
+  taskFilterStatus: "all",
+  taskFilterQuery: "",
   notesPreview: true,
   lastCreatedToken: "",
   lastTotpSecret: "",
@@ -149,6 +153,33 @@ export const state = {
   editingCtNicIdx: null,
   pruneSim: { keep_last: 5, keep_daily: 0, keep_weekly: 0, keep_monthly: 0 },
 };
+
+export function filterTaskList(tasks = []) {
+  const st = state.taskFilterStatus || "all";
+  const q = String(state.taskFilterQuery || "").trim().toLowerCase();
+  return tasks.filter((tk) => {
+    const ts = String(tk.status || "").toLowerCase();
+    if (st === "ok" && ts !== "ok") return false;
+    if (st === "running" && ts !== "running") return false;
+    if (st === "error" && (ts === "ok" || ts === "running")) return false;
+    if (!q) return true;
+    const hay = `${tk.id || ""} ${tk.node || ""} ${tk.user || ""} ${tk.action || tk.kind || ""} ${tk.target || ""} ${tk.output || tk.message || ""}`.toLowerCase();
+    return hay.includes(q);
+  });
+}
+
+export function renderTaskFilterBar() {
+  const st = state.taskFilterStatus || "all";
+  return `<div class="action-row">
+    <select id="task-filter-status" aria-label="Filter task status" style="min-height:28px;padding:0 8px;width:auto;">
+      <option value="all" ${st === "all" ? "selected" : ""}>All Status</option>
+      <option value="running" ${st === "running" ? "selected" : ""}>Running</option>
+      <option value="ok" ${st === "ok" ? "selected" : ""}>OK</option>
+      <option value="error" ${st === "error" ? "selected" : ""}>Errors</option>
+    </select>
+    <input id="task-filter-query" type="search" value="${esc(state.taskFilterQuery || "")}" placeholder="Filter action, target, message..." aria-label="Filter tasks" style="min-height:28px;padding:0 8px;width:210px;" />
+  </div>`;
+}
 
 export const FW_MACROS = [
   ["", "None (Manual)"],

@@ -1,4 +1,4 @@
-import { api, esc, formatBytes, formatTabTitle, formatTime, formatUptime, pct, peerFallbackRow, renderFwRuleForm, renderFwRuleRows, renderNotesPanel, renderTagPills, state } from "./core.js";
+import { api, esc, filterTaskList, formatBytes, formatTabTitle, formatTime, formatUptime, pct, peerFallbackRow, renderFwRuleForm, renderFwRuleRows, renderNotesPanel, renderTagPills, renderTaskFilterBar, state } from "./core.js";
 import { renderPowerCard, renderRingGauge, renderSvgChart } from "./charts.js";
 import { renderShellPane } from "./console.js";
 
@@ -201,9 +201,10 @@ export function renderNodeView(t, host, toolbar) {
           <div class="table-wrap"><table><thead><tr><th>Enabled</th><th>Type</th><th>URI</th><th>Suites</th><th>Components</th><th>File</th><th>Toggle</th></tr></thead>
           <tbody>${(state.aptRepos || []).map((r) => `<tr><td><span class="status-tag status-${r.enabled ? "running" : "stopped"}">${r.enabled ? "Enabled" : "Disabled"}</span></td><td><code>${esc(r.kind)}</code>${String(r.file || "").endsWith(".sources") ? ` <span class="tag-pill">DEB822</span>` : ""}</td><td><code>${esc(r.uri)}</code></td><td><code>${esc(r.suites)}</code></td><td><code>${esc(r.components)}</code></td><td><code>${esc(r.file)}</code></td><td><button type="button" class="btn-secondary btn-xs" data-repo-toggle="${r.index}|${esc(r.file)}|${r.enabled ? "0" : "1"}">${r.enabled ? "Disable" : "Enable"}</button></td></tr>`).join("") || `<tr><td colspan="7">No APT repositories found.</td></tr>`}</tbody></table></div></section>`;
     } else if (state.tab === "tasks") {
-      html = `<section class="panel"><div class="panel-head"><h2>Node Task History (Click row to inspect UPID log)</h2></div>
+      const filteredTasks = filterTaskList(state.tasks);
+      html = `<section class="panel"><div class="panel-head"><h2>Node Task History (Click row to inspect UPID log)</h2>${renderTaskFilterBar()}</div>
         <div class="table-wrap"><table><thead><tr><th>Time</th><th>UPID / Action</th><th>Target</th><th>Status</th><th>Message</th></tr></thead><tbody>
-          ${state.tasks.map((tk) => `<tr data-task-view="${esc(tk.id)}" tabindex="0" style="cursor:pointer;"><td>${new Date((tk.started_at || 0) * 1000).toLocaleTimeString()}</td><td><code>${esc(tk.action || tk.kind || "")}</code></td><td><code>${esc(tk.target || "")}</code></td><td><span class="status-tag status-${tk.status === "ok" || tk.status === "running" ? "running" : (tk.status === "error" || tk.status === "failed" ? "error" : "stopped")}">${esc(tk.status)}</span></td><td>${esc(tk.output || tk.message || "")}</td></tr>`).join("") || `<tr><td colspan="5">No tasks recorded yet.</td></tr>`}
+          ${filteredTasks.map((tk) => `<tr data-task-view="${esc(tk.id)}" tabindex="0" style="cursor:pointer;"><td>${new Date((tk.started_at || 0) * 1000).toLocaleTimeString()}</td><td><code>${esc(tk.action || tk.kind || "")}</code></td><td><code>${esc(tk.target || "")}</code></td><td><span class="status-tag status-${tk.status === "ok" || tk.status === "running" ? "running" : (tk.status === "error" || tk.status === "failed" ? "error" : "stopped")}">${esc(tk.status)}</span></td><td>${esc(tk.output || tk.message || "")}</td></tr>`).join("") || `<tr><td colspan="5">No matching tasks found.</td></tr>`}
         </tbody></table></div></section>`;
     } else if (state.tab === "ceph") {
       const c = state.ceph || { installed: false, health: "UNKNOWN", summary: "Loading Ceph status..." };

@@ -428,15 +428,20 @@
       </div>
     </dialog>
 
-    <!-- Proxmox 1:1 Task Viewer Modal (Output / Status + Stop Task) -->
+    <!-- Proxmox 1:1 Task Viewer Modal (Output / Status + Stop Task + Download Log) -->
     <dialog class="modal modal-wizard" id="task-viewer-modal" aria-labelledby="tv-title">
       <div class="modal-card">
         <div class="modal-header">
           <h2 id="tv-title">Task Viewer</h2>
           <div class="action-row">
+            <button type="button" class="btn-secondary btn-sm" id="tv-download-btn">Download Log</button>
             <button type="button" class="btn-danger btn-sm" id="tv-stop-btn" hidden>Stop Task</button>
             <button type="button" class="icon-btn" data-close-modal="task-viewer-modal" aria-label="Close">&times;</button>
           </div>
+        </div>
+        <div class="sub-tabs" id="tv-tabs">
+          <button type="button" class="sub-tab active" data-tv-tab="output">Output</button>
+          <button type="button" class="sub-tab" data-tv-tab="status">Status</button>
         </div>
         <div id="tv-body">Loading task output...</div>
       </div>

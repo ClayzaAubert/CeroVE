@@ -1,4 +1,4 @@
-import { api, esc, formatBytes, formatTabTitle, formatUptime, ico, pct, renderFwRuleForm, renderFwRuleRows, renderNotesPanel, renderObjectAclSection, renderTagPills, state } from "./core.js";
+import { api, esc, filterTaskList, formatBytes, formatTabTitle, formatUptime, ico, pct, renderFwRuleForm, renderFwRuleRows, renderNotesPanel, renderObjectAclSection, renderTagPills, renderTaskFilterBar, state } from "./core.js";
 import { renderSvgChart } from "./charts.js";
 import { renderShellPane } from "./console.js";
 
@@ -281,8 +281,8 @@ export function renderVmView(t, host, toolbar) {
             <button type="submit" class="btn-primary">Regenerate &amp; Reload Cloud-Init</button>
           </form></section>`;
       } else if (state.tab === "tasks") {
-        const vmTasks = state.tasks.filter((tk) => tk.target === `vm-${vm.id}` || tk.target === String(vm.id) || (tk.output || tk.message || "").includes(`VM ${vm.id}`));
-        html = `<section class="panel"><div class="panel-head"><h2>VM ${vm.id} Task History (Click row to inspect UPID log)</h2></div>
+        const vmTasks = filterTaskList(state.tasks.filter((tk) => tk.target === `vm-${vm.id}` || tk.target === String(vm.id) || (tk.output || tk.message || "").includes(`VM ${vm.id}`)));
+        html = `<section class="panel"><div class="panel-head"><h2>VM ${vm.id} Task History (Click row to inspect UPID log)</h2>${renderTaskFilterBar()}</div>
           <div class="table-wrap"><table><thead><tr><th>Time</th><th>Action</th><th>Status</th><th>Message</th></tr></thead><tbody>
             ${vmTasks.map((tk) => `<tr data-task-view="${esc(tk.id)}" tabindex="0" style="cursor:pointer;"><td>${new Date((tk.started_at || 0) * 1000).toLocaleTimeString()}</td><td><code>${esc(tk.action || tk.kind || "")}</code></td><td><span class="status-tag status-${tk.status === "ok" || tk.status === "running" ? "running" : (tk.status === "error" || tk.status === "failed" ? "error" : "stopped")}">${esc(tk.status)}</span></td><td>${esc(tk.output || tk.message || "")}</td></tr>`).join("") || `<tr><td colspan="4">No task history for VM ${vm.id}.</td></tr>`}
           </tbody></table></div></section>`;
