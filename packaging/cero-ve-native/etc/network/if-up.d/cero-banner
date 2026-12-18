@@ -1,0 +1,3 @@
+#!/bin/sh
+[ "$IFACE" = "lo" ] && exit 0
+[ -x /usr/sbin/cero-banner ] && /usr/sbin/cero-banner || true

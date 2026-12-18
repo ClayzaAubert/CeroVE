@@ -2400,6 +2400,7 @@ fn parse_vma_qemu_conf(vmid: u32, filename: &str, conf: &str, disk_bytes: u64) -
         disk_bus,
         iso: None,
         bridge,
+        net_mode: "bridge".into(),
         vlan,
         net0_rate_mbps,
         bios,

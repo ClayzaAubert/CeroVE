@@ -43,22 +43,16 @@ deb https://security.debian.org/debian-security trixie-security main contrib non
 APT_EOF
 fi
 
-cat <<'EOF' > /etc/issue
-
-------------------------------------------------------------------------------
-Welcome to Cero VE Native (100% Rust Multi-Daemon Hypervisor - Debian 13)
-Daemons: cero-proxy (:8006), cero-daemon (127.0.0.1:85), cero-statd, cero-ha
-Manage this node via https://<node-ip>:8006 (or http://<node-ip>:8006)
-------------------------------------------------------------------------------
-
-EOF
+chmod 0755 /usr/sbin/cero-banner /etc/network/if-up.d/cero-banner 2>/dev/null || true
+sysctl -p /etc/sysctl.d/99-cero-console.conf >/dev/null 2>&1 || true
+/usr/sbin/cero-banner >/dev/null 2>&1 || true
 
 if command -v systemctl >/dev/null 2>&1; then
   mkdir -p /etc/default
   printf 'USE_LXC_BRIDGE="false"\n' > /etc/default/lxc-net
   systemctl disable lxc-net.service 2>/dev/null || true
   systemctl enable lxcfs.service 2>/dev/null || true
-  systemctl enable cero-daemon.service cero-proxy.service cero-statd.service cero-ha.service cero-guests.service || true
+  systemctl enable cero-daemon.service cero-proxy.service cero-statd.service cero-ha.service cero-guests.service cero-banner.service || true
   if [ -d /run/systemd/system ]; then
     systemctl stop lxc-net.service 2>/dev/null || true
     ip link delete lxcbr0 2>/dev/null || true
@@ -66,6 +60,7 @@ if command -v systemctl >/dev/null 2>&1; then
     systemctl disable --now cero-ve.service 2>/dev/null || true
     rm -f /lib/systemd/system/cero-ve.service /usr/bin/cero-ve
     systemctl daemon-reload || true
+    /usr/sbin/cero-banner >/dev/null 2>&1 || true
     # --no-block ensures dpkg finishes cleanly before cero-daemon restarts (prevents dpkg interrupted when upgrading from Web UI/Shell)
     systemctl restart --no-block cero-daemon.service cero-statd.service cero-ha.service cero-proxy.service || true
   fi

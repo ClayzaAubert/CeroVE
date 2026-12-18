@@ -543,7 +543,7 @@ pub fn render_nftables_ruleset_v3(
     let mut guest_chains: std::collections::BTreeMap<(bool, String, String, String), Vec<String>> = std::collections::BTreeMap::new();
 
     let mut out = format!(
-        "table inet cero_fw\ndelete table inet cero_fw\ntable bridge cero_fw_bridge\ndelete table bridge cero_fw_bridge\ntable inet cero_fw {{\n  chain input {{\n    type filter hook input priority 0; policy {policy_in_base};\n    iif \"lo\" accept\n    ct state established,related accept\n"
+        "table inet cero_fw\ndelete table inet cero_fw\ntable bridge cero_fw_bridge\ndelete table bridge cero_fw_bridge\ntable inet cero_fw {{\n  chain input {{\n    type filter hook input priority 0; policy {policy_in_base};\n    iif \"lo\" accept\n    iifname \"ceronat0\" udp dport {{ 53, 67 }} accept\n    ct state established,related accept\n"
     );
     let mut blocks_mgmt_22 = false;
     let mut blocks_mgmt_8006 = false;

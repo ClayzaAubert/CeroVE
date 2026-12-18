@@ -407,6 +407,26 @@ fn execute_install<F: FnMut(u16, &str)>(p: &InstallParams, mut on_progress: F) -
         &format!("user=root\npass={admin_hash}\n"),
     )?;
 
+    let _ = fs::create_dir_all("/target/etc/sysctl.d");
+    let _ = fs::write("/target/etc/sysctl.d/99-cero-console.conf", "kernel.printk = 3 4 1 3\n");
+    if let Ok(grub) = fs::read_to_string("/target/etc/default/grub") {
+        let mut updated = Vec::new();
+        let mut touched = false;
+        for line in grub.lines() {
+            if line.trim_start().starts_with("GRUB_CMDLINE_LINUX_DEFAULT=") && !line.contains("loglevel=") {
+                if let Some(last_q) = line.rfind('"') {
+                    updated.push(format!("{} quiet loglevel=3\"", &line[..last_q]));
+                    touched = true;
+                    continue;
+                }
+            }
+            updated.push(line.to_string());
+        }
+        if touched {
+            let _ = fs::write("/target/etc/default/grub", format!("{}\n", updated.join("\n")));
+        }
+    }
+
     on_progress(88, "Installing GRUB bootloader (BIOS + UEFI)...");
     for bind in ["dev", "proc", "sys", "run"] {
         let _ = run_cmd("mount", &["--bind", &format!("/{bind}"), &format!("/target/{bind}")]);

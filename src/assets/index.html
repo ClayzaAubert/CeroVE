@@ -215,6 +215,7 @@
         </div>
         <div class="wiz-panel" data-wiz-panel="6" hidden>
           <div class="field-row">
+            <div class="field-group"><label for="vm-net-mode">Network Mode</label><select id="vm-net-mode" name="net_mode"><option value="bridge">Bridge (LAN)</option><option value="nat">NAT (User-mode)</option><option value="none">None (No NIC)</option></select></div>
             <div class="field-group"><label for="vm-bridge">Bridge</label><select id="vm-bridge" name="bridge"></select></div>
             <div class="field-group"><label for="vm-nic-model">Model</label><select id="vm-nic-model" name="nic_model"><option value="virtio">VirtIO (paravirtualized)</option><option value="e1000">Intel E1000</option><option value="vmxnet3">VMware vmxnet3</option><option value="rtl8139">Realtek RTL8139</option></select></div>
             <div class="field-group"><label for="vm-vlan">VLAN Tag</label><input id="vm-vlan" name="vlan" type="number" min="1" max="4094" placeholder="no VLAN" /></div>
@@ -300,6 +301,7 @@
         </div>
         <div class="wiz-panel" data-ctwiz-panel="5" hidden>
           <div class="field-row">
+            <div class="field-group"><label for="ct-net-mode">Network Mode</label><select id="ct-net-mode" name="net_mode"><option value="bridge">Bridge (LAN)</option><option value="nat">NAT (ceronat0)</option><option value="none">None (No NIC)</option></select></div>
             <div class="field-group"><label for="ct-bridge">Bridge</label><select id="ct-bridge" name="bridge"></select></div>
             <div class="field-group"><label for="ct-vlan">VLAN Tag</label><input id="ct-vlan" name="vlan" type="number" min="1" max="4094" placeholder="no VLAN" /></div>
             <div class="field-group"><label for="ct-mac">MAC Address</label><input id="ct-mac" name="mac_addr" placeholder="auto" /></div>

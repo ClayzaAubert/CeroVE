@@ -41,7 +41,8 @@ jobs:
           done
           cp target/release/cero-installer build/cero-installer
           chmod 0755 build/cero-installer
-          chmod 0755 packaging/cero-ve-native/DEBIAN/postinst
+          chmod 0755 packaging/cero-ve-native/DEBIAN/postinst packaging/cero-ve-native/usr/sbin/cero-banner packaging/cero-ve-native/etc/network/if-up.d/cero-banner
+          sed -i 's/\r$//' packaging/cero-ve-native/DEBIAN/postinst packaging/cero-ve-native/usr/sbin/cero-banner packaging/cero-ve-native/etc/network/if-up.d/cero-banner packaging/cero-ve-native/etc/sysctl.d/99-cero-console.conf packaging/cero-ve-native/etc/systemd/system/getty@tty1.service.d/override.conf packaging/cero-ve-native/lib/systemd/system/cero-banner.service
 
           CARGO_VER=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then

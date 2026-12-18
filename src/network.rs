@@ -1,9 +1,137 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::Write;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use crate::kvm::sanitize_tag;
+
+pub const NAT_BRIDGE: &str = "ceronat0";
+
+pub fn normalize_net_mode(mode: Option<&str>) -> Result<String, String> {
+    match mode.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("") | Some("bridge") => Ok("bridge".into()),
+        Some("nat") => Ok("nat".into()),
+        Some("none") => Ok("none".into()),
+        Some(other) => Err(format!("Invalid net_mode '{other}'; expected bridge, nat, or none")),
+    }
+}
+
+fn host_dns_servers_csv() -> String {
+    let Ok(raw) = fs::read_to_string("/etc/resolv.conf") else {
+        return "1.1.1.1,8.8.8.8".into();
+    };
+    let ips: Vec<&str> = raw
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("nameserver"))
+        .map(str::trim)
+        .filter(|ip| ip.parse::<std::net::Ipv4Addr>().is_ok() && !ip.starts_with("127."))
+        .take(3)
+        .collect();
+    if ips.is_empty() { "1.1.1.1,8.8.8.8".into() } else { ips.join(",") }
+}
+
+/// Ensure host NAT bridge `ceronat0` (10.10.200.1/24), MASQUERADE nftables rule,
+/// and DHCP-only dnsmasq (`--port=0`) are active for NAT containers.
+pub fn ensure_nat_bridge() -> Result<(), String> {
+    if !Path::new(&format!("/sys/class/net/{NAT_BRIDGE}")).exists() {
+        let out = Command::new("ip")
+            .args(["link", "add", "name", NAT_BRIDGE, "type", "bridge"])
+            .output()
+            .map_err(|e| format!("Failed creating NAT bridge {NAT_BRIDGE}: {e}"))?;
+        if !out.status.success() && !Path::new(&format!("/sys/class/net/{NAT_BRIDGE}")).exists() {
+            return Err(format!(
+                "Failed creating NAT bridge {NAT_BRIDGE}: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+    }
+    let has_ip = Command::new("ip")
+        .args(["-4", "addr", "show", "dev", NAT_BRIDGE])
+        .output()
+        .ok()
+        .is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains("10.10.200.1/24"));
+    if !has_ip {
+        let out = Command::new("ip")
+            .args(["addr", "replace", "10.10.200.1/24", "dev", NAT_BRIDGE])
+            .output()
+            .map_err(|e| format!("Failed assigning NAT IP on {NAT_BRIDGE}: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "Failed assigning NAT IP on {NAT_BRIDGE}: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+    }
+    let up = Command::new("ip")
+        .args(["link", "set", NAT_BRIDGE, "up"])
+        .output()
+        .map_err(|e| format!("Failed bringing up {NAT_BRIDGE}: {e}"))?;
+    if !up.status.success() {
+        return Err(format!(
+            "Failed bringing up {NAT_BRIDGE}: {}",
+            String::from_utf8_lossy(&up.stderr).trim()
+        ));
+    }
+    let _ = fs::write("/proc/sys/net/ipv4/ip_forward", "1");
+
+    let nft_rules = format!(
+        "table ip cero_nat\ndelete table ip cero_nat\ntable ip cero_nat {{\n  chain forward {{\n    type filter hook forward priority filter - 5; policy accept;\n    iifname \"{NAT_BRIDGE}\" accept\n    oifname \"{NAT_BRIDGE}\" ct state related,established accept\n  }}\n  chain postrouting {{\n    type nat hook postrouting priority srcnat; policy accept;\n    ip saddr 10.10.200.0/24 oifname != \"{NAT_BRIDGE}\" masquerade\n  }}\n}}\n"
+    );
+    let mut child = Command::new("nft")
+        .arg("-f")
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed running nft for NAT: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(nft_rules.as_bytes());
+    }
+    let nft_out = child.wait_with_output().map_err(|e| format!("nft NAT wait failed: {e}"))?;
+    if !nft_out.status.success() {
+        return Err(format!(
+            "Failed configuring nftables NAT: {}",
+            String::from_utf8_lossy(&nft_out.stderr).trim()
+        ));
+    }
+
+    let pid_file = "/run/cero-nat-dnsmasq.pid";
+    let alive = fs::read_to_string(pid_file)
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .is_some_and(|pid| {
+            fs::read(format!("/proc/{pid}/cmdline"))
+                .ok()
+                .is_some_and(|b| String::from_utf8_lossy(&b).contains("cero-nat-dnsmasq"))
+        });
+    if !alive {
+        let dns_opt = format!("--dhcp-option=option:dns-server,{}", host_dns_servers_csv());
+        let out = Command::new("dnsmasq")
+            .args([
+                "--conf-file=/dev/null",
+                "--port=0",
+                &format!("--interface={NAT_BRIDGE}"),
+                "--bind-interfaces",
+                "--except-interface=lo",
+                "--dhcp-range=10.10.200.50,10.10.200.250,255.255.255.0,12h",
+                "--dhcp-option=option:router,10.10.200.1",
+                &dns_opt,
+                "--dhcp-leasefile=/run/cero-nat-dnsmasq.leases",
+                &format!("--pid-file={pid_file}"),
+                "--dhcp-authoritative",
+            ])
+            .output()
+            .map_err(|e| format!("Failed starting NAT DHCP (dnsmasq): {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "NAT DHCP dnsmasq failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct NetInterfaceView {
@@ -597,6 +725,7 @@ pub fn apply_network() -> Result<(), String> {
         return Err(err);
     }
     let _ = fs::remove_file(bak_path);
+    let _ = Command::new("/usr/sbin/cero-banner").status();
     Ok(())
 }
 
@@ -625,5 +754,15 @@ iface eth1 inet dhcp
         assert_eq!(vmbr0.ipv6_gateway, "fd00::1");
         assert!(!vmbr0.dhcp);
         assert!(meta.get("eth1").unwrap().dhcp);
+    }
+
+    #[test]
+    fn normalizes_net_mode_variants() {
+        assert_eq!(normalize_net_mode(None).unwrap(), "bridge");
+        assert_eq!(normalize_net_mode(Some("")).unwrap(), "bridge");
+        assert_eq!(normalize_net_mode(Some("bridge")).unwrap(), "bridge");
+        assert_eq!(normalize_net_mode(Some(" NAT ")).unwrap(), "nat");
+        assert_eq!(normalize_net_mode(Some("none")).unwrap(), "none");
+        assert!(normalize_net_mode(Some("macvlan")).is_err());
     }
 }

@@ -1,0 +1,43 @@
+#!/bin/sh
+set -eu
+
+PORT="8006"
+if [ -r /etc/default/cero-ve ]; then
+  RAW_BIND=$(sed -n 's/^CERO_PROXY_BIND=//p' /etc/default/cero-ve | head -n1 | tr -d "\"'")
+  RAW_PORT="${RAW_BIND##*:}"
+  case "$RAW_PORT" in
+    ''|*[!0-9]*) ;;
+    *) PORT="$RAW_PORT" ;;
+  esac
+fi
+
+IP=""
+if command -v ip >/dev/null 2>&1; then
+  IP=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -n1 || true)
+  if [ -z "$IP" ]; then
+    IP=$(ip -4 -o addr show scope global 2>/dev/null | awk '$2 != "ceronat0" && $2 != "lxcbr0" {sub(/\/.*/, "", $4); print $4; exit}' || true)
+  fi
+fi
+
+URL="https://${IP:-<node-ip>}:${PORT}/"
+[ -z "$IP" ] && URL="https://<node-ip>:${PORT}/ (network not ready yet)"
+
+TMP_ISSUE="/etc/issue.cero.tmp"
+cat <<EOF > "$TMP_ISSUE"
+
+------------------------------------------------------------------------------
+
+Welcome to the Cero VE Virtual Environment.  Please use your web browser to
+configure this server - connect to:
+
+  ${URL}
+
+------------------------------------------------------------------------------
+
+EOF
+chmod 0644 "$TMP_ISSUE"
+mv -f "$TMP_ISSUE" /etc/issue
+
+if command -v agetty >/dev/null 2>&1; then
+  agetty --reload 2>/dev/null || true
+fi

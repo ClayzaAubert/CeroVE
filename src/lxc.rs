@@ -62,6 +62,7 @@ pub struct ContainerView {
     pub net_bytes: u64,
     pub uptime_secs: u64,
     pub bridge: String,
+    pub net_mode: String,
     pub arch: String,
     pub unprivileged: bool,
     pub nesting: bool,
@@ -118,6 +119,8 @@ pub struct CreateContainerRequest {
     pub memory_mb: Option<u64>,
     pub swap_mb: Option<u64>,
     pub bridge: Option<String>,
+    #[serde(default)]
+    pub net_mode: Option<String>,
     pub ip_cidr: Option<String>,
     pub gateway: Option<String>,
     pub ipv6_cidr: Option<String>,
@@ -177,6 +180,8 @@ pub struct UpdateContainerRequest {
     pub memory_mb: Option<u64>,
     pub swap_mb: Option<u64>,
     pub bridge: Option<String>,
+    #[serde(default)]
+    pub net_mode: Option<String>,
     pub ip_cidr: Option<String>,
     pub gateway: Option<String>,
     pub ipv6_cidr: Option<String>,
@@ -359,6 +364,7 @@ fn build_container_view(
         read_ct_pve_meta(&name, &mounts);
     let (tty, entrypoint, env_vars) = read_ct_pve9_opts(&name);
     let (hostname, io_mbps, config_ipv4, config_ipv6, hookscript) = read_ct_view_extras(&name);
+    let net_mode = read_ct_net_mode(&name);
     ContainerView {
         ctid,
         name,
@@ -376,6 +382,7 @@ fn build_container_view(
         net_bytes,
         uptime_secs,
         bridge,
+        net_mode,
         arch,
         unprivileged,
         nesting,
@@ -414,6 +421,41 @@ fn build_container_view(
         config_ipv6,
         hookscript,
     }
+}
+
+pub fn parse_ct_net_mode_from_str(cfg: &str) -> String {
+    let mut explicit_comment: Option<String> = None;
+    let mut link_val = String::new();
+    for line in cfg.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("# cero-net-mode:") {
+            if let Ok(m) = crate::network::normalize_net_mode(Some(rest)) {
+                explicit_comment = Some(m);
+            }
+            continue;
+        }
+        if let Some((k, v)) = t.split_once('=') {
+            let k = k.trim();
+            let v = v.trim();
+            if k == "lxc.net.0.type" && (v.eq_ignore_ascii_case("empty") || v.eq_ignore_ascii_case("none")) {
+                return "none".into();
+            }
+            if k == "lxc.net.0.link" && !v.is_empty() {
+                link_val = v.to_string();
+            }
+        }
+    }
+    if link_val == crate::network::NAT_BRIDGE {
+        return "nat".into();
+    }
+    explicit_comment.unwrap_or_else(|| "bridge".into())
+}
+
+pub fn read_ct_net_mode(name: &str) -> String {
+    let Ok(cfg) = fs::read_to_string(format!("/var/lib/lxc/{name}/config")) else {
+        return "bridge".into();
+    };
+    parse_ct_net_mode_from_str(&cfg)
 }
 
 pub fn list_containers() -> Result<Vec<ContainerView>, String> {
@@ -1449,14 +1491,24 @@ pub fn create_container(req: CreateContainerRequest) -> Result<(), String> {
             lines.push(format!("lxc.rootfs.path = {rootfs_spec}"));
         }
         let mut cfg = format!("{}\n", lines.join("\n"));
+        let net_mode = crate::network::normalize_net_mode(req.net_mode.as_deref())?;
         let bridge = req
             .bridge
             .as_deref()
             .and_then(|b| sanitize_tag(b).ok())
             .unwrap_or_else(|| "vmbr0".into());
-        cfg.push_str(&format!(
-            "\nlxc.net.0.type = veth\nlxc.net.0.name = eth0\nlxc.net.0.flags = up\nlxc.net.0.link = {bridge}\n"
-        ));
+        if net_mode == "none" {
+            cfg.push_str("\n# cero-net-mode: none\nlxc.net.0.type = empty\n");
+        } else if net_mode == "nat" {
+            cfg.push_str(&format!(
+                "\n# cero-net-mode: nat\nlxc.net.0.type = veth\nlxc.net.0.name = eth0\nlxc.net.0.flags = up\nlxc.net.0.link = {}\n",
+                crate::network::NAT_BRIDGE
+            ));
+        } else {
+            cfg.push_str(&format!(
+                "\n# cero-net-mode: bridge\nlxc.net.0.type = veth\nlxc.net.0.name = eth0\nlxc.net.0.flags = up\nlxc.net.0.link = {bridge}\n"
+            ));
+        }
         if let Some(mem) = req.memory_mb {
             cfg.push_str(&format!("lxc.cgroup2.memory.max = {}M\n", mem.max(128)));
         }
@@ -1475,26 +1527,28 @@ pub fn create_container(req: CreateContainerRequest) -> Result<(), String> {
             let u = units.clamp(8, 10000);
             cfg.push_str(&format!("# cero-cpuunits: {u}\nlxc.cgroup2.cpu.weight = {}\n", (u / 10).clamp(1, 10000)));
         }
-        if let Some(ip) = req.ip_cidr.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.contains('\n')) {
-            cfg.push_str(&format!("lxc.net.0.ipv4.address = {ip}\n"));
-        }
-        if let Some(gw) = req.gateway.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.contains('\n')) {
-            cfg.push_str(&format!("lxc.net.0.ipv4.gateway = {gw}\n"));
-        }
-        if let Some(ip6) = req.ipv6_cidr.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.contains('\n')) {
-            cfg.push_str(&format!("lxc.net.0.ipv6.address = {ip6}\n"));
-        }
-        if let Some(gw6) = req.ipv6_gateway.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.contains('\n')) {
-            cfg.push_str(&format!("lxc.net.0.ipv6.gateway = {gw6}\n"));
-        }
-        if let Some(mac) = req.mac_addr.as_deref().map(str::trim).filter(|m| m.len() == 17 && m.chars().all(|c| c.is_ascii_hexdigit() || c == ':')) {
-            cfg.push_str(&format!("lxc.net.0.hwaddr = {mac}\n"));
-        }
-        if let Some(v) = req.vlan.filter(|v| (1..=4094).contains(v)) {
-            cfg.push_str(&format!("# cero-vlan: {v}\n"));
-        }
-        if let Some(r) = req.rate_mbps.filter(|r| *r > 0) {
-            cfg.push_str(&format!("# cero-rate: {}\n", r.min(100_000)));
+        if net_mode != "none" {
+            if let Some(ip) = req.ip_cidr.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.contains('\n')) {
+                cfg.push_str(&format!("lxc.net.0.ipv4.address = {ip}\n"));
+            }
+            if let Some(gw) = req.gateway.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.contains('\n')) {
+                cfg.push_str(&format!("lxc.net.0.ipv4.gateway = {gw}\n"));
+            }
+            if let Some(ip6) = req.ipv6_cidr.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.contains('\n')) {
+                cfg.push_str(&format!("lxc.net.0.ipv6.address = {ip6}\n"));
+            }
+            if let Some(gw6) = req.ipv6_gateway.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.contains('\n')) {
+                cfg.push_str(&format!("lxc.net.0.ipv6.gateway = {gw6}\n"));
+            }
+            if let Some(mac) = req.mac_addr.as_deref().map(str::trim).filter(|m| m.len() == 17 && m.chars().all(|c| c.is_ascii_hexdigit() || c == ':')) {
+                cfg.push_str(&format!("lxc.net.0.hwaddr = {mac}\n"));
+            }
+            if let Some(v) = req.vlan.filter(|v| (1..=4094).contains(v)) {
+                cfg.push_str(&format!("# cero-vlan: {v}\n"));
+            }
+            if let Some(r) = req.rate_mbps.filter(|r| *r > 0) {
+                cfg.push_str(&format!("# cero-rate: {}\n", r.min(100_000)));
+            }
         }
         if req.onboot.unwrap_or(false) {
             cfg.push_str("lxc.start.auto = 1\n");
@@ -1653,49 +1707,92 @@ pub fn update_container(name: &str, req: UpdateContainerRequest) -> Result<(), S
     if let Some(units) = req.cpu_units {
         updates.push(("lxc.cgroup2.cpu.weight", format!("{}", (units.clamp(8, 10000) / 10).clamp(1, 10000))));
     }
-    if let Some(br) = req.bridge.as_deref().and_then(|b| sanitize_tag(b).ok()) {
-        updates.push(("lxc.net.0.link", br));
+    let cur_net_mode = parse_ct_net_mode_from_str(&raw);
+    let eff_net_mode = if let Some(ref m) = req.net_mode {
+        crate::network::normalize_net_mode(Some(m))?
+    } else if req.bridge.as_deref().map(str::trim) == Some(crate::network::NAT_BRIDGE) {
+        "nat".into()
+    } else {
+        cur_net_mode
+    };
+    if let Some(ref m) = req.net_mode {
+        let _ = m;
+        if eff_net_mode == "none" {
+            updates.push(("lxc.net.0.type", "empty".into()));
+            removals.extend_from_slice(&[
+                "lxc.net.0.name",
+                "lxc.net.0.flags",
+                "lxc.net.0.link",
+                "lxc.net.0.ipv4.address",
+                "lxc.net.0.ipv4.gateway",
+                "lxc.net.0.ipv6.address",
+                "lxc.net.0.ipv6.gateway",
+                "lxc.net.0.hwaddr",
+            ]);
+        } else if eff_net_mode == "nat" {
+            updates.push(("lxc.net.0.type", "veth".into()));
+            updates.push(("lxc.net.0.name", "eth0".into()));
+            updates.push(("lxc.net.0.flags", "up".into()));
+            updates.push(("lxc.net.0.link", crate::network::NAT_BRIDGE.into()));
+        } else {
+            let br = req
+                .bridge
+                .as_deref()
+                .filter(|b| b.trim() != crate::network::NAT_BRIDGE)
+                .and_then(|b| sanitize_tag(b).ok())
+                .unwrap_or_else(|| "vmbr0".into());
+            updates.push(("lxc.net.0.type", "veth".into()));
+            updates.push(("lxc.net.0.name", "eth0".into()));
+            updates.push(("lxc.net.0.flags", "up".into()));
+            updates.push(("lxc.net.0.link", br));
+        }
+    } else if eff_net_mode != "none" {
+        if let Some(br) = req.bridge.as_deref().and_then(|b| sanitize_tag(b).ok()) {
+            updates.push(("lxc.net.0.link", br));
+        }
     }
-    if let Some(ip_raw) = req.ip_cidr.as_deref() {
-        let ip = ip_raw.trim();
-        if ip.is_empty() {
-            removals.push("lxc.net.0.ipv4.address");
-            if req.gateway.as_deref().map(str::trim).unwrap_or("").is_empty() {
+    if eff_net_mode != "none" {
+        if let Some(ip_raw) = req.ip_cidr.as_deref() {
+            let ip = ip_raw.trim();
+            if ip.is_empty() {
+                removals.push("lxc.net.0.ipv4.address");
+                if req.gateway.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                    removals.push("lxc.net.0.ipv4.gateway");
+                }
+            } else {
+                updates.push(("lxc.net.0.ipv4.address", validate_ip_cidr(ip, false)?));
+            }
+        }
+        if let Some(gw_raw) = req.gateway.as_deref() {
+            let gw = gw_raw.trim();
+            if gw.is_empty() {
                 removals.push("lxc.net.0.ipv4.gateway");
+            } else {
+                updates.push(("lxc.net.0.ipv4.gateway", validate_ip_addr(gw, false)?));
             }
-        } else {
-            updates.push(("lxc.net.0.ipv4.address", validate_ip_cidr(ip, false)?));
         }
-    }
-    if let Some(gw_raw) = req.gateway.as_deref() {
-        let gw = gw_raw.trim();
-        if gw.is_empty() {
-            removals.push("lxc.net.0.ipv4.gateway");
-        } else {
-            updates.push(("lxc.net.0.ipv4.gateway", validate_ip_addr(gw, false)?));
+        if let Some(ip6_raw) = req.ipv6_cidr.as_deref() {
+            let ip6 = ip6_raw.trim();
+            if ip6.is_empty() {
+                removals.push("lxc.net.0.ipv6.address");
+                if req.ipv6_gateway.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                    removals.push("lxc.net.0.ipv6.gateway");
+                }
+            } else {
+                updates.push(("lxc.net.0.ipv6.address", validate_ip_cidr(ip6, true)?));
+            }
         }
-    }
-    if let Some(ip6_raw) = req.ipv6_cidr.as_deref() {
-        let ip6 = ip6_raw.trim();
-        if ip6.is_empty() {
-            removals.push("lxc.net.0.ipv6.address");
-            if req.ipv6_gateway.as_deref().map(str::trim).unwrap_or("").is_empty() {
+        if let Some(gw6_raw) = req.ipv6_gateway.as_deref() {
+            let gw6 = gw6_raw.trim();
+            if gw6.is_empty() {
                 removals.push("lxc.net.0.ipv6.gateway");
+            } else {
+                updates.push(("lxc.net.0.ipv6.gateway", validate_ip_addr(gw6, true)?));
             }
-        } else {
-            updates.push(("lxc.net.0.ipv6.address", validate_ip_cidr(ip6, true)?));
         }
-    }
-    if let Some(gw6_raw) = req.ipv6_gateway.as_deref() {
-        let gw6 = gw6_raw.trim();
-        if gw6.is_empty() {
-            removals.push("lxc.net.0.ipv6.gateway");
-        } else {
-            updates.push(("lxc.net.0.ipv6.gateway", validate_ip_addr(gw6, true)?));
+        if let Some(mac) = req.mac_addr.as_deref().map(str::trim).filter(|m| m.len() == 17 && m.chars().all(|c| c.is_ascii_hexdigit() || c == ':')) {
+            updates.push(("lxc.net.0.hwaddr", mac.to_string()));
         }
-    }
-    if let Some(mac) = req.mac_addr.as_deref().map(str::trim).filter(|m| m.len() == 17 && m.chars().all(|c| c.is_ascii_hexdigit() || c == ':')) {
-        updates.push(("lxc.net.0.hwaddr", mac.to_string()));
     }
     if let Some(onboot) = req.onboot {
         updates.push(("lxc.start.auto", if onboot { "1".into() } else { "0".into() }));
@@ -1711,11 +1808,16 @@ pub fn update_container(name: &str, req: UpdateContainerRequest) -> Result<(), S
         .lines()
         .filter(|l| {
             let t = l.trim();
-            !updates.iter().any(|(k, _)| t.starts_with(k) && t[k.len()..].trim_start().starts_with('='))
+            !(req.net_mode.is_some() && t.starts_with("# cero-net-mode:"))
+                && !(eff_net_mode == "none" && (t.starts_with("# cero-vlan:") || t.starts_with("# cero-rate:")))
+                && !updates.iter().any(|(k, _)| t.starts_with(k) && t[k.len()..].trim_start().starts_with('='))
                 && !removals.iter().any(|k| t.starts_with(k) && t[k.len()..].trim_start().starts_with('='))
         })
         .map(String::from)
         .collect();
+    if req.net_mode.is_some() {
+        lines.push(format!("# cero-net-mode: {eff_net_mode}"));
+    }
     for (k, v) in &updates {
         lines.push(format!("{k} = {v}"));
     }
@@ -2139,8 +2241,13 @@ fn apply_rootfs_sync_at(
     searchdomain: Option<&str>,
     extra_nics_net: &[(usize, Option<String>, Option<String>, Option<String>, Option<String>)],
     unpriv: bool,
+    has_eth0: bool,
 ) {
-    apply_ct_static_net_to_rootfs(root, ip4, gw4, ip6, gw6, dns);
+    if has_eth0 {
+        apply_ct_static_net_to_rootfs(root, ip4, gw4, ip6, gw6, dns);
+    } else {
+        let _ = fs::remove_file(root.join("etc/systemd/network/10-cero-eth0.network"));
+    }
     let np_file = root.join("etc/netplan/10-lxc.yaml");
     if np_file.exists() && !extra_nics_net.is_empty() {
         if let Ok(mut yaml) = fs::read_to_string(&np_file) {
@@ -2285,6 +2392,7 @@ pub fn sync_ct_network_to_rootfs(name: &str) {
     }
     let extra_vec: Vec<(usize, Option<String>, Option<String>, Option<String>, Option<String>)> =
         extra_map.into_iter().map(|(i, (a, b, c, d))| (i, a, b, c, d)).collect();
+    let has_eth0 = parse_ct_net_mode_from_str(&cfg) != "none";
     if rootfs_path.ends_with(".raw") {
         if !is_ct_running_live(&clean) {
             wait_loop_detached(&rootfs_path);
@@ -2313,6 +2421,7 @@ pub fn sync_ct_network_to_rootfs(name: &str) {
                 searchdomain.as_deref(),
                 &extra_vec,
                 unpriv,
+                has_eth0,
             );
             let _ = Command::new("umount").arg(&tmp_mnt).status();
         }
@@ -2329,6 +2438,7 @@ pub fn sync_ct_network_to_rootfs(name: &str) {
             searchdomain.as_deref(),
             &extra_vec,
             unpriv,
+            has_eth0,
         );
     }
 }
@@ -3090,6 +3200,9 @@ pub fn container_action(name: &str, action: &str) -> Result<(), String> {
         // Ensure lxcfs is active so /proc/meminfo, /proc/cpuinfo, /proc/stat & /sys cpu reflect CT quotas (1:1 Proxmox)
         if Path::new("/usr/bin/lxcfs").exists() && !Path::new("/var/lib/lxcfs/proc/meminfo").exists() {
             let _ = Command::new("systemctl").args(["start", "lxcfs.service"]).status();
+        }
+        if read_ct_net_mode(&clean) == "nat" {
+            crate::network::ensure_nat_bridge()?;
         }
         // Proxmox pre-start hook: sync configured network/DNS/hostname to rootfs before boot
         sync_ct_network_to_rootfs(&clean);
@@ -4408,5 +4521,13 @@ ubuntu;noble;amd64;cloud;20261201_07:42;/images/ubuntu/noble/amd64/cloud/2026120
         assert_eq!(sys.len(), 1);
         assert_eq!(sys[0].id, "alpine-3.21-amd64.tar.xz");
         assert_eq!(sys[0].download_url, "https://images.linuxcontainers.org/images/alpine/3.21/amd64/default/20261201_13:00/rootfs.tar.xz");
+    }
+
+    #[test]
+    fn parses_ct_net_mode_bridge_nat_none() {
+        assert_eq!(parse_ct_net_mode_from_str("lxc.net.0.type = veth\nlxc.net.0.link = vmbr0\n"), "bridge");
+        assert_eq!(parse_ct_net_mode_from_str("lxc.net.0.type = veth\nlxc.net.0.link = ceronat0\n"), "nat");
+        assert_eq!(parse_ct_net_mode_from_str("lxc.net.0.type = empty\n"), "none");
+        assert_eq!(parse_ct_net_mode_from_str("# cero-net-mode: nat\nlxc.net.0.type = empty\n"), "none");
     }
 }

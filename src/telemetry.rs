@@ -631,7 +631,9 @@ fn detect_bridges() -> Vec<String> {
             let path = entry.path();
             if path.join("bridge").is_dir() {
                 if let Some(name) = entry.file_name().to_str() {
-                    bridges.push(name.to_string());
+                    if name != crate::network::NAT_BRIDGE {
+                        bridges.push(name.to_string());
+                    }
                 }
             }
         }
@@ -654,6 +656,7 @@ pub fn read_net_totals() -> (u64, u64) {
         let name = iface.trim();
         if name == "lo"
             || name.starts_with("lxcbr")
+            || name.starts_with("ceronat")
             || name.starts_with("vmbr")
             || name.starts_with("tap")
             || name.starts_with("veth")

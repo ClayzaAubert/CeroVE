@@ -1737,7 +1737,7 @@ function renderMain() {
           <div class="table-wrap"><table><thead><tr><th>Group</th><th>Rules</th><th>Action</th></tr></thead>
           <tbody>${state.fwGroups.map((g) => `<tr><td><strong>${esc(g.name)}</strong></td><td><code>${(g.rules && g.rules.length) ? esc(g.rules.map((gr) => `${gr.action} ${gr.protocol}:${gr.ports}`).join(", ")) : `${esc(g.protocol)}:${esc(g.ports)}`}</code></td><td><button type="button" class="btn-danger btn-xs" data-fwgroup-del="${esc(g.name)}">Delete</button></td></tr>`).join("") || `<tr><td colspan="3">No security groups.</td></tr>`}</tbody></table></div></section>` : ""}
         ${fsub === "log" ? `<section class="panel"><div class="panel-head"><h2>Firewall Log (kernel / nftables)</h2></div>
-          <div class="shell-box" style="height:240px;">${esc((state.fwLog || []).join("\n") || "No kernel firewall drop logs recorded.")}</div></section>` : ""}`;
+          <div class="shell-box" data-scroll-key="dc-fwlog" style="height:240px;">${esc((state.fwLog || []).join("\n") || "No kernel firewall drop logs recorded.")}</div></section>` : ""}`;
     } else if (state.tab === "backup") {
       const simRows = computePruneSim(state.pruneSim || {});
       html = `
@@ -2215,7 +2215,7 @@ function renderMain() {
         ${renderFwRuleForm("node", "any, lan_net, +mgmt", "btn-primary")}
         <div class="table-wrap"><table><thead><tr><th>On</th><th>Order</th><th>#</th><th>Dir</th><th>Action</th><th>Source / Port</th><th>Dest / Alias / IPSet</th><th>Macro / Group / Proto</th><th>Dest Port</th><th>Log</th><th>Comment</th><th>Actions</th></tr></thead>
         <tbody>${renderFwRuleRows(nodeRules, "No node-specific firewall rules yet.")}</tbody></table></div>
-        <div style="margin-top:12px;"><div class="metric-label"><span>Firewall Log (journalctl)</span></div><div class="shell-box" style="height:160px;">${esc((state.fwLog || []).slice(0, 20).join("\n") || "No kernel firewall drop logs recorded.")}</div></div></section>`;
+        <div style="margin-top:12px;"><div class="metric-label"><span>Firewall Log (journalctl)</span></div><div class="shell-box" data-scroll-key="node-fwlog" style="height:160px;">${esc((state.fwLog || []).slice(0, 20).join("\n") || "No kernel firewall drop logs recorded.")}</div></div></section>`;
     } else if (state.tab === "replication") {
       html = `<section class="panel"><div class="panel-head"><h2>Node '${esc(host)}' ZFS Replication Jobs</h2></div>
         <form id="rep-form" class="field-row" style="margin-bottom:12px;align-items:end;">
@@ -2229,14 +2229,14 @@ function renderMain() {
         <tbody>${state.replications.map((r) => `<tr><td>${r.id}</td><td><code>${esc(r.dataset)}</code></td><td><code>${esc(r.target_host)}:${esc(r.target_dataset)}</code></td><td>${r.interval_mins}m</td><td>${esc(r.last_status || "pending")}</td><td><button type="button" class="btn-danger btn-xs" data-rep-del="${r.id}">Delete</button></td></tr>`).join("") || `<tr><td colspan="6">No ZFS replication jobs configured.</td></tr>`}</tbody></table></div></section>`;
     } else if (state.tab === "syslog") {
       html = `<section class="panel"><div class="panel-head"><h2>System Log (journalctl)</h2><button type="button" class="btn-secondary btn-sm" id="refresh-syslog-btn">Refresh</button></div>
-        <div class="shell-box" style="height:420px;">${esc((state.syslog || []).join("\n") || "Click Refresh to load journalctl entries.")}</div></section>`;
+        <div class="shell-box" data-scroll-key="node-syslog" style="height:420px;">${esc((state.syslog || []).join("\n") || "Click Refresh to load journalctl entries.")}</div></section>`;
     } else if (state.tab === "updates") {
       html = `<section class="panel"><div class="panel-head"><h2>APT Package Updates</h2>
         <div class="action-row">${state.upgrading ? `<span class="status-tag status-running">Upgrading in background...</span>` : ""}<button type="button" class="btn-secondary btn-sm" id="refresh-apt-btn">Refresh (apt-get update)</button><button type="button" class="btn-primary btn-sm" id="upgrade-apt-btn" ${state.upgrading ? "disabled" : ""}>${state.upgrading ? "Upgrading..." : "Upgrade All"}</button></div></div>
         <p class="helper-text">Cero VE Repository: <code>deb [trusted=yes] https://cerosphere.github.io/CeroVE/apt ./</code> + Debian 13 <code>trixie-security</code> (No-Subscription, Free Forever)</p>
         <div class="table-wrap"><table><thead><tr><th>Upgradable Packages (${state.updates.length})</th></tr></thead>
         <tbody>${state.updates.map((u) => `<tr><td><code>${esc(u)}</code></td></tr>`).join("") || `<tr><td>System is up to date.</td></tr>`}</tbody></table></div>
-        ${state.upgrading || state.upgradeLog.length ? `<div style="margin-top:12px;"><div class="metric-label"><span>Live Upgrade Log (systemd-run)</span><span>${state.upgrading ? "Running" : "Last Run"}</span></div><div class="shell-box" style="height:200px;">${esc(state.upgradeLog.join("\n") || "Starting apt-get upgrade...")}</div></div>` : ""}</section>
+        ${state.upgrading || state.upgradeLog.length ? `<div style="margin-top:12px;"><div class="metric-label"><span>Live Upgrade Log (systemd-run)</span><span>${state.upgrading ? "Running" : "Last Run"}</span></div><div class="shell-box" data-scroll-key="node-upgrade-log" data-auto-follow="1" style="height:200px;">${esc(state.upgradeLog.join("\n") || "Starting apt-get upgrade...")}</div></div>` : ""}</section>
         <section class="panel"><div class="panel-head"><h2>APT Repositories (<code>/etc/apt/sources.list*</code>)</h2>
           <div class="action-row">
             <button type="button" class="btn-secondary btn-xs" data-apt-preset="debian-security">+ Security (DEB822)</button>
@@ -2259,7 +2259,7 @@ function renderMain() {
       const c = state.ceph || { installed: false, health: "UNKNOWN", summary: "Loading Ceph status..." };
       html = `<section class="panel"><div class="panel-head"><h2>Ceph Distributed Storage (MON / MGR / OSD / RBD / CephFS)</h2>
         <div class="action-row"><span class="status-tag status-${c.health === "HEALTH_OK" ? "running" : "stopped"}">${esc(c.health)}</span>${c.installed ? `<button type="button" class="btn-secondary btn-sm" id="ceph-boot-btn">Bootstrap MON + MGR</button><button type="button" class="btn-secondary btn-sm" id="ceph-join-btn">Join / Sync Cluster</button>` : `<button type="button" class="btn-primary btn-sm" id="ceph-install-btn">Install Ceph</button>`}</div></div>
-        <div class="shell-box" style="height:180px;">${esc(c.summary)}</div>
+        <div class="shell-box" data-scroll-key="node-ceph" style="height:180px;">${esc(c.summary)}</div>
         ${c.installed ? `<form id="ceph-osd-form" class="field-row" style="margin-top:10px;align-items:end;"><div class="field-group" style="margin:0;"><label>Create OSD on Block Device</label><input name="device" required placeholder="/dev/sdb" /></div><button type="submit" class="btn-primary">Create OSD</button></form>
         <form id="ceph-pool-form" class="field-row" style="margin-top:10px;align-items:end;"><div class="field-group" style="margin:0;"><label>Create RBD Pool</label><input name="name" required placeholder="ceph-vm" /></div><div class="field-group" style="margin:0;"><label>PG Num</label><input name="pg_num" type="number" min="8" max="512" value="32" /></div><button type="submit" class="btn-secondary">Create Pool</button></form>
         <form id="ceph-fs-form" class="field-row" style="margin-top:10px;align-items:end;"><div class="field-group" style="margin:0;"><label>Create CephFS (MDS + Shared Storage)</label><input name="name" required placeholder="cephfs" /></div><button type="submit" class="btn-secondary">Create CephFS</button></form>
@@ -2415,7 +2415,7 @@ function renderMain() {
               <tr><td>CPU usage</td><td>${cpuPct.toFixed(1)}% of ${vcpuCount} CPU(s) (<code>${esc(vm.cpu_type)}</code>)<div class="bar" style="margin-top:4px;"><div class="bar-fill" style="width:${Math.round(cpuPct)}%"></div></div></td></tr>
               <tr><td>Memory usage</td><td>${memPct}% (${formatBytes(memUsedB)} of <strong>${vm.memory_mb} MiB</strong>)<div class="bar" style="margin-top:4px;"><div class="bar-fill" style="width:${memPct}%"></div></div></td></tr>
               <tr><td>Bootdisk size</td><td>${diskPct}% (${formatBytes(diskUsedB)} of <strong>${vm.disk_gb} GiB</strong>) · <code>${esc(vmStore)}:${esc(vm.disk_bus)}0</code><div class="bar" style="margin-top:4px;"><div class="bar-fill" style="width:${diskPct}%"></div></div></td></tr>
-              <tr><td>Network</td><td><code>${esc(vm.bridge)}</code>${vm.vlan ? ` (VLAN ${vm.vlan})` : ""} · VNC <code>${vm.vnc_port}</code></td></tr>
+              <tr><td>Network</td><td>${vm.net_mode === "none" ? `<span class="muted">None (No NIC)</span>` : vm.net_mode === "nat" ? `<code>NAT (User-mode)</code> · <code>${esc(vm.nic_model || "virtio")}</code>` : `<code>${esc(vm.bridge)}</code>${vm.vlan ? ` (VLAN ${vm.vlan})` : ""}`} · VNC <code>${vm.vnc_port}</code></td></tr>
               <tr><td>IPs (Guest Agent)</td><td><code>${esc((vm.guest_ips || []).join(", ") || (vm.agent ? "Waiting for qemu-guest-agent..." : "Agent disabled"))}</code></td></tr>
               <tr><td>Security / Features</td><td>${vm.tpm2 ? "TPM 2.0" : "No TPM"} · ${vm.secure_boot ? "Secure Boot" : "Standard EFI/BIOS"} · ${vm.agent ? "QGA On" : "QGA Off"}${vm.protection ? " · Protected" : ""}</td></tr>
             </tbody></table>
@@ -2455,7 +2455,7 @@ function renderMain() {
           <p class="helper-text" id="inline-vnc-status" style="margin-top:8px;">${vm.status === "running" ? `Ready on VNC port ${vm.vnc_port} &amp; Serial0 socket. Click 'Connect noVNC' or 'Serial0 (xterm.js)'.` : `Start VM ${vm.id} first to open console.`}</p></section>`;
       } else if (state.tab === "monitor") {
         html = `<section class="panel"><div class="panel-head"><h2>VM ${vm.id} QEMU Monitor (HMP / QMP)</h2></div>
-          <div class="shell-box" style="height:260px;margin-bottom:10px;">${esc(state.monitorLog || "Type a QEMU monitor command below (e.g. info status, info block, info network, info balloon, sendkey ctrl-alt-delete)")}</div>
+          <div class="shell-box" data-scroll-key="vm-monitor" style="height:260px;margin-bottom:10px;">${esc(state.monitorLog || "Type a QEMU monitor command below (e.g. info status, info block, info network, info balloon, sendkey ctrl-alt-delete)")}</div>
           <form id="vm-monitor-form" class="field-row" style="align-items:end;">
             <div class="field-group" style="margin:0;flex:1;"><label>Monitor Command</label><input name="command" required placeholder="info status" /></div>
             <button type="submit" class="btn-primary">Execute</button>
@@ -2536,6 +2536,7 @@ function renderMain() {
             <div class="field-group" style="margin:0;"><label>Balloon Min (MiB)</label><input name="balloon_min_mb" type="number" min="0" step="128" value="${vm.balloon_min_mb || 0}" /></div>
             <label class="check-row" style="margin-bottom:8px;"><input type="checkbox" name="numa" value="1" ${vm.numa ? "checked" : ""} /> NUMA</label>
             <div class="field-group" style="margin:0;"><label>BIOS</label><select name="bios"><option value="seabios" ${vm.bios === "seabios" ? "selected" : ""}>SeaBIOS</option><option value="ovmf" ${vm.bios === "ovmf" ? "selected" : ""}>OVMF (UEFI)</option></select></div>
+            <div class="field-group" style="margin:0;"><label>Network Mode (net0)</label><select name="net_mode"><option value="bridge" ${(vm.net_mode || "bridge") === "bridge" ? "selected" : ""}>Bridge (LAN)</option><option value="nat" ${vm.net_mode === "nat" ? "selected" : ""}>NAT (User-mode)</option><option value="none" ${vm.net_mode === "none" ? "selected" : ""}>None (No NIC)</option></select></div>
             <div class="field-group" style="margin:0;"><label>Bridge (net0)</label><select name="bridge">${bridges.map((b) => `<option value="${esc(b)}" ${vm.bridge === b ? "selected" : ""}>${esc(b)}</option>`).join("")}</select></div>
             <div class="field-group" style="margin:0;"><label>net0 NIC Model</label><select name="nic_model">${["virtio","e1000","vmxnet3","rtl8139"].map((m) => `<option value="${m}" ${(vm.nic_model || "virtio") === m ? "selected" : ""}>${m}</option>`).join("")}</select></div>
             <div class="field-group" style="margin:0;"><label>net0 VLAN (0=none)</label><input name="vlan" type="number" min="0" max="4094" value="${vm.vlan || 0}" style="width:86px;" /></div>
@@ -2591,7 +2592,7 @@ function renderMain() {
             ${vm.cloudinit ? `<tr data-hw-row="ci"><td>Cloud-Init Drive (ide0)</td><td><code>${esc(vm.storage || "local")}:vm-${vm.id}-cloudinit.iso</code> (user=${esc(vm.cloudinit.user || "ubuntu")}) <button type="button" class="btn-danger btn-xs" data-vm-rm-ci="${vm.id}">Remove</button></td></tr>` : ""}
             <tr data-hw-row="disk0" class="${state.selectedHwRow === "disk0" ? "hw-row-selected" : ""}"><td>Hard Disk (${esc(vm.disk_bus)}0)</td><td><code>${esc(vm.volume_uri || `${vm.storage || "local"}:vm-${vm.id}.qcow2`)},size=${vm.disk_gb}G${vm.disk_cache ? `,cache=${esc(vm.disk_cache)}` : ""}${vm.iothread ? ",iothread=1" : ""}${vm.discard !== false ? ",discard=on" : ""}${vm.io_mbps ? `,mbps=${vm.io_mbps}` : ""}</code></td></tr>
             ${(vm.extra_disks || []).map((sz, i) => { const em = (vm.extra_disk_meta || [])[i] || {}; const est = em.storage || vm.storage || "local"; const ebus = em.bus || "virtio"; return `<tr data-hw-row="disk${i + 1}" class="${state.selectedHwRow === `disk${i + 1}` ? "hw-row-selected" : ""}"><td>Hard Disk (${esc(ebus)}${i + 1})</td><td><code>${esc(est)}:vm-${vm.id}-disk-${i + 1}.qcow2,size=${sz}G</code> <button type="button" class="btn-danger btn-xs" data-vm-rm-disk="${i}">Detach</button></td></tr>`; }).join("")}
-            <tr data-hw-row="net0" class="${state.selectedHwRow === "net0" ? "hw-row-selected" : ""}"><td>Network Device (net0)</td><td><code>${esc(vm.nic_model || "virtio")}=${esc(vm.mac_addr || "auto")},bridge=${esc(vm.bridge)}${vm.vlan ? `,tag=${vm.vlan}` : ""}${vm.net0_rate_mbps ? `,rate=${vm.net0_rate_mbps}` : ""}</code></td></tr>
+            <tr data-hw-row="net0" class="${state.selectedHwRow === "net0" ? "hw-row-selected" : ""}"><td>Network Device (net0)</td><td><code>${vm.net_mode === "none" ? "none (No NIC)" : vm.net_mode === "nat" ? `${esc(vm.nic_model || "virtio")}=${esc(vm.mac_addr || "auto")},mode=nat (user)` : `${esc(vm.nic_model || "virtio")}=${esc(vm.mac_addr || "auto")},bridge=${esc(vm.bridge)}${vm.vlan ? `,tag=${vm.vlan}` : ""}${vm.net0_rate_mbps ? `,rate=${vm.net0_rate_mbps}` : ""}`}</code></td></tr>
             ${(vm.extra_nics || []).map((spec, i) => `<tr data-hw-row="net${i + 1}"><td>Network Device (net${i + 1})</td><td><code>${esc(spec.includes("=") ? spec : `${vm.nic_model || "virtio"},bridge=${spec}`)}</code> <button type="button" class="btn-danger btn-xs" data-vm-rm-nic="${i}">Detach</button></td></tr>`).join("")}
             ${(vm.pci_devices || []).map((bdf, i) => `<tr data-hw-row="pci${i}"><td>PCI Device (hostpci${i})</td><td><code>vfio-pci,host=${esc(bdf)}</code> <button type="button" class="btn-danger btn-xs" data-vm-rm-pci="${i}">Detach</button></td></tr>`).join("")}
             ${(vm.usb_devices || []).map((usb, i) => `<tr data-hw-row="usb${i}"><td>USB Device (usb${i})</td><td><code>usb-host,${esc(usb)}</code> <button type="button" class="btn-danger btn-xs" data-vm-rm-usb="${i}">Detach</button></td></tr>`).join("")}
@@ -2797,6 +2798,7 @@ function renderMain() {
         </form>`;
         })() : ""}
         ${state.openDrawer === "ct-net" ? `<form id="ct-edit-form" class="drawer-form field-row" style="align-items:end;">
+          <div class="field-group" style="margin:0;"><label>Network Mode</label><select name="net_mode"><option value="bridge" ${(ct?.net_mode || "bridge") === "bridge" ? "selected" : ""}>Bridge (LAN)</option><option value="nat" ${ct?.net_mode === "nat" ? "selected" : ""}>NAT (ceronat0)</option><option value="none" ${ct?.net_mode === "none" ? "selected" : ""}>None (No NIC)</option></select></div>
           <div class="field-group" style="margin:0;"><label>Bridge</label><select name="bridge">${bridges.map((b) => `<option value="${esc(b)}" ${(ct?.bridge || "vmbr0") === b ? "selected" : ""}>${esc(b)}</option>`).join("")}</select></div>
           <div class="field-group" style="margin:0;"><label>IPv4 / CIDR (blank = DHCP)</label><input name="ip_cidr" value="${esc(ct?.config_ipv4 || (ct?.ipv4 && ct.ipv4 !== "-" ? ct.ipv4 : ""))}" placeholder="192.168.100.50/24" /></div>
           <div class="field-group" style="margin:0;"><label>Gateway (IPv4)</label><input name="gateway" value="${esc(ct?.gw4 || "")}" placeholder="192.168.100.1" /></div>
@@ -2808,7 +2810,7 @@ function renderMain() {
           <button type="submit" class="btn-primary">Save</button>
         </form>` : ""}
         <div class="table-wrap"><table><thead><tr><th>ID</th><th>Name</th><th>Bridge / VLAN</th><th>MAC</th><th>IPv4 / IPv6</th><th>Rate</th><th>State / Action</th></tr></thead><tbody>
-          <tr><td><code>net0</code></td><td><code>eth0</code></td><td><code>${esc(ct?.bridge || "vmbr0")}${ct?.vlan ? ` (VLAN ${ct.vlan})` : ""}</code></td><td><code>${esc(ct?.mac_addr || "auto")}</code></td><td><code>${esc(ct?.ipv4 || "DHCP")}${ct?.gw4 ? ` gw ${esc(ct.gw4)}` : ""}${ct?.ipv6 && ct.ipv6 !== "-" ? ` · ${esc(ct.ipv6)}` : ""}${ct?.gw6 ? ` gw6 ${esc(ct.gw6)}` : ""}</code></td><td><code>${ct?.rate_mbps ? `${ct.rate_mbps} MB/s` : "unlimited"}</code></td><td><span class="status-tag status-${ct?.state === "running" ? "running" : "stopped"}">${ct?.state === "running" ? "up" : "down"}</span></td></tr>
+          <tr><td><code>net0</code></td><td><code>${ct?.net_mode === "none" ? "-" : "eth0"}</code></td><td><code>${ct?.net_mode === "none" ? "none (No NIC)" : ct?.net_mode === "nat" ? "NAT (ceronat0)" : `${esc(ct?.bridge || "vmbr0")}${ct?.vlan ? ` (VLAN ${ct.vlan})` : ""}`}</code></td><td><code>${ct?.net_mode === "none" ? "-" : esc(ct?.mac_addr || "auto")}</code></td><td><code>${ct?.net_mode === "none" ? "-" : `${esc(ct?.ipv4 || "DHCP")}${ct?.gw4 ? ` gw ${esc(ct.gw4)}` : ""}${ct?.ipv6 && ct.ipv6 !== "-" ? ` · ${esc(ct.ipv6)}` : ""}${ct?.gw6 ? ` gw6 ${esc(ct.gw6)}` : ""}`}</code></td><td><code>${ct?.net_mode === "none" ? "-" : (ct?.rate_mbps ? `${ct.rate_mbps} MB/s` : "unlimited")}</code></td><td><span class="status-tag status-${ct?.state === "running" && ct?.net_mode !== "none" ? "running" : "stopped"}">${ct?.net_mode === "none" ? "disabled" : (ct?.state === "running" ? "up" : "down")}</span></td></tr>
           ${extraRows}
         </tbody></table></div></section>`;
     } else if (state.tab === "dns") {
@@ -2941,7 +2943,7 @@ function renderMain() {
             <tr><td>Memory usage</td><td>${memPct}% (${formatBytes(memUsedB)} of ${ct?.memory_max_mb || 512} MiB)<div class="bar" style="margin-top:4px;"><div class="bar-fill" style="width:${memPct}%"></div></div></td></tr>
             <tr><td>Swap usage</td><td>${swapPct}% (${formatBytes(swapUsedB)} of ${ct?.swap_max_mb || 0} MiB)<div class="bar" style="margin-top:4px;"><div class="bar-fill" style="width:${swapPct}%"></div></div></td></tr>
             <tr><td>Bootdisk size</td><td>${diskTotalB > 0 ? `${diskPct}% (${formatBytes(diskUsedB)} of <strong>${formatBytes(diskTotalB)}</strong>)<div class="bar" style="margin-top:4px;"><div class="bar-fill" style="width:${diskPct}%"></div></div>` : `<code>${esc(ct?.rootfs_path || `/var/lib/lxc/${state.scopeId}/rootfs`)}</code>`}</td></tr>
-            <tr><td>IPs</td><td><code>${esc(ipDisplay)}</code> (<code>${esc(ct?.bridge || "vmbr0")}</code>)</td></tr>
+            <tr><td>IPs</td><td><code>${ct?.net_mode === "none" ? "-" : esc(ipDisplay)}</code> (<code>${ct?.net_mode === "none" ? "No NIC" : ct?.net_mode === "nat" ? "NAT (ceronat0)" : esc(ct?.bridge || "vmbr0")}</code>)</td></tr>
           </tbody></table></section>
         ${renderNotesPanel()}
       </div>
@@ -3003,7 +3005,7 @@ function renderMain() {
       } else if (state.tab === "syslog") {
         const lines = Array.isArray(pd) ? pd : [];
         html = `<section class="panel"><div class="panel-head"><h2>Peer '${esc(peer.name)}' System Log</h2></div>
-          ${state.peerDetailStatus === "error" ? `<div class="error-inline">${esc(state.peerDetailError || "Peer unreachable")} <button type="button" class="btn-secondary btn-xs" data-peer-retry="1">Retry</button></div>` : `<div class="shell-box" style="height:420px;">${esc(lines.join("\n") || (state.peerDetailStatus === "loading" ? "Loading peer syslog..." : "No journalctl entries reported."))}</div>`}</section>`;
+          ${state.peerDetailStatus === "error" ? `<div class="error-inline">${esc(state.peerDetailError || "Peer unreachable")} <button type="button" class="btn-secondary btn-xs" data-peer-retry="1">Retry</button></div>` : `<div class="shell-box" data-scroll-key="peer-syslog" style="height:420px;">${esc(lines.join("\n") || (state.peerDetailStatus === "loading" ? "Loading peer syslog..." : "No journalctl entries reported."))}</div>`}</section>`;
       } else if (state.tab === "certificates") {
         const tc = (pd && !Array.isArray(pd)) ? pd : {};
         html = `<section class="panel"><div class="panel-head"><h2>Peer '${esc(peer.name)}' TLS Certificate</h2></div>
@@ -3016,7 +3018,7 @@ function renderMain() {
       } else if (state.tab === "ceph") {
         const cp = (pd && !Array.isArray(pd)) ? pd : {};
         html = `<section class="panel"><div class="panel-head"><h2>Peer '${esc(peer.name)}' Ceph</h2><span class="status-tag status-${cp.health === "HEALTH_OK" ? "running" : "stopped"}">${esc(cp.health || "UNCONFIGURED")}</span></div>
-          ${state.peerDetailStatus === "error" ? `<div class="error-inline">${esc(state.peerDetailError || "Peer unreachable")} <button type="button" class="btn-secondary btn-xs" data-peer-retry="1">Retry</button></div>` : `<div class="shell-box" style="height:260px;">${esc(cp.summary || (state.peerDetailStatus === "loading" ? "Loading Ceph status..." : "No Ceph cluster configured on peer."))}</div>`}</section>`;
+          ${state.peerDetailStatus === "error" ? `<div class="error-inline">${esc(state.peerDetailError || "Peer unreachable")} <button type="button" class="btn-secondary btn-xs" data-peer-retry="1">Retry</button></div>` : `<div class="shell-box" data-scroll-key="peer-ceph" style="height:260px;">${esc(cp.summary || (state.peerDetailStatus === "loading" ? "Loading Ceph status..." : "No Ceph cluster configured on peer."))}</div>`}</section>`;
       } else if (state.tab === "firewall") {
         const fw = Array.isArray(pd) ? pd.filter((r) => r.scope === "node") : [];
         html = `<section class="panel"><div class="panel-head"><h2>Peer '${esc(peer.name)}' Node Firewall Rules</h2></div>
@@ -3355,9 +3357,82 @@ function renderMain() {
     }
   }
 
+  const mainEl = $("#main-content");
+  const viewKey = `${state.scopeType}:${state.scopeId}:${state.tab}`;
+  const sameView = state._lastViewKey === viewKey;
+  const savedMainTop = sameView ? mainEl.scrollTop : 0;
+  const savedBoxes = {};
+  if (sameView) {
+    mainEl.querySelectorAll("[data-scroll-key]").forEach((el) => {
+      savedBoxes[el.dataset.scrollKey] = {
+        top: el.scrollTop,
+        left: el.scrollLeft,
+        atBottom: el.scrollTop + el.clientHeight >= el.scrollHeight - 24,
+      };
+    });
+  }
+  state._lastViewKey = viewKey;
   $("#main-heading").textContent = heading;
   const err = state.error ? `<div class="error-inline">${esc(state.error)}</div>` : "";
-  $("#main-content").innerHTML = `${err}${html}`;
+  mainEl.innerHTML = `${err}${html}`;
+  if (sameView) {
+    mainEl.scrollTop = savedMainTop;
+    mainEl.querySelectorAll("[data-scroll-key]").forEach((el) => {
+      const s = savedBoxes[el.dataset.scrollKey];
+      if (!s) return;
+      el.scrollTop = el.dataset.autoFollow === "1" && s.atBottom ? el.scrollHeight : s.top;
+      el.scrollLeft = s.left;
+    });
+  } else {
+    mainEl.scrollTop = 0;
+  }
+  syncVmNetModeFields($("#edit-vm-form"));
+  syncCtNetModeFields($("#ct-edit-form"));
+}
+
+function syncVmNetModeFields(form) {
+  const sel = form?.querySelector('[name="net_mode"]');
+  if (!sel) return;
+  const mode = sel.value || "bridge";
+  ["bridge", "vlan", "net0_rate_mbps"].forEach((n) => {
+    const el = form.querySelector(`[name="${n}"]`);
+    if (el) el.disabled = mode !== "bridge";
+  });
+  ["nic_model", "mac_addr"].forEach((n) => {
+    const el = form.querySelector(`[name="${n}"]`);
+    if (el) el.disabled = mode === "none";
+  });
+}
+
+function syncCtNetModeFields(form) {
+  const sel = form?.querySelector('[name="net_mode"]');
+  if (!sel) return;
+  const mode = sel.value || "bridge";
+  ["bridge", "vlan"].forEach((n) => {
+    const el = form.querySelector(`[name="${n}"]`);
+    if (el) el.disabled = mode !== "bridge";
+  });
+  ["mac_addr", "rate_mbps", "ipv6_cidr", "ipv6_gateway"].forEach((n) => {
+    const el = form.querySelector(`[name="${n}"]`);
+    if (el) el.disabled = mode === "none";
+  });
+  const modeRadios = form.querySelectorAll('input[name="ct_ip4_mode"]');
+  modeRadios.forEach((r) => { r.disabled = mode === "none"; });
+  const ipIn = form.querySelector('[name="ip_cidr"]');
+  const gwIn = form.querySelector('[name="gateway"]');
+  if (mode === "none") {
+    if (ipIn) ipIn.disabled = true;
+    if (gwIn) gwIn.disabled = true;
+    if (form.id === "create-ct-form" && $("#ct-ip4-row")) $("#ct-ip4-row").style.opacity = "0.55";
+  } else if (form.id === "create-ct-form") {
+    const isStatic = form.querySelector('input[name="ct_ip4_mode"]:checked')?.value === "static";
+    if ($("#ct-ip4-row")) $("#ct-ip4-row").style.opacity = isStatic ? "1" : "0.55";
+    if (ipIn) ipIn.disabled = !isStatic;
+    if (gwIn) gwIn.disabled = !isStatic;
+  } else {
+    if (ipIn) ipIn.disabled = false;
+    if (gwIn) gwIn.disabled = false;
+  }
 }
 
 function renderSvgChart(title, values, fixedMax, strokeColor, unit) {
@@ -4115,6 +4190,8 @@ function bindEvents() {
     if ($("#vm-iso-row")) $("#vm-iso-row").style.opacity = "1";
     $("#vm-iso").disabled = false;
     $("#vm-iso-storage").disabled = false;
+    if ($("#vm-net-mode")) $("#vm-net-mode").value = "bridge";
+    syncVmNetModeFields($("#create-vm-form"));
     $("#vm-error").hidden = true;
     setWizStep(0);
     $("#vm-modal").showModal();
@@ -4152,6 +4229,8 @@ function bindEvents() {
     if ($("#ct-ip4-row")) $("#ct-ip4-row").style.opacity = isStatic4 ? "1" : "0.55";
     if ($("#ct-ip")) $("#ct-ip").disabled = !isStatic4;
     if ($("#ct-gw")) $("#ct-gw").disabled = !isStatic4;
+    if ($("#ct-net-mode")) $("#ct-net-mode").value = "bridge";
+    syncCtNetModeFields($("#create-ct-form"));
     setCtWizStep(0);
     $("#ct-modal").showModal();
   }
@@ -4179,7 +4258,12 @@ function bindEvents() {
         ["Root Disk", `${fd.get("disk_storage") || "local"} (${fd.get("disk_gb") || 8} GiB)`],
         ["CPU", `${fd.get("cores")} core(s)${Number(fd.get("cpu_limit") || 0) ? ` (limit ${fd.get("cpu_limit")})` : ""}`],
         ["Memory / Swap", `${fd.get("memory_mb")} MiB / ${fd.get("swap_mb")} MiB`],
-        ["Network", `${fd.get("bridge")}${fd.get("vlan") ? ` (VLAN ${fd.get("vlan")})` : ""} · ${fd.get("ct_ip4_mode") === "static" && fd.get("ip_cidr") ? `${fd.get("ip_cidr")} gw ${fd.get("gateway") || "-"}` : "DHCP"}${fd.get("ipv6_cidr") ? ` · IPv6 ${fd.get("ipv6_cidr")}` : ""}${fd.get("rate_mbps") ? ` · ${fd.get("rate_mbps")} MB/s` : ""}`],
+        ["Network", (() => {
+          const nm = String(fd.get("net_mode") || "bridge");
+          if (nm === "none") return "None (No NIC)";
+          const brLabel = nm === "nat" ? "NAT (ceronat0)" : `${fd.get("bridge")}${fd.get("vlan") ? ` (VLAN ${fd.get("vlan")})` : ""}`;
+          return `${brLabel} · ${fd.get("ct_ip4_mode") === "static" && fd.get("ip_cidr") ? `${fd.get("ip_cidr")} gw ${fd.get("gateway") || "-"}` : "DHCP"}${fd.get("ipv6_cidr") ? ` · IPv6 ${fd.get("ipv6_cidr")}` : ""}${fd.get("rate_mbps") ? ` · ${fd.get("rate_mbps")} MB/s` : ""}`;
+        })()],
         ["DNS", `${fd.get("searchdomain") ? `domain=${fd.get("searchdomain")} ` : ""}${fd.get("dns") || "Host default"}`],
         ["SSH Key", String(fd.get("ssh_key") || "").trim() ? "Configured" : "None"],
         ["Start at Boot", `${fd.get("onboot") === "1" ? "Yes" : "No"} (order ${fd.get("startup_order") || 0})`],
@@ -4216,7 +4300,12 @@ function bindEvents() {
         ["Disk", `${fd.get("storage") || "local"}: ${fd.get("disk_gb")} GiB (${fd.get("disk_bus")}, cache=${fd.get("disk_cache") || "default"}${fd.get("iothread") === "1" ? ", iothread" : ""})`],
         ["CPU", `${fd.get("sockets")} socket x ${fd.get("cores")} cores (${fd.get("cpu_type")})${Number(fd.get("cpu_limit") || 0) ? ` limit=${fd.get("cpu_limit")}` : ""}`],
         ["Memory", `${fd.get("memory_mb")} MiB${Number(fd.get("balloon_min_mb") || 0) ? ` (min ${fd.get("balloon_min_mb")} MiB)` : ""}${fd.get("numa") === "1" ? " · NUMA" : ""}`],
-        ["Network", `${fd.get("nic_model") || "virtio"} on ${fd.get("bridge")}${fd.get("vlan") ? ` (VLAN ${fd.get("vlan")})` : ""}${Number(fd.get("net0_rate_mbps") || 0) ? ` · ${fd.get("net0_rate_mbps")} MB/s` : ""} [${fd.get("mac_addr") || "auto MAC"}]`],
+        ["Network", (() => {
+          const nm = String(fd.get("net_mode") || "bridge");
+          if (nm === "none") return "None (No NIC)";
+          if (nm === "nat") return `NAT (User-mode) · ${fd.get("nic_model") || "virtio"} [${fd.get("mac_addr") || "auto MAC"}]`;
+          return `${fd.get("nic_model") || "virtio"} on ${fd.get("bridge")}${fd.get("vlan") ? ` (VLAN ${fd.get("vlan")})` : ""}${Number(fd.get("net0_rate_mbps") || 0) ? ` · ${fd.get("net0_rate_mbps")} MB/s` : ""} [${fd.get("mac_addr") || "auto MAC"}]`;
+        })()],
       ];
       $("#vm-confirm-summary").innerHTML = `<table class="kv-table"><tbody>${rows.map(([k, v]) => `<tr><td>${esc(k)}</td><td><strong>${esc(String(v))}</strong></td></tr>`).join("")}</tbody></table>`;
     }
@@ -4237,6 +4326,12 @@ function bindEvents() {
   });
 
   document.addEventListener("change", (e) => {
+    if (e.target.name === "net_mode") {
+      const f = e.target.closest("form");
+      if (f?.id === "create-vm-form" || f?.id === "edit-vm-form") syncVmNetModeFields(f);
+      if (f?.id === "create-ct-form" || f?.id === "ct-edit-form") syncCtNetModeFields(f);
+      return;
+    }
     if (e.target.name === "ct_ip4_mode") {
       const isStatic = e.target.value === "static";
       const row = $("#ct-ip4-row");
@@ -4472,7 +4567,7 @@ function bindEvents() {
         disk_gb: Number(fd.get("disk_gb")),
         storage: String(fd.get("storage") || "local"),
         disk_bus: String(fd.get("disk_bus")), machine: String(fd.get("machine")), bios: String(fd.get("bios")),
-        bridge: String(fd.get("bridge")), vlan: vlanRaw ? Number(vlanRaw) : null,
+        bridge: String(fd.get("bridge") || "vmbr0"), net_mode: String(fd.get("net_mode") || "bridge"), vlan: vlanRaw ? Number(vlanRaw) : null,
         net0_rate_mbps: Number(fd.get("net0_rate_mbps") || 0),
         iso: fd.get("os_media") === "none" ? null : (String(fd.get("iso")) || null),
         onboot: fd.get("onboot") === "1",
@@ -4548,6 +4643,7 @@ function bindEvents() {
         cpu_units: Number(fd.get("cpu_units") || 1024),
         memory_mb: Number(fd.get("memory_mb") || 512),
         swap_mb: Number(fd.get("swap_mb") || 512),
+        net_mode: String(fd.get("net_mode") || "bridge"),
         bridge: String(fd.get("bridge") || "vmbr0"),
         ip_cidr: isStatic4 ? (String(fd.get("ip_cidr") || "").trim() || null) : null,
         gateway: isStatic4 ? (String(fd.get("gateway") || "").trim() || null) : null,
@@ -6751,7 +6847,8 @@ function bindEvents() {
           balloon_min_mb: Number(fd.get("balloon_min_mb") || 0),
           numa: fd.get("numa") === "1",
           bios: String(fd.get("bios")),
-          bridge: String(fd.get("bridge")),
+          net_mode: String(fd.get("net_mode") || "bridge"),
+          bridge: fd.get("bridge") ? String(fd.get("bridge")) : undefined,
           nic_model: String(fd.get("nic_model") || "virtio"),
           vlan: Number(fd.get("vlan") || 0),
           net0_rate_mbps: Number(fd.get("net0_rate_mbps") || 0),
@@ -7052,7 +7149,8 @@ function bindEvents() {
       if (fd.has("cpu_units")) body.cpu_units = Number(fd.get("cpu_units") || 1024);
       if (fd.has("hostname")) body.hostname = String(fd.get("hostname") || "").trim();
       if (fd.has("searchdomain")) body.searchdomain = String(fd.get("searchdomain") || "").trim();
-      if (fd.has("bridge")) body.bridge = String(fd.get("bridge"));
+      if (fd.has("net_mode")) body.net_mode = String(fd.get("net_mode"));
+      if (fd.has("bridge") && fd.get("bridge")) body.bridge = String(fd.get("bridge"));
       if (fd.has("ip_cidr")) body.ip_cidr = String(fd.get("ip_cidr"));
       if (fd.has("gateway")) body.gateway = String(fd.get("gateway"));
       if (fd.has("ipv6_cidr")) body.ipv6_cidr = String(fd.get("ipv6_cidr"));

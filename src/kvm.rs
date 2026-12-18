@@ -237,6 +237,8 @@ pub struct VmConfig {
     pub disk_bus: String,
     pub iso: Option<String>,
     pub bridge: String,
+    #[serde(default = "default_net_mode")]
+    pub net_mode: String,
     #[serde(default)]
     pub vlan: Option<u16>,
     #[serde(default)]
@@ -312,6 +314,10 @@ pub struct VmConfig {
     pub extra_disk_meta: Vec<ExtraDiskMeta>,
     #[serde(default)]
     pub hookscript: String,
+}
+
+fn default_net_mode() -> String {
+    "bridge".into()
 }
 
 fn default_nic_model() -> String {
@@ -470,6 +476,8 @@ pub struct CreateVmRequest {
     pub disk_bus: Option<String>,
     pub iso: Option<String>,
     pub bridge: Option<String>,
+    #[serde(default)]
+    pub net_mode: Option<String>,
     pub vlan: Option<u16>,
     pub net0_rate_mbps: Option<u32>,
     pub bios: Option<String>,
@@ -508,6 +516,8 @@ pub struct UpdateVmRequest {
     pub cpu_units: Option<u32>,
     pub iso: Option<String>,
     pub bridge: Option<String>,
+    #[serde(default)]
+    pub net_mode: Option<String>,
     pub vlan: Option<u16>,
     pub net0_rate_mbps: Option<u32>,
     pub bios: Option<String>,
@@ -549,7 +559,7 @@ impl UpdateVmRequest {
     pub fn is_cdrom_only(&self) -> bool {
         let Self {
             name, sockets, cores, cpu_type, memory_mb, balloon_min_mb, numa,
-            cpu_limit, cpu_units, iso, bridge, vlan, net0_rate_mbps, bios,
+            cpu_limit, cpu_units, iso, bridge, net_mode, vlan, net0_rate_mbps, bios,
             onboot, extra_nics, pci_devices, tpm2, agent, boot_order, display,
             usb_devices, virtiofs_shares, discard, io_mbps, io_iops, disk_cache,
             iothread, nic_model, mac_addr, startup_order, startup_delay, tags,
@@ -559,7 +569,7 @@ impl UpdateVmRequest {
         iso.is_some()
             && name.is_none() && sockets.is_none() && cores.is_none() && cpu_type.is_none()
             && memory_mb.is_none() && balloon_min_mb.is_none() && numa.is_none()
-            && cpu_limit.is_none() && cpu_units.is_none() && bridge.is_none()
+            && cpu_limit.is_none() && cpu_units.is_none() && bridge.is_none() && net_mode.is_none()
             && vlan.is_none() && net0_rate_mbps.is_none() && bios.is_none()
             && onboot.is_none() && extra_nics.is_none() && pci_devices.is_none()
             && tpm2.is_none() && agent.is_none() && boot_order.is_none() && display.is_none()
@@ -2050,6 +2060,7 @@ pub fn create_vm(req: CreateVmRequest) -> Result<VmView, String> {
         disk_bus: req.disk_bus.unwrap_or_else(default_disk_bus),
         iso: clean_iso,
         bridge: sanitize_tag(req.bridge.as_deref().unwrap_or("vmbr0"))?,
+        net_mode: crate::network::normalize_net_mode(req.net_mode.as_deref())?,
         vlan: req.vlan,
         net0_rate_mbps: req.net0_rate_mbps.unwrap_or(0).min(100_000),
         bios: req.bios.unwrap_or_else(|| "seabios".into()),
@@ -2152,6 +2163,9 @@ pub fn update_vm(id: u32, req: UpdateVmRequest) -> Result<VmConfig, String> {
     }
     if let Some(br) = req.bridge {
         cfg.bridge = sanitize_tag(&br)?;
+    }
+    if let Some(mode) = req.net_mode {
+        cfg.net_mode = crate::network::normalize_net_mode(Some(&mode))?;
     }
     if let Some(v) = req.vlan {
         cfg.vlan = if (1..=4094).contains(&v) { Some(v) } else { None };
@@ -2583,38 +2597,46 @@ pub fn start_vm_with_incoming(id: u32, incoming_port: Option<u16>) -> Result<(),
         _ => "virtio-net-pci",
     };
     let mac0 = if cfg.mac_addr.is_empty() { default_mac_for_id(id, 0) } else { cfg.mac_addr.clone() };
-    let tap0 = format!("tap{id}i0");
-    if setup_vm_tap(&tap0, &cfg.bridge, cfg.vlan) {
-        if cfg.net0_rate_mbps > 0 {
-            let _ = Command::new("tc")
-                .args([
-                    "qdisc", "replace", "dev", &tap0, "root", "tbf",
-                    "rate", &format!("{}mbit", cfg.net0_rate_mbps.saturating_mul(8)),
-                    "burst", "64kbit", "latency", "50ms",
-                ])
-                .status();
-        }
-        cmd.args([
-            "-netdev", &format!("tap,id=net0,ifname={tap0},script=no,downscript=no"),
-            "-device", &format!("{nic_dev},netdev=net0,mac={mac0}"),
-        ]);
-    } else if Path::new("/usr/lib/qemu/qemu-bridge-helper").exists()
-        && Path::new(&format!("/sys/class/net/{}", cfg.bridge)).exists()
-    {
-        let _ = fs::create_dir_all("/etc/qemu");
-        let acl = fs::read_to_string("/etc/qemu/bridge.conf").unwrap_or_default();
-        if !acl.contains("allow all") && !acl.contains(&format!("allow {}", cfg.bridge)) {
-            let _ = fs::write("/etc/qemu/bridge.conf", format!("{acl}\nallow all\n"));
-        }
-        cmd.args([
-            "-netdev", &format!("bridge,id=net0,br={}", cfg.bridge),
-            "-device", &format!("{nic_dev},netdev=net0,mac={mac0}"),
-        ]);
-    } else {
+    let net_mode = crate::network::normalize_net_mode(Some(&cfg.net_mode)).unwrap_or_else(|_| "bridge".into());
+    if net_mode == "nat" {
         cmd.args([
             "-netdev", "user,id=net0",
             "-device", &format!("{nic_dev},netdev=net0,mac={mac0}"),
         ]);
+    } else if net_mode != "none" {
+        let tap0 = format!("tap{id}i0");
+        if setup_vm_tap(&tap0, &cfg.bridge, cfg.vlan) {
+            if cfg.net0_rate_mbps > 0 {
+                let _ = Command::new("tc")
+                    .args([
+                        "qdisc", "replace", "dev", &tap0, "root", "tbf",
+                        "rate", &format!("{}mbit", cfg.net0_rate_mbps.saturating_mul(8)),
+                        "burst", "64kbit", "latency", "50ms",
+                    ])
+                    .status();
+            }
+            cmd.args([
+                "-netdev", &format!("tap,id=net0,ifname={tap0},script=no,downscript=no"),
+                "-device", &format!("{nic_dev},netdev=net0,mac={mac0}"),
+            ]);
+        } else if Path::new("/usr/lib/qemu/qemu-bridge-helper").exists()
+            && Path::new(&format!("/sys/class/net/{}", cfg.bridge)).exists()
+        {
+            let _ = fs::create_dir_all("/etc/qemu");
+            let acl = fs::read_to_string("/etc/qemu/bridge.conf").unwrap_or_default();
+            if !acl.contains("allow all") && !acl.contains(&format!("allow {}", cfg.bridge)) {
+                let _ = fs::write("/etc/qemu/bridge.conf", format!("{acl}\nallow all\n"));
+            }
+            cmd.args([
+                "-netdev", &format!("bridge,id=net0,br={}", cfg.bridge),
+                "-device", &format!("{nic_dev},netdev=net0,mac={mac0}"),
+            ]);
+        } else {
+            cmd.args([
+                "-netdev", "user,id=net0",
+                "-device", &format!("{nic_dev},netdev=net0,mac={mac0}"),
+            ]);
+        }
     }
 
     let mut ext_scsi_added = cfg.disk_bus == "scsi";
@@ -4171,5 +4193,16 @@ mod tests {
         restored.pending.clear();
         assert_eq!(restored.cores, 2);
         assert!(restored.pending.is_empty());
+    }
+
+    #[test]
+    fn vm_config_net_mode_defaults_to_bridge_and_cdrom_guard_checks_net_mode() {
+        let legacy: VmConfig = serde_json::from_str(
+            r#"{"id":997,"name":"legacy","cores":2,"memory_mb":2048,"disk_gb":20,"bridge":"vmbr0","bios":"ovmf","machine":"q35","vnc_port":5997}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.net_mode, "bridge");
+        let req: UpdateVmRequest = serde_json::from_str(r#"{"iso":"ubuntu.iso","net_mode":"nat"}"#).unwrap();
+        assert!(!req.is_cdrom_only());
     }
 }
