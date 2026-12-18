@@ -15,7 +15,7 @@ export const state = {
   treeView: "server",
   dcCollapsed: false,
   collapsedNodes: {},
-  collapsedCtxGroups: {},
+  expandedCtxGroups: {},
   dockTab: "tasks",
   dockCollapsed: false,
   openDrawer: "",
@@ -684,8 +684,8 @@ export function loadUiPrefs() {
     }
     const tc = JSON.parse(localStorage.getItem("cero-tree-collapsed") || "null");
     if (tc && typeof tc === "object" && !Array.isArray(tc)) state.collapsedNodes = tc;
-    const cc = JSON.parse(localStorage.getItem("cero-ctx-collapsed") || "null");
-    if (cc && typeof cc === "object" && !Array.isArray(cc)) state.collapsedCtxGroups = cc;
+    const cc = JSON.parse(localStorage.getItem("cero-ctx-expanded") || "null");
+    if (cc && typeof cc === "object" && !Array.isArray(cc)) state.expandedCtxGroups = cc;
   } catch {}
 }
 

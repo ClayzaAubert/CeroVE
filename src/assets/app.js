@@ -1735,8 +1735,9 @@ function bindEvents() {
     if (toggleCtx) {
       e.stopPropagation();
       const gKey = toggleCtx.dataset.ctxToggle;
-      state.collapsedCtxGroups[gKey] = !state.collapsedCtxGroups[gKey];
-      saveUiPref("cero-ctx-collapsed", state.collapsedCtxGroups);
+      const wasOpen = toggleCtx.getAttribute("aria-expanded") === "true";
+      state.expandedCtxGroups[gKey] = !wasOpen;
+      saveUiPref("cero-ctx-expanded", state.expandedCtxGroups);
       renderContextNav();
       return;
     }

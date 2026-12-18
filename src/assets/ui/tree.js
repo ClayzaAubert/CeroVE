@@ -386,15 +386,16 @@ export function renderContextNav() {
         return `<button type="button" class="ctx-item ${isItemActive(item) ? "active" : ""}" data-tab="${item.key}"${dataSub(item)}>${ico(item.icon || item.key)}<span>${item.label}</span></button>`;
       }
       const gKey = `${state.scopeType}:${item.key}`;
-      const collapsed = Boolean(state.collapsedCtxGroups?.[gKey]);
-      const childHtml = collapsed
-        ? ""
-        : item.children
+      const hasActiveChild = item.children.some(isItemActive);
+      const expanded = state.expandedCtxGroups?.[gKey] === true || (state.expandedCtxGroups?.[gKey] !== false && hasActiveChild);
+      const childHtml = expanded
+        ? item.children
             .map((ch) => `<button type="button" class="ctx-item ctx-child ${isItemActive(ch) ? "active" : ""}" data-tab="${ch.key}"${dataSub(ch)}>${ico(ch.icon || ch.key)}<span>${ch.label}</span></button>`)
-            .join("");
+            .join("")
+        : "";
       return `<div class="ctx-row ${isItemActive(item) ? "active" : ""}">
-        <button type="button" class="tree-caret" data-ctx-toggle="${esc(gKey)}" aria-expanded="${!collapsed}" aria-label="Toggle ${esc(item.label)}">${ico(collapsed ? "chevRight" : "chevDown", "ico-caret")}</button>
         <button type="button" class="ctx-item" data-tab="${item.key}"${dataSub(item)}>${ico(item.icon || item.key)}<span>${item.label}</span></button>
+        <button type="button" class="tree-caret" data-ctx-toggle="${esc(gKey)}" aria-expanded="${expanded}" aria-label="Toggle ${esc(item.label)}">${ico(expanded ? "chevDown" : "chevRight", "ico-caret")}</button>
       </div>${childHtml}`;
     })
     .join("");
