@@ -112,11 +112,11 @@ export function renderNodeView(t, host, toolbar) {
           <button type="submit" class="btn-primary">Save Host Settings</button>
         </form>` : ""}
         <div class="table-wrap"><table class="kv-table"><tbody>
-          <tr data-hw-row="host-time" data-row-edit="node-opt|host-time" class="${state.selectedHwRow === "host-time" ? "hw-row-selected" : ""}"><td>System Time / Timezone</td><td><code>${esc(state.sysInfo?.time || "-")}</code></td></tr>
+          <tr data-hw-row="host-time" data-row-edit="node-opt|host-time" tabindex="0" class="${state.selectedHwRow === "host-time" ? "hw-row-selected" : ""}"><td>System Time / Timezone</td><td><code>${esc(state.sysInfo?.time || "-")}</code></td></tr>
           <tr><td>Kernel Samepage Merging (KSM)</td><td>${state.ksm?.available ? `${state.ksm.run ? `<strong>Active</strong> (saved ${formatBytes(state.ksm.saved_bytes)})` : "Disabled"} <button type="button" class="btn-secondary btn-xs" id="toggle-ksm-btn" style="margin-left:6px;">${state.ksm.run ? "Disable KSM" : "Enable KSM"}</button>` : "Unavailable"}</td></tr>
           <tr><td>Datacenter Default Console</td><td><code>${esc(state.dcOptions?.console || "novnc")}</code> (configure in Datacenter &rarr; Options)</td></tr>
-          <tr data-hw-row="host-dns" data-row-edit="node-opt|host-dns" class="${state.selectedHwRow === "host-dns" ? "hw-row-selected" : ""}"><td>DNS Resolvers</td><td><code>${esc((state.sysInfo?.dns || "-").replace(/\s+/g, " ").trim())}</code></td></tr>
-          <tr data-hw-row="host-hosts" data-row-edit="node-opt|host-hosts" class="${state.selectedHwRow === "host-hosts" ? "hw-row-selected" : ""}"><td>Hosts (/etc/hosts)</td><td><code>${esc((state.sysInfo?.hosts || "-").replace(/\s+/g, " ").trim())}</code></td></tr>
+          <tr data-hw-row="host-dns" data-row-edit="node-opt|host-dns" tabindex="0" class="${state.selectedHwRow === "host-dns" ? "hw-row-selected" : ""}"><td>DNS Resolvers</td><td><code>${esc((state.sysInfo?.dns || "-").replace(/\s+/g, " ").trim())}</code></td></tr>
+          <tr data-hw-row="host-hosts" data-row-edit="node-opt|host-hosts" tabindex="0" class="${state.selectedHwRow === "host-hosts" ? "hw-row-selected" : ""}"><td>Hosts (/etc/hosts)</td><td><code>${esc((state.sysInfo?.hosts || "-").replace(/\s+/g, " ").trim())}</code></td></tr>
         </tbody></table></div></section>`;
     } else if (state.tab === "services") {
       html = `<section class="panel"><div class="panel-head"><h2>System Services</h2></div>

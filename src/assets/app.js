@@ -561,6 +561,15 @@ function bindEvents() {
   });
 
   document.addEventListener("keydown", (e) => {
+    if (e.key === "/" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      const tag = e.target?.tagName || "";
+      if (!["INPUT", "TEXTAREA", "SELECT"].includes(tag) && !e.target?.closest?.("[contenteditable], .xterm") && !document.querySelector("dialog[open]")) {
+        e.preventDefault();
+        $("#tree-search")?.focus();
+        $("#tree-search")?.select();
+        return;
+      }
+    }
     if (e.key === "Escape") {
       if ($("#vnc-modal")?.open && getActiveRfb()) return;
       clearActiveRfb();
@@ -568,6 +577,28 @@ function bindEvents() {
       if (pop) pop.hidden = true;
       const menu = $("#tree-ctx-menu");
       if (menu) menu.hidden = true;
+    }
+    const pop = $("#global-search-popover");
+    if (pop && !pop.hidden && (e.key === "ArrowDown" || e.key === "ArrowUp") && (document.activeElement?.id === "tree-search" || pop.contains(document.activeElement))) {
+      const hits = [...pop.querySelectorAll("button.search-hit")];
+      if (hits.length) {
+        e.preventDefault();
+        const curIdx = hits.indexOf(document.activeElement);
+        const nextIdx = e.key === "ArrowDown"
+          ? (curIdx + 1) % hits.length
+          : (curIdx <= 0 ? hits.length - 1 : curIdx - 1);
+        hits[nextIdx].focus();
+        return;
+      }
+    }
+    if (e.key === "Enter" && e.target.closest) {
+      const editTr = e.target.closest("tr[data-row-edit]");
+      if (editTr && !e.target.closest("button,a,input,select,textarea")) {
+        e.preventDefault();
+        const [kind, key] = editTr.dataset.rowEdit.split("|");
+        openRowEditor(kind, key);
+        return;
+      }
     }
     if ((e.key === "Enter" || e.key === " ") && e.target.closest) {
       const row = e.target.closest("tr[data-task-view]");
@@ -1148,7 +1179,7 @@ function bindEvents() {
   document.addEventListener("contextmenu", (e) => {
     const item = e.target.closest(".tree-item[data-scope], .tree-item-btn[data-scope]");
     const menu = $("#tree-ctx-menu");
-    if (!item || !["node", "peernode", "vm", "ct", "peervm", "peerct"].includes(item.dataset.scope)) {
+    if (!item || !["datacenter", "node", "peernode", "vm", "ct", "peervm", "peerct", "storage"].includes(item.dataset.scope)) {
       menu.hidden = true;
       return;
     }
@@ -1158,7 +1189,14 @@ function bindEvents() {
     const role = state.currentRole || "Administrator";
     const isAuditor = role === "PVEAuditor";
     const isAdmin = role === "Administrator" || role === "PVEAdmin";
-    if (sc === "node") {
+    if (sc === "datacenter") {
+      menu.innerHTML = `<button type="button" class="ctx-menu-item" data-scope="datacenter" data-id="datacenter">Datacenter Summary</button>
+        <button type="button" class="ctx-menu-item" data-scope="datacenter" data-id="datacenter" data-target-tab="search">Search</button>
+        ${!isAuditor ? `<div class="ctx-menu-sep"></div>
+        ${isAdmin ? `<button type="button" class="ctx-menu-item" id="ctx-create-vm">Create VM</button>
+        <button type="button" class="ctx-menu-item" id="ctx-create-ct">Create CT</button>` : ""}
+        <button type="button" class="ctx-menu-item" data-open-bulk="1">Bulk Actions</button>` : ""}`;
+    } else if (sc === "node") {
       if (isAuditor) {
         menu.innerHTML = `<button type="button" class="ctx-menu-item" data-scope="node" data-id="${esc(id)}">Node Summary</button>`;
       } else {
@@ -1217,6 +1255,12 @@ function bindEvents() {
           : `<button type="button" class="ctx-menu-item" data-peer-node="${esc(pNode)}" data-peer-path="${base}/start">Start</button>
              <button type="button" class="ctx-menu-item" data-peer-node="${esc(pNode)}" data-peer-path="${base}/backup">Backup</button>`;
       }
+    } else if (sc === "storage") {
+      menu.innerHTML = `<button type="button" class="ctx-menu-item" data-scope="storage" data-id="${esc(id)}">Storage Summary</button>
+        <button type="button" class="ctx-menu-item" data-scope="storage" data-id="${esc(id)}" data-target-tab="vmdisks">VM Disks</button>
+        <button type="button" class="ctx-menu-item" data-scope="storage" data-id="${esc(id)}" data-target-tab="isos">ISO Images</button>
+        <button type="button" class="ctx-menu-item" data-scope="storage" data-id="${esc(id)}" data-target-tab="cttemplates">CT Templates</button>
+        <button type="button" class="ctx-menu-item" data-scope="storage" data-id="${esc(id)}" data-target-tab="backups">Backups</button>`;
     } else {
       const ct = state.containers.find((c) => c.name === id);
       if (!ct) return;
