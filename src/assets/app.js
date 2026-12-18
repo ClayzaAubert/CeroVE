@@ -8,6 +8,7 @@ const state = {
   treeView: "server",
   dcCollapsed: false,
   collapsedNodes: {},
+  collapsedCtxGroups: {},
   dockTab: "tasks",
   dockCollapsed: false,
   openDrawer: "",
@@ -1235,46 +1236,108 @@ function renderTree() {
   $("#server-tree").innerHTML = items.join("");
 }
 
+function saveUiPref(key, val) {
+  try { localStorage.setItem(key, JSON.stringify(val)); } catch {}
+}
+
+function loadUiPrefs() {
+  try {
+    const dock = localStorage.getItem("cero-dock-collapsed");
+    if (dock !== null) {
+      state.dockCollapsed = JSON.parse(dock) === true;
+      $("#app-shell")?.classList.toggle("dock-collapsed", state.dockCollapsed);
+    }
+    const tv = localStorage.getItem("cero-tree-view");
+    if (tv && ["server", "storage", "tag", "folder", "pool"].includes(tv)) {
+      state.treeView = tv;
+      if ($("#tree-view-select")) $("#tree-view-select").value = tv;
+    }
+    const tc = JSON.parse(localStorage.getItem("cero-tree-collapsed") || "null");
+    if (tc && typeof tc === "object" && !Array.isArray(tc)) state.collapsedNodes = tc;
+    const cc = JSON.parse(localStorage.getItem("cero-ctx-collapsed") || "null");
+    if (cc && typeof cc === "object" && !Array.isArray(cc)) state.collapsedCtxGroups = cc;
+  } catch {}
+}
+
 function getContextTabs() {
+  const leaf = (pairs) => pairs.map(([key, label]) => ({ key, label }));
   if (state.scopeType === "datacenter") {
     return [
-      ["summary", "Summary"],
-      ["options", "Options"],
-      ["search", "Search"],
-      ["cluster", "Cluster"],
-      ["ha", "HA"],
-      ["backup", "Backup"],
-      ["replication", "Replication"],
-      ["sdn", "SDN"],
-      ["firewall", "Firewall"],
-      ["permissions", "Permissions"],
-      ["storage", "Storage"],
-      ["acme", "ACME / TLS"],
-      ["notifications", "Notifications"],
-      ["metrics", "Metric Server"],
+      { key: "search", label: "Search" },
+      { key: "summary", label: "Summary" },
+      { key: "cluster", label: "Cluster" },
+      { key: "options", label: "Options" },
+      { key: "storage", label: "Storage" },
+      { key: "backup", label: "Backup" },
+      { key: "replication", label: "Replication" },
+      {
+        key: "permissions", label: "Permissions", subKey: "permSubTab", subVal: "acls",
+        children: [
+          { key: "permissions", label: "Users", subKey: "permSubTab", subVal: "users" },
+          { key: "permissions", label: "Groups", subKey: "permSubTab", subVal: "groups" },
+          { key: "permissions", label: "Pools", subKey: "permSubTab", subVal: "pools" },
+          { key: "permissions", label: "Roles", subKey: "permSubTab", subVal: "roles" },
+          { key: "permissions", label: "API Tokens", subKey: "permSubTab", subVal: "tokens" },
+          { key: "permissions", label: "Realms", subKey: "permSubTab", subVal: "realms" },
+          { key: "permissions", label: "Two Factor", subKey: "permSubTab", subVal: "tfa" },
+          { key: "permissions", label: "Audit", subKey: "permSubTab", subVal: "audit" },
+        ],
+      },
+      { key: "ha", label: "HA" },
+      { key: "acme", label: "ACME / TLS" },
+      {
+        key: "firewall", label: "Firewall", subKey: "fwSubTab", subVal: "rules",
+        children: [
+          { key: "firewall", label: "Options", subKey: "fwSubTab", subVal: "options" },
+          { key: "firewall", label: "Security Group", subKey: "fwSubTab", subVal: "groups" },
+          { key: "firewall", label: "Alias", subKey: "fwSubTab", subVal: "aliases" },
+          { key: "firewall", label: "IPSet", subKey: "fwSubTab", subVal: "ipsets" },
+          { key: "firewall", label: "Log", subKey: "fwSubTab", subVal: "log" },
+        ],
+      },
+      { key: "metrics", label: "Metric Server" },
+      {
+        key: "sdn", label: "SDN", subKey: "sdnSubTab", subVal: "zones",
+        children: [
+          { key: "sdn", label: "Zones", subKey: "sdnSubTab", subVal: "zones" },
+          { key: "sdn", label: "VNets & Subnets", subKey: "sdnSubTab", subVal: "vnets" },
+          { key: "sdn", label: "IPAM / Apply", subKey: "sdnSubTab", subVal: "ipam" },
+        ],
+      },
+      { key: "notifications", label: "Notifications" },
     ];
   }
   if (state.scopeType === "node") {
     return [
-      ["summary", "Summary"],
-      ["shell", "Shell"],
-      ["options", "Options"],
-      ["services", "System / Services"],
-      ["network", "Network"],
-      ["certificates", "Certificates"],
-      ["firewall", "Firewall"],
-      ["replication", "Replication"],
-      ["syslog", "System Log"],
-      ["updates", "Updates"],
-      ["tasks", "Task History"],
-      ["ceph", "Ceph"],
-      ["pci", "PCIe / GPU"],
-      ["disks", "Disks"],
-      ["smb", "NAS / SMB Shares"],
+      { key: "summary", label: "Summary" },
+      { key: "shell", label: "Shell" },
+      {
+        key: "services", label: "System",
+        children: [
+          { key: "network", label: "Network" },
+          { key: "certificates", label: "Certificates" },
+          { key: "options", label: "DNS / Hosts / Time" },
+          { key: "syslog", label: "System Log" },
+        ],
+      },
+      { key: "updates", label: "Updates" },
+      { key: "firewall", label: "Firewall" },
+      {
+        key: "disks", label: "Disks", subKey: "diskSubTab", subVal: "physical",
+        children: [
+          { key: "disks", label: "RAID Arrays", subKey: "diskSubTab", subVal: "raid" },
+          { key: "disks", label: "Mounted Pools", subKey: "diskSubTab", subVal: "mounted" },
+        ],
+      },
+      { key: "smb", label: "NAS / SMB Shares" },
+      { key: "pci", label: "PCIe / GPU" },
+      { key: "ceph", label: "Ceph" },
+      { key: "replication", label: "Replication" },
+      { key: "tasks", label: "Task History" },
     ];
   }
   if (state.scopeType === "vm") {
-    return [
+    return leaf([
       ["summary", "Summary"],
       ["console", "Console"],
       ["monitor", "Monitor"],
@@ -1287,10 +1350,10 @@ function getContextTabs() {
       ["replication", "Replication"],
       ["firewall", "Firewall"],
       ["permissions", "Permissions"],
-    ];
+    ]);
   }
   if (state.scopeType === "ct") {
-    return [
+    return leaf([
       ["summary", "Summary"],
       ["shell", "Console"],
       ["resources", "Resources"],
@@ -1303,27 +1366,31 @@ function getContextTabs() {
       ["replication", "Replication"],
       ["firewall", "Firewall"],
       ["permissions", "Permissions"],
-    ];
+    ]);
   }
   if (state.scopeType === "peernode") {
     return [
-      ["summary", "Summary"],
-      ["shell", "Shell"],
-      ["services", "System / Services"],
-      ["network", "Network"],
-      ["certificates", "Certificates"],
-      ["firewall", "Firewall"],
-      ["replication", "Replication"],
-      ["syslog", "System Log"],
-      ["updates", "Updates"],
-      ["tasks", "Task History"],
-      ["ceph", "Ceph"],
-      ["pci", "PCIe / GPU"],
-      ["disks", "Disks"],
+      { key: "summary", label: "Summary" },
+      { key: "shell", label: "Shell" },
+      {
+        key: "services", label: "System",
+        children: [
+          { key: "network", label: "Network" },
+          { key: "certificates", label: "Certificates" },
+          { key: "syslog", label: "System Log" },
+        ],
+      },
+      { key: "updates", label: "Updates" },
+      { key: "firewall", label: "Firewall" },
+      { key: "disks", label: "Disks" },
+      { key: "pci", label: "PCIe / GPU" },
+      { key: "ceph", label: "Ceph" },
+      { key: "replication", label: "Replication" },
+      { key: "tasks", label: "Task History" },
     ];
   }
   if (state.scopeType === "peervm") {
-    return [
+    return leaf([
       ["summary", "Summary"],
       ["console", "Console"],
       ["hardware", "Hardware"],
@@ -1332,10 +1399,10 @@ function getContextTabs() {
       ["snapshots", "Snapshots"],
       ["backup", "Backup"],
       ["firewall", "Firewall"],
-    ];
+    ]);
   }
   if (state.scopeType === "peerct") {
-    return [
+    return leaf([
       ["summary", "Summary"],
       ["shell", "Console"],
       ["resources", "Resources"],
@@ -1344,9 +1411,9 @@ function getContextTabs() {
       ["snapshots", "Snapshots"],
       ["backup", "Backup"],
       ["firewall", "Firewall"],
-    ];
+    ]);
   }
-  return [
+  return leaf([
     ["summary", "Summary"],
     ["vmdisks", "VM Disks"],
     ["ctvolumes", "CT Volumes"],
@@ -1355,12 +1422,17 @@ function getContextTabs() {
     ["backups", "Backups"],
     ["snippets", "Snippets"],
     ...(state.scopeType === "storage" ? [["permissions", "Permissions"]] : []),
-  ];
+  ]);
 }
 
 function renderContextNav() {
-  const tabs = getContextTabs();
-  if (!tabs.some(([k]) => k === state.tab)) state.tab = tabs[0][0];
+  const tree = getContextTabs();
+  const flatKeys = new Set();
+  tree.forEach((n) => {
+    flatKeys.add(n.key);
+    (n.children || []).forEach((c) => flatKeys.add(c.key));
+  });
+  if (!flatKeys.has(state.tab)) state.tab = tree[0]?.key || "summary";
 
   const [pPeer, pPool] = String(state.scopeId || "").split("::");
   const labels = {
@@ -1374,12 +1446,28 @@ function renderContextNav() {
     storage: `Storage '${state.scopeId}'`,
     peerstorage: `Storage '${pPool || "local"}' (${pPeer})`,
   };
+  const isItemActive = (item) => (item.subKey
+    ? state.tab === item.key && state[item.subKey] === item.subVal
+    : state.tab === item.key);
+  const dataSub = (item) => (item.subKey ? ` data-sub-key="${item.subKey}" data-sub-val="${esc(item.subVal)}"` : "");
   $("#context-header").textContent = labels[state.scopeType] || "Menu";
-  $("#context-nav").innerHTML = tabs
-    .map(
-      ([k, label]) =>
-        `<button type="button" class="ctx-item ${state.tab === k ? "active" : ""}" data-tab="${k}">${ico(k)}<span>${label}</span></button>`
-    )
+  $("#context-nav").innerHTML = tree
+    .map((item) => {
+      if (!item.children || !item.children.length) {
+        return `<button type="button" class="ctx-item ${isItemActive(item) ? "active" : ""}" data-tab="${item.key}"${dataSub(item)}>${ico(item.icon || item.key)}<span>${item.label}</span></button>`;
+      }
+      const gKey = `${state.scopeType}:${item.key}`;
+      const collapsed = Boolean(state.collapsedCtxGroups?.[gKey]);
+      const childHtml = collapsed
+        ? ""
+        : item.children
+            .map((ch) => `<button type="button" class="ctx-item ctx-child ${isItemActive(ch) ? "active" : ""}" data-tab="${ch.key}"${dataSub(ch)}>${ico(ch.icon || ch.key)}<span>${ch.label}</span></button>`)
+            .join("");
+      return `<div class="ctx-row ${isItemActive(item) ? "active" : ""}">
+        <button type="button" class="tree-caret" data-ctx-toggle="${esc(gKey)}" aria-expanded="${!collapsed}" aria-label="Toggle ${esc(item.label)}">${ico(collapsed ? "chevRight" : "chevDown", "ico-caret")}</button>
+        <button type="button" class="ctx-item" data-tab="${item.key}"${dataSub(item)}>${ico(item.icon || item.key)}<span>${item.label}</span></button>
+      </div>${childHtml}`;
+    })
     .join("");
 }
 
@@ -3909,6 +3997,7 @@ function bindEvents() {
   $("#toggle-dock-btn").addEventListener("click", () => {
     state.dockCollapsed = !state.dockCollapsed;
     $("#app-shell").classList.toggle("dock-collapsed", state.dockCollapsed);
+    saveUiPref("cero-dock-collapsed", state.dockCollapsed);
   });
 
   $("#tree-search").addEventListener("input", (e) => {
@@ -4319,6 +4408,7 @@ function bindEvents() {
 
   $("#tree-view-select").addEventListener("change", (e) => {
     state.treeView = e.target.value;
+    try { localStorage.setItem("cero-tree-view", state.treeView); } catch {}
     renderTree();
     if (state.treeView === "pool" && !state.rpools.length) {
       api("/resource-pools").then((r) => { state.rpools = r.data || []; renderTree(); }).catch(() => {});
@@ -4736,18 +4826,21 @@ function bindEvents() {
     const permSub = e.target.closest("[data-perm-sub]");
     if (permSub) {
       state.permSubTab = permSub.dataset.permSub;
+      renderContextNav();
       renderMain();
       return;
     }
     const fwSub = e.target.closest("[data-fw-sub]");
     if (fwSub) {
       state.fwSubTab = fwSub.dataset.fwSub;
+      renderContextNav();
       renderMain();
       return;
     }
     const sdnSub = e.target.closest("[data-sdn-sub]");
     if (sdnSub) {
       state.sdnSubTab = sdnSub.dataset.sdnSub;
+      renderContextNav();
       renderMain();
       return;
     }
@@ -4934,7 +5027,17 @@ function bindEvents() {
       e.stopPropagation();
       const nName = toggleNode.dataset.toggleNode;
       state.collapsedNodes[nName] = !state.collapsedNodes[nName];
+      saveUiPref("cero-tree-collapsed", state.collapsedNodes);
       renderTree();
+      return;
+    }
+    const toggleCtx = e.target.closest("[data-ctx-toggle]");
+    if (toggleCtx) {
+      e.stopPropagation();
+      const gKey = toggleCtx.dataset.ctxToggle;
+      state.collapsedCtxGroups[gKey] = !state.collapsedCtxGroups[gKey];
+      saveUiPref("cero-ctx-collapsed", state.collapsedCtxGroups);
+      renderContextNav();
       return;
     }
     const dockBtn = e.target.closest("[data-dock-tab]");
@@ -4974,6 +5077,7 @@ function bindEvents() {
       closeActiveConsoles();
       state.error = "";
       state.tab = tabBtn.dataset.tab;
+      if (tabBtn.dataset.subKey) state[tabBtn.dataset.subKey] = tabBtn.dataset.subVal;
       state.openDrawer = "";
       state.editingCtMpIdx = null;
       state.editingCtNicIdx = null;
@@ -5128,6 +5232,7 @@ function bindEvents() {
     const dSub = e.target.closest("[data-disk-sub]");
     if (dSub) {
       state.diskSubTab = dSub.dataset.diskSub;
+      renderContextNav();
       renderMain();
       return;
     }
@@ -7522,6 +7627,7 @@ async function boot() {
   } catch {}
   bindEvents();
   initSplitters();
+  loadUiPrefs();
   renderAll();
   fetch("/api/v1/auth/realms-public").then((r) => r.json()).then((j) => {
     if (j.version) {
