@@ -270,7 +270,7 @@ function esc(s) {
     .replaceAll("'", "&#39;");
 }
 
-function openCeroDialog({ title = "Confirm", message = "", mode = "confirm", defaultValue = "", inputLabel = "Value" }) {
+function openCeroDialog({ title = "Confirm", message = "", mode = "confirm", defaultValue = "", inputLabel = "Value", expectedId = "", actionLabel = "" }) {
   const dlg = $("#cero-dialog");
   if (!dlg) {
     if (mode === "alert") return Promise.resolve(true);
@@ -285,37 +285,58 @@ function openCeroDialog({ title = "Confirm", message = "", mode = "confirm", def
     const cancelBtn = $("#cero-dialog-cancel");
     const okBtn = $("#cero-dialog-ok");
     const xBtn = $("#cero-dialog-x");
+    const needId = mode === "confirm-id";
     if (titleEl) titleEl.textContent = title;
     if (msgEl) msgEl.textContent = message;
-    if (inpWrap) inpWrap.hidden = mode !== "prompt";
-    if (inpLbl) inpLbl.textContent = inputLabel;
-    if (inp) inp.value = mode === "prompt" ? String(defaultValue ?? "") : "";
+    if (inpWrap) inpWrap.hidden = mode !== "prompt" && !needId;
+    if (inpLbl) inpLbl.textContent = needId ? (inputLabel || `Type "${expectedId}" to confirm:`) : inputLabel;
+    if (inp) {
+      inp.value = mode === "prompt" ? String(defaultValue ?? "") : "";
+      inp.placeholder = needId ? String(expectedId ?? "") : "";
+    }
     if (cancelBtn) cancelBtn.hidden = mode === "alert";
-    if (okBtn) okBtn.textContent = mode === "confirm" ? "Confirm" : "OK";
+    if (okBtn) {
+      okBtn.textContent = actionLabel || (mode === "confirm" ? "Confirm" : needId ? "Remove" : "OK");
+      okBtn.classList.toggle("btn-danger", needId);
+      okBtn.classList.toggle("btn-primary", !needId);
+      okBtn.disabled = needId;
+    }
     let settled = false;
+    const onInput = () => {
+      if (needId && okBtn && inp) okBtn.disabled = inp.value.trim() !== String(expectedId);
+    };
     const finish = (val) => {
       if (settled) return;
       settled = true;
       dlg.removeEventListener("close", onClose);
       cancelBtn?.removeEventListener("click", onCancel);
       xBtn?.removeEventListener("click", onCancel);
+      inp?.removeEventListener("input", onInput);
       $("#cero-dialog-form")?.removeEventListener("submit", onSubmit);
+      if (okBtn) {
+        okBtn.disabled = false;
+        okBtn.classList.remove("btn-danger");
+        okBtn.classList.add("btn-primary");
+      }
+      if (inp) inp.placeholder = "";
       if (dlg.open) dlg.close();
       resolve(val);
     };
     const onSubmit = (ev) => {
       ev.preventDefault();
+      if (needId && inp && inp.value.trim() !== String(expectedId)) return;
       if (mode === "prompt") finish(inp ? inp.value : "");
       else finish(true);
     };
     const onCancel = () => finish(mode === "prompt" ? null : false);
     const onClose = () => finish(mode === "prompt" ? null : false);
     $("#cero-dialog-form")?.addEventListener("submit", onSubmit);
+    inp?.addEventListener("input", onInput);
     cancelBtn?.addEventListener("click", onCancel);
     xBtn?.addEventListener("click", onCancel);
     dlg.addEventListener("close", onClose);
     dlg.showModal();
-    if (mode === "prompt") inp?.focus();
+    if (mode === "prompt" || needId) inp?.focus();
     else okBtn?.focus();
   });
 }
@@ -325,6 +346,9 @@ function uiAlert(message, title = "Notice") {
 }
 function uiConfirm(message, title = "Confirm Action") {
   return openCeroDialog({ title, message: String(message ?? ""), mode: "confirm" });
+}
+function uiConfirmId(message, expectedId, title = "Confirm Destruction", actionLabel = "Remove") {
+  return openCeroDialog({ title, message: String(message ?? ""), mode: "confirm-id", expectedId: String(expectedId ?? ""), actionLabel });
 }
 function uiPrompt(message, defaultValue = "", title = "Input Required") {
   return openCeroDialog({ title, message: String(message ?? ""), mode: "prompt", defaultValue });
@@ -2847,13 +2871,13 @@ function renderMain() {
           <button type="submit" class="btn-primary" id="ct-resize-submit-btn" ${state.ctResizing ? "disabled" : ""}>${state.ctResizing ? "Resizing..." : "Resize"}</button>
         </form>` : ""}
         <div class="table-wrap"><table><thead><tr><th>Resource</th><th>Value</th></tr></thead><tbody>
-          <tr><td>Memory</td><td><strong>${memMax} MiB</strong></td></tr>
-          <tr><td>Swap</td><td>${swapMax} MiB</td></tr>
-          <tr><td>Cores</td><td><strong>${cores}</strong>${ct?.cpu_limit ? ` (limit=${ct.cpu_limit})` : ""} · units=${ct?.cpu_units || 1024}</td></tr>
-          <tr><td>Root Disk</td><td><code>${esc(ct?.rootfs_path || `/var/lib/lxc/${state.scopeId}/rootfs`)}</code>${ct?.disk_gb ? ` (${ct.disk_gb} GiB)` : ""}</td></tr>
-          ${(ct?.mp_volumes || []).map((r) => { const [id, volPath, mp, gb, st] = r.split("|"); return `<tr><td>Volume (${esc(id)})</td><td><code>/${esc(mp || "")}</code> &larr; <code>${esc(volPath || "")}</code> (${esc(gb || "?")} GiB${st ? ` on ${esc(st)}` : ""})</td></tr>`; }).join("")}
-          ${(ct?.mounts || []).map((m, i) => `<tr><td>Bind Mount (mp${i})</td><td><code>${esc(m)}</code> <button type="button" class="btn-secondary btn-xs" data-ct-edit-mp="${i}">Edit</button> <button type="button" class="btn-danger btn-xs" data-ct-rm-mp="${i}">Detach</button></td></tr>`).join("")}
-          ${(ct?.devices || []).map((d, i) => `<tr><td>Device Passthrough (dev${i})</td><td><code>${esc(d)}</code> <button type="button" class="btn-danger btn-xs" data-ct-rm-dev="${i}">Detach</button></td></tr>`).join("")}
+          <tr data-hw-row="ct-mem" class="${state.selectedHwRow === "ct-mem" ? "hw-row-selected" : ""}"><td>Memory</td><td><strong>${memMax} MiB</strong></td></tr>
+          <tr data-hw-row="ct-swap" class="${state.selectedHwRow === "ct-swap" ? "hw-row-selected" : ""}"><td>Swap</td><td>${swapMax} MiB</td></tr>
+          <tr data-hw-row="ct-cores" class="${state.selectedHwRow === "ct-cores" ? "hw-row-selected" : ""}"><td>Cores</td><td><strong>${cores}</strong>${ct?.cpu_limit ? ` (limit=${ct.cpu_limit})` : ""} · units=${ct?.cpu_units || 1024}</td></tr>
+          <tr data-hw-row="ct-rootfs" class="${state.selectedHwRow === "ct-rootfs" ? "hw-row-selected" : ""}"><td>Root Disk</td><td><code>${esc(ct?.rootfs_path || `/var/lib/lxc/${state.scopeId}/rootfs`)}</code>${ct?.disk_gb ? ` (${ct.disk_gb} GiB)` : ""}</td></tr>
+          ${(ct?.mp_volumes || []).map((r) => { const [id, volPath, mp, gb, st] = r.split("|"); return `<tr data-hw-row="ct-mpvol-${esc(id)}" class="${state.selectedHwRow === `ct-mpvol-${id}` ? "hw-row-selected" : ""}"><td>Volume (${esc(id)})</td><td><code>/${esc(mp || "")}</code> &larr; <code>${esc(volPath || "")}</code> (${esc(gb || "?")} GiB${st ? ` on ${esc(st)}` : ""})</td></tr>`; }).join("")}
+          ${(ct?.mounts || []).map((m, i) => `<tr data-hw-row="ct-mp${i}" class="${state.selectedHwRow === `ct-mp${i}` ? "hw-row-selected" : ""}"><td>Bind Mount (mp${i})</td><td><code>${esc(m)}</code> <button type="button" class="btn-secondary btn-xs" data-ct-edit-mp="${i}">Edit</button> <button type="button" class="btn-danger btn-xs" data-ct-rm-mp="${i}">Detach</button></td></tr>`).join("")}
+          ${(ct?.devices || []).map((d, i) => `<tr data-hw-row="ct-dev${i}" class="${state.selectedHwRow === `ct-dev${i}` ? "hw-row-selected" : ""}"><td>Device Passthrough (dev${i})</td><td><code>${esc(d)}</code> <button type="button" class="btn-danger btn-xs" data-ct-rm-dev="${i}">Detach</button></td></tr>`).join("")}
         </tbody></table></div></section>`;
     } else if (state.tab === "network") {
       const bridges = t?.bridges || ["vmbr0"];
@@ -2862,7 +2886,7 @@ function renderMain() {
         const idxNum = Number(String(nid || "").replace("net", ""));
         const ipTxt = `${ip4 || "DHCP"}${gw4 ? ` gw ${gw4}` : ""}${ip6 ? ` · ${ip6}` : ""}${gw6 ? ` gw6 ${gw6}` : ""}`;
         const rateTxt = Number(rate || 0) > 0 ? `${rate} MB/s` : "unlimited";
-        return `<tr><td><code>${esc(nid)}</code></td><td><code>${esc(iface)}</code></td><td><code>${esc(br)}${vl ? ` (VLAN ${esc(vl)})` : ""}</code></td><td><code>${esc(mac || "auto")}</code></td><td><code>${esc(ipTxt)}</code></td><td><code>${esc(rateTxt)}</code></td><td><div class="action-row"><button type="button" class="btn-secondary btn-xs" data-ct-edit-nic="${idxNum}">Edit</button><button type="button" class="btn-danger btn-xs" data-ct-rm-nic="${idxNum}">Remove</button></div></td></tr>`;
+        return `<tr data-hw-row="ct-net${idxNum}" class="${state.selectedHwRow === `ct-net${idxNum}` ? "hw-row-selected" : ""}"><td><code>${esc(nid)}</code></td><td><code>${esc(iface)}</code></td><td><code>${esc(br)}${vl ? ` (VLAN ${esc(vl)})` : ""}</code></td><td><code>${esc(mac || "auto")}</code></td><td><code>${esc(ipTxt)}</code></td><td><code>${esc(rateTxt)}</code></td><td><div class="action-row"><button type="button" class="btn-secondary btn-xs" data-ct-edit-nic="${idxNum}">Edit</button><button type="button" class="btn-danger btn-xs" data-ct-rm-nic="${idxNum}">Remove</button></div></td></tr>`;
       }).join("");
       html = `<section class="panel"><div class="panel-head"><h2>Container Network</h2>
         <div class="action-row">
@@ -2898,7 +2922,7 @@ function renderMain() {
           <button type="submit" class="btn-primary">Save</button>
         </form>` : ""}
         <div class="table-wrap"><table><thead><tr><th>ID</th><th>Name</th><th>Bridge / VLAN</th><th>MAC</th><th>IPv4 / IPv6</th><th>Rate</th><th>State / Action</th></tr></thead><tbody>
-          <tr><td><code>net0</code></td><td><code>${ct?.net_mode === "none" ? "-" : "eth0"}</code></td><td><code>${ct?.net_mode === "none" ? "none (No NIC)" : ct?.net_mode === "nat" ? "NAT (ceronat0)" : `${esc(ct?.bridge || "vmbr0")}${ct?.vlan ? ` (VLAN ${ct.vlan})` : ""}`}</code></td><td><code>${ct?.net_mode === "none" ? "-" : esc(ct?.mac_addr || "auto")}</code></td><td><code>${ct?.net_mode === "none" ? "-" : `${esc(ct?.ipv4 || "DHCP")}${ct?.gw4 ? ` gw ${esc(ct.gw4)}` : ""}${ct?.ipv6 && ct.ipv6 !== "-" ? ` · ${esc(ct.ipv6)}` : ""}${ct?.gw6 ? ` gw6 ${esc(ct.gw6)}` : ""}`}</code></td><td><code>${ct?.net_mode === "none" ? "-" : (ct?.rate_mbps ? `${ct.rate_mbps} MB/s` : "unlimited")}</code></td><td><span class="status-tag status-${ct?.state === "running" && ct?.net_mode !== "none" ? "running" : "stopped"}">${ct?.net_mode === "none" ? "disabled" : (ct?.state === "running" ? "up" : "down")}</span></td></tr>
+          <tr data-hw-row="ct-net0" class="${state.selectedHwRow === "ct-net0" ? "hw-row-selected" : ""}"><td><code>net0</code></td><td><code>${ct?.net_mode === "none" ? "-" : "eth0"}</code></td><td><code>${ct?.net_mode === "none" ? "none (No NIC)" : ct?.net_mode === "nat" ? "NAT (ceronat0)" : `${esc(ct?.bridge || "vmbr0")}${ct?.vlan ? ` (VLAN ${ct.vlan})` : ""}`}</code></td><td><code>${ct?.net_mode === "none" ? "-" : esc(ct?.mac_addr || "auto")}</code></td><td><code>${ct?.net_mode === "none" ? "-" : `${esc(ct?.ipv4 || "DHCP")}${ct?.gw4 ? ` gw ${esc(ct.gw4)}` : ""}${ct?.ipv6 && ct.ipv6 !== "-" ? ` · ${esc(ct.ipv6)}` : ""}${ct?.gw6 ? ` gw6 ${esc(ct.gw6)}` : ""}`}</code></td><td><code>${ct?.net_mode === "none" ? "-" : (ct?.rate_mbps ? `${ct.rate_mbps} MB/s` : "unlimited")}</code></td><td><span class="status-tag status-${ct?.state === "running" && ct?.net_mode !== "none" ? "running" : "stopped"}">${ct?.net_mode === "none" ? "disabled" : (ct?.state === "running" ? "up" : "down")}</span></td></tr>
           ${extraRows}
         </tbody></table></div></section>`;
     } else if (state.tab === "dns") {
@@ -5308,13 +5332,13 @@ function bindEvents() {
       return;
     }
     const dWipe = e.target.closest("[data-disk-wipe]");
-    if (dWipe && (await uiConfirm("Wipe Disk Signatures", `WARNING: Wipe all partition/filesystem signatures on ${dWipe.dataset.diskWipe}?`))) {
+    if (dWipe && (await uiConfirmId(`WARNING: Wipe all partition/filesystem signatures on ${dWipe.dataset.diskWipe}?`, dWipe.dataset.diskWipe, "Wipe Disk", "Wipe"))) {
       try { const r = await api("/disks/wipe", "POST", { device: dWipe.dataset.diskWipe }); flash(r.message || "Disk wiped."); await refreshAll(); }
       catch (err) { state.error = err.message; renderMain(); }
       return;
     }
     const dGpt = e.target.closest("[data-disk-gpt]");
-    if (dGpt && (await uiConfirm("Initialize GPT", `Initialize fresh GPT partition table on ${dGpt.dataset.diskGpt}? Existing data will be erased.`))) {
+    if (dGpt && (await uiConfirmId(`Initialize fresh GPT partition table on ${dGpt.dataset.diskGpt}? Existing data will be erased.`, dGpt.dataset.diskGpt, "Initialize GPT", "Initialize"))) {
       try { const r = await api("/disks/init-gpt", "POST", { device: dGpt.dataset.diskGpt }); flash(r.message || "GPT initialized."); await refreshAll(); }
       catch (err) { state.error = err.message; renderMain(); }
       return;
@@ -5363,7 +5387,7 @@ function bindEvents() {
     }
 
     const vmDel = e.target.closest("[data-vm-del]");
-    if (vmDel && (await uiConfirm("Delete VM", `Delete VM ${vmDel.dataset.vmDel}?`))) {
+    if (vmDel && (await uiConfirmId(`Permanently delete VM ${vmDel.dataset.vmDel} and its virtual disks?`, vmDel.dataset.vmDel, "Remove VM", "Remove"))) {
       try {
         await api(`/vms/${vmDel.dataset.vmDel}`, "DELETE");
         state.scopeType = "datacenter"; state.scopeId = "datacenter"; state.tab = "summary";
@@ -5471,7 +5495,7 @@ function bindEvents() {
 
     const ctAct = e.target.closest("[data-ct-act]");
     if (ctAct) {
-      if (ctAct.dataset.ctAct === "destroy" && !(await uiConfirm("Destroy Container", `Permanently destroy CT '${ctAct.dataset.ctName}' and all its disks?`))) return;
+      if (ctAct.dataset.ctAct === "destroy" && !(await uiConfirmId(`Permanently destroy CT '${ctAct.dataset.ctName}' and all its disks?`, ctAct.dataset.ctName, "Destroy Container", "Destroy"))) return;
       try {
         await api(`/containers/${encodeURIComponent(ctAct.dataset.ctName)}/${ctAct.dataset.ctAct}`, "POST");
         if (ctAct.dataset.ctAct === "destroy") {
@@ -5490,7 +5514,7 @@ function bindEvents() {
     }
 
     const cRm = e.target.closest("[data-cluster-rm]");
-    if (cRm && (await uiConfirm("Remove Cluster Node", `Remove cluster node '${cRm.dataset.clusterRm}'?`))) {
+    if (cRm && (await uiConfirmId(`Remove cluster node '${cRm.dataset.clusterRm}'?`, cRm.dataset.clusterRm, "Remove Node", "Remove"))) {
       try { await api(`/cluster/nodes/${encodeURIComponent(cRm.dataset.clusterRm)}`, "DELETE"); await refreshAll(); }
       catch (err) { state.error = err.message; renderMain(); }
       return;
@@ -5828,7 +5852,7 @@ function bindEvents() {
     }
 
     const poolDel = e.target.closest("[data-pool-del]");
-    if (poolDel && (await uiConfirm("Remove Storage Pool", `Remove storage pool ${poolDel.dataset.poolDel}?`))) {
+    if (poolDel && (await uiConfirmId(`Remove storage pool '${poolDel.dataset.poolDel}' from configuration?`, poolDel.dataset.poolDel, "Remove Storage", "Remove"))) {
       try { await api(`/storage/pools/${encodeURIComponent(poolDel.dataset.poolDel)}`, "DELETE"); await refreshAll(); }
       catch (err) { state.error = err.message; renderMain(); }
       return;

@@ -360,6 +360,7 @@ body.auth-locked .pve-shell { filter: blur(3px); pointer-events: none; user-sele
 table { width: 100%; border-collapse: collapse; font-size: 0.82rem; }
 th, td { padding: 6px 8px; border-bottom: 1px solid var(--border); text-align: left; white-space: nowrap; }
 td[colspan], .wrap-cell { white-space: normal; word-break: break-word; }
+.kv-table td:last-child { white-space: normal; word-break: break-word; }
 th { font-size: 0.74rem; font-weight: 600; letter-spacing: 0.03em; text-transform: uppercase; color: var(--text-muted); }
 
 .status-tag { display: inline-flex; padding: 2px 7px; border-radius: 4px; font-size: 0.75rem; font-weight: 600; }
@@ -384,6 +385,7 @@ th { font-size: 0.74rem; font-weight: 600; letter-spacing: 0.03em; text-transfor
 .btn-secondary { background: var(--surface-alt); border-color: var(--border-control); color: var(--text); }
 a.btn-secondary { display: inline-flex; align-items: center; justify-content: center; text-decoration: none; }
 .btn-danger { background: var(--danger-bg); color: var(--danger); }
+.btn-danger:disabled, .btn-primary:disabled, .btn-secondary:disabled { opacity: 0.48; cursor: not-allowed; }
 .icon-btn { min-width: 30px; padding: 0 8px; background: transparent; border: 1px solid var(--border-control); }
 
 .action-row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
@@ -499,6 +501,7 @@ tr[data-tpl-select]:hover td { background: var(--surface-alt); }
 .notes-md code { font-family: var(--font-mono); font-size: 0.82rem; background: var(--surface-alt); padding: 1px 4px; border-radius: 3px; }
 .notes-md a { color: var(--accent); text-decoration: underline; }
 .pending-box { margin-top: 10px; padding: 10px 12px; border-radius: 6px; border: 1px solid color-mix(in srgb, var(--warn) 50%, transparent); background: color-mix(in srgb, var(--warn) 10%, transparent); color: var(--warn); font-size: 0.82rem; }
+.pending-val { color: var(--warn); font-weight: 600; }
 tr[data-hw-row] { cursor: pointer; }
 tr.hw-row-selected td { background: color-mix(in srgb, var(--accent) 12%, transparent); }
 tr[data-task-view] { cursor: pointer; }
