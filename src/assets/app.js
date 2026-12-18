@@ -3423,8 +3423,8 @@ function syncCtNetModeFields(form) {
   if (mode === "none") {
     if (ipIn) ipIn.disabled = true;
     if (gwIn) gwIn.disabled = true;
-    if (form.id === "create-ct-form" && $("#ct-ip4-row")) $("#ct-ip4-row").style.opacity = "0.55";
-  } else if (form.id === "create-ct-form") {
+    if (form.getAttribute("id") === "create-ct-form" && $("#ct-ip4-row")) $("#ct-ip4-row").style.opacity = "0.55";
+  } else if (form.getAttribute("id") === "create-ct-form") {
     const isStatic = form.querySelector('input[name="ct_ip4_mode"]:checked')?.value === "static";
     if ($("#ct-ip4-row")) $("#ct-ip4-row").style.opacity = isStatic ? "1" : "0.55";
     if (ipIn) ipIn.disabled = !isStatic;
@@ -4328,8 +4328,9 @@ function bindEvents() {
   document.addEventListener("change", (e) => {
     if (e.target.name === "net_mode") {
       const f = e.target.closest("form");
-      if (f?.id === "create-vm-form" || f?.id === "edit-vm-form") syncVmNetModeFields(f);
-      if (f?.id === "create-ct-form" || f?.id === "ct-edit-form") syncCtNetModeFields(f);
+      const fid = f?.getAttribute("id");
+      if (fid === "create-vm-form" || fid === "edit-vm-form") syncVmNetModeFields(f);
+      if (fid === "create-ct-form" || fid === "ct-edit-form") syncCtNetModeFields(f);
       return;
     }
     if (e.target.name === "ct_ip4_mode") {

@@ -1809,7 +1809,7 @@ pub fn update_container(name: &str, req: UpdateContainerRequest) -> Result<(), S
         .filter(|l| {
             let t = l.trim();
             !(req.net_mode.is_some() && t.starts_with("# cero-net-mode:"))
-                && !(eff_net_mode == "none" && (t.starts_with("# cero-vlan:") || t.starts_with("# cero-rate:")))
+                && !(eff_net_mode == "none" && (t.starts_with("lxc.net.0.") || t.starts_with("# cero-vlan:") || t.starts_with("# cero-rate:")))
                 && !updates.iter().any(|(k, _)| t.starts_with(k) && t[k.len()..].trim_start().starts_with('='))
                 && !removals.iter().any(|k| t.starts_with(k) && t[k.len()..].trim_start().starts_with('='))
         })
