@@ -14,3 +14,4 @@ pub mod storage_pools;
 pub mod system;
 pub mod tasks;
 pub mod telemetry;
+pub mod web_assets;

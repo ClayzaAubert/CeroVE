@@ -10,11 +10,6 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::TlsAcceptor;
 
-const INDEX_HTML: &[u8] = include_bytes!("../assets/index.html");
-const APP_CSS: &[u8] = include_bytes!("../assets/app.css");
-const APP_JS: &[u8] = include_bytes!("../assets/app.js");
-const LOGO_PNG: &[u8] = include_bytes!("../assets/logo.png");
-const OPEN_SANS_WOFF2: &[u8] = include_bytes!("../assets/open-sans-latin.woff2");
 
 const DEFAULT_CERT: &str = "/etc/cero-ve/tls/cert.pem";
 const DEFAULT_KEY: &str = "/etc/cero-ve/tls/key.pem";
@@ -195,12 +190,5 @@ fn match_static_asset(first_line: &str) -> Option<(&'static str, &'static [u8])>
         return None;
     }
     let path = uri.split('?').next().unwrap_or(uri);
-    match path {
-        "/" | "/index.html" => Some(("text/html; charset=utf-8", INDEX_HTML)),
-        "/assets/app.css" => Some(("text/css; charset=utf-8", APP_CSS)),
-        "/assets/app.js" => Some(("application/javascript; charset=utf-8", APP_JS)),
-        "/assets/logo.png" => Some(("image/png", LOGO_PNG)),
-        "/assets/open-sans-latin.woff2" => Some(("font/woff2", OPEN_SANS_WOFF2)),
-        _ => None,
-    }
+    cero_core::web_assets::lookup(path).map(|(ct, body, _)| (ct, body))
 }

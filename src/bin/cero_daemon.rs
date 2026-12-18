@@ -488,12 +488,9 @@ async fn main() {
     }
 
     let app = Router::new()
-        .route("/", get(|| async { ([(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-store, no-cache, must-revalidate")], include_bytes!("../assets/index.html").as_slice()) }))
-        .route("/index.html", get(|| async { ([(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-store, no-cache, must-revalidate")], include_bytes!("../assets/index.html").as_slice()) }))
-        .route("/assets/app.css", get(|| async { ([(header::CONTENT_TYPE, "text/css; charset=utf-8"), (header::CACHE_CONTROL, "no-store, no-cache, must-revalidate")], include_bytes!("../assets/app.css").as_slice()) }))
-        .route("/assets/app.js", get(|| async { ([(header::CONTENT_TYPE, "application/javascript; charset=utf-8"), (header::CACHE_CONTROL, "no-store, no-cache, must-revalidate")], include_bytes!("../assets/app.js").as_slice()) }))
-        .route("/assets/logo.png", get(|| async { ([(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "no-store, no-cache, must-revalidate")], include_bytes!("../assets/logo.png").as_slice()) }))
-        .route("/assets/open-sans-latin.woff2", get(|| async { ([(header::CONTENT_TYPE, "font/woff2"), (header::CACHE_CONTROL, "public, max-age=31536000, immutable")], include_bytes!("../assets/open-sans-latin.woff2").as_slice()) }))
+        .route("/", get(|| async { serve_web_asset("/") }))
+        .route("/index.html", get(|| async { serve_web_asset("/index.html") }))
+        .route("/assets/{*path}", get(|Path(p): Path<String>| async move { serve_web_asset(&format!("/assets/{p}")) }))
         .route("/novnc/{*path}", get(serve_novnc_asset))
         .route("/xterm/{*path}", get(serve_xterm_asset))
         .route("/metrics", get(api_prometheus_metrics))
@@ -982,6 +979,16 @@ async fn serve_static_dir_asset(base_dir: &str, path: &str, missing_msg: &str) -
         _ => "application/octet-stream",
     };
     ([(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, "public, max-age=3600")], bytes).into_response()
+}
+
+fn serve_web_asset(path: &str) -> impl IntoResponse {
+    match cero_core::web_assets::lookup(path) {
+        Some((ct, body, immutable)) => {
+            let cc = if immutable { "public, max-age=31536000, immutable" } else { "no-store, no-cache, must-revalidate" };
+            ([(header::CONTENT_TYPE, ct), (header::CACHE_CONTROL, cc)], body).into_response()
+        }
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 async fn serve_novnc_asset(Path(path): Path<String>) -> impl IntoResponse {

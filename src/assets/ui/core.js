@@ -1,0 +1,705 @@
+// Core state, API client, formatters, dialogs, ACL/FW shared helpers, and preferences
+
+let _onAuthErr = () => {};
+let _onRenderMain = () => {};
+export function setAuthErrCallback(fn) { _onAuthErr = fn; }
+export function setRenderMainCallback(fn) { _onRenderMain = fn; }
+
+export const state = {
+  authed: false,
+  // Proxmox 1:1 3-pane selection: scopeType = 'datacenter' | 'node' | 'vm' | 'ct' | 'storage'
+  scopeType: "datacenter",
+  scopeId: "datacenter",
+  tab: "summary",
+  search: "",
+  treeView: "server",
+  dcCollapsed: false,
+  collapsedNodes: {},
+  collapsedCtxGroups: {},
+  dockTab: "tasks",
+  dockCollapsed: false,
+  openDrawer: "",
+  diskSubTab: "physical",
+  detailedDisks: [],
+  raidArrays: [],
+  smb: { installed: false, active: false, shares: [], users: [] },
+  activeDiskDevice: "",
+  wizStep: 0,
+  ctWizStep: 0,
+  services: [],
+  sysInfo: { dns: "", hosts: "", time: "" },
+  syslog: [],
+  updates: [],
+  upgrading: false,
+  upgradeLog: [],
+  notes: {},
+  ceph: null,
+  quorum: null,
+  realms: [],
+  acme: { domain: "", email: "", enabled: false },
+  ctSnapshots: [],
+  notifications: { webhook_url: "", notify_on_backup: true, notify_on_ha: true },
+  telemetry: null,
+  disks: [],
+  vms: [],
+  containers: [],
+  isos: [],
+  backups: [],
+  tasks: [],
+  cluster: null,
+  ha: [],
+  firewall: [],
+  history: [],
+  ctHistory: {},
+  vmHistory: {},
+  interfaces: [],
+  schedules: [],
+  users: [],
+  tokens: [],
+  pools: [],
+  zfsPools: [],
+  zfsSnaps: [],
+  lvmThin: [],
+  acls: [],
+  rpools: [],
+  fwAliases: [],
+  fwGroups: [],
+  fwIpsets: [],
+  fwOptions: { enabled: true, policy_in: "ACCEPT", policy_out: "ACCEPT", log_level: "nolog" },
+  fwLog: [],
+  monitorLog: "",
+  clusterPeers: [],
+  cephPools: [],
+  iscsi: [],
+  remoteBackup: {},
+  secPolicy: { enforce_2fa: false },
+  auditLog: [],
+  backupFiles: [],
+  backupFileArchive: "",
+  haGroups: [],
+  haAffinity: [],
+  haWatchdog: { softdog_enabled: false, device_present: false },
+  groups: [],
+  mappings: [],
+  sdnIpam: [],
+  ksm: null,
+  netPendingDiff: "",
+  selectedHwRow: "",
+  permSubTab: "users",
+  fwSubTab: "rules",
+  lastPower: {},
+  activeTaskId: "",
+  version: "1.0.1",
+  authChecked: false,
+  currentUser: "root",
+  currentRole: "Administrator",
+  tlsCert: null,
+  aptRepos: [],
+  guestFwOptions: {},
+  poolVolumes: [],
+  snippets: [],
+  dcSearch: "",
+  dcSearchKind: "",
+  dcNodesSort: { col: "name", dir: 1 },
+  dcSearchSort: { col: "id", dir: 1 },
+  editingNet: null,
+  editingPool: null,
+  historyRange: "hour",
+  lxcTemplates: [],
+  localTemplates: [],
+  tplSearch: "",
+  tplSection: "all",
+  tplLocalSearch: "",
+  selectedTplId: "",
+  tplUpdating: false,
+  tplModalTarget: null,
+  sdn: [],
+  replications: [],
+  pciDevices: [],
+  usbDevices: [],
+  peerDetail: null,
+  peerDetailStatus: "idle",
+  peerDetailError: "",
+  clusterTasks: [],
+  lastClusterTasksMs: 0,
+  haMaintenance: { maintenance_nodes: [] },
+  metricConfig: null,
+  cephOsds: [],
+  lastRecoveryCodes: [],
+  taskPollTimer: null,
+  activeTaskNode: "",
+  notesPreview: true,
+  lastCreatedToken: "",
+  lastTotpSecret: "",
+  snapshots: [],
+  shellTarget: "host",
+  shellOutput: "",
+  notice: "",
+  error: "",
+  uploading: false,
+  refreshing: false,
+  ctResizing: false,
+  dcOptions: null,
+  roles: [],
+  sdnSubTab: "zones",
+  searchTag: "",
+  vmBakStorage: "local",
+  ctBakStorage: "local",
+  editingCtMpIdx: null,
+  editingCtNicIdx: null,
+  pruneSim: { keep_last: 5, keep_daily: 0, keep_weekly: 0, keep_monthly: 0 },
+};
+
+export const FW_MACROS = [
+  ["", "None (Manual)"],
+  ["SSH", "SSH (22/tcp)"],
+  ["HTTP", "HTTP (80/tcp)"],
+  ["HTTPS", "HTTPS (443/tcp)"],
+  ["HTTP_HTTPS", "HTTP+HTTPS (80,443)"],
+  ["Ping", "Ping (ICMP/v6)"],
+  ["DNS", "DNS (53/tcp+udp)"],
+  ["CeroVE", "Cero VE (8006/tcp)"],
+  ["SMB", "SMB (445/tcp)"],
+  ["NFS", "NFS (2049/tcp)"],
+  ["NTP", "NTP (123/udp)"],
+  ["SMTP", "SMTP (25,465,587)"],
+];
+
+export function hydrateGuestRrd(targetHist, rows, cores) {
+  if (!Array.isArray(rows) || rows.length < 2 || targetHist.cpu.length >= 4) return;
+  const cpu = [], mem = [], net = [], io = [];
+  const c = Math.max(1, cores || 1);
+  for (let i = 1; i < rows.length; i += 1) {
+    const p = rows[i - 1], n = rows[i];
+    const dt = Math.max(1, (n.ts || 0) - (p.ts || 0));
+    const dCpu = n.cpu_usage_usec >= p.cpu_usage_usec ? n.cpu_usage_usec - p.cpu_usage_usec : 0;
+    const dNet = n.net_bytes >= p.net_bytes ? n.net_bytes - p.net_bytes : 0;
+    const dIo = n.disk_io_bytes >= p.disk_io_bytes ? n.disk_io_bytes - p.disk_io_bytes : 0;
+    cpu.push(Math.min(100, Number(((dCpu / (dt * 10000 * c)) * 1).toFixed(1))));
+    mem.push(n.mem_total_bytes > 0 ? Math.min(100, Math.round((n.mem_used_bytes / n.mem_total_bytes) * 100)) : 0);
+    net.push(Number(((dNet / dt) / 1024).toFixed(1)));
+    io.push(Number(((dIo / dt) / 1024).toFixed(1)));
+  }
+  targetHist.cpu = cpu.slice(-40);
+  targetHist.mem = mem.slice(-40);
+  targetHist.net = net.slice(-40);
+  targetHist.io = io.slice(-40);
+  targetHist.cpuPct = targetHist.cpu[targetHist.cpu.length - 1] || 0;
+}
+
+export function computePruneSim(sim) {
+  const real = (state.backups || []).filter((b) => !b.protected).map((b) => ({ name: b.name, ts: b.modified_at || Math.floor(Date.now() / 1000) }));
+  const now = Math.floor(Date.now() / 1000);
+  const items = real.length ? real : Array.from({ length: 14 }, (_, i) => ({ name: `sim-backup-day-${i}.tar.zst`, ts: now - i * 86400 }));
+  const sorted = [...items].sort((a, b) => b.ts - a.ts);
+  const keep = new Set();
+  for (const b of sorted.slice(0, Math.max(0, sim.keep_last || 0))) keep.add(b.name);
+  const days = new Set(), weeks = new Set(), months = new Set();
+  for (const b of sorted) {
+    const d = Math.floor(b.ts / 86400);
+    if ((sim.keep_daily || 0) > 0 && days.size < sim.keep_daily && !days.has(d)) { days.add(d); keep.add(b.name); }
+    const w = Math.floor((d + 3) / 7);
+    if ((sim.keep_weekly || 0) > 0 && weeks.size < sim.keep_weekly && !weeks.has(w)) { weeks.add(w); keep.add(b.name); }
+    const dt = new Date(b.ts * 1000);
+    const ym = `${dt.getUTCFullYear()}-${dt.getUTCMonth()}`;
+    if ((sim.keep_monthly || 0) > 0 && months.size < sim.keep_monthly && !months.has(ym)) { months.add(ym); keep.add(b.name); }
+  }
+  return sorted.map((b) => ({ ...b, action: keep.has(b.name) ? "keep" : "prune" }));
+}
+
+export const $ = (sel) => document.querySelector(sel);
+
+export function formatBytes(b = 0) {
+  if (!b || b <= 0) return "0 B";
+  const u = ["B", "KiB", "MiB", "GiB", "TiB"];
+  const i = Math.min(Math.floor(Math.log(b) / Math.log(1024)), u.length - 1);
+  const v = b / Math.pow(1024, i);
+  return `${v.toFixed(v >= 100 ? 0 : 1)} ${u[i]}`;
+}
+
+export function formatUptime(sec = 0) {
+  const d = Math.floor(sec / 86400);
+  const h = Math.floor((sec % 86400) / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  if (d > 0) return `${d}d ${h}h ${m}m`;
+  if (h > 0) return `${h}h ${m}m`;
+  return `${m}m`;
+}
+
+export function formatTime(epoch) {
+  if (!epoch) return "-";
+  return new Date(epoch * 1000).toLocaleTimeString();
+}
+
+export function formatDateTime(epoch) {
+  if (!epoch) return "-";
+  return new Date(epoch * 1000).toLocaleString();
+}
+
+export function pct(used = 0, total = 0) {
+  return total ? Math.min(100, Math.round((used / total) * 100)) : 0;
+}
+
+export function esc(s) {
+  return String(s ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+export function openCeroDialog({ title = "Confirm", message = "", mode = "confirm", defaultValue = "", inputLabel = "", expectedId = "", actionLabel = "" }) {
+  const dlg = $("#cero-dialog");
+  if (!dlg) {
+    if (mode === "alert") return Promise.resolve(true);
+    return Promise.resolve(mode === "prompt" ? defaultValue : true);
+  }
+  return new Promise((resolve) => {
+    const titleEl = $("#cero-dialog-title");
+    const msgEl = $("#cero-dialog-msg");
+    const inpWrap = $("#cero-dialog-input-wrap");
+    const inpLbl = $("#cero-dialog-input-lbl");
+    const inp = $("#cero-dialog-input");
+    const cancelBtn = $("#cero-dialog-cancel");
+    const okBtn = $("#cero-dialog-ok");
+    const xBtn = $("#cero-dialog-x");
+    const needId = mode === "confirm-id";
+    if (titleEl) titleEl.textContent = title;
+    if (msgEl) msgEl.textContent = message;
+    if (inpWrap) inpWrap.hidden = mode !== "prompt" && !needId;
+    if (inpLbl) inpLbl.textContent = needId ? (inputLabel || `Type "${expectedId}" to confirm:`) : (inputLabel || "Value");
+    if (inp) {
+      inp.value = mode === "prompt" ? String(defaultValue ?? "") : "";
+      inp.placeholder = needId ? String(expectedId ?? "") : "";
+    }
+    if (cancelBtn) cancelBtn.hidden = mode === "alert";
+    if (okBtn) {
+      okBtn.textContent = actionLabel || (mode === "confirm" ? "Confirm" : needId ? "Remove" : "OK");
+      okBtn.classList.toggle("btn-danger", needId);
+      okBtn.classList.toggle("btn-primary", !needId);
+      okBtn.disabled = needId;
+    }
+    let settled = false;
+    const onInput = () => {
+      if (needId && okBtn && inp) okBtn.disabled = inp.value.trim() !== String(expectedId);
+    };
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      dlg.removeEventListener("close", onClose);
+      cancelBtn?.removeEventListener("click", onCancel);
+      xBtn?.removeEventListener("click", onCancel);
+      inp?.removeEventListener("input", onInput);
+      $("#cero-dialog-form")?.removeEventListener("submit", onSubmit);
+      if (okBtn) {
+        okBtn.disabled = false;
+        okBtn.classList.remove("btn-danger");
+        okBtn.classList.add("btn-primary");
+      }
+      if (inp) inp.placeholder = "";
+      if (dlg.open) dlg.close();
+      resolve(val);
+    };
+    const onSubmit = (ev) => {
+      ev.preventDefault();
+      if (needId && inp && inp.value.trim() !== String(expectedId)) return;
+      if (mode === "prompt") finish(inp ? inp.value : "");
+      else finish(true);
+    };
+    const onCancel = () => finish(mode === "prompt" ? null : false);
+    const onClose = () => finish(mode === "prompt" ? null : false);
+    $("#cero-dialog-form")?.addEventListener("submit", onSubmit);
+    inp?.addEventListener("input", onInput);
+    cancelBtn?.addEventListener("click", onCancel);
+    xBtn?.addEventListener("click", onCancel);
+    dlg.addEventListener("close", onClose);
+    dlg.showModal();
+    if (mode === "prompt" || needId) inp?.focus();
+    else okBtn?.focus();
+  });
+}
+
+export function uiAlert(message, title = "Notice") {
+  return openCeroDialog({ title, message: String(message ?? ""), mode: "alert" });
+}
+export function uiConfirm(message, title = "Confirm Action") {
+  return openCeroDialog({ title, message: String(message ?? ""), mode: "confirm" });
+}
+export function uiConfirmId(message, expectedId, title = "Confirm Destruction", actionLabel = "Remove") {
+  return openCeroDialog({ title, message: String(message ?? ""), mode: "confirm-id", expectedId: String(expectedId ?? ""), actionLabel });
+}
+export function uiPrompt(message, defaultValue = "", title = "Input Required") {
+  return openCeroDialog({ title, message: String(message ?? ""), mode: "prompt", defaultValue });
+}
+
+export function flash(msg, isErr = false) {
+  const slot = $("#toast-slot");
+  if (!slot) {
+    if (isErr) state.error = msg;
+    else state.notice = msg;
+    _onRenderMain();
+    return;
+  }
+  const el = document.createElement("div");
+  el.className = isErr ? "toast err" : "toast";
+  el.textContent = msg;
+  slot.appendChild(el);
+  setTimeout(() => { el.remove(); }, 4500);
+}
+
+export function storageQS() {
+  if (state.scopeType === "storage" && state.scopeId) return `?storage=${encodeURIComponent(state.scopeId)}`;
+  if (state.scopeType === "vm" && state.tab === "backup" && state.vmBakStorage) return `?storage=${encodeURIComponent(state.vmBakStorage)}`;
+  if (state.scopeType === "ct" && state.tab === "backup" && state.ctBakStorage) return `?storage=${encodeURIComponent(state.ctBakStorage)}`;
+  return "";
+}
+
+let authEpoch = 0;
+
+export async function api(path, method = "GET", body = null) {
+  const reqEpoch = authEpoch;
+  const opts = { method, credentials: "include", headers: {} };
+  if (body) {
+    opts.headers["Content-Type"] = "application/json";
+    opts.body = JSON.stringify(body);
+  }
+  const longOp = /\/(backup|restore|clone|migrate|upgrade|install)/.test(path);
+  const timeoutMs = longOp ? 180000 : 30000;
+  let ctrl = null;
+  let timer = null;
+  if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+    opts.signal = AbortSignal.timeout(timeoutMs);
+  } else if (typeof AbortController !== "undefined") {
+    ctrl = new AbortController();
+    opts.signal = ctrl.signal;
+    timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  }
+  let res;
+  try {
+    res = await fetch(`/api/v1${path}`, opts);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+  const json = await res.json().catch(() => ({}));
+  if (res.status === 401) {
+    if (path !== "/auth/login") {
+      if (reqEpoch === authEpoch) {
+        state.authChecked = true;
+        state.authed = false;
+        state.clusterPeers = [];
+        try { sessionStorage.removeItem("cero-cluster-peers"); } catch {}
+        _onAuthErr();
+      }
+      throw new Error("AUTH_REQUIRED");
+    }
+    const err = new Error(json.error || "Invalid credentials");
+    if (json.totp_required) err.totpRequired = true;
+    throw err;
+  }
+  if (!res.ok) throw new Error(json.error || `HTTP ${res.status}`);
+  return json;
+}
+
+
+export function getAuthEpoch() { return authEpoch; }
+export function bumpAuthEpoch() { authEpoch += 1; return authEpoch; }
+export const ICONS = {
+  datacenter: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/>',
+  node: '<rect x="3" y="4" width="18" height="6" rx="1.5"/><rect x="3" y="14" width="18" height="6" rx="1.5"/><circle cx="7" cy="7" r="1"/><circle cx="7" cy="17" r="1"/>',
+  vm: '<rect x="3" y="4" width="18" height="12" rx="1.5"/><path d="M8 20h8M12 16v4"/>',
+  template: '<rect x="4" y="4" width="14" height="12" rx="1.5"/><path d="M8 20h10a2 2 0 0 0 2-2V8"/>',
+  ct: '<path d="M12 3 4 7.5v9L12 21l8-4.5v-9L12 3z"/><path d="M12 12 4 7.5M12 12l8-4.5M12 12v9"/>',
+  storage: '<ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 1.66 3.58 3 8 3s8-1.34 8-3V5"/><path d="M4 12c0 1.66 3.58 3 8 3s8-1.34 8-3"/>',
+  summary: '<path d="M4 19h16M7 15V9M12 15V5M17 15v-3"/>',
+  cluster: '<circle cx="12" cy="5" r="2.5"/><circle cx="5" cy="18" r="2.5"/><circle cx="19" cy="18" r="2.5"/><path d="M12 7.5V12m0 0-5.5 4M12 12l5.5 4"/>',
+  ha: '<path d="M12 2 4 6v6c0 5 3.4 9.4 8 10 4.6-.6 8-5 8-10V6l-8-4z"/><path d="m9 12 2 2 4-4"/>',
+  backup: '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/>',
+  replication: '<path d="M17 2l4 4-4 4"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><path d="M7 22l-4-4 4-4"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/>',
+  sdn: '<rect x="3" y="3" width="6" height="6" rx="1"/><rect x="15" y="3" width="6" height="6" rx="1"/><rect x="9" y="15" width="6" height="6" rx="1"/><path d="M6 9v3h12V9M12 12v3"/>',
+  firewall: '<path d="M12 2 4 5v6c0 5.5 3.8 10.2 8 11 4.2-.8 8-5.5 8-11V5l-8-3z"/>',
+  permissions: '<circle cx="9" cy="8" r="3.5"/><path d="M3 20c0-3.3 2.7-6 6-6s6 2.7 6 6"/><path d="M16 11h5M18.5 8.5v5"/>',
+  shell: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 10 3 2-3 2M12 14h5"/>',
+  network: '<path d="M5 12h14M12 5v14"/><circle cx="12" cy="12" r="9"/>',
+  localnetwork: '<rect x="3" y="3" width="4" height="4" rx=".5"/><rect x="10" y="3" width="4" height="4" rx=".5"/><rect x="17" y="3" width="4" height="4" rx=".5"/><rect x="3" y="10" width="4" height="4" rx=".5"/><rect x="10" y="10" width="4" height="4" rx=".5"/><rect x="17" y="10" width="4" height="4" rx=".5"/><rect x="3" y="17" width="4" height="4" rx=".5"/><rect x="10" y="17" width="4" height="4" rx=".5"/><rect x="17" y="17" width="4" height="4" rx=".5"/>',
+  pci: '<rect x="4" y="6" width="16" height="12" rx="1.5"/><path d="M8 6V3M12 6V3M16 6V3M8 21v-3M12 21v-3M16 21v-3"/>',
+  disks: '<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="2.5"/>',
+  hardware: '<rect x="6" y="6" width="12" height="12" rx="1"/><path d="M9 3v3M15 3v3M9 18v3M15 18v3M3 9h3M3 15h3M18 9h3M18 15h3"/>',
+  cloudinit: '<path d="M6.5 19h11a4.5 4.5 0 0 0 .9-8.9A6 6 0 0 0 7 8a4 4 0 0 0-.5 11z"/>',
+  snapshots: '<path d="M4 7h4l2-2h4l2 2h4v12H4z"/><circle cx="12" cy="13" r="3"/>',
+  isos: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2.5"/>',
+  cttemplates: '<path d="M12 3v12m0 0-4-4m4 4 4-4M4 19h16"/>',
+  backups: '<path d="M4 6h16v12H4zM4 10h16"/>',
+  services: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.09a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.09a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>',
+  syslog: '<path d="M4 6h16M4 12h16M4 18h10"/>',
+  updates: '<path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M21 21v-5h-5"/>',
+  notifications: '<path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/>',
+  metrics: '<path d="M3 3v18h18"/><path d="m7 14 4-4 4 3 5-6"/>',
+  console: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 10 3 2-3 2M12 14h5"/>',
+  options: '<path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/>',
+  ceph: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4"/><path d="M12 3v5M12 16v5M3 12h5M16 12h5"/>',
+  acme: '<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
+  certificates: '<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
+  smb: '<path d="M4 12h16M4 6h16M4 18h10"/><circle cx="18" cy="18" r="2.5"/>',
+  resources: '<rect x="6" y="6" width="12" height="12" rx="1"/><path d="M9 3v3M15 3v3M9 18v3M15 18v3M3 9h3M3 15h3M18 9h3M18 15h3"/>',
+  dns: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18"/>',
+  tasks: '<path d="M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01"/>',
+  vmdisks: '<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="2.5"/>',
+  ctvolumes: '<path d="M12 3 4 7.5v9L12 21l8-4.5v-9L12 3z"/><path d="M12 12v9"/>',
+  monitor: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 10 3 2-3 2M12 14h5"/>',
+  lock: '<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
+  chevRight: '<path d="m9 6 6 6-6 6"/>',
+  chevDown: '<path d="m6 9 6 6 6-6"/>',
+  power: '<path d="M13 2 4 14h7l-1 8 9-12h-7l1-8z"/>',
+};
+
+export const TAB_TITLES = {
+  summary: "Summary",
+  options: "Options",
+  search: "Search",
+  cluster: "Cluster",
+  ha: "HA",
+  backup: "Backup",
+  backups: "Backups",
+  replication: "Replication",
+  sdn: "SDN",
+  firewall: "Firewall",
+  permissions: "Permissions",
+  storage: "Storage",
+  acme: "ACME / TLS",
+  notifications: "Notifications",
+  metrics: "Metric Server",
+  shell: "Shell",
+  services: "System / Services",
+  network: "Network",
+  certificates: "Certificates",
+  syslog: "System Log",
+  updates: "Updates",
+  tasks: "Task History",
+  ceph: "Ceph",
+  pci: "PCIe / GPU",
+  disks: "Disks",
+  smb: "NAS / SMB Shares",
+  console: "Console",
+  monitor: "Monitor",
+  hardware: "Hardware",
+  cloudinit: "Cloud-Init",
+  snapshots: "Snapshots",
+  resources: "Resources",
+  dns: "DNS",
+  vmdisks: "VM Disks",
+  ctvolumes: "CT Volumes",
+  isos: "ISO Images",
+  cttemplates: "CT Templates",
+  snippets: "Snippets",
+};
+
+export function formatTabTitle(tab) {
+  return TAB_TITLES[tab] || (tab ? tab[0].toUpperCase() + tab.slice(1) : "");
+}
+
+export function renderFwRuleForm(scope, ipPlaceholder, submitCls = "btn-secondary") {
+  const macroOpts = FW_MACROS.map(([v, l]) => `<option value="${esc(v)}">${esc(l)}</option>`).join("");
+  return `<form id="fw-form" class="field-row" style="margin-bottom:12px;align-items:end;">
+    <input type="hidden" name="scope" value="${esc(scope)}" />
+    <div class="field-group" style="margin:0;"><label for="fw-dir-${esc(scope)}">Dir</label><select id="fw-dir-${esc(scope)}" name="direction"><option value="IN">IN</option><option value="OUT">OUT</option></select></div>
+    <div class="field-group" style="margin:0;"><label for="fw-act-${esc(scope)}">Action</label><select id="fw-act-${esc(scope)}" name="action"><option value="ACCEPT">ACCEPT</option><option value="DROP">DROP</option><option value="REJECT">REJECT</option></select></div>
+    <div class="field-group" style="margin:0;"><label for="fw-mac-${esc(scope)}">Macro</label><select id="fw-mac-${esc(scope)}" name="macro_name">${macroOpts}</select></div>
+    <div class="field-group" style="margin:0;"><label for="fw-sg-${esc(scope)}">Sec Group</label><select id="fw-sg-${esc(scope)}" name="security_group"><option value="">Manual</option>${(state.fwGroups || []).map((g) => `<option value="${esc(g.name)}">${esc(g.name)}</option>`).join("")}</select></div>
+    <div class="field-group" style="margin:0;"><label for="fw-sip-${esc(scope)}">Source IP (opt.)</label><input id="fw-sip-${esc(scope)}" name="src_ip" placeholder="any" /></div>
+    <div class="field-group" style="margin:0;"><label for="fw-sp-${esc(scope)}">Source Port</label><input id="fw-sp-${esc(scope)}" name="src_port" placeholder="any" /></div>
+    <div class="field-group" style="margin:0;"><label for="fw-tip-${esc(scope)}">Dest IP / Alias / +IPSet</label><input id="fw-tip-${esc(scope)}" name="target_ip" placeholder="${esc(ipPlaceholder)}" /></div>
+    <div class="field-group" style="margin:0;"><label for="fw-pr-${esc(scope)}">Proto</label><select id="fw-pr-${esc(scope)}" name="protocol"><option value="tcp">TCP</option><option value="udp">UDP</option><option value="icmp">ICMP</option><option value="icmpv6">ICMPv6</option></select></div>
+    <div class="field-group" style="margin:0;"><label for="fw-dp-${esc(scope)}">Port</label><input id="fw-dp-${esc(scope)}" name="port" placeholder="80,443" /></div>
+    <div class="field-group" style="margin:0;"><label for="fw-lg-${esc(scope)}">Log</label><select id="fw-lg-${esc(scope)}" name="log_level"><option value="nolog">nolog</option><option value="info">info</option><option value="warning">warning</option></select></div>
+    <div class="field-group" style="margin:0;"><label for="fw-cm-${esc(scope)}">Comment</label><input id="fw-cm-${esc(scope)}" name="comment" placeholder="Note" /></div>
+    <button type="submit" class="${submitCls}">Add Rule</button>
+  </form>`;
+}
+
+export function renderFwRuleRows(rules, emptyMsg) {
+  if (!rules.length) return `<tr><td colspan="12">${esc(emptyMsg)}</td></tr>`;
+  return rules.map((r) => {
+    const srcCell = `${r.src_ip || "any"}${r.src_port && r.src_port !== "any" ? `:${r.src_port}` : ""}`;
+    const dstCell = r.target_ip || r.iface || "any";
+    const protoCell = r.security_group
+      ? `<span class="tag-pill">${esc(r.security_group)}</span>`
+      : (r.macro_name ? `<span class="tag-pill t1">${esc(r.macro_name)}</span>` : esc(r.protocol));
+    return `<tr><td><input type="checkbox" data-fw-toggle="${r.id}" ${r.enabled !== false ? "checked" : ""} aria-label="Toggle rule ${r.id}" /></td><td><button type="button" class="btn-secondary btn-xs" data-fw-move="${r.id}|up" title="Move Up">&uarr;</button> <button type="button" class="btn-secondary btn-xs" data-fw-move="${r.id}|down" title="Move Down">&darr;</button></td><td>${r.id}</td><td>${esc(r.direction)}</td><td><strong>${esc(r.action)}</strong></td><td><code>${esc(srcCell)}</code></td><td><code>${esc(dstCell)}</code></td><td>${protoCell}</td><td>${r.macro_name ? "macro" : esc(r.port)}</td><td><code>${esc(r.log_level || "nolog")}</code></td><td>${esc(r.comment || "-")}</td><td><button type="button" class="btn-secondary btn-xs" data-fw-edit="${r.id}">Edit</button> <button type="button" class="btn-danger btn-xs" data-fw-del="${r.id}">Delete</button></td></tr>`;
+  }).join("");
+}
+
+export function renderObjectAclSection(path, title) {
+  const pathAcls = (state.acls || []).filter((a) => a.path === path);
+  return `<section class="panel"><div class="panel-head"><h2>${esc(title)} (<code>${esc(path)}</code>)</h2></div>
+    <form id="acl-form" class="field-row" style="margin-bottom:12px;align-items:end;">
+      <input type="hidden" name="path" value="${esc(path)}" />
+      <div class="field-group" style="margin:0;"><label for="obj-acl-user">User or @Group</label><input id="obj-acl-user" name="user" required placeholder="ops or @devops" /></div>
+      <div class="field-group" style="margin:0;"><label for="obj-acl-role">Role</label><select id="obj-acl-role" name="role"><option value="PVEVMUser">PVEVMUser</option><option value="PVEAdmin">PVEAdmin</option><option value="PVEAuditor">PVEAuditor</option><option value="Administrator">Administrator</option></select></div>
+      <label class="check-row" style="margin-bottom:8px;"><input type="checkbox" name="propagate" value="1" checked /> Propagate</label>
+      <button type="submit" class="btn-primary">Add Permission</button>
+    </form>
+    <div class="table-wrap"><table><thead><tr><th>Path</th><th>User / Group</th><th>Role</th><th>Propagate</th><th>Action</th></tr></thead>
+    <tbody>${pathAcls.map((a) => `<tr><td><code>${esc(a.path)}</code></td><td><strong>${esc(a.user)}</strong></td><td><code>${esc(a.role)}</code></td><td>${a.propagate !== false ? "Yes" : "No"}</td><td><button type="button" class="btn-danger btn-xs" data-acl-del="${a.id}">Remove</button></td></tr>`).join("") || `<tr><td colspan="5">No ACL entries on <code>${esc(path)}</code> (global or /pool rules may apply).</td></tr>`}</tbody></table></div></section>`;
+}
+
+export function peerFallbackRow(cols, emptyHtml) {
+  if (state.peerDetailStatus === "loading" || state.peerDetail === null) {
+    if (state.peerDetailStatus === "error") {
+      return `<tr><td colspan="${cols}"><span class="error-inline" style="display:inline-flex;align-items:center;gap:8px;margin:0;">Failed to load peer data: ${esc(state.peerDetailError || "Peer unreachable")} <button type="button" class="btn-secondary btn-xs" data-peer-retry="1">Retry</button></span></td></tr>`;
+    }
+    return `<tr><td colspan="${cols}" class="muted">Loading peer data...</td></tr>`;
+  }
+  return `<tr><td colspan="${cols}">${emptyHtml}</td></tr>`;
+}
+
+export function ico(name, cls = "") {
+  const path = ICONS[name] || ICONS.summary;
+  return `<svg class="ico ${cls}" viewBox="0 0 24 24" aria-hidden="true">${path}</svg>`;
+}
+
+export function renderMarkdown(raw = "") {
+  const txt = String(raw || "").trim();
+  if (!txt) return `<span class="helper-text" style="margin:0;">No notes yet. Click <strong>Edit</strong> to add Markdown notes.</span>`;
+  let h = esc(txt);
+  h = h.replace(/```([\s\S]*?)```/g, (_, code) => `<pre><code>${code.trim()}</code></pre>`);
+  h = h.replace(/^### (.+)$/gm, "<h3>$1</h3>");
+  h = h.replace(/^## (.+)$/gm, "<h2>$1</h2>");
+  h = h.replace(/^# (.+)$/gm, "<h1>$1</h1>");
+  h = h.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+  h = h.replace(/`([^`\n]+)`/g, "<code>$1</code>");
+  h = h.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+  h = h.replace(/(?:^|\n)((?:- .+(?:\n|$))+)/g, (_, block) => `<ul>${block.trim().split("\n").map((l) => `<li>${l.replace(/^- /, "")}</li>`).join("")}</ul>`);
+  return h.replace(/\n/g, "<br/>");
+}
+
+export function getNotesKey() {
+  return `cero-notes:${state.scopeType}:${state.scopeId}`;
+}
+
+export function renderNotesPanel() {
+  const key = getNotesKey();
+  const saved = state.notes[key] ?? localStorage.getItem(key) ?? "";
+  return `<section class="panel">
+    <div class="panel-head"><h2>Notes</h2>
+      <div class="action-row">
+        <button type="button" class="btn-secondary btn-xs" id="toggle-notes-preview-btn">${state.notesPreview ? "Edit" : "Preview"}</button>
+        ${!state.notesPreview ? `<button type="button" class="btn-primary btn-xs" id="save-notes-btn">Save Notes</button>` : ""}
+      </div>
+    </div>
+    ${state.notesPreview ? `<div class="notes-md">${renderMarkdown(saved)}</div>` : `<textarea id="scope-notes" class="notes-area" placeholder="Add Markdown notes (# Title, **bold**, \`cmd\`, - list, https://...)...">${esc(saved)}</textarea>`}
+  </section>`;
+}
+
+export function getTagColorMap() {
+  const raw = state.notes["cero-tag-colors"] ?? localStorage.getItem("cero-tag-colors") ?? "";
+  const map = {};
+  for (const part of String(raw).split(",")) {
+    const [k, c] = part.split(":");
+    const key = (k || "").trim().toLowerCase();
+    const col = (c || "").trim();
+    if (key && /^#[0-9a-fA-F]{3,8}$/.test(col)) map[key] = col;
+  }
+  return map;
+}
+
+export function renderTagPills(tags = []) {
+  const cmap = getTagColorMap();
+  return (tags || []).map((tg, i) => {
+    const custom = cmap[String(tg).toLowerCase()];
+    const style = custom ? ` style="background:${custom}22;color:${custom};border-color:${custom}66;"` : "";
+    return `<span class="tag-pill t${i % 4}"${style}>${esc(tg)}</span>`;
+  }).join("");
+}
+
+export function renderStorageBar(pool, fallbackPct = 0) {
+  const uPct = pool?.total_bytes > 0
+    ? Math.min(100, Math.round((pool.used_bytes / pool.total_bytes) * 100))
+    : Math.min(100, Math.max(0, Math.round(fallbackPct || 0)));
+  const cls = uPct >= 90 ? " crit" : (uPct >= 80 ? " warn" : "");
+  return `<span class="tree-usage" title="${uPct}% used"><span class="tree-usage-fill${cls}" style="height:${uPct}%"></span></span>`;
+}
+
+export function sortRows(list, sortState, getters) {
+  const get = getters[sortState?.col] || Object.values(getters)[0];
+  const dir = sortState?.dir === -1 ? -1 : 1;
+  return [...list].sort((a, b) => {
+    const va = get(a);
+    const vb = get(b);
+    if (typeof va === "number" && typeof vb === "number") return (va - vb) * dir;
+    return String(va ?? "").localeCompare(String(vb ?? ""), undefined, { numeric: true }) * dir;
+  });
+}
+
+export function sortArrow(sortState, col) {
+  return sortState?.col === col ? (sortState.dir === -1 ? " ▼" : " ▲") : "";
+}
+
+export function saveUiPref(key, val) {
+  try { localStorage.setItem(key, JSON.stringify(val)); } catch {}
+}
+
+export function loadUiPrefs() {
+  try {
+    const dock = localStorage.getItem("cero-dock-collapsed");
+    if (dock !== null) {
+      state.dockCollapsed = JSON.parse(dock) === true;
+      $("#app-shell")?.classList.toggle("dock-collapsed", state.dockCollapsed);
+    }
+    const tv = localStorage.getItem("cero-tree-view");
+    if (tv && ["server", "storage", "tag", "folder", "pool"].includes(tv)) {
+      state.treeView = tv;
+      if ($("#tree-view-select")) $("#tree-view-select").value = tv;
+    }
+    const tc = JSON.parse(localStorage.getItem("cero-tree-collapsed") || "null");
+    if (tc && typeof tc === "object" && !Array.isArray(tc)) state.collapsedNodes = tc;
+    const cc = JSON.parse(localStorage.getItem("cero-ctx-collapsed") || "null");
+    if (cc && typeof cc === "object" && !Array.isArray(cc)) state.collapsedCtxGroups = cc;
+  } catch {}
+}
+
+export function syncVmNetModeFields(form) {
+  const sel = form?.querySelector('[name="net_mode"]');
+  if (!sel) return;
+  const mode = sel.value || "bridge";
+  ["bridge", "vlan", "net0_rate_mbps"].forEach((n) => {
+    const el = form.querySelector(`[name="${n}"]`);
+    if (el) el.disabled = mode !== "bridge";
+  });
+  ["nic_model", "mac_addr"].forEach((n) => {
+    const el = form.querySelector(`[name="${n}"]`);
+    if (el) el.disabled = mode === "none";
+  });
+}
+
+export function syncCtNetModeFields(form) {
+  const sel = form?.querySelector('[name="net_mode"]');
+  if (!sel) return;
+  const mode = sel.value || "bridge";
+  ["bridge", "vlan"].forEach((n) => {
+    const el = form.querySelector(`[name="${n}"]`);
+    if (el) el.disabled = mode !== "bridge";
+  });
+  ["mac_addr", "rate_mbps", "ipv6_cidr", "ipv6_gateway"].forEach((n) => {
+    const el = form.querySelector(`[name="${n}"]`);
+    if (el) el.disabled = mode === "none";
+  });
+  const modeRadios = form.querySelectorAll('input[name="ct_ip4_mode"]');
+  modeRadios.forEach((r) => { r.disabled = mode === "none"; });
+  const ipIn = form.querySelector('[name="ip_cidr"]');
+  const gwIn = form.querySelector('[name="gateway"]');
+  if (mode === "none") {
+    if (ipIn) ipIn.disabled = true;
+    if (gwIn) gwIn.disabled = true;
+    if (form.getAttribute("id") === "create-ct-form" && $("#ct-ip4-row")) $("#ct-ip4-row").style.opacity = "0.55";
+  } else if (form.getAttribute("id") === "create-ct-form") {
+    const isStatic = form.querySelector('input[name="ct_ip4_mode"]:checked')?.value === "static";
+    if ($("#ct-ip4-row")) $("#ct-ip4-row").style.opacity = isStatic ? "1" : "0.55";
+    if (ipIn) ipIn.disabled = !isStatic;
+    if (gwIn) gwIn.disabled = !isStatic;
+  } else {
+    if (ipIn) ipIn.disabled = false;
+    if (gwIn) gwIn.disabled = false;
+  }
+}
+
