@@ -81,7 +81,7 @@ const state = {
   fwSubTab: "rules",
   lastPower: {},
   activeTaskId: "",
-  version: "1.0.2",
+  version: "1.0.1",
   authChecked: false,
   currentUser: "root",
   currentRole: "Administrator",
