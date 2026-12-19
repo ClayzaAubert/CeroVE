@@ -4,394 +4,920 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Cero VE Installer</title>
+    <link rel="icon" type="image/png" href="/logo.png" />
     <style>
+      @font-face {
+        font-family: "Open Sans";
+        src: url("/open-sans.woff2") format("woff2");
+        font-weight: 300 800;
+        font-style: normal;
+        font-display: swap;
+      }
       :root {
-        --navy: #090d16;
-        --surface: #101624;
-        --surface-alt: #172034;
-        --border: #232e47;
-        --indigo: #5b6ef5;
-        --teal: #17e8c4;
-        --paper: #f5f7fa;
-        --slate: #8b96af;
-        --danger: #f87171;
-        --danger-bg: rgba(248, 113, 113, 0.14);
+        --bg-desk: #e9eef5;
+        --win: #ffffff;
+        --win-sub: #f5f7fa;
+        --hdr: #101624;
+        --hdr-text: #f5f7fa;
+        --border: #cbd5e1;
+        --border-ctrl: #7c8b9f;
+        --text: #0f172a;
+        --muted: #4e5a70;
+        --accent: #0c7a68;
+        --accent-hover: #095e50;
+        --accent-soft: #e1f7f3;
+        --indigo: #4658d9;
+        --danger: #b42318;
+        --danger-bg: #fee4e2;
+        --warn-bg: #fef3c7;
+        --warn-text: #92400e;
+        --font-ui: "Open Sans", "DejaVu Sans", system-ui, -apple-system, sans-serif;
+        --font-mono: "IBM Plex Mono", "DejaVu Sans Mono", ui-monospace, monospace;
       }
       * { box-sizing: border-box; }
       [hidden] { display: none !important; }
       body {
         margin: 0;
         min-height: 100vh;
-        background: var(--navy);
-        color: var(--paper);
-        font-family: "DejaVu Sans", system-ui, -apple-system, sans-serif;
+        background: var(--bg-desk);
+        color: var(--text);
+        font-family: var(--font-ui);
+        font-size: 13.5px;
+        line-height: 1.45;
         display: grid;
         place-items: center;
-        padding: 20px;
+        padding: 18px;
+        user-select: none;
       }
-      .shell {
+      button, input, select, textarea { font: inherit; color: inherit; }
+      :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+      .installer-win {
         width: 100%;
         max-width: 920px;
-        min-height: 580px;
-        background: var(--surface);
+        height: 660px;
+        background: var(--win);
         border: 1px solid var(--border);
-        border-radius: 12px;
+        border-radius: 4px;
+        box-shadow: 0 12px 32px rgba(9, 13, 22, 0.14);
         display: grid;
-        grid-template-columns: 240px 1fr;
+        grid-template-rows: auto auto 1fr auto;
         overflow: hidden;
       }
-      .rail {
-        background: #0c111d;
-        border-right: 1px solid var(--border);
-        padding: 24px 18px;
+
+      /* Proxmox-style top brand banner */
+      .win-hdr {
+        background: var(--hdr);
+        color: var(--hdr-text);
+        padding: 12px 20px;
+        border-bottom: 3px solid var(--accent);
         display: flex;
-        flex-direction: column;
-        gap: 20px;
+        align-items: center;
+        justify-content: space-between;
+        gap: 16px;
       }
       .brand { display: flex; align-items: center; gap: 10px; }
-      .brand img { height: 30px; width: auto; }
-      .brand-text { font-size: 1.35rem; letter-spacing: -0.02em; }
-      .brand-text strong { font-weight: 700; }
-      .brand-text span { font-weight: 500; color: var(--teal); margin-left: 2px; }
-      .step-list { display: flex; flex-direction: column; gap: 8px; flex: 1; }
-      .step-item {
-        padding: 10px 12px;
-        border-radius: 8px;
-        border: 1px solid transparent;
-        color: var(--slate);
-        font-size: 0.92rem;
+      .brand img { height: 28px; width: auto; }
+      .brand-name { font-size: 1.28rem; letter-spacing: -0.02em; font-weight: 700; }
+      .brand-name span { color: #17e8c4; font-weight: 500; }
+      .hdr-badge {
+        font-family: var(--font-mono);
+        font-size: 0.78rem;
+        padding: 2px 8px;
+        border: 1px solid rgba(255, 255, 255, 0.22);
+        border-radius: 3px;
+        color: #cbd5e1;
       }
-      .step-item.active {
-        background: var(--surface-alt);
-        border-color: var(--indigo);
-        color: var(--paper);
+      .hdr-meta { font-size: 0.82rem; color: #94a3b8; font-family: var(--font-mono); }
+
+      /* Compact 7-step progress rail */
+      .step-bar {
+        background: var(--win-sub);
+        border-bottom: 1px solid var(--border);
+        padding: 8px 18px;
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        overflow-x: auto;
+      }
+      .step-pill {
+        font-size: 0.78rem;
+        color: var(--muted);
+        padding: 4px 10px;
+        border-radius: 3px;
+        white-space: nowrap;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+      .step-pill b {
+        display: inline-grid;
+        place-items: center;
+        width: 17px;
+        height: 17px;
+        border-radius: 50%;
+        font-size: 0.72rem;
+        background: #cbd5e1;
+        color: #334155;
+      }
+      .step-pill.active {
+        background: var(--accent-soft);
+        color: var(--accent);
         font-weight: 600;
       }
-      .step-item.done { color: var(--teal); }
-      .rail-foot { font-size: 0.78rem; color: var(--slate); font-family: monospace; }
-      .content {
-        padding: 28px 32px;
+      .step-pill.active b { background: var(--accent); color: #ffffff; }
+      .step-pill.done { color: #0f172a; }
+      .step-pill.done b { background: var(--accent); color: #ffffff; }
+      .step-sep { color: #94a3b8; font-size: 0.75rem; }
+
+      /* Main step body */
+      .win-body {
+        padding: 20px 26px;
+        overflow-y: auto;
         display: flex;
         flex-direction: column;
-        justify-content: space-between;
-        gap: 20px;
-      }
-      h1 { margin: 0 0 8px; font-size: 1.35rem; }
-      .sub { margin: 0 0 18px; color: var(--slate); font-size: 0.92rem; }
-      .info-list {
-        list-style: none;
-        padding: 0;
-        margin: 0;
-        display: grid;
-        gap: 10px;
-      }
-      .info-list li {
-        background: var(--navy);
-        border: 1px solid var(--border);
-        border-radius: 8px;
-        padding: 10px 14px;
-        display: flex;
-        justify-content: space-between;
-        font-size: 0.92rem;
-      }
-      .info-list span { color: var(--slate); }
-      .info-list strong { font-family: monospace; color: var(--teal); }
-      .disk-list { display: flex; flex-direction: column; gap: 10px; }
-      .disk-card {
-        display: flex;
-        align-items: center;
         gap: 12px;
-        padding: 14px 16px;
-        border-radius: 8px;
-        border: 1px solid var(--border);
-        background: var(--navy);
-        cursor: pointer;
       }
-      .disk-card.selected { border-color: var(--teal); background: var(--surface-alt); }
-      .disk-card input { width: 18px; height: 18px; accent-color: var(--teal); }
-      .field-group { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
-      .field-group label { font-size: 0.86rem; color: var(--slate); }
-      .field-group input, .field-group select {
-        min-height: 40px;
-        padding: 8px 12px;
-        border-radius: 6px;
+      .pane-title { margin: 0; font-size: 1.18rem; font-weight: 700; color: var(--text); }
+      .pane-sub { margin: 2px 0 12px; font-size: 0.88rem; color: var(--muted); }
+
+      /* EULA box */
+      .eula-box {
+        flex: 1;
+        min-height: 290px;
+        background: var(--win-sub);
         border: 1px solid var(--border);
-        background: var(--navy);
-        color: var(--paper);
-        font-size: 0.94rem;
-      }
-      .row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-      .row-3 { display: grid; grid-template-columns: 1.3fr 1fr 1fr; gap: 10px; }
-      .mode-toggle { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 14px; }
-      .mode-btn {
-        min-height: 42px;
-        border-radius: 8px;
-        border: 1px solid var(--border);
-        background: var(--navy);
-        color: var(--paper);
-        font-weight: 500;
-        cursor: pointer;
-      }
-      .mode-btn.active { border-color: var(--teal); background: var(--surface-alt); color: var(--teal); font-weight: 700; }
-      .bar { height: 12px; background: var(--navy); border: 1px solid var(--border); border-radius: 6px; overflow: hidden; margin: 12px 0; }
-      .bar-fill { height: 100%; background: var(--teal); transition: width 0.25s ease; }
-      .log-box {
-        background: var(--navy);
-        border: 1px solid var(--border);
-        border-radius: 8px;
-        padding: 12px;
-        height: 220px;
+        border-radius: 3px;
+        padding: 12px 14px;
+        font-family: var(--font-mono);
+        font-size: 0.78rem;
+        line-height: 1.5;
+        color: #1e293b;
         overflow-y: auto;
-        font-family: monospace;
-        font-size: 0.82rem;
-        color: var(--slate);
         white-space: pre-wrap;
+        user-select: text;
       }
-      .err {
+
+      /* Form grid mirroring Proxmox VE 9 label-left layout */
+      .form-grid {
+        display: grid;
+        grid-template-columns: 185px 1fr;
+        gap: 12px 14px;
+        align-items: center;
+        max-width: 680px;
+        margin-top: 6px;
+      }
+      .form-grid label {
+        text-align: right;
+        font-weight: 600;
+        font-size: 0.88rem;
+        color: #1e293b;
+      }
+      .form-inline { display: flex; gap: 8px; align-items: center; }
+      .form-inline > select, .form-inline > input { flex: 1; }
+      input[type="text"], input[type="password"], input[type="email"], input[type="number"], select {
+        height: 34px;
+        padding: 4px 10px;
+        border: 1px solid var(--border-ctrl);
+        border-radius: 3px;
+        background: #ffffff;
+        color: var(--text);
+        font-size: 0.9rem;
+        width: 100%;
+      }
+      input:disabled, select:disabled { background: #f1f5f9; color: #64748b; }
+      .hint { font-size: 0.8rem; color: var(--muted); margin-top: 2px; }
+
+      .mode-tabs {
+        display: inline-grid;
+        grid-template-columns: 1fr 1fr;
+        border: 1px solid var(--border-ctrl);
+        border-radius: 3px;
+        overflow: hidden;
+        width: 300px;
+      }
+      .mode-tab {
+        height: 32px;
+        border: none;
+        background: var(--win-sub);
+        color: var(--muted);
+        font-weight: 600;
+        font-size: 0.86rem;
+        cursor: pointer;
+      }
+      .mode-tab.active { background: var(--accent); color: #ffffff; }
+
+      /* Disk & Summary tables */
+      .data-tbl {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 0.86rem;
+        border: 1px solid var(--border);
+      }
+      .data-tbl th, .data-tbl td {
+        padding: 7px 10px;
+        border-bottom: 1px solid var(--border);
+        text-align: left;
+      }
+      .data-tbl th {
+        background: var(--win-sub);
+        font-size: 0.78rem;
+        text-transform: uppercase;
+        letter-spacing: 0.03em;
+        color: var(--muted);
+      }
+      .data-tbl tr.selected { background: var(--accent-soft); }
+      .data-tbl tr.disk-row { cursor: pointer; }
+      .kv-tbl td:first-child { width: 220px; font-weight: 600; color: var(--muted); background: var(--win-sub); padding: 5px 10px; }
+      .kv-tbl td:last-child { font-family: var(--font-mono); font-size: 0.85rem; padding: 5px 10px; }
+
+      .callout-warn {
+        background: var(--warn-bg);
+        color: var(--warn-text);
+        border: 1px solid #f59e0b;
+        border-radius: 3px;
+        padding: 9px 12px;
+        font-size: 0.86rem;
+        font-weight: 600;
+      }
+      .callout-err {
         background: var(--danger-bg);
         color: var(--danger);
-        padding: 10px 12px;
-        border-radius: 6px;
-        font-size: 0.88rem;
-        margin-top: 8px;
+        border: 1px solid #f87171;
+        border-radius: 3px;
+        padding: 8px 12px;
+        font-size: 0.86rem;
       }
-      .actions {
-        display: flex;
-        justify-content: space-between;
+      .check-line {
+        display: inline-flex;
         align-items: center;
-        border-top: 1px solid var(--border);
-        padding-top: 16px;
-      }
-      button.primary, button.secondary {
-        min-height: 42px;
-        padding: 0 20px;
-        border-radius: 8px;
-        font-size: 0.94rem;
+        gap: 8px;
+        font-size: 0.88rem;
         font-weight: 600;
         cursor: pointer;
       }
-      button.primary { background: var(--teal); color: var(--navy); border: none; }
-      button.secondary { background: transparent; color: var(--paper); border: 1px solid var(--border); }
-      button:disabled { opacity: 0.5; cursor: not-allowed; }
+      .check-line input { width: 16px; height: 16px; accent-color: var(--accent); }
+
+      /* Install Progress pane */
+      .slide-card {
+        background: var(--win-sub);
+        border: 1px solid var(--border);
+        border-left: 4px solid var(--accent);
+        border-radius: 3px;
+        padding: 16px 20px;
+        min-height: 112px;
+        display: flex;
+        flex-direction: column;
+        justify-content: center;
+        gap: 6px;
+      }
+      .slide-card h3 { margin: 0; font-size: 1rem; color: var(--accent); }
+      .slide-card p { margin: 0; font-size: 0.88rem; color: #334155; }
+      .prog-meta { display: flex; justify-content: space-between; font-size: 0.86rem; font-weight: 600; }
+      .prog-bar {
+        height: 16px;
+        background: #e2e8f0;
+        border: 1px solid var(--border-ctrl);
+        border-radius: 3px;
+        overflow: hidden;
+      }
+      .prog-fill { height: 100%; background: var(--accent); width: 0%; transition: width 0.25s ease; }
+      .log-box {
+        background: #0f172a;
+        color: #cbd5e1;
+        border: 1px solid var(--border);
+        border-radius: 3px;
+        padding: 10px 12px;
+        height: 155px;
+        overflow-y: auto;
+        font-family: var(--font-mono);
+        font-size: 0.78rem;
+        white-space: pre-wrap;
+        user-select: text;
+      }
+
+      /* Footer bar mirroring Proxmox VE 9 */
+      .win-ftr {
+        background: var(--win-sub);
+        border-top: 1px solid var(--border);
+        padding: 10px 20px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+      }
+      .ftr-right { display: flex; gap: 8px; }
+      .btn {
+        min-height: 34px;
+        padding: 0 18px;
+        border-radius: 3px;
+        font-weight: 600;
+        font-size: 0.88rem;
+        cursor: pointer;
+        border: 1px solid var(--border-ctrl);
+        background: #ffffff;
+        color: var(--text);
+      }
+      .btn:hover:not(:disabled) { background: #f1f5f9; }
+      .btn-primary {
+        background: var(--accent);
+        border-color: var(--accent);
+        color: #ffffff;
+      }
+      .btn-primary:hover:not(:disabled) { background: var(--accent-hover); }
+      .btn-danger {
+        color: var(--danger);
+        border-color: #e2a4a0;
+      }
+      .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
+      dialog {
+        border: 1px solid var(--border);
+        border-radius: 4px;
+        padding: 0;
+        width: 500px;
+        max-width: 94vw;
+        box-shadow: 0 14px 36px rgba(9, 13, 22, 0.25);
+        color: var(--text);
+      }
+      dialog::backdrop { background: rgba(9, 13, 22, 0.42); }
+      .dlg-hdr {
+        padding: 10px 16px;
+        background: var(--win-sub);
+        border-bottom: 1px solid var(--border);
+        font-weight: 700;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+      }
+      .dlg-body { padding: 16px; }
+      .dlg-ftr {
+        padding: 10px 16px;
+        background: var(--win-sub);
+        border-top: 1px solid var(--border);
+        display: flex;
+        justify-content: flex-end;
+        gap: 8px;
+      }
     </style>
   </head>
   <body>
-    <div class="shell">
-      <aside class="rail">
+    <div class="installer-win" role="application" aria-label="Cero VE Graphical Installer">
+      <header class="win-hdr">
         <div class="brand">
           <img src="/logo.png" alt="CeroSphere" />
-          <div class="brand-text"><strong>cero</strong><span>ve</span></div>
+          <div class="brand-name">cero <span>ve</span></div>
+          <span class="hdr-badge" id="hdr-ver">Graphical Installer</span>
         </div>
-        <div class="step-list">
-          <div class="step-item active" data-rail="1">1. Welcome</div>
-          <div class="step-item" data-rail="2">2. Target Harddisk</div>
-          <div class="step-item" data-rail="3">3. Root &amp; Network</div>
-          <div class="step-item" data-rail="4">4. Install</div>
-        </div>
-        <div class="rail-foot">CEROSPHERE NATIVE RUST<br />Debian 13 Trixie</div>
-      </aside>
+        <div class="hdr-meta" id="hdr-boot">Detecting firmware...</div>
+      </header>
 
-      <main class="content">
-        <section id="pane-1">
-          <h1>Welcome to Cero VE Native Installer</h1>
-          <p class="sub">100% Rust lightweight hypervisor (KVM/QEMU + LXC) with offline SquashFS installation.</p>
-          <ul class="info-list">
-            <li><span>Fixed Hostname</span><strong id="info-host">cerove</strong></li>
-            <li><span>Detected Network Interface</span><strong id="info-nic">detecting...</strong></li>
-            <li><span>Boot Mode</span><strong id="info-boot">detecting...</strong></li>
-            <li><span>Web UI Port</span><strong>http://&lt;IP&gt;:8006</strong></li>
-          </ul>
+      <nav class="step-bar" aria-label="Installation steps">
+        <div class="step-pill active" data-step-pill="1"><b>1</b>EULA</div>
+        <span class="step-sep">&rsaquo;</span>
+        <div class="step-pill" data-step-pill="2"><b>2</b>Target Harddisk</div>
+        <span class="step-sep">&rsaquo;</span>
+        <div class="step-pill" data-step-pill="3"><b>3</b>Location</div>
+        <span class="step-sep">&rsaquo;</span>
+        <div class="step-pill" data-step-pill="4"><b>4</b>Password &amp; E-Mail</div>
+        <span class="step-sep">&rsaquo;</span>
+        <div class="step-pill" data-step-pill="5"><b>5</b>Network</div>
+        <span class="step-sep">&rsaquo;</span>
+        <div class="step-pill" data-step-pill="6"><b>6</b>Summary</div>
+        <span class="step-sep">&rsaquo;</span>
+        <div class="step-pill" data-step-pill="7"><b>7</b>Install</div>
+      </nav>
+
+      <main class="win-body">
+        <!-- Step 1: EULA -->
+        <section id="pane-1" style="display:flex;flex-direction:column;gap:10px;flex:1;">
+          <h1 class="pane-title">End User License Agreement (EULA)</h1>
+          <p class="pane-sub">Please read the GNU Affero General Public License v3 (AGPL-3.0) before installing Cero VE Native.</p>
+          <div class="eula-box" id="eula-text">Loading license agreement...</div>
         </section>
 
+        <!-- Step 2: Target Harddisk -->
         <section id="pane-2" hidden>
-          <h1>Select Target Harddisk</h1>
-          <p class="sub">All existing partitions and data on the selected disk will be permanently erased.</p>
-          <div id="disk-list" class="disk-list"></div>
-          <div id="disk-err" class="err" hidden></div>
+          <h1 class="pane-title">Target Harddisk</h1>
+          <p class="pane-sub">Select the installation drive. Click <strong>Options</strong> to change filesystem (ext4, LVM-Thin, XFS, Btrfs) and partition sizes.</p>
+          <div class="form-grid" style="max-width:780px;">
+            <label for="disk-select">Target Harddisk:</label>
+            <div class="form-inline">
+              <select id="disk-select"></select>
+              <button type="button" class="btn" id="open-opts-btn">Options</button>
+            </div>
+            <label>Selected Layout:</label>
+            <div id="fs-summary" style="font-family:var(--font-mono);font-size:0.86rem;color:var(--accent);font-weight:600;">ext4 (auto swap)</div>
+          </div>
+          <div style="margin-top:12px;">
+            <table class="data-tbl">
+              <thead><tr><th>Device</th><th>Capacity</th><th>Bus</th><th>Model</th></tr></thead>
+              <tbody id="disk-tbody"></tbody>
+            </table>
+          </div>
+          <div id="err-2" class="callout-err" hidden></div>
         </section>
 
+        <!-- Step 3: Location and Time Zone -->
         <section id="pane-3" hidden>
-          <h1>Root Password &amp; Network (vmbr0)</h1>
-          <p class="sub">Configure root credentials and choose DHCP or Static IP for bridge <code>vmbr0</code>.</p>
-
-          <div class="row-2">
-            <div class="field-group">
-              <label for="root-pass">Root Password (min 5 chars)</label>
-              <input id="root-pass" type="password" placeholder="Enter root password" />
-            </div>
-            <div class="field-group">
-              <label for="root-pass2">Confirm Password</label>
-              <input id="root-pass2" type="password" placeholder="Confirm password" />
-            </div>
+          <h1 class="pane-title">Location and Time Zone selection</h1>
+          <p class="pane-sub">Configure country, system time zone, and keyboard layout for the installed node.</p>
+          <div class="form-grid">
+            <label for="loc-country">Country:</label>
+            <select id="loc-country"></select>
+            <label for="loc-tz">Time Zone:</label>
+            <select id="loc-tz"></select>
+            <label for="loc-kbd">Keyboard Layout:</label>
+            <select id="loc-kbd">
+              <option value="us">U.S. English</option>
+              <option value="id">Indonesian (US QWERTY)</option>
+              <option value="gb">British English</option>
+              <option value="de">German</option>
+              <option value="fr">French</option>
+              <option value="es">Spanish</option>
+              <option value="it">Italian</option>
+              <option value="nl">Dutch</option>
+              <option value="pt">Portuguese</option>
+              <option value="br">Portuguese (Brazil)</option>
+              <option value="jp">Japanese</option>
+            </select>
           </div>
-
-          <div class="field-group">
-            <label>Network Configuration Mode</label>
-            <div class="mode-toggle">
-              <button type="button" class="mode-btn active" id="mode-dhcp-btn">DHCP (Automatic)</button>
-              <button type="button" class="mode-btn" id="mode-static-btn">Static IP</button>
-            </div>
-          </div>
-
-          <div id="static-fields" hidden>
-            <div class="row-3">
-              <div class="field-group">
-                <label for="static-ip">IP Address / CIDR</label>
-                <input id="static-ip" type="text" value="192.168.1.50/24" placeholder="192.168.1.50/24" />
-              </div>
-              <div class="field-group">
-                <label for="static-gw">Gateway</label>
-                <input id="static-gw" type="text" value="192.168.1.1" placeholder="192.168.1.1" />
-              </div>
-              <div class="field-group">
-                <label for="static-dns">DNS Server</label>
-                <input id="static-dns" type="text" value="1.1.1.1" placeholder="1.1.1.1" />
-              </div>
-            </div>
-          </div>
-
-          <div id="cfg-err" class="err" hidden></div>
         </section>
 
+        <!-- Step 4: Administration Password and E-Mail -->
         <section id="pane-4" hidden>
-          <h1 id="install-title">Ready to Install Cero VE</h1>
-          <p class="sub" id="install-sub">Review your settings and click Install to write Cero VE to disk.</p>
-
-          <ul class="info-list" id="summary-list"></ul>
-
-          <div id="progress-area" hidden>
-            <div style="display:flex;justify-content:space-between;font-size:0.9rem;margin-top:8px;">
-              <span id="prog-msg">Starting...</span>
-              <strong id="prog-pct" style="font-family:monospace;color:var(--teal);">0%</strong>
+          <h1 class="pane-title">Administration Password and E-Mail Address</h1>
+          <p class="pane-sub">Set the <code>root</code> password for Web UI &amp; SSH access and an administrator email for alert notifications.</p>
+          <div class="form-grid">
+            <label for="root-pass">Password:</label>
+            <input id="root-pass" type="password" autocomplete="new-password" placeholder="Minimum 5 characters" />
+            <label for="root-pass2">Confirm:</label>
+            <input id="root-pass2" type="password" autocomplete="new-password" placeholder="Retype password" />
+            <label for="admin-email">E-Mail:</label>
+            <div>
+              <input id="admin-email" type="email" placeholder="admin@example.com" />
+              <div class="hint">Stored in Datacenter &rarr; Notifications as default recipient.</div>
             </div>
-            <div class="bar"><div class="bar-fill" id="prog-fill" style="width:0%"></div></div>
-            <div class="log-box" id="prog-logs"></div>
           </div>
-          <div id="install-err" class="err" hidden></div>
+          <div id="err-4" class="callout-err" hidden></div>
         </section>
 
-        <div class="actions">
-          <button type="button" class="secondary" id="back-btn" hidden>Back</button>
-          <div style="flex:1"></div>
-          <button type="button" class="primary" id="next-btn">Next</button>
-          <button type="button" class="primary" id="install-btn" hidden>Install Cero VE</button>
-          <button type="button" class="primary" id="reboot-btn" hidden>Reboot Now</button>
-        </div>
+        <!-- Step 5: Management Network Configuration -->
+        <section id="pane-5" hidden>
+          <h1 class="pane-title">Management Network Configuration</h1>
+          <p class="pane-sub">Choose the physical interface bridged to <code>vmbr0</code>, node FQDN, and IP configuration.</p>
+          <div class="form-grid">
+            <label for="net-nic">Management Interface:</label>
+            <select id="net-nic"></select>
+            <label for="net-fqdn">Hostname (FQDN):</label>
+            <input id="net-fqdn" type="text" value="cerove.home.arpa" placeholder="pve01.home.arpa" />
+            <label>Address Mode:</label>
+            <div class="mode-tabs" role="group" aria-label="Network address mode">
+              <button type="button" class="mode-tab active" id="mode-static-btn">Static IP</button>
+              <button type="button" class="mode-tab" id="mode-dhcp-btn">DHCP (Automatic)</button>
+            </div>
+            <label for="static-ip" class="static-only">IP Address (CIDR):</label>
+            <input id="static-ip" class="static-only" type="text" value="192.168.1.50/24" placeholder="192.168.1.50/24" />
+            <label for="static-gw" class="static-only">Gateway:</label>
+            <input id="static-gw" class="static-only" type="text" value="192.168.1.1" placeholder="192.168.1.1" />
+            <label for="static-dns" class="static-only">DNS Server:</label>
+            <input id="static-dns" class="static-only" type="text" value="1.1.1.1" placeholder="1.1.1.1" />
+          </div>
+          <div id="net-live-hint" class="hint" style="margin-left:199px;"></div>
+          <div id="err-5" class="callout-err" hidden></div>
+        </section>
+
+        <!-- Step 6: Summary -->
+        <section id="pane-6" hidden>
+          <h1 class="pane-title">Summary</h1>
+          <p class="pane-sub">Review your configuration before starting installation.</p>
+          <div class="callout-warn" id="wipe-warn" style="margin-bottom:10px;">Warning: All existing data and partitions on the target disk will be permanently erased.</div>
+          <table class="data-tbl kv-tbl">
+            <tbody id="summary-tbody"></tbody>
+          </table>
+          <label class="check-line" style="margin-top:12px;">
+            <input type="checkbox" id="auto-reboot-chk" checked />
+            Automatically reboot after successful installation
+          </label>
+        </section>
+
+        <!-- Step 7: Install Progress -->
+        <section id="pane-7" hidden style="display:flex;flex-direction:column;gap:12px;">
+          <h1 class="pane-title" id="inst-title">Installing Cero VE Native...</h1>
+          <p class="pane-sub" id="inst-sub">Extracting offline SquashFS image and configuring your hypervisor.</p>
+
+          <div class="slide-card" id="slide-card">
+            <h3 id="slide-title">100% Rust Multi-Daemon Architecture</h3>
+            <p id="slide-text">cero-proxy, cero-daemon, cero-statd, cero-ha, and cero-guests run natively on Debian 13 with minimal RAM overhead.</p>
+          </div>
+
+          <div>
+            <div class="prog-meta">
+              <span id="prog-msg">Preparing...</span>
+              <span id="prog-pct" style="font-family:var(--font-mono);color:var(--accent);">0%</span>
+            </div>
+            <div class="prog-bar" style="margin-top:6px;"><div class="prog-fill" id="prog-fill"></div></div>
+          </div>
+
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <span class="hint" id="reboot-countdown" hidden></span>
+            <button type="button" class="btn" id="toggle-log-btn" style="min-height:28px;padding:0 12px;font-size:0.8rem;">Hide Log</button>
+          </div>
+          <div class="log-box" id="prog-logs"></div>
+          <div id="err-7" class="callout-err" hidden></div>
+        </section>
       </main>
+
+      <footer class="win-ftr">
+        <button type="button" class="btn btn-danger" id="abort-btn">Abort</button>
+        <div class="ftr-right">
+          <button type="button" class="btn" id="prev-btn" hidden>&laquo; Previous</button>
+          <button type="button" class="btn btn-primary" id="next-btn">I agree</button>
+          <button type="button" class="btn btn-primary" id="install-btn" hidden>Install</button>
+          <button type="button" class="btn" id="cancel-reboot-btn" hidden>Cancel Auto-Reboot</button>
+          <button type="button" class="btn btn-primary" id="reboot-btn" hidden>Reboot</button>
+        </div>
+      </footer>
     </div>
 
+    <!-- Advanced Filesystem Options Modal -->
+    <dialog id="opts-modal" aria-labelledby="opts-title">
+      <div class="dlg-hdr">
+        <span id="opts-title">Target Harddisk Options</span>
+        <button type="button" class="btn" id="opts-x" style="min-height:26px;padding:0 8px;">&times;</button>
+      </div>
+      <div class="dlg-body">
+        <div class="form-grid" style="grid-template-columns:140px 1fr;max-width:none;margin-top:0;">
+          <label for="opt-fs">Filesystem:</label>
+          <select id="opt-fs"></select>
+          <label for="opt-hdsize">hdsize (GiB):</label>
+          <input id="opt-hdsize" type="number" min="8" placeholder="Full disk" />
+          <label for="opt-swap">swapsize (GiB):</label>
+          <input id="opt-swap" type="number" min="0" placeholder="Auto" />
+          <label for="opt-maxroot">maxroot (GiB):</label>
+          <input id="opt-maxroot" type="number" min="4" placeholder="Auto (LVM-Thin)" />
+        </div>
+        <div class="hint" id="opt-note" style="margin-top:10px;"></div>
+      </div>
+      <div class="dlg-ftr">
+        <button type="button" class="btn" id="opts-cancel">Cancel</button>
+        <button type="button" class="btn btn-primary" id="opts-ok">OK</button>
+      </div>
+    </dialog>
+
+    <!-- Abort Confirm Modal -->
+    <dialog id="abort-modal" aria-labelledby="abort-title">
+      <div class="dlg-hdr"><span id="abort-title">Abort Installation</span></div>
+      <div class="dlg-body">Stop the graphical installer and return to the system console? No disk changes have been written unless installation started.</div>
+      <div class="dlg-ftr">
+        <button type="button" class="btn" id="abort-no">Cancel</button>
+        <button type="button" class="btn btn-danger" id="abort-yes">Abort Installer</button>
+      </div>
+    </dialog>
+
     <script>
-      const state = { step: 1, disks: [], selectedDisk: "", nic: "enp0s3", hostname: "cerove", netMode: "dhcp", installing: false };
+      const LOCATIONS = [
+        ["Indonesia", "Asia/Jakarta", "id"],
+        ["Singapore", "Asia/Singapore", "us"],
+        ["Malaysia", "Asia/Kuala_Lumpur", "us"],
+        ["Thailand", "Asia/Bangkok", "us"],
+        ["Vietnam", "Asia/Ho_Chi_Minh", "us"],
+        ["Philippines", "Asia/Manila", "us"],
+        ["Japan", "Asia/Tokyo", "jp"],
+        ["Australia", "Australia/Sydney", "us"],
+        ["India", "Asia/Kolkata", "us"],
+        ["United States", "America/New_York", "us"],
+        ["Canada", "America/Toronto", "us"],
+        ["United Kingdom", "Europe/London", "gb"],
+        ["Germany", "Europe/Berlin", "de"],
+        ["Netherlands", "Europe/Amsterdam", "nl"],
+        ["France", "Europe/Paris", "fr"],
+        ["Spain", "Europe/Madrid", "es"],
+        ["Italy", "Europe/Rome", "it"],
+        ["Brazil", "America/Sao_Paulo", "br"],
+        ["UTC (Default)", "UTC", "us"],
+      ];
+      const EXTRA_TZS = ["Asia/Makassar", "Asia/Jayapura", "America/Chicago", "America/Los_Angeles", "Europe/Zurich", "Europe/Stockholm", "Asia/Seoul", "Asia/Hong_Kong", "Pacific/Auckland"];
+      const SLIDES = [
+        ["100% Rust Multi-Daemon Architecture", "cero-proxy, cero-daemon, cero-statd, cero-ha, and cero-guests run natively on Debian 13 with minimal RAM overhead."],
+        ["KVM/QEMU & LXC Virtualization", "Manage VMs with OVMF UEFI, Secure Boot, TPM 2.0, Cloud-Init, live snapshots, and unprivileged LXC containers from one console."],
+        ["Built-in Storage, RAID & NAS", "Configure Directory, NFS, SMB/Samba shares, LVM-Thin, ZFS, Ceph, and scheduled encrypted backups directly from the Web UI."],
+        ["Clean Host Networking", "Management bridge vmbr0 connects directly to your chosen physical NIC with bridge, NAT, or isolated guest networking."],
+      ];
+
       const $ = (s) => document.querySelector(s);
+      const state = {
+        step: 1,
+        disks: [],
+        nics: [],
+        fsCaps: { ext4: true, ext4_lvm: false, xfs: false, btrfs: false, zfs: false },
+        ramGb: 4,
+        selectedDisk: "",
+        fsType: "ext4",
+        hdsizeGb: 0,
+        swapsizeGb: null,
+        maxrootGb: 0,
+        netMode: "static",
+        installing: false,
+        uefi: false,
+        rebootTimer: null,
+        forceReboot: false,
+      };
 
-      function showStep(n) {
-        state.step = n;
-        for (let i = 1; i <= 4; i++) {
-          $(`#pane-${i}`).hidden = i !== n;
-          const rail = $(`[data-rail="${i}"]`);
-          rail.classList.toggle("active", i === n);
-          rail.classList.toggle("done", i < n);
-        }
-        $("#back-btn").hidden = n === 1 || state.installing;
-        $("#next-btn").hidden = n === 4;
-        $("#install-btn").hidden = n !== 4 || state.installing;
-
-        if (n === 4) {
-          const netDesc = state.netMode === "static"
-            ? `Static ${$("#static-ip").value} (GW ${$("#static-gw").value}, DNS ${$("#static-dns").value}) on vmbr0`
-            : `DHCP (Automatic) on vmbr0 (${state.nic})`;
-          $("#summary-list").innerHTML = `
-            <li><span>Hostname</span><strong>${state.hostname}</strong></li>
-            <li><span>Target Disk</span><strong>${state.selectedDisk}</strong></li>
-            <li><span>Network</span><strong>${netDesc}</strong></li>
-          `;
-        }
+      function initLocations() {
+        const cSel = $("#loc-country");
+        const tSel = $("#loc-tz");
+        cSel.innerHTML = LOCATIONS.map(([c]) => `<option value="${c}">${c}</option>`).join("");
+        const allTzs = [...new Set([...LOCATIONS.map((x) => x[1]), ...EXTRA_TZS])];
+        tSel.innerHTML = allTzs.map((t) => `<option value="${t}">${t}</option>`).join("");
+        cSel.addEventListener("change", () => {
+          const hit = LOCATIONS.find((x) => x[0] === cSel.value);
+          if (hit) {
+            tSel.value = hit[1];
+            $("#loc-kbd").value = hit[2];
+          }
+        });
+        cSel.value = "Indonesia";
+        tSel.value = "Asia/Jakarta";
+        $("#loc-kbd").value = "id";
       }
 
-      async function loadInfo() {
-        const info = await fetch("/api/info").then((r) => r.json());
-        state.disks = info.disks || [];
-        state.nic = info.nic || "enp0s3";
-        state.hostname = info.hostname || "cerove";
-        $("#info-host").textContent = state.hostname;
-        $("#info-nic").textContent = state.nic;
-        $("#info-boot").textContent = info.uefi ? "UEFI" : "Legacy BIOS";
+      function populateFsSelect() {
+        const c = state.fsCaps || {};
+        const opts = [
+          ["ext4", "ext4 (Single Root + optional Swap)", true],
+          ["ext4-lvm", "ext4 (LVM-Thin + Swap)", Boolean(c.ext4_lvm)],
+          ["xfs", "XFS", Boolean(c.xfs)],
+          ["btrfs", "Btrfs", Boolean(c.btrfs)],
+          ["zfs", "ZFS (unavailable on this ISO)", Boolean(c.zfs)],
+        ];
+        $("#opt-fs").innerHTML = opts
+          .map(([v, label, ok]) => `<option value="${v}" ${ok ? "" : "disabled"}>${label}</option>`)
+          .join("");
+        if (!opts.some(([v, , ok]) => v === state.fsType && ok)) state.fsType = "ext4";
+        $("#opt-fs").value = state.fsType;
+        $("#opt-maxroot").disabled = state.fsType !== "ext4-lvm";
+        $("#opt-note").textContent = state.fsType === "ext4-lvm"
+          ? "Creates VG 'cerove' with root LV, optional swap LV, and thin pool 'data' registered as local-lvm."
+          : "Leave hdsize blank for full disk. Set swapsize=0 to disable swap partition.";
+      }
 
-        if (state.disks.length) {
-          state.selectedDisk = state.disks[0].device;
-          renderDisks();
-        } else {
-          $("#disk-err").textContent = "No target harddisks detected.";
-          $("#disk-err").hidden = false;
-        }
+      function updateFsSummary() {
+        const parts = [state.fsType === "ext4-lvm" ? "ext4 (LVM-Thin)" : state.fsType];
+        parts.push(state.hdsizeGb > 0 ? `hdsize ${state.hdsizeGb} GiB` : "full disk");
+        parts.push(state.swapsizeGb === null ? "swap auto" : `swap ${state.swapsizeGb} GiB`);
+        if (state.fsType === "ext4-lvm" && state.maxrootGb > 0) parts.push(`root ${state.maxrootGb} GiB`);
+        $("#fs-summary").textContent = parts.join(" · ");
       }
 
       function renderDisks() {
-        $("#disk-list").innerHTML = state.disks.map((d) => `
-          <label class="disk-card ${state.selectedDisk === d.device ? "selected" : ""}">
-            <input type="radio" name="disk" value="${d.device}" ${state.selectedDisk === d.device ? "checked" : ""} />
-            <div>
-              <strong>${d.device}</strong> <span style="color:var(--teal);font-family:monospace;">(${d.size})</span>
-              <div style="font-size:0.84rem;color:var(--slate);">${d.model}</div>
-            </div>
-          </label>
-        `).join("");
-        document.querySelectorAll('input[name="disk"]').forEach((el) => {
-          el.addEventListener("change", () => {
-            state.selectedDisk = el.value;
+        $("#disk-select").innerHTML = state.disks
+          .map((d) => `<option value="${d.device}">${d.device} — ${d.size} (${d.model})</option>`)
+          .join("");
+        $("#disk-select").value = state.selectedDisk;
+        $("#disk-tbody").innerHTML = state.disks
+          .map((d) => `<tr class="disk-row ${d.device === state.selectedDisk ? "selected" : ""}" data-disk="${d.device}">
+            <td><code>${d.device}</code></td><td>${d.size}</td><td><code>${d.tran || "-"}</code></td><td>${d.model}</td>
+          </tr>`).join("");
+        $("#disk-tbody").querySelectorAll("tr[data-disk]").forEach((tr) => {
+          tr.addEventListener("click", () => {
+            state.selectedDisk = tr.dataset.disk;
             renderDisks();
           });
         });
       }
 
-      $("#mode-dhcp-btn").addEventListener("click", () => {
-        state.netMode = "dhcp";
-        $("#mode-dhcp-btn").classList.add("active");
-        $("#mode-static-btn").classList.remove("active");
-        $("#static-fields").hidden = true;
+      function setNetMode(mode) {
+        state.netMode = mode;
+        $("#mode-static-btn").classList.toggle("active", mode === "static");
+        $("#mode-dhcp-btn").classList.toggle("active", mode === "dhcp");
+        document.querySelectorAll(".static-only").forEach((el) => { el.hidden = mode !== "static"; });
+      }
+
+      function showStep(n) {
+        state.step = n;
+        for (let i = 1; i <= 7; i++) {
+          $("#pane-" + i).hidden = i !== n;
+          const pill = $(`[data-step-pill="${i}"]`);
+          pill.classList.toggle("active", i === n);
+          pill.classList.toggle("done", i < n);
+        }
+        $("#prev-btn").hidden = n === 1 || n === 7;
+        $("#next-btn").hidden = n >= 6;
+        $("#next-btn").textContent = n === 1 ? "I agree" : "Next \u00bb";
+        $("#install-btn").hidden = n !== 6;
+        $("#abort-btn").hidden = n === 7 && state.installing;
+
+        if (n === 6) {
+          const d = state.disks.find((x) => x.device === state.selectedDisk);
+          const nic = $("#net-nic").value;
+          const fqdn = $("#net-fqdn").value.trim();
+          const netVal = state.netMode === "static"
+            ? `Static ${$("#static-ip").value.trim()} (GW ${$("#static-gw").value.trim() || "-"}, DNS ${$("#static-dns").value.trim() || "-"})`
+            : "DHCP (Automatic)";
+          $("#wipe-warn").textContent = `Warning: All existing data and partitions on ${state.selectedDisk} (${d?.size || ""}) will be permanently erased.`;
+          const rows = [
+            ["Filesystem", $("#fs-summary").textContent],
+            ["Target Harddisk", `${state.selectedDisk} (${d?.size || "-"} · ${d?.model || "-"})`],
+            ["Country / Time Zone", `${$("#loc-country").value} / ${$("#loc-tz").value}`],
+            ["Keyboard Layout", $("#loc-kbd").options[$("#loc-kbd").selectedIndex].text],
+            ["Administrator E-Mail", $("#admin-email").value.trim()],
+            ["Management Interface", `${nic} (bridged to vmbr0)`],
+            ["Hostname (FQDN)", fqdn],
+            ["Network Mode", netVal],
+            ["Firmware Boot Mode", state.uefi ? "UEFI" : "Legacy BIOS"],
+          ];
+          $("#summary-tbody").innerHTML = rows.map(([k, v]) => `<tr><td>${k}</td><td>${v}</td></tr>`).join("");
+        }
+      }
+
+      function showErr(id, msg) {
+        const el = $("#" + id);
+        if (!el) return;
+        el.textContent = msg;
+        el.hidden = !msg;
+      }
+
+      async function loadInfo() {
+        try {
+          const [info, lic] = await Promise.all([
+            fetch("/api/info").then((r) => r.json()),
+            fetch("/license.txt").then((r) => r.text()).catch(() => "GNU Affero General Public License v3 (AGPL-3.0)."),
+          ]);
+          $("#eula-text").textContent = lic;
+          if (info.version) $("#hdr-ver").textContent = `Graphical Installer v${info.version}`;
+          state.uefi = Boolean(info.uefi);
+          $("#hdr-boot").textContent = state.uefi ? "Boot: UEFI" : "Boot: Legacy BIOS";
+          state.ramGb = info.ram_gb || 4;
+          state.fsCaps = info.fs_caps || state.fsCaps;
+          if (info.hostname) $("#net-fqdn").value = info.hostname;
+
+          state.disks = info.disks || [];
+          if (state.disks.length) {
+            state.selectedDisk = state.disks[0].device;
+            renderDisks();
+          } else {
+            showErr("err-2", "No target harddisks detected.");
+          }
+
+          state.nics = info.nics || [];
+          const nicSel = $("#net-nic");
+          if (state.nics.length) {
+            nicSel.innerHTML = state.nics.map((n) => {
+              const link = n.is_up ? "UP" : "DOWN";
+              const ip = n.ipv4_cidr ? ` · ${n.ipv4_cidr}` : "";
+              return `<option value="${n.name}">${n.name} — ${n.mac || "no-mac"} (${link}${ip})</option>`;
+            }).join("");
+            if (info.nic) nicSel.value = info.nic;
+          } else {
+            nicSel.innerHTML = `<option value="${info.nic || "enp0s3"}">${info.nic || "enp0s3"}</option>`;
+          }
+
+          const ln = info.live_net || {};
+          if (ln.ip_cidr) {
+            $("#static-ip").value = ln.ip_cidr;
+            if (ln.gateway) $("#static-gw").value = ln.gateway;
+            if (ln.dns) $("#static-dns").value = ln.dns;
+            $("#net-live-hint").textContent = `Auto-filled from live DHCP lease: ${ln.ip_cidr} (GW ${ln.gateway || "-"}, DNS ${ln.dns || "-"}).`;
+          } else {
+            if (ln.dns) $("#static-dns").value = ln.dns;
+            $("#net-live-hint").textContent = "No live DHCP lease detected; enter static IP/CIDR or switch to DHCP.";
+          }
+
+          populateFsSelect();
+          updateFsSummary();
+        } catch (e) {
+          $("#eula-text").textContent = "Failed to query installer backend: " + e.message;
+        }
+      }
+
+      $("#disk-select").addEventListener("change", (e) => {
+        state.selectedDisk = e.target.value;
+        renderDisks();
       });
 
-      $("#mode-static-btn").addEventListener("click", () => {
-        state.netMode = "static";
-        $("#mode-static-btn").classList.add("active");
-        $("#mode-dhcp-btn").classList.remove("active");
-        $("#static-fields").hidden = false;
+      $("#open-opts-btn").addEventListener("click", () => {
+        populateFsSelect();
+        $("#opt-hdsize").value = state.hdsizeGb > 0 ? String(state.hdsizeGb) : "";
+        $("#opt-swap").value = state.swapsizeGb !== null ? String(state.swapsizeGb) : "";
+        $("#opt-maxroot").value = state.maxrootGb > 0 ? String(state.maxrootGb) : "";
+        $("#opts-modal").showModal();
+      });
+      $("#opt-fs").addEventListener("change", () => {
+        const isLvm = $("#opt-fs").value === "ext4-lvm";
+        $("#opt-maxroot").disabled = !isLvm;
+        $("#opt-note").textContent = isLvm
+          ? "Creates VG 'cerove' with root LV, optional swap LV, and thin pool 'data' registered as local-lvm."
+          : "Leave hdsize blank for full disk. Set swapsize=0 to disable swap partition.";
+      });
+      $("#opts-x").addEventListener("click", () => $("#opts-modal").close());
+      $("#opts-cancel").addEventListener("click", () => $("#opts-modal").close());
+      $("#opts-ok").addEventListener("click", () => {
+        state.fsType = $("#opt-fs").value;
+        state.hdsizeGb = Math.max(0, parseInt($("#opt-hdsize").value || "0", 10) || 0);
+        const swRaw = $("#opt-swap").value.trim();
+        state.swapsizeGb = swRaw === "" ? null : Math.max(0, parseInt(swRaw, 10) || 0);
+        state.maxrootGb = Math.max(0, parseInt($("#opt-maxroot").value || "0", 10) || 0);
+        updateFsSummary();
+        $("#opts-modal").close();
       });
 
-      $("#back-btn").addEventListener("click", () => showStep(state.step - 1));
+      $("#mode-static-btn").addEventListener("click", () => setNetMode("static"));
+      $("#mode-dhcp-btn").addEventListener("click", () => setNetMode("dhcp"));
+      $("#toggle-log-btn").addEventListener("click", () => {
+        const box = $("#prog-logs");
+        box.hidden = !box.hidden;
+        $("#toggle-log-btn").textContent = box.hidden ? "Show Log" : "Hide Log";
+      });
+
+      $("#abort-btn").addEventListener("click", () => $("#abort-modal").showModal());
+      $("#abort-no").addEventListener("click", () => $("#abort-modal").close());
+      $("#abort-yes").addEventListener("click", async () => {
+        $("#abort-modal").close();
+        await fetch("/api/abort", { method: "POST" }).catch(() => {});
+        document.body.innerHTML = `<div style="padding:40px;font-family:monospace;color:#0f172a;">Installer aborted. You may now reboot or switch to tty2 (Alt+F2).</div>`;
+      });
+
+      $("#prev-btn").addEventListener("click", () => { if (state.step > 1) showStep(state.step - 1); });
 
       $("#next-btn").addEventListener("click", () => {
-        if (state.step === 2 && !state.selectedDisk) return;
-        if (state.step === 3) {
+        if (state.step === 2) {
+          if (!state.selectedDisk) { showErr("err-2", "Select a target harddisk."); return; }
+          showErr("err-2", "");
+        }
+        if (state.step === 4) {
           const p1 = $("#root-pass").value;
           const p2 = $("#root-pass2").value;
-          const err = $("#cfg-err");
-          err.hidden = true;
-          if (p1.length < 5) { err.textContent = "Root password must be at least 5 characters."; err.hidden = false; return; }
-          if (p1 !== p2) { err.textContent = "Password confirmation does not match."; err.hidden = false; return; }
-          if (state.netMode === "static" && !$("#static-ip").value.includes("/")) {
-            err.textContent = "Static IP must include CIDR prefix (e.g. 192.168.1.50/24).";
-            err.hidden = false;
+          const em = $("#admin-email").value.trim();
+          if (p1.length < 5) { showErr("err-4", "Password must be at least 5 characters."); return; }
+          if (p1 !== p2) { showErr("err-4", "Password confirmation does not match."); return; }
+          if (!em || !em.includes("@") || !em.split("@")[1]?.includes(".")) {
+            showErr("err-4", "Enter a valid administrator E-Mail address (e.g. admin@example.com).");
             return;
           }
+          showErr("err-4", "");
+        }
+        if (state.step === 5) {
+          const fqdn = $("#net-fqdn").value.trim();
+          if (!fqdn || /\s/.test(fqdn) || !/^[a-zA-Z0-9.-]+$/.test(fqdn)) {
+            showErr("err-5", "Enter a valid Hostname (FQDN), e.g. cerove.home.arpa.");
+            return;
+          }
+          if (state.netMode === "static" && !/^\d{1,3}(\.\d{1,3}){3}\/\d{1,2}$/.test($("#static-ip").value.trim())) {
+            showErr("err-5", "Static IP must be valid IPv4/CIDR (e.g. 192.168.1.50/24).");
+            return;
+          }
+          showErr("err-5", "");
         }
         showStep(state.step + 1);
       });
 
+      async function triggerReboot() {
+        clearInterval(state.rebootTimer);
+        $("#cancel-reboot-btn").hidden = true;
+        const res = await fetch(state.forceReboot ? "/api/reboot?force=1" : "/api/reboot", { method: "POST" })
+          .then((r) => r.json())
+          .catch(() => ({ ok: true }));
+        if (res.media_present) {
+          showErr("err-7", res.message);
+          $("#reboot-btn").textContent = "Remove ISO & Click Again (Force Reboot)";
+          state.forceReboot = true;
+        }
+      }
+
+      $("#cancel-reboot-btn").addEventListener("click", () => {
+        clearInterval(state.rebootTimer);
+        $("#cancel-reboot-btn").hidden = true;
+        $("#reboot-countdown").textContent = "Auto-reboot cancelled.";
+      });
+      $("#reboot-btn").addEventListener("click", triggerReboot);
+
       $("#install-btn").addEventListener("click", async () => {
         state.installing = true;
-        $("#back-btn").hidden = true;
-        $("#install-btn").hidden = true;
-        $("#summary-list").hidden = true;
-        $("#progress-area").hidden = false;
-        $("#install-title").textContent = "Installing Cero VE Native...";
-        $("#install-sub").textContent = "Writing offline SquashFS image to disk (~2 minutes).";
+        showErr("err-7", "");
+        showStep(7);
+        let slideIdx = 0;
+        const slideTimer = setInterval(() => {
+          slideIdx = (slideIdx + 1) % SLIDES.length;
+          $("#slide-title").textContent = SLIDES[slideIdx][0];
+          $("#slide-text").textContent = SLIDES[slideIdx][1];
+        }, 6000);
 
         const res = await fetch("/api/install", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             disk: state.selectedDisk,
+            fs_type: state.fsType,
+            hdsize_gb: state.hdsizeGb || null,
+            swapsize_gb: state.swapsizeGb,
+            maxroot_gb: state.maxrootGb || null,
+            country: $("#loc-country").value,
+            timezone: $("#loc-tz").value,
+            keyboard: $("#loc-kbd").value,
+            email: $("#admin-email").value.trim(),
+            hostname: $("#net-fqdn").value.trim(),
+            nic: $("#net-nic").value,
             password: $("#root-pass").value,
             net_mode: state.netMode,
             static_ip: $("#static-ip").value.trim(),
@@ -400,9 +926,12 @@
           }),
         });
         if (!res.ok) {
+          clearInterval(slideTimer);
+          state.installing = false;
           const err = await res.json().catch(() => ({}));
-          $("#install-err").textContent = err.error || "Failed to start installation.";
-          $("#install-err").hidden = false;
+          showErr("err-7", err.error || "Failed to start installation.");
+          $("#prev-btn").hidden = false;
+          $("#abort-btn").hidden = false;
           return;
         }
 
@@ -415,31 +944,37 @@
           $("#prog-logs").scrollTop = $("#prog-logs").scrollHeight;
           if (st.status === "done") {
             clearInterval(poll);
-            $("#install-title").textContent = "Installation Complete!";
-            $("#install-sub").textContent = "Please remove USB/ISO installation media (optical media will auto-eject on Reboot).";
+            clearInterval(slideTimer);
+            state.installing = false;
+            $("#inst-title").textContent = "Installation Successful!";
+            $("#inst-sub").textContent = "After reboot, manage Cero VE at https://<IP>:8006";
             $("#reboot-btn").hidden = false;
+            $("#abort-btn").hidden = false;
+            if ($("#auto-reboot-chk").checked) {
+              let secs = 10;
+              $("#reboot-countdown").hidden = false;
+              $("#cancel-reboot-btn").hidden = false;
+              $("#reboot-countdown").textContent = `Automatically rebooting in ${secs}s...`;
+              state.rebootTimer = setInterval(() => {
+                secs -= 1;
+                if (secs <= 0) triggerReboot();
+                else $("#reboot-countdown").textContent = `Automatically rebooting in ${secs}s...`;
+              }, 1000);
+            }
           } else if (st.status === "error") {
             clearInterval(poll);
-            $("#install-err").textContent = st.error || "Installation failed.";
-            $("#install-err").hidden = false;
+            clearInterval(slideTimer);
             state.installing = false;
-            $("#back-btn").hidden = false;
+            showErr("err-7", st.error || "Installation failed.");
+            $("#prev-btn").hidden = false;
+            $("#abort-btn").hidden = false;
           }
         }, 500);
       });
 
-      let forceReboot = false;
-      $("#reboot-btn").addEventListener("click", async () => {
-        const res = await fetch(forceReboot ? "/api/reboot?force=1" : "/api/reboot", { method: "POST" }).then((r) => r.json()).catch(() => ({ ok: true }));
-        if (res.media_present) {
-          $("#install-err").textContent = res.message;
-          $("#install-err").hidden = false;
-          $("#reboot-btn").textContent = "Remove ISO & Click Again (or Force Reboot)";
-          forceReboot = true;
-        }
-      });
-
+      initLocations();
       loadInfo();
+      showStep(1);
     </script>
   </body>
 </html>

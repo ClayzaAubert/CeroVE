@@ -19,6 +19,7 @@ jobs:
     outputs:
       version: ${{ steps.pkg.outputs.version }}
       tag: ${{ steps.pkg.outputs.tag }}
+      is_prerelease: ${{ steps.pkg.outputs.is_prerelease }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -57,8 +58,13 @@ jobs:
             VERSION="${CARGO_VER}"
             RELEASE_TAG="v${CARGO_VER}"
           fi
+          IS_PRERELEASE="false"
+          if [[ "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([a-zA-Z]|-).*$ ]]; then
+            IS_PRERELEASE="true"
+          fi
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
           sed -i "s/^Version:.*/Version: ${VERSION}/" packaging/cero-ve-native/DEBIAN/control
 
           dpkg-deb --build --root-owner-group packaging/cero-ve-native "build/cero-ve-native_${VERSION}_amd64.deb"
@@ -157,16 +163,16 @@ jobs:
             echo "- \`SHA256SUMS\`"
           } > build/RELEASE_NOTES.md
 
-      - name: Publish Stable Release
+      - name: Publish Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.build-deb.outputs.tag }}
-          name: Cero VE ${{ needs.build-deb.outputs.tag }}
+          name: Cero VE ${{ needs.build-deb.outputs.tag }}${{ needs.build-deb.outputs.is_prerelease == 'true' && ' (Pre-release)' || '' }}
           body_path: build/RELEASE_NOTES.md
           generate_release_notes: false
-          prerelease: false
-          make_latest: true
+          prerelease: ${{ needs.build-deb.outputs.is_prerelease == 'true' }}
+          make_latest: ${{ needs.build-deb.outputs.is_prerelease != 'true' }}
           files: |
             build/*.deb
             build/*.iso
@@ -174,7 +180,7 @@ jobs:
 
   publish-apt-repo:
     needs: build-deb
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') && needs.build-deb.outputs.is_prerelease != 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Download built .deb package

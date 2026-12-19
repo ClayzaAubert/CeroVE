@@ -92,7 +92,7 @@ apt-get install -y --no-install-recommends \
   ca-certificates curl wget gnupg rsync jq openssh-server sudo iproute2 ifupdown2 isc-dhcp-client bridge-utils \
   grub-common grub2-common grub-pc-bin grub-efi-amd64-bin \
   qemu-system-x86 qemu-utils novnc libjs-xterm ovmf swtpm swtpm-tools lxc lxcfs uidmap nftables genisoimage openssl pciutils usbutils nfs-common cifs-utils \
-  smartmontools hdparm mdadm btrfs-progs xfsprogs ntfs-3g samba lzop
+  smartmontools hdparm mdadm lvm2 btrfs-progs xfsprogs ntfs-3g samba lzop
 
 mkdir -p /etc/ssh/sshd_config.d
 echo "PermitRootLogin yes" > /etc/ssh/sshd_config.d/99-cero-root.conf
@@ -128,7 +128,7 @@ export LC_ALL=C.UTF-8
 export LANG=C.UTF-8
 apt-get update
 apt-get install -y --no-install-recommends \
-  zstd busybox e2fsprogs initramfs-tools parted dosfstools \
+  zstd busybox e2fsprogs lvm2 xfsprogs btrfs-progs initramfs-tools parted dosfstools \
   squashfs-tools util-linux eject iproute2 kbd ncurses-term \
   linux-image-amd64 live-boot \
   xserver-xorg-core xserver-xorg-video-fbdev xserver-xorg-video-vesa \
@@ -189,7 +189,7 @@ set timeout=5
 set color_normal=light-gray/black
 set color_highlight=black/light-cyan
 
-menuentry "Install Cero VE Native (Graphical GUI Installer - Hostname: cerove)" {
+menuentry "Install Cero VE Native (Graphical GUI Installer)" {
     linux /live/vmlinuz boot=live quiet splash
     initrd /live/initrd.img
 }
