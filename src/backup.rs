@@ -2661,6 +2661,65 @@ pub fn prune_backups_in(
     Ok((to_delete, kept))
 }
 
+pub async fn list_pbs_snapshots() -> serde_json::Value {
+    let cfg = get_remote_backup_config();
+    if cfg.kind != "pbs" {
+        return serde_json::json!({
+            "installed": false,
+            "configured": false,
+            "snapshots": [],
+            "message": "Set Remote Kind to 'PBS (Proxmox Backup Server)' and save first."
+        });
+    }
+    let repo = cfg.bucket_or_path.trim();
+    if repo.is_empty() || repo.starts_with('-') {
+        return serde_json::json!({
+            "installed": false,
+            "configured": false,
+            "snapshots": [],
+            "message": "Set a valid PBS Repository (e.g. user@pbs@host:datastore) in Bucket / Remote Path."
+        });
+    }
+    let mut cmd = tokio::process::Command::new("proxmox-backup-client");
+    cmd.env("PBS_REPOSITORY", repo);
+    if !cfg.secret_key.trim().is_empty() {
+        cmd.env("PBS_PASSWORD", cfg.secret_key.trim());
+    }
+    match cmd.args(["snapshot", "list", "--output-format", "json"]).output().await {
+        Ok(o) if o.status.success() => {
+            let parsed: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap_or_else(|_| serde_json::json!([]));
+            serde_json::json!({
+                "installed": true,
+                "configured": true,
+                "repository": repo,
+                "snapshots": parsed,
+                "message": "ok"
+            })
+        }
+        Ok(o) => serde_json::json!({
+            "installed": true,
+            "configured": true,
+            "repository": repo,
+            "snapshots": [],
+            "message": String::from_utf8_lossy(&o.stderr).trim().to_string()
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({
+            "installed": false,
+            "configured": true,
+            "repository": repo,
+            "snapshots": [],
+            "message": "proxmox-backup-client not installed on host"
+        }),
+        Err(e) => serde_json::json!({
+            "installed": false,
+            "configured": true,
+            "repository": repo,
+            "snapshots": [],
+            "message": format!("proxmox-backup-client failed: {e}")
+        }),
+    }
+}
+
 /// File-Level Restore: list files inside a .tar.zst / .tar.gz backup archive (up to 500 entries).
 pub async fn list_backup_files(storage: Option<&str>, name: &str) -> Result<Vec<String>, String> {
     let clean = sanitize_filename(name)?;

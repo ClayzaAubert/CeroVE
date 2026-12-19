@@ -1,4 +1,4 @@
-import { $, api, applyUiLang, bumpAuthEpoch, esc, flash, formatBytes, getAuthEpoch, getNotesKey, hydrateGuestRrd, loadUiPrefs, openQuickFormModal, pct, renderHelpContent, saveUiPref, setAuthErrCallback, setRenderMainCallback, state, storageQS, syncCtNetModeFields, syncVmNetModeFields, uiAlert, uiConfirm, uiConfirmId, uiPrompt } from "./ui/core.js";
+import { $, api, applyDomI18n, applyUiLang, bumpAuthEpoch, esc, flash, formatBytes, getAuthEpoch, getNotesKey, hydrateGuestRrd, loadUiPrefs, openQuickFormModal, pct, renderHelpContent, saveUiPref, setAuthErrCallback, setRenderMainCallback, state, storageQS, syncCtNetModeFields, syncVmNetModeFields, uiAlert, uiConfirm, uiConfirmId, uiPrompt } from "./ui/core.js";
 import { appendShell, clearActiveRfb, closeActiveConsoles, connectInlineVnc, connectShell, getActiveRfb, getInlineRfb, getShellWs, hasActiveConsole, openVncConsole, renderShellPane, sendRfbCombo, setConsoleRenderMain } from "./ui/console.js";
 import { initSplitters, renderContextNav, renderSearchPopover, renderTasksDock, renderTree } from "./ui/tree.js";
 import { renderDatacenterView } from "./ui/views_dc.js";
@@ -446,6 +446,11 @@ function renderMain() {
   }
   syncVmNetModeFields($("#edit-vm-form"));
   syncCtNetModeFields($("#ct-edit-form"));
+  applyDomI18n(document.querySelector(".pve-context-pane") || document);
+  applyDomI18n(mainEl);
+  applyDomI18n(toolbar);
+  const dock = $("#pve-tasks-dock");
+  if (dock) applyDomI18n(dock);
 }
 
 
@@ -973,6 +978,7 @@ function bindEvents() {
       if ($("#toggle-theme-btn")) $("#toggle-theme-btn").textContent = th === "dark" ? "Light" : "Dark";
       applyUiLang(lang);
       $("#user-settings-modal")?.close();
+      renderAll();
       flash("Settings saved.");
       return;
     }

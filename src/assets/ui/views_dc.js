@@ -161,11 +161,11 @@ export function renderDatacenterView(t, host, toolbar) {
             <h2>Cluster Mesh</h2>
             ${
                 !c
-                ? `<form id="create-cluster-form" class="action-row">
+                ? `<div class="action-row"><button type="button" class="btn-secondary btn-sm" id="corosync-conf-btn">Corosync Config</button><form id="create-cluster-form" class="action-row">
                      <input name="cluster_name" required placeholder="Cluster name (e.g. cero-prod)" />
                      <button type="submit" class="btn-primary btn-sm">Create Cluster</button>
-                   </form>`
-                : `<div class="action-row"><span class="helper-text" style="margin:0;">Quorum: ${esc(quorumLabel)}</span><button type="button" class="btn-secondary btn-sm" id="sync-cluster-btn">Sync Configs</button><button type="button" class="btn-secondary btn-sm" id="corosync-init-btn">Init Corosync</button></div>`
+                   </form></div>`
+                : `<div class="action-row"><span class="helper-text" style="margin:0;">Quorum: ${esc(quorumLabel)}</span><button type="button" class="btn-secondary btn-sm" id="corosync-conf-btn">Corosync Config</button><button type="button" class="btn-secondary btn-sm" id="sync-cluster-btn">Sync Configs</button><button type="button" class="btn-secondary btn-sm" id="corosync-init-btn">Init Corosync</button></div>`
             }
           </div>
           ${
@@ -369,7 +369,7 @@ export function renderDatacenterView(t, host, toolbar) {
           <div id="prune-run-result" class="helper-text" style="margin:0;">${esc(state.lastPruneResult || "")}</div>
         </section>
         <section class="panel">
-          <div class="panel-head"><h2>Remote Backup Target (S3 / rclone / SSH / PBS) &amp; AES-256 Encryption</h2></div>
+          <div class="panel-head"><h2>Remote Backup Target (S3 / rclone / SSH / PBS) &amp; AES-256 Encryption</h2><button type="button" class="btn-secondary btn-xs" id="pbs-list-btn">Browse PBS Snapshots</button></div>
           <form id="remote-bak-form" class="field-row" style="align-items:end;">
             <div class="field-group" style="margin:0;"><label>Remote Kind</label><select name="kind"><option value="none" ${(state.remoteBackup?.kind || "none") === "none" ? "selected" : ""}>Disabled</option><option value="s3" ${state.remoteBackup?.kind === "s3" ? "selected" : ""}>S3 / MinIO / R2</option><option value="rclone" ${state.remoteBackup?.kind === "rclone" ? "selected" : ""}>rclone Remote</option><option value="ssh" ${state.remoteBackup?.kind === "ssh" ? "selected" : ""}>SSH / SFTP</option><option value="pbs" ${state.remoteBackup?.kind === "pbs" ? "selected" : ""}>PBS (Proxmox Backup Server)</option></select></div>
             <div class="field-group" style="margin:0;"><label>Endpoint URL (S3 opt.)</label><input name="endpoint" value="${esc(state.remoteBackup?.endpoint || "")}" placeholder="https://s3.example.com" /></div>
@@ -404,7 +404,7 @@ export function renderDatacenterView(t, host, toolbar) {
           <button type="button" class="sub-tab ${ssub === "vnets" ? "active" : ""}" data-sdn-sub="vnets">VNets &amp; Subnets (${state.sdn.length})</button>
           <button type="button" class="sub-tab ${ssub === "ipam" ? "active" : ""}" data-sdn-sub="ipam">IPAM / Apply (${(state.sdnIpam || []).length})</button>
         </div>
-        ${ssub === "zones" ? `<section class="panel"><div class="panel-head"><h2>SDN Zone Drivers (Persistent Network Fabrics)</h2><div class="action-row"><button type="button" class="btn-secondary btn-sm" data-goto-acl="/sdn/zones/localnetwork">Zone Permissions</button><button type="button" class="btn-primary btn-sm" id="apply-sdn-btn">Apply SDN</button></div></div>
+        ${ssub === "zones" ? `<section class="panel"><div class="panel-head"><h2>SDN Zone Drivers (Persistent Network Fabrics)</h2><div class="action-row"><button type="button" class="btn-secondary btn-sm" id="sdn-frr-btn">FRR / EVPN Config</button><button type="button" class="btn-secondary btn-sm" data-goto-acl="/sdn/zones/localnetwork">Zone Permissions</button><button type="button" class="btn-primary btn-sm" id="apply-sdn-btn">Apply SDN</button></div></div>
           <div class="table-wrap"><table><thead><tr><th>Zone Type</th><th>Isolation / Encap</th><th>SNAT / DHCP</th><th>Configured VNets</th></tr></thead><tbody>
             <tr><td><code>vxlan</code></td><td>UDP VXLAN Mesh (VNI 1-16M)</td><td>Optional Subnet GW</td><td>${state.sdn.filter((v) => (v.zone_kind || v.zone) === "vxlan").length}</td></tr>
             <tr><td><code>simple</code></td><td>Host NAT Bridge + dnsmasq</td><td>Built-in DHCP + SNAT</td><td>${state.sdn.filter((v) => (v.zone_kind || v.zone) === "simple").length}</td></tr>

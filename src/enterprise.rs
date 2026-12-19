@@ -498,6 +498,50 @@ pub fn init_corosync() -> Result<String, String> {
     Ok(conf)
 }
 
+pub fn read_or_render_corosync_conf() -> serde_json::Value {
+    let path = "/etc/corosync/corosync.conf";
+    if let Ok(text) = fs::read_to_string(path) {
+        return serde_json::json!({ "path": path, "exists": true, "conf": text });
+    }
+    match render_corosync_conf() {
+        Ok(preview) => serde_json::json!({ "path": path, "exists": false, "conf": preview }),
+        Err(e) => serde_json::json!({ "path": path, "exists": false, "conf": "", "message": e }),
+    }
+}
+
+pub fn ceph_crush_and_logs() -> serde_json::Value {
+    let installed = Command::new("which")
+        .arg("ceph")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !installed {
+        return serde_json::json!({
+            "installed": false,
+            "crush": "",
+            "logs": "",
+            "message": "Ceph CLI not installed on host"
+        });
+    }
+    let crush = Command::new("ceph")
+        .args(["osd", "tree"])
+        .output()
+        .map(|o| {
+            let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            if s.is_empty() { String::from_utf8_lossy(&o.stderr).trim().to_string() } else { s }
+        })
+        .unwrap_or_default();
+    let logs = Command::new("ceph")
+        .args(["log", "last", "30"])
+        .output()
+        .map(|o| {
+            let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            if s.is_empty() { String::from_utf8_lossy(&o.stderr).trim().to_string() } else { s }
+        })
+        .unwrap_or_default();
+    serde_json::json!({ "installed": true, "crush": crush, "logs": logs, "message": "ok" })
+}
+
 // --- External Auth Realms (LDAP / AD / OIDC) ---
 
 pub fn list_realms() -> Vec<AuthRealm> {

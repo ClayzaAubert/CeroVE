@@ -35,7 +35,7 @@ use cero_core::auth::{
 use cero_core::backup::{
     add_schedule, backups_dir_for, create_ct_backup_opts, create_vm_backup_opts, delete_backup_in,
     delete_schedule, encrypt_backup_in, extract_backup_file, get_remote_backup_config,
-    inspect_backup_config, list_backup_files, list_backups_in, list_schedules, prune_backups_in,
+    inspect_backup_config, list_backup_files, list_backups_in, list_pbs_snapshots, list_schedules, prune_backups_in,
     restore_backup_opts_ext, run_schedule_now, save_remote_backup_config,
     set_backup_protection_in, sync_backup_to_remote, verify_backup_in, AddScheduleRequest, RemoteBackupConfig,
     RestoreOptions,
@@ -51,9 +51,9 @@ use cero_core::cluster::{
     UpsertHaAffinityRequest, UpsertHaGroupRequest, UpsertHaRequest,
 };
 use cero_core::enterprise::{
-    add_realm, bootstrap_ceph_mon, ceph_status, create_ceph_osd, create_ceph_pool, create_cephfs,
+    add_realm, bootstrap_ceph_mon, ceph_crush_and_logs, ceph_status, create_ceph_osd, create_ceph_pool, create_cephfs,
     delete_ceph_pool, delete_realm, get_acme_config, init_corosync, install_ceph,
-    list_ceph_osds, list_ceph_pools, list_realms, quorum_status, renew_acme_cert,
+    list_ceph_osds, list_ceph_pools, list_realms, quorum_status, read_or_render_corosync_conf, renew_acme_cert,
     save_acme_config, sync_ceph_to_cluster, AcmeConfig, AddRealmRequest,
 };
 use cero_core::firewall::{
@@ -97,7 +97,7 @@ use cero_core::raid::{
 };
 use cero_core::sdn::{
     add_replication_job, add_vnet, allocate_sdn_ip, apply_sdn, delete_replication_job, delete_vnet,
-    list_replication_jobs, list_sdn_ipam, list_vnets, AddReplicationRequest, AddVnetRequest,
+    frr_status, list_replication_jobs, list_sdn_ipam, list_vnets, AddReplicationRequest, AddVnetRequest,
 };
 use cero_core::smb::{
     add_share, delete_share, delete_smb_user, install_samba, set_smb_user, smb_status,
@@ -576,6 +576,7 @@ async fn main() {
         .route("/api/v1/notifications", get(api_get_notifications).put(api_save_notifications))
         .route("/api/v1/notifications/test", post(api_test_notifications))
         .route("/api/v1/ceph/status", get(api_ceph_status))
+        .route("/api/v1/ceph/diagnostics", get(api_ceph_diagnostics))
         .route("/api/v1/ceph/install", post(api_ceph_install))
         .route("/api/v1/ceph/bootstrap", post(api_ceph_bootstrap))
         .route("/api/v1/ceph/join", post(api_ceph_join))
@@ -587,6 +588,7 @@ async fn main() {
         .route("/api/v1/metrics/config", get(api_get_metrics_config).put(api_save_metrics_config))
         .route("/api/v1/cluster/quorum", get(api_quorum_status))
         .route("/api/v1/cluster/corosync-init", post(api_corosync_init))
+        .route("/api/v1/cluster/corosync-conf", get(api_corosync_conf))
         .route("/api/v1/realms", get(api_list_realms).post(api_add_realm))
         .route("/api/v1/realms/{name}", delete(api_delete_realm))
         .route("/api/v1/acme", get(api_get_acme).put(api_save_acme))
@@ -635,6 +637,7 @@ async fn main() {
         .route("/api/v1/sdn", get(api_list_sdn).post(api_add_sdn))
         .route("/api/v1/sdn/ipam", get(api_sdn_ipam))
         .route("/api/v1/sdn/ipam/allocate", post(api_sdn_ipam_allocate))
+        .route("/api/v1/sdn/frr", get(api_sdn_frr))
         .route("/api/v1/sdn/apply", post(api_apply_sdn))
         .route("/api/v1/sdn/{name}", delete(api_delete_sdn))
         .route("/api/v1/replication", get(api_list_rep).post(api_add_rep))
@@ -712,6 +715,7 @@ async fn main() {
         .route("/api/v1/backups/remote-config", get(api_get_remote_backup).put(api_save_remote_backup))
         .route("/api/v1/backups/verify", post(api_verify_backup))
         .route("/api/v1/backups/prune", post(api_prune_backups))
+        .route("/api/v1/backups/pbs-snapshots", get(api_pbs_snapshots))
         .route("/api/v1/backups/upload", post(api_upload_backup).layer(DefaultBodyLimit::disable()))
         .route("/api/v1/backups/{name}", delete(api_delete_backup))
         .route("/api/v1/backups/{name}/restore", post(api_restore_backup))
@@ -4581,6 +4585,26 @@ async fn api_sdn_ipam_allocate(
         Ok(ip) => Json(json!({ "ok": true, "vnet": req.vnet, "ip": ip })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
+}
+
+async fn api_sdn_frr(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": frr_status() })).into_response()
+}
+
+async fn api_pbs_snapshots(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": list_pbs_snapshots().await })).into_response()
+}
+
+async fn api_corosync_conf(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": read_or_render_corosync_conf() })).into_response()
+}
+
+async fn api_ceph_diagnostics(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": ceph_crush_and_logs() })).into_response()
 }
 
 async fn api_verify_backup(

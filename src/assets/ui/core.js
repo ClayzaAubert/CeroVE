@@ -243,6 +243,117 @@ export function applyUiLang(lang) {
   });
 }
 
+const I18N_ID = {
+  "Summary": "Ringkasan",
+  "Search": "Cari",
+  "Cluster": "Klaster",
+  "Options": "Opsi",
+  "Storage": "Penyimpanan",
+  "Backup": "Cadangan",
+  "Backups": "Cadangan",
+  "Replication": "Replikasi",
+  "Permissions": "Izin",
+  "Updates": "Pembaruan",
+  "System Log": "Log Sistem",
+  "Access Log": "Log Akses",
+  "Services": "Layanan",
+  "Network": "Jaringan",
+  "Certificates": "Sertifikat",
+  "Disks": "Disk",
+  "Task History": "Riwayat Tugas",
+  "Tasks": "Tugas",
+  "Notifications": "Notifikasi",
+  "Resource Mappings": "Pemetaan Sumber Daya",
+  "CPU Models": "Model CPU",
+  "Metric Server": "Server Metrik",
+  "Save": "Simpan",
+  "Add": "Tambah",
+  "Edit": "Ubah",
+  "Delete": "Hapus",
+  "Remove": "Hapus",
+  "Cancel": "Batal",
+  "Close": "Tutup",
+  "Refresh": "Muat Ulang",
+  "Verify": "Verifikasi",
+  "Restore": "Pulihkan",
+  "Download": "Unduh",
+  "Upload": "Unggah",
+  "Encrypt": "Enkripsi",
+  "Start": "Mulai",
+  "Shutdown": "Matikan",
+  "Reboot": "Mulai Ulang",
+  "Stop": "Hentikan",
+  "Shell": "Konsol",
+  "Apply SDN": "Terapkan SDN",
+  "Run Prune": "Jalankan Prune",
+  "Add Storage": "Tambah Storage",
+  "Add Rule": "Tambah Aturan",
+  "Add VNet": "Tambah VNet",
+  "Add Matcher": "Tambah Matcher",
+  "Create ZFS Pool": "Buat Pool ZFS",
+  "Create LVM-Thin": "Buat LVM-Thin",
+  "Create Cluster": "Buat Klaster",
+  "Bulk Actions": "Aksi Massal",
+  "Send Test Alert": "Kirim Uji Peringatan",
+  "Save Notification Settings": "Simpan Setelan Notifikasi",
+  "Save Remote & Encryption": "Simpan Remote & Enkripsi",
+  "Zone Permissions": "Izin Zona",
+  "FRR / EVPN Config": "Konfigurasi FRR / EVPN",
+  "Browse PBS Snapshots": "Lihat Snapshot PBS",
+  "Corosync Config": "Konfigurasi Corosync",
+  "CRUSH / Logs": "CRUSH / Log",
+  "Health & Resources": "Kesehatan & Sumber Daya",
+  "Nodes & Operations": "Node & Operasi",
+  "Name": "Nama",
+  "Status": "Status",
+  "Type": "Tipe",
+  "Action": "Aksi",
+  "Actions": "Aksi",
+  "Comment": "Komentar",
+  "Enabled": "Aktif",
+  "Target": "Target",
+  "Size": "Ukuran",
+  "Time": "Waktu",
+  "Message": "Pesan",
+  "Node": "Node",
+  "Power Usage": "Daya Listrik",
+  "Guests Running": "Guest Berjalan",
+  "Zones": "Zona",
+  "Packages": "Paket",
+  "Repositories": "Repositori",
+  "History": "Riwayat",
+  "Rules": "Aturan",
+  "Users": "Pengguna",
+  "Groups": "Grup",
+  "Roles": "Peran",
+};
+
+export function applyDomI18n(root = document) {
+  if (state.uiLang !== "id") return;
+  const targets = root.querySelectorAll("h2, h3, th, button, label, .ctx-item, .ctx-item span, .gauge-title, .sub-tab, .dock-tab");
+  targets.forEach((el) => {
+    if (el.closest("code, pre, .shell-box, td")) return;
+    if (el.children.length > 0) {
+      el.childNodes.forEach((n) => {
+        if (n.nodeType === 3) {
+          const t = n.nodeValue.trim();
+          if (t && I18N_ID[t]) n.nodeValue = n.nodeValue.replace(t, I18N_ID[t]);
+        }
+      });
+      return;
+    }
+    const txt = (el.textContent || "").trim();
+    if (txt && I18N_ID[txt]) el.textContent = I18N_ID[txt];
+  });
+  const mh = document.getElementById("main-heading");
+  if (mh) {
+    const parts = (mh.textContent || "").split(" - ");
+    if (parts.length === 2 && I18N_ID[parts[1].trim()]) {
+      mh.textContent = `${parts[0]} - ${I18N_ID[parts[1].trim()]}`;
+    }
+  }
+}
+
 export function renderHelpContent(scopeType, tab) {
   const tips = {
     "dc:summary": "Ringkasan klaster, kapasitas CPU/RAM/Disk gabungan, dan daftar guest. Gunakan tombol Bulk Actions untuk start/stop/backup/migrate banyak guest sekaligus.",

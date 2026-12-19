@@ -328,6 +328,51 @@ export async function handleDcClick(e, ctx) {
       } catch (err) { state.error = err.message; renderMain(); }
       return true;
     }
+    if (e.target.id === "sdn-frr-btn") {
+      try {
+        const r = await api("/sdn/frr");
+        const d = r.data || {};
+        if ($("#cp-title")) $("#cp-title").textContent = "FRR / BGP / EVPN Configuration";
+        if ($("#cp-body")) {
+          const hdr = `FRR Installed: ${d.installed ? "yes" : "no"} | Active: ${d.active ? "yes" : "no"} | Path: ${d.path || "/etc/cero-ve/frr.conf"}\n\n`;
+          $("#cp-body").textContent = hdr + (d.config || "(No VNets with BGP ASN > 0 configured.)");
+        }
+        $("#config-preview-modal")?.showModal();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return true;
+    }
+    if (e.target.id === "pbs-list-btn") {
+      try {
+        const r = await api("/backups/pbs-snapshots");
+        const d = r.data || {};
+        if ($("#cp-title")) $("#cp-title").textContent = "PBS Datastore Snapshots";
+        if ($("#cp-body")) {
+          const lines = [
+            `proxmox-backup-client installed: ${d.installed ? "yes" : "no"}`,
+            `configured: ${d.configured ? "yes" : "no"}`,
+            `status: ${d.message || "ok"}`,
+            "",
+            Array.isArray(d.snapshots) && d.snapshots.length ? JSON.stringify(d.snapshots, null, 2) : "(No snapshots listed.)",
+          ];
+          $("#cp-body").textContent = lines.join("\n");
+        }
+        $("#config-preview-modal")?.showModal();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return true;
+    }
+    if (e.target.id === "corosync-conf-btn") {
+      try {
+        const r = await api("/cluster/corosync-conf");
+        const d = r.data || {};
+        if ($("#cp-title")) $("#cp-title").textContent = `Corosync Configuration (${d.exists ? "live" : "preview"})`;
+        if ($("#cp-body")) {
+          const hdr = `Path: ${d.path || "/etc/corosync/corosync.conf"} | Present: ${d.exists ? "yes" : "no"}\n\n`;
+          $("#cp-body").textContent = hdr + (d.conf || d.message || "(No cluster configured.)");
+        }
+        $("#config-preview-modal")?.showModal();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return true;
+    }
     const gotoAcl = e.target.closest("[data-goto-acl]");
     if (gotoAcl) {
       state.scopeType = "datacenter";

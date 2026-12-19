@@ -13,6 +13,20 @@ export async function handleNodeClick(e, ctx) {
       } catch (err) { state.error = err.message; renderMain(); }
       return true;
     }
+    if (e.target.id === "ceph-diag-btn") {
+      try {
+        const r = await api("/ceph/diagnostics");
+        const d = r.data || {};
+        if ($("#cp-title")) $("#cp-title").textContent = "Ceph CRUSH Tree & Logs";
+        if ($("#cp-body")) {
+          $("#cp-body").textContent = d.installed
+            ? `=== ceph osd tree ===\n${d.crush || "(empty)"}\n\n=== ceph log last 30 ===\n${d.logs || "(empty)"}`
+            : (d.message || "Ceph CLI not installed on host.");
+        }
+        $("#config-preview-modal")?.showModal();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return true;
+    }
     if (e.target.id === "ceph-join-btn") {
       try {
         const r = await api("/ceph/join", "POST");

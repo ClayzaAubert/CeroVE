@@ -375,10 +375,91 @@ pub fn apply_sdn() -> Result<(), String> {
         let _ = fs::write("/etc/cero-ve/sdn-nat.nft", "table ip cero_sdn_nat\ndelete table ip cero_sdn_nat\n");
         let _ = Command::new("nft").args(["-f", "/etc/cero-ve/sdn-nat.nft"]).status();
     }
+    let frr_cfg = render_frr_config(&vnets);
+    if !frr_cfg.is_empty() {
+        let _ = fs::create_dir_all("/etc/cero-ve");
+        if let Err(e) = fs::write("/etc/cero-ve/frr.conf", &frr_cfg) {
+            errs.push(format!("write /etc/cero-ve/frr.conf: {e}"));
+        }
+        if std::path::Path::new("/etc/frr").is_dir()
+            && Command::new("which").arg("vtysh").output().map(|o| o.status.success()).unwrap_or(false)
+        {
+            if let Err(e) = fs::write("/etc/frr/frr.conf", &frr_cfg) {
+                errs.push(format!("write /etc/frr/frr.conf: {e}"));
+            } else {
+                let _ = Command::new("systemctl").args(["reload-or-restart", "frr"]).status();
+            }
+        }
+    } else {
+        let _ = fs::remove_file("/etc/cero-ve/frr.conf");
+    }
     if !errs.is_empty() {
         return Err(errs.join("; "));
     }
     Ok(())
+}
+
+pub fn render_frr_config(vnets: &[SdnVnet]) -> String {
+    let mut by_asn: std::collections::BTreeMap<u32, Vec<String>> = std::collections::BTreeMap::new();
+    for v in vnets {
+        if v.bgp_asn == 0 {
+            continue;
+        }
+        let peers = by_asn.entry(v.bgp_asn).or_default();
+        for raw in v.evpn_peers.split(',') {
+            let p = raw.trim();
+            if !p.is_empty() && !peers.iter().any(|x| x == p) {
+                peers.push(p.to_string());
+            }
+        }
+    }
+    if by_asn.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("frr defaults traditional\nservice integrated-vtysh-config\n!\n");
+    for (asn, peers) in by_asn {
+        out.push_str(&format!("router bgp {asn}\n no bgp ebgp-requires-policy\n"));
+        for p in &peers {
+            out.push_str(&format!(" neighbor {p} remote-as {asn}\n"));
+        }
+        out.push_str(" !\n address-family l2vpn evpn\n");
+        for p in &peers {
+            out.push_str(&format!("  neighbor {p} activate\n"));
+        }
+        out.push_str("  advertise-all-vni\n exit-address-family\n!\n");
+    }
+    out.push_str("line vty\n!\n");
+    out
+}
+
+pub fn frr_status() -> serde_json::Value {
+    let installed = Command::new("which")
+        .arg("vtysh")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    let active = if installed {
+        Command::new("systemctl")
+            .args(["is-active", "frr"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "active")
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    let generated = render_frr_config(&list_vnets());
+    let path = if installed && std::path::Path::new("/etc/frr/frr.conf").exists() {
+        "/etc/frr/frr.conf"
+    } else {
+        "/etc/cero-ve/frr.conf"
+    };
+    let on_disk = fs::read_to_string(path).unwrap_or_default();
+    serde_json::json!({
+        "installed": installed,
+        "active": active,
+        "path": path,
+        "config": if !generated.is_empty() { generated } else { on_disk },
+    })
 }
 
 pub fn list_sdn_ipam() -> Vec<SdnIpamEntry> {
@@ -677,5 +758,28 @@ mod tests {
         assert!(super::allocate_next_ip("10.99.0.1/31", &[]).is_err());
         let full = vec!["10.99.0.2".to_string()];
         assert!(super::allocate_next_ip("10.99.0.1/30", &full).is_err());
+    }
+
+    #[test]
+    fn renders_frr_evpn_config() {
+        let vnets = vec![super::SdnVnet {
+            name: "vnet100".into(),
+            zone: "evpn-zone".into(),
+            zone_kind: "vxlan".into(),
+            vni: 100,
+            s_vlan: 0,
+            peers: String::new(),
+            cidr: "10.100.0.1/24".into(),
+            dhcp_range: String::new(),
+            snat: false,
+            bgp_asn: 65010,
+            evpn_peers: "10.0.0.2, 10.0.0.3".into(),
+        }];
+        let cfg = super::render_frr_config(&vnets);
+        assert!(cfg.contains("router bgp 65010"));
+        assert!(cfg.contains("neighbor 10.0.0.2 remote-as 65010"));
+        assert!(cfg.contains("neighbor 10.0.0.3 activate"));
+        assert!(cfg.contains("advertise-all-vni"));
+        assert!(super::render_frr_config(&[]).is_empty());
     }
 }
