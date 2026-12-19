@@ -88,7 +88,7 @@ export LC_ALL=C.UTF-8
 export LANG=C.UTF-8
 apt-get update
 apt-get install -y --no-install-recommends \
-  linux-image-amd64 linux-headers-amd64 dkms zfs-dkms zfsutils-linux zfs-initramfs \
+  linux-image-amd64 linux-headers-amd64 build-essential dkms zfs-dkms zfsutils-linux zfs-initramfs \
   initramfs-tools zstd xz-utils bzip2 busybox e2fsprogs \
   ca-certificates curl wget gnupg rsync jq openssh-server sudo iproute2 ifupdown2 isc-dhcp-client bridge-utils \
   grub-common grub2-common grub-pc-bin grub-efi-amd64-bin efibootmgr \
@@ -140,7 +140,7 @@ export LANG=C.UTF-8
 apt-get update
 apt-get install -y --no-install-recommends \
   zstd busybox e2fsprogs lvm2 thin-provisioning-tools xfsprogs btrfs-progs \
-  linux-image-amd64 linux-headers-amd64 dkms zfs-dkms zfsutils-linux efibootmgr \
+  linux-image-amd64 linux-headers-amd64 build-essential dkms zfs-dkms zfsutils-linux efibootmgr \
   initramfs-tools parted dosfstools \
   squashfs-tools util-linux eject iproute2 kbd ncurses-term tzdata \
   live-boot \
