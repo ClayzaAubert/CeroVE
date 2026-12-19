@@ -66,12 +66,12 @@ use cero_core::firewall::{
 use cero_core::kvm::{
     add_vm_disk_opts, change_vm_cdrom, clone_vm_full_opts, convert_to_template, create_snapshot,
     create_vm, delete_custom_cpu_model, delete_mapping, delete_snapshot, delete_vm, dump_cloudinit_config,
-    generate_cloudinit_iso, get_vm_config, import_vm_disk, list_custom_cpu_models, list_mappings, list_pci_devices,
+    generate_cloudinit_iso, get_vm_config, import_vm_disk, list_custom_cpu_models, list_mappings, list_mdev_devices, list_pci_devices, list_qemu_machine_types, list_sriov_devices,
     list_snapshots, list_usb_devices, list_vms, move_vm_disk_live_opts, qga_exec,
     qmp_hotplug_disk, qmp_hotplug_memory, qmp_hotplug_nic, qmp_hotplug_vcpu,
     qmp_live_delete_snapshot, qmp_live_rollback, qmp_live_snapshot_opts, qmp_monitor_command,
     qmp_shutdown, qmp_simple_action, record_snapshot_meta, remove_vm_extra_disk,
-    resize_vm_disk_idx, revert_vm_pending, rollback_snapshot, sanitize_tag, start_vm, stop_vm,
+    resize_vm_disk_idx, revert_vm_pending, rollback_snapshot, sanitize_tag, set_sriov_numvfs, start_vm, stop_vm,
     update_vm, upsert_custom_cpu_model, upsert_mapping, vm_serial_path, CloudInitConfig, CreateVmRequest, CustomCpuModel, ResourceMapping,
     UpdateVmRequest,
 };
@@ -577,6 +577,7 @@ async fn main() {
         .route("/api/v1/notifications/test", post(api_test_notifications))
         .route("/api/v1/ceph/status", get(api_ceph_status))
         .route("/api/v1/ceph/diagnostics", get(api_ceph_diagnostics))
+        .route("/api/v1/node/sriov", get(api_list_sriov).post(api_set_sriov))
         .route("/api/v1/ceph/install", post(api_ceph_install))
         .route("/api/v1/ceph/bootstrap", post(api_ceph_bootstrap))
         .route("/api/v1/ceph/join", post(api_ceph_join))
@@ -658,6 +659,7 @@ async fn main() {
         .route("/api/v1/resource-pools/{id}", delete(api_delete_rpool))
         .route("/api/v1/shell/ws", get(ws_shell))
         .route("/api/v1/vms", get(api_list_vms).post(api_create_vm))
+        .route("/api/v1/vms/machine-types", get(api_vm_machine_types))
         .route("/api/v1/vms/{id}", put(api_update_vm).delete(api_delete_vm))
         .route("/api/v1/vms/{id}/clone", post(api_clone_vm))
         .route("/api/v1/vms/{id}/template", post(api_template_vm))
@@ -4605,6 +4607,36 @@ async fn api_corosync_conf(State(state): State<AppState>, headers: HeaderMap) ->
 async fn api_ceph_diagnostics(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
     Json(json!({ "data": ceph_crush_and_logs() })).into_response()
+}
+
+#[derive(Deserialize)]
+struct SriovRequest {
+    bdf: String,
+    numvfs: u32,
+}
+
+async fn api_vm_machine_types(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": list_qemu_machine_types() })).into_response()
+}
+
+async fn api_list_sriov(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": { "sriov": list_sriov_devices(), "mdev": list_mdev_devices() } })).into_response()
+}
+
+async fn api_set_sriov(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<SriovRequest>,
+) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = set_sriov_numvfs(&req.bdf, req.numvfs);
+    record_audit(&info.username, "sriov-set", &req.bdf, res.is_ok(), &format!("numvfs={}", req.numvfs));
+    match res {
+        Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
 }
 
 async fn api_verify_backup(

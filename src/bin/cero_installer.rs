@@ -79,6 +79,8 @@ struct ValidatedDiskOpts {
     minfree_gb: u64,
     maxvz_gb: u64,
     compress: String,
+    ashift: u8,
+    arc_max_mb: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -91,6 +93,8 @@ struct InstallParams {
     minfree_gb: u64,
     maxvz_gb: u64,
     compress: String,
+    ashift: u8,
+    arc_max_mb: u64,
     country: String,
     timezone: String,
     keyboard: String,
@@ -125,6 +129,8 @@ struct WebInstallRequest {
     minfree_gb: Option<u64>,
     maxvz_gb: Option<u64>,
     compress: Option<String>,
+    ashift: Option<u8>,
+    arc_max_mb: Option<u64>,
     country: Option<String>,
     timezone: Option<String>,
     keyboard: Option<String>,
@@ -467,6 +473,9 @@ pub fn sanitize_keyboard(kbd: &str) -> Result<String, String> {
 pub fn sanitize_compress(raw: &str) -> Result<String, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "" | "off" => Ok("off".into()),
+        "on" => Ok("on".into()),
+        "lz4" => Ok("lz4".into()),
+        "gzip" => Ok("gzip".into()),
         "zstd" => Ok("zstd".into()),
         "lzo" => Ok("lzo".into()),
         "zlib" => Ok("zlib".into()),
@@ -522,12 +531,57 @@ fn is_lvm_fs(fs: &str) -> bool {
     matches!(fs, "ext4-lvm" | "xfs-lvm")
 }
 
+fn is_zfs_fs(fs: &str) -> bool {
+    matches!(fs, "zfs" | "zfs-raid0" | "zfs-raid1" | "zfs-raid10" | "zfs-raidz1" | "zfs-raidz2" | "zfs-raidz3")
+}
+
 fn min_disks_for_fs(fs: &str) -> usize {
     match fs {
-        "btrfs-raid0" | "btrfs-raid1" => 2,
-        "btrfs-raid10" => 4,
+        "btrfs-raid0" | "btrfs-raid1" | "zfs-raid0" | "zfs-raid1" => 2,
+        "zfs-raidz1" => 3,
+        "btrfs-raid10" | "zfs-raid10" | "zfs-raidz2" => 4,
+        "zfs-raidz3" => 5,
         _ => 1,
     }
+}
+
+fn build_zfs_vdev_args(fs: &str, parts: &[String]) -> Result<Vec<String>, String> {
+    let min = min_disks_for_fs(fs);
+    if parts.len() < min {
+        return Err(format!("{fs} requires at least {min} disk(s)."));
+    }
+    let mut out = Vec::new();
+    match fs {
+        "zfs" | "zfs-raid0" => out.extend(parts.iter().cloned()),
+        "zfs-raid1" => {
+            out.push("mirror".into());
+            out.extend(parts.iter().cloned());
+        }
+        "zfs-raid10" => {
+            if parts.len() % 2 != 0 {
+                return Err("zfs-raid10 requires an even number of disks (4, 6, 8...).".into());
+            }
+            for pair in parts.chunks(2) {
+                out.push("mirror".into());
+                out.push(pair[0].clone());
+                out.push(pair[1].clone());
+            }
+        }
+        "zfs-raidz1" => {
+            out.push("raidz1".into());
+            out.extend(parts.iter().cloned());
+        }
+        "zfs-raidz2" => {
+            out.push("raidz2".into());
+            out.extend(parts.iter().cloned());
+        }
+        "zfs-raidz3" => {
+            out.push("raidz3".into());
+            out.extend(parts.iter().cloned());
+        }
+        other => return Err(format!("Unsupported ZFS layout '{other}'")),
+    }
+    Ok(out)
 }
 
 fn compute_lvm_sizes(
@@ -571,6 +625,8 @@ fn validate_disk_options(
     minfree_opt: Option<u64>,
     maxvz_opt: Option<u64>,
     compress_opt: &str,
+    ashift_opt: Option<u8>,
+    arc_max_opt: Option<u64>,
 ) -> Result<ValidatedDiskOpts, String> {
     let fs = match fs_type.trim() {
         "" | "ext4-lvm" => "ext4-lvm",
@@ -580,6 +636,13 @@ fn validate_disk_options(
         "btrfs-raid0" => "btrfs-raid0",
         "btrfs-raid1" => "btrfs-raid1",
         "btrfs-raid10" => "btrfs-raid10",
+        "zfs" => "zfs",
+        "zfs-raid0" => "zfs-raid0",
+        "zfs-raid1" => "zfs-raid1",
+        "zfs-raid10" => "zfs-raid10",
+        "zfs-raidz1" => "zfs-raidz1",
+        "zfs-raidz2" => "zfs-raidz2",
+        "zfs-raidz3" => "zfs-raidz3",
         other => return Err(format!("Unsupported filesystem '{other}'.")),
     };
     let cap = if disk_gb > 0 { disk_gb } else { 100 };
@@ -591,6 +654,11 @@ fn validate_disk_options(
         return Err(format!("hdsize ({hdsize} GiB) exceeds disk capacity ({disk_gb} GiB)."));
     }
     let compress = sanitize_compress(compress_opt)?;
+    let ashift = ashift_opt.unwrap_or(12).clamp(9, 16);
+    let arc_max_mb = arc_max_opt.unwrap_or(0);
+    if arc_max_mb > 0 && arc_max_mb < 64 {
+        return Err("arc_max must be 0 (auto) or at least 64 MiB.".into());
+    }
     let (swapsize_gb, maxroot_gb, minfree_gb, maxvz_gb) = if is_lvm_fs(fs) {
         let l = compute_lvm_sizes(hdsize, ram_gb, swapsize_opt, maxroot_opt, minfree_opt, maxvz_opt)?;
         (l.swap_gb, l.root_gb, l.minfree_gb, maxvz_opt.unwrap_or(0))
@@ -613,6 +681,8 @@ fn validate_disk_options(
         minfree_gb,
         maxvz_gb,
         compress,
+        ashift,
+        arc_max_mb,
     })
 }
 
@@ -690,6 +760,8 @@ fn execute_install<F: FnMut(u16, &str)>(p: &InstallParams, mut on_progress: F) -
     on_progress(10, &format!("Partitioning GPT disk(s) {} ({})...", p.disks.join(", "), p.fs_type));
     let _ = run_cmd("umount", &["-lf", "/target/boot/efi"]);
     let _ = run_cmd("umount", &["-lf", "/target"]);
+    let _ = run_cmd("zfs", &["umount", "-a"]);
+    let _ = run_cmd("zpool", &["export", "-f", "rpool"]);
     let _ = run_cmd("vgchange", &["-an", "cerove"]);
 
     for disk in &p.disks {
@@ -706,7 +778,9 @@ fn execute_install<F: FnMut(u16, &str)>(p: &InstallParams, mut on_progress: F) -
     let mut root_fs_fstab = "ext4";
     let mut root_opts = "errors=remount-ro".to_string();
     let mut created_lvm_thin = false;
+    let mut created_zfs_root = false;
     let lvm_mode = is_lvm_fs(&p.fs_type);
+    let zfs_mode = is_zfs_fs(&p.fs_type);
 
     if lvm_mode {
         let pv_part = partition_suffix(&primary_disk, 3);
@@ -757,6 +831,62 @@ fn execute_install<F: FnMut(u16, &str)>(p: &InstallParams, mut on_progress: F) -
             run_cmd("lvcreate", &["-y", "-L", &ds, "-T", "cerove/data"])?;
             created_lvm_thin = true;
         }
+    } else if zfs_mode {
+        let mut data_parts = Vec::new();
+        for disk in &p.disks {
+            run_cmd("parted", &["-s", disk, "mkpart", "zfs", "515MiB", &end_expr])?;
+            let _ = run_cmd("partprobe", &[disk]);
+            data_parts.push(partition_suffix(disk, 3));
+        }
+        std::thread::sleep(Duration::from_secs(2));
+        on_progress(25, &format!("Formatting EFI(s) and ZFS pool 'rpool' ({}) across {} disk(s)...", p.fs_type, p.disks.len()));
+        for disk in &p.disks {
+            let ep = partition_suffix(disk, 2);
+            run_cmd("mkfs.vfat", &["-F32", &ep])?;
+        }
+        let _ = run_cmd("modprobe", &["zfs"]);
+        let vdevs = build_zfs_vdev_args(&p.fs_type, &data_parts)?;
+        let ashift_s = format!("ashift={}", p.ashift.clamp(9, 16));
+        let zfs_comp = match p.compress.as_str() {
+            "lz4" | "gzip" | "on" | "off" => p.compress.as_str(),
+            "zstd" if !Path::new("/usr/share/zfs/compatibility.d/grub2").exists() => "zstd",
+            _ => "lz4",
+        };
+        let comp_arg = format!("compression={zfs_comp}");
+        let mut args: Vec<String> = vec![
+            "create".into(), "-f".into(),
+            "-o".into(), ashift_s,
+            "-o".into(), "autotrim=on".into(),
+        ];
+        if Path::new("/usr/share/zfs/compatibility.d/grub2").exists() {
+            args.push("-o".into());
+            args.push("compatibility=grub2".into());
+        }
+        args.extend([
+            "-O".into(), "acltype=posixacl".into(),
+            "-O".into(), "xattr=sa".into(),
+            "-O".into(), "dnodesize=auto".into(),
+            "-O".into(), comp_arg,
+            "-O".into(), "relatime=on".into(),
+            "-O".into(), "atime=off".into(),
+            "-O".into(), "mountpoint=none".into(),
+            "-R".into(), "/target".into(),
+            "rpool".into(),
+        ]);
+        args.extend(vdevs);
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        run_cmd("zpool", &refs)?;
+        run_cmd("zfs", &["create", "-o", "mountpoint=none", "rpool/ROOT"])?;
+        run_cmd("zfs", &["create", "-o", "mountpoint=/", "-o", "canmount=noauto", "rpool/ROOT/cerove"])?;
+        run_cmd("zfs", &["mount", "rpool/ROOT/cerove"])?;
+        run_cmd("zfs", &["create", "-o", "mountpoint=/var/lib/cero-ve", "rpool/data"])?;
+        run_cmd("zpool", &["set", "bootfs=rpool/ROOT/cerove", "rpool"])?;
+        let _ = fs::create_dir_all("/etc/zfs");
+        let _ = run_cmd("zpool", &["set", "cachefile=/etc/zfs/zpool.cache", "rpool"]);
+        root_dev = "rpool/ROOT/cerove".into();
+        root_fs_fstab = "zfs";
+        root_opts = "defaults".into();
+        created_zfs_root = true;
     } else if p.fs_type.starts_with("btrfs") {
         let mut data_parts = Vec::new();
         for disk in &p.disks {
@@ -765,8 +895,11 @@ fn execute_install<F: FnMut(u16, &str)>(p: &InstallParams, mut on_progress: F) -
             data_parts.push(partition_suffix(disk, 3));
         }
         std::thread::sleep(Duration::from_secs(2));
-        on_progress(25, &format!("Formatting EFI and {} across {} disk(s)...", p.fs_type, p.disks.len()));
-        run_cmd("mkfs.vfat", &["-F32", &efi_part])?;
+        on_progress(25, &format!("Formatting EFI(s) and {} across {} disk(s)...", p.fs_type, p.disks.len()));
+        for disk in &p.disks {
+            let ep = partition_suffix(disk, 2);
+            run_cmd("mkfs.vfat", &["-F32", &ep])?;
+        }
         let mut args = vec!["-f", "-L", "cerove-root"];
         let profile = match p.fs_type.as_str() {
             "btrfs-raid0" => Some("raid0"),
@@ -814,7 +947,9 @@ fn execute_install<F: FnMut(u16, &str)>(p: &InstallParams, mut on_progress: F) -
 
     on_progress(35, "Mounting target partitions...");
     fs::create_dir_all("/target").map_err(|e| e.to_string())?;
-    run_cmd("mount", &[&root_dev, "/target"])?;
+    if !created_zfs_root {
+        run_cmd("mount", &[&root_dev, "/target"])?;
+    }
     fs::create_dir_all("/target/boot/efi").map_err(|e| e.to_string())?;
     run_cmd("mount", &[&efi_part, "/target/boot/efi"])?;
 
@@ -865,14 +1000,18 @@ fn execute_install<F: FnMut(u16, &str)>(p: &InstallParams, mut on_progress: F) -
     );
 
     let efi_uuid = get_uuid(&efi_part)?;
-    let root_mount_spec = if lvm_mode {
-        root_dev.clone()
+    let mut fstab = if created_zfs_root {
+        format!("UUID={efi_uuid} /boot/efi vfat umask=0077 0 1\n")
     } else {
-        format!("UUID={}", get_uuid(&root_dev)?)
+        let root_mount_spec = if lvm_mode {
+            root_dev.clone()
+        } else {
+            format!("UUID={}", get_uuid(&root_dev)?)
+        };
+        format!(
+            "{root_mount_spec} / {root_fs_fstab} {root_opts} 0 1\nUUID={efi_uuid} /boot/efi vfat umask=0077 0 1\n"
+        )
     };
-    let mut fstab = format!(
-        "{root_mount_spec} / {root_fs_fstab} {root_opts} 0 1\nUUID={efi_uuid} /boot/efi vfat umask=0077 0 1\n"
-    );
     if !swap_dev.is_empty() {
         let swap_spec = if lvm_mode { swap_dev.clone() } else { format!("UUID={}", get_uuid(&swap_dev)?) };
         fstab.push_str(&format!("{swap_spec} none swap sw 0 0\n"));
@@ -935,6 +1074,31 @@ fn execute_install<F: FnMut(u16, &str)>(p: &InstallParams, mut on_progress: F) -
             &serde_json::to_string_pretty(&pools).unwrap_or_default(),
         );
     }
+    if created_zfs_root {
+        let _ = fs::create_dir_all("/target/etc/zfs");
+        let _ = fs::copy("/etc/zfs/zpool.cache", "/target/etc/zfs/zpool.cache");
+        if p.arc_max_mb > 0 {
+            let bytes = p.arc_max_mb * 1024 * 1024;
+            let _ = fs::create_dir_all("/target/etc/modprobe.d");
+            let _ = fs::write("/target/etc/modprobe.d/zfs.conf", format!("options zfs zfs_arc_max={bytes}\n"));
+        }
+        let pools = json!([
+            {
+                "id": "local-zfs",
+                "kind": "zfs",
+                "target": "rpool/data",
+                "mountpoint": "/var/lib/cero-ve",
+                "content": "images, rootdir",
+                "enabled": true,
+                "used_bytes": 0,
+                "total_bytes": 0
+            }
+        ]);
+        let _ = cero_core::auth::write_secret_file(
+            Path::new("/target/etc/cero-ve/storage.json"),
+            &serde_json::to_string_pretty(&pools).unwrap_or_default(),
+        );
+    }
     let meta = json!({
         "country": p.country,
         "timezone": p.timezone,
@@ -943,7 +1107,9 @@ fn execute_install<F: FnMut(u16, &str)>(p: &InstallParams, mut on_progress: F) -
         "fqdn": p.fqdn,
         "fs_type": p.fs_type,
         "disks": p.disks,
-        "compress": p.compress
+        "compress": p.compress,
+        "ashift": p.ashift,
+        "arc_max_mb": p.arc_max_mb
     });
     let _ = fs::write("/target/etc/cero-ve/installer-meta.json", serde_json::to_string_pretty(&meta).unwrap_or_default());
 
@@ -953,11 +1119,20 @@ fn execute_install<F: FnMut(u16, &str)>(p: &InstallParams, mut on_progress: F) -
         let mut updated = Vec::new();
         let mut touched = false;
         for line in grub.lines() {
-            if line.trim_start().starts_with("GRUB_CMDLINE_LINUX_DEFAULT=") && !line.contains("loglevel=") {
+            if line.trim_start().starts_with("GRUB_CMDLINE_LINUX_DEFAULT=") {
                 if let Some(last_q) = line.rfind('"') {
-                    updated.push(format!("{} quiet loglevel=3\"", &line[..last_q]));
-                    touched = true;
-                    continue;
+                    let mut extra = String::new();
+                    if !line.contains("loglevel=") {
+                        extra.push_str(" quiet loglevel=3");
+                    }
+                    if created_zfs_root && !line.contains("root=ZFS=") {
+                        extra.push_str(" root=ZFS=rpool/ROOT/cerove");
+                    }
+                    if !extra.is_empty() {
+                        updated.push(format!("{}{}\"", &line[..last_q], extra));
+                        touched = true;
+                        continue;
+                    }
                 }
             }
             updated.push(line.to_string());
@@ -971,7 +1146,7 @@ fn execute_install<F: FnMut(u16, &str)>(p: &InstallParams, mut on_progress: F) -
     for bind in ["dev", "proc", "sys", "run"] {
         let _ = run_cmd("mount", &["--bind", &format!("/{bind}"), &format!("/target/{bind}")]);
     }
-    if lvm_mode {
+    if lvm_mode || created_zfs_root {
         run_cmd("chroot", &["/target", "/usr/sbin/update-initramfs", "-u", "-k", "all"])?;
     }
     if Path::new("/sys/firmware/efi").exists() {
@@ -987,6 +1162,25 @@ fn execute_install<F: FnMut(u16, &str)>(p: &InstallParams, mut on_progress: F) -
                 "--removable",
             ],
         )?;
+        run_cmd("chroot", &["/target", "/usr/sbin/update-grub"])?;
+        if p.disks.len() > 1 {
+            on_progress(94, &format!("Synchronizing UEFI ESP across {} disks...", p.disks.len()));
+            let sync_mnt = "/run/cero-esp-sync";
+            let _ = fs::create_dir_all(sync_mnt);
+            for (idx, sec_disk) in p.disks.iter().enumerate().skip(1) {
+                let sec_efi = partition_suffix(sec_disk, 2);
+                let _ = run_cmd("umount", &["-lf", sync_mnt]);
+                if run_cmd("mount", &[&sec_efi, sync_mnt]).is_ok() {
+                    let _ = run_cmd("cp", &["-a", "/target/boot/efi/.", sync_mnt]);
+                    let _ = run_cmd("umount", &[sync_mnt]);
+                    let label = format!("Cero VE ({})", idx + 1);
+                    let _ = run_cmd(
+                        "efibootmgr",
+                        &["--create", "--disk", sec_disk, "--part", "2", "--label", &label, "--loader", r"\EFI\BOOT\BOOTX64.EFI"],
+                    );
+                }
+            }
+        }
     } else {
         for disk in &p.disks {
             run_cmd(
@@ -994,15 +1188,22 @@ fn execute_install<F: FnMut(u16, &str)>(p: &InstallParams, mut on_progress: F) -
                 &["/target", "/usr/sbin/grub-install", "--target=i386-pc", "--recheck", disk],
             )?;
         }
+        run_cmd("chroot", &["/target", "/usr/sbin/update-grub"])?;
     }
-    run_cmd("chroot", &["/target", "/usr/sbin/update-grub"])?;
 
     on_progress(98, "Unmounting target and syncing disk...");
     for bind in ["run", "sys", "proc", "dev"] {
         let _ = run_cmd("umount", &["-lf", &format!("/target/{bind}")]);
     }
     let _ = run_cmd("umount", &["-lf", "/target/boot/efi"]);
-    let _ = run_cmd("umount", &["-lf", "/target"]);
+    if created_zfs_root {
+        let _ = run_cmd("zfs", &["umount", "-a"]);
+        if run_cmd("zpool", &["export", "rpool"]).is_err() {
+            let _ = run_cmd("zpool", &["export", "-f", "rpool"]);
+        }
+    } else {
+        let _ = run_cmd("umount", &["-lf", "/target"]);
+    }
     let _ = run_cmd("sync", &[]);
 
     on_progress(100, "Installation complete!");
@@ -1118,6 +1319,12 @@ async fn web_api_install(
             Json(json!({ "error": format!("{fs_raw} requires at least {min_disks} disk(s).") })),
         );
     }
+    if fs_raw == "zfs-raid10" && chosen_disks.len() % 2 != 0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "zfs-raid10 requires an even number of disks (4, 6, 8...)." })),
+        );
+    }
     let mut min_size_gb = u64::MAX;
     for d in &chosen_disks {
         let Some(info) = all_disks.iter().find(|x| &x.device == d) else {
@@ -1137,6 +1344,8 @@ async fn web_api_install(
         req.minfree_gb,
         req.maxvz_gb,
         req.compress.as_deref().unwrap_or("off"),
+        req.ashift,
+        req.arc_max_mb,
     ) {
         Ok(v) => v,
         Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
@@ -1185,6 +1394,8 @@ async fn web_api_install(
         minfree_gb: disk_opts.minfree_gb,
         maxvz_gb: disk_opts.maxvz_gb,
         compress: disk_opts.compress,
+        ashift: disk_opts.ashift,
+        arc_max_mb: disk_opts.arc_max_mb,
         country: req.country.unwrap_or_else(|| "Indonesia".into()),
         timezone,
         keyboard,
@@ -1308,23 +1519,34 @@ mod tests {
         assert_eq!(sanitize_compress("zstd").unwrap(), "zstd");
         assert!(sanitize_compress("lz4;id").is_err());
 
-        let lvm = validate_disk_options("ext4-lvm", 50, 8, None, None, None, None, None, "off").unwrap();
+        let lvm = validate_disk_options("ext4-lvm", 50, 8, None, None, None, None, None, "off", None, None).unwrap();
         assert_eq!(lvm.hdsize_gb, 0);
         assert_eq!(partition_end_expr(lvm.hdsize_gb), "100%");
         assert_eq!(lvm.swapsize_gb, 4);
         assert_eq!(lvm.maxroot_gb, 12);
         assert_eq!(lvm.minfree_gb, 6);
 
-        let xfs = validate_disk_options("xfs-lvm", 50, 8, Some(50), Some(4), Some(16), Some(4), Some(10), "off").unwrap();
+        let xfs = validate_disk_options("xfs-lvm", 50, 8, Some(50), Some(4), Some(16), Some(4), Some(10), "off", None, None).unwrap();
         assert_eq!(xfs.fs, "xfs-lvm");
         assert_eq!(partition_end_expr(xfs.hdsize_gb), "100%");
         assert_eq!(xfs.maxvz_gb, 10);
 
-        let br = validate_disk_options("btrfs-raid1", 100, 8, Some(80), None, None, None, None, "zstd").unwrap();
+        let br = validate_disk_options("btrfs-raid1", 100, 8, Some(80), None, None, None, None, "zstd", None, None).unwrap();
         assert_eq!(br.compress, "zstd");
         assert_eq!(partition_end_expr(br.hdsize_gb), "81920MiB");
         assert_eq!(min_disks_for_fs("btrfs-raid0"), 2);
         assert_eq!(min_disks_for_fs("btrfs-raid10"), 4);
+
+        let zf = validate_disk_options("zfs-raid10", 100, 16, None, None, None, None, None, "lz4", Some(12), Some(2048)).unwrap();
+        assert_eq!(zf.ashift, 12);
+        assert_eq!(zf.arc_max_mb, 2048);
+        assert!(validate_disk_options("zfs", 50, 8, None, None, None, None, None, "lz4", None, Some(16)).is_err());
+        assert_eq!(build_zfs_vdev_args("zfs-raid1", &["/dev/sda3".into(), "/dev/sdb3".into()]).unwrap(), vec!["mirror", "/dev/sda3", "/dev/sdb3"]);
+        assert_eq!(build_zfs_vdev_args("zfs-raid10", &["/dev/sda3".into(), "/dev/sdb3".into(), "/dev/sdc3".into(), "/dev/sdd3".into()]).unwrap(), vec!["mirror", "/dev/sda3", "/dev/sdb3", "mirror", "/dev/sdc3", "/dev/sdd3"]);
+        assert!(build_zfs_vdev_args("zfs-raid10", &["/dev/sda3".into(), "/dev/sdb3".into(), "/dev/sdc3".into()]).is_err());
+        assert_eq!(build_zfs_vdev_args("zfs-raidz1", &["/dev/a".into(), "/dev/b".into(), "/dev/c".into()]).unwrap()[0], "raidz1");
+        assert_eq!(min_disks_for_fs("zfs-raidz2"), 4);
+        assert_eq!(min_disks_for_fs("zfs-raidz3"), 5);
 
         let sizes = compute_lvm_sizes(50, 8, Some(4), Some(16), Some(4), Some(10)).unwrap();
         assert_eq!(sizes, LvmSizes { swap_gb: 4, root_gb: 16, minfree_gb: 4, data_gb: 10 });

@@ -28,8 +28,13 @@ function buildVmHwEditor(vm, key) {
     ].join("")];
   }
   if (key === "bios") {
+    const mtypes = Array.isArray(state.machineTypes) && state.machineTypes.length
+      ? state.machineTypes
+      : ["q35", "pc", "pc-q35-9.2", "pc-i440fx-9.2"];
+    const merged = vm.machine && !mtypes.includes(vm.machine) ? [vm.machine, ...mtypes] : mtypes;
     return ["Edit: BIOS / Machine", [
       fg("BIOS", `<select name="bios">${opt("seabios", "SeaBIOS", vm.bios)}${opt("ovmf", "OVMF (UEFI)", vm.bios)}</select>`),
+      fg("Machine Type / Version", `<select name="machine">${merged.map((m) => opt(m, m, vm.machine || "q35")).join("")}</select>`),
       fg("Secure Boot (Pre-Enroll Keys)", ynSel("secure_boot", vm.secure_boot)),
     ].join("")];
   }
@@ -83,7 +88,7 @@ function buildVmOptEditor(vm, key) {
       fg("RTC Localtime", ynSel("localtime", vm.localtime, "Yes (Local)", "No (UTC)")),
     ].join("")];
   }
-  if (key === "display") return ["Edit: Display", fg("Display", `<select name="display">${opt("std", "Standard VGA", vm.display || "std")}${opt("virtio", "VirtIO-GPU", vm.display)}${opt("qxl", "QXL / SPICE", vm.display)}${opt("serial0", "Serial Terminal", vm.display)}</select>`, true)];
+  if (key === "display") return ["Edit: Display", fg("Display", `<select name="display">${opt("std", "Standard VGA", vm.display || "std")}${opt("virtio", "VirtIO-GPU", vm.display)}${opt("virtio-gl", "VirtIO-GPU GL (EGL)", vm.display)}${opt("qxl", "QXL", vm.display)}${opt("spice", "QXL + SPICE (loopback)", vm.display)}${opt("serial0", "Serial Terminal", vm.display)}</select>`, true)];
   if (key === "cpu_type") return ["Edit: CPU Type", fg("CPU Type", `<select name="cpu_type">${cpus.map((c) => opt(c, c, vm.cpu_type)).join("")}</select>`, true)];
   if (key === "agent_rng") {
     return ["Edit: Guest Agent & RNG", [
@@ -214,7 +219,7 @@ export async function handleRowEditSubmit(form, onSaved) {
     const intFields = ["memory_mb", "balloon_min_mb", "sockets", "cores", "cpu_units", "vlan", "net0_rate_mbps", "io_mbps", "io_iops", "startup_order", "startup_delay"];
     const numFields = ["cpu_limit"];
     const boolStrFields = ["numa", "secure_boot", "discard", "rng", "protection", "onboot", "tablet", "localtime", "agent"];
-    const strFields = ["name", "os_type", "cpu_type", "bios", "iso", "net_mode", "nic_model", "mac_addr", "hookscript", "boot_order", "display"];
+    const strFields = ["name", "os_type", "cpu_type", "bios", "machine", "iso", "net_mode", "nic_model", "mac_addr", "hookscript", "boot_order", "display"];
     for (const k of intFields) if (fd.has(k)) body[k] = Number(fd.get(k) || 0);
     for (const k of numFields) if (fd.has(k)) body[k] = Number(fd.get(k) || 0);
     for (const k of boolStrFields) if (fd.has(k)) body[k] = String(fd.get(k)) === "1";

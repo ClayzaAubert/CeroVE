@@ -541,6 +541,8 @@ pub struct UpdateVmRequest {
     pub vlan: Option<u16>,
     pub net0_rate_mbps: Option<u32>,
     pub bios: Option<String>,
+    #[serde(default)]
+    pub machine: Option<String>,
     pub onboot: Option<bool>,
     pub extra_nics: Option<Vec<String>>,
     pub pci_devices: Option<Vec<String>>,
@@ -579,7 +581,7 @@ impl UpdateVmRequest {
     pub fn is_cdrom_only(&self) -> bool {
         let Self {
             name, sockets, cores, cpu_type, memory_mb, balloon_min_mb, numa,
-            cpu_limit, cpu_units, iso, bridge, net_mode, vlan, net0_rate_mbps, bios,
+            cpu_limit, cpu_units, iso, bridge, net_mode, vlan, net0_rate_mbps, bios, machine,
             onboot, extra_nics, pci_devices, tpm2, agent, boot_order, display,
             usb_devices, virtiofs_shares, discard, io_mbps, io_iops, disk_cache,
             iothread, nic_model, mac_addr, startup_order, startup_delay, tags,
@@ -590,7 +592,7 @@ impl UpdateVmRequest {
             && name.is_none() && sockets.is_none() && cores.is_none() && cpu_type.is_none()
             && memory_mb.is_none() && balloon_min_mb.is_none() && numa.is_none()
             && cpu_limit.is_none() && cpu_units.is_none() && bridge.is_none() && net_mode.is_none()
-            && vlan.is_none() && net0_rate_mbps.is_none() && bios.is_none()
+            && vlan.is_none() && net0_rate_mbps.is_none() && bios.is_none() && machine.is_none()
             && onboot.is_none() && extra_nics.is_none() && pci_devices.is_none()
             && tpm2.is_none() && agent.is_none() && boot_order.is_none() && display.is_none()
             && usb_devices.is_none() && virtiofs_shares.is_none() && discard.is_none()
@@ -2252,6 +2254,12 @@ pub fn update_vm(id: u32, req: UpdateVmRequest) -> Result<VmConfig, String> {
     if let Some(bios) = req.bios {
         cfg.bios = bios;
     }
+    if let Some(machine) = req.machine {
+        let clean = sanitize_machine_type(&machine);
+        if !clean.is_empty() {
+            cfg.machine = clean;
+        }
+    }
     if let Some(onboot) = req.onboot {
         cfg.onboot = onboot;
     }
@@ -2286,7 +2294,7 @@ pub fn update_vm(id: u32, req: UpdateVmRequest) -> Result<VmConfig, String> {
         }
     }
     if let Some(disp) = req.display {
-        if matches!(disp.as_str(), "std" | "virtio" | "qxl" | "serial0") {
+        if matches!(disp.as_str(), "std" | "virtio" | "virtio-gl" | "qxl" | "spice" | "serial0") {
             cfg.display = disp;
         }
     }
@@ -2633,7 +2641,23 @@ pub fn start_vm_with_incoming(id: u32, incoming_port: Option<u16>) -> Result<(),
     }
     match cfg.display.as_str() {
         "virtio" => { cmd.args(["-vga", "virtio"]); }
+        "virtio-gl" => {
+            if Path::new("/dev/dri/renderD128").exists() {
+                cmd.args(["-device", "virtio-gpu-gl-pci", "-display", "egl-headless"]);
+            } else {
+                cmd.args(["-device", "virtio-gpu-pci"]);
+            }
+        }
         "qxl" => { cmd.args(["-vga", "qxl"]); }
+        "spice" => {
+            let spice_port = 6100u16 + ((id % 500) as u16);
+            cmd.args([
+                "-vga",
+                "qxl",
+                "-spice",
+                &format!("port={spice_port},addr=127.0.0.1,disable-ticketing=on"),
+            ]);
+        }
         "serial0" => { cmd.args(["-vga", "none"]); }
         _ => { cmd.args(["-vga", "std"]); }
     }
@@ -4294,4 +4318,162 @@ mod tests {
         });
         assert!(err.is_err());
     }
+
+    #[test]
+    fn parses_machine_types_and_validates_bdf() {
+        let sample = "Supported machines are:\nnone empty\npc Standard PC (alias of pc-i440fx-9.2)\npc-i440fx-9.2 Standard PC\nq35 Standard PC (Q35)\npc-q35-9.2 Standard PC (Q35)\npc-q35-8.2 Older Q35\n";
+        let list = parse_qemu_machine_help(sample);
+        assert!(list.contains(&"q35".to_string()));
+        assert!(list.contains(&"pc-q35-9.2".to_string()));
+        assert!(list.contains(&"pc-i440fx-9.2".to_string()));
+        assert_eq!(sanitize_machine_type("pc-q35-9.2;id"), "pc-q35-9.2id");
+        assert!(validate_pci_bdf("0000:01:00.0").is_ok());
+        assert!(validate_pci_bdf("../etc").is_err());
+    }
+}
+
+pub fn sanitize_machine_type(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
+        .take(48)
+        .collect()
+}
+
+pub fn parse_qemu_machine_help(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let Some(tok) = line.split_whitespace().next() else { continue };
+        let keep = tok == "q35"
+            || tok == "pc"
+            || tok.starts_with("pc-q35-")
+            || tok.starts_with("pc-i440fx-");
+        if keep && !out.iter().any(|x: &String| x == tok) {
+            out.push(tok.to_string());
+        }
+    }
+    if out.is_empty() {
+        return vec!["q35".into(), "pc".into(), "pc-q35-9.2".into(), "pc-i440fx-9.2".into()];
+    }
+    out
+}
+
+pub fn list_qemu_machine_types() -> Vec<String> {
+    let out = Command::new("qemu-system-x86_64").args(["-machine", "help"]).output();
+    match out {
+        Ok(o) if o.status.success() => parse_qemu_machine_help(&String::from_utf8_lossy(&o.stdout)),
+        _ => vec!["q35".into(), "pc".into(), "pc-q35-9.2".into(), "pc-i440fx-9.2".into()],
+    }
+}
+
+pub fn validate_pci_bdf(bdf: &str) -> Result<String, String> {
+    let t = bdf.trim();
+    let ok = (10..=12).contains(&t.len())
+        && t.contains(':')
+        && t.contains('.')
+        && t.chars().all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.');
+    if !ok {
+        return Err(format!("Invalid PCI BDF '{t}'"));
+    }
+    Ok(t.to_string())
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SriovDevice {
+    pub bdf: String,
+    pub total_vfs: u32,
+    pub num_vfs: u32,
+    pub driver: String,
+    pub mdev_types: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MdevDevice {
+    pub uuid: String,
+    pub parent: String,
+    pub mdev_type: String,
+}
+
+pub fn list_sriov_devices() -> Vec<SriovDevice> {
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir("/sys/bus/pci/devices") else {
+        return out;
+    };
+    for ent in entries.flatten() {
+        let p = ent.path();
+        let bdf = ent.file_name().to_string_lossy().to_string();
+        let total = fs::read_to_string(p.join("sriov_totalvfs"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        let mdev_dir = p.join("mdev_supported_types");
+        let mdev_types: Vec<String> = fs::read_dir(&mdev_dir)
+            .ok()
+            .map(|rd| {
+                rd.flatten()
+                    .map(|e| e.file_name().to_string_lossy().to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if total == 0 && mdev_types.is_empty() {
+            continue;
+        }
+        let num = fs::read_to_string(p.join("sriov_numvfs"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        let driver = fs::read_link(p.join("driver"))
+            .ok()
+            .and_then(|d| d.file_name().map(|n| n.to_string_lossy().to_string()))
+            .unwrap_or_default();
+        out.push(SriovDevice {
+            bdf,
+            total_vfs: total,
+            num_vfs: num,
+            driver,
+            mdev_types,
+        });
+    }
+    out.sort_by(|a, b| a.bdf.cmp(&b.bdf));
+    out
+}
+
+pub fn list_mdev_devices() -> Vec<MdevDevice> {
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir("/sys/bus/mdev/devices") else {
+        return out;
+    };
+    for ent in entries.flatten() {
+        let uuid = ent.file_name().to_string_lossy().to_string();
+        let target = fs::read_link(ent.path()).ok();
+        let parent = target
+            .as_ref()
+            .and_then(|t| t.parent())
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let mdev_type = fs::read_link(ent.path().join("mdev_type"))
+            .ok()
+            .and_then(|t| t.file_name().map(|n| n.to_string_lossy().to_string()))
+            .unwrap_or_default();
+        out.push(MdevDevice { uuid, parent, mdev_type });
+    }
+    out.sort_by(|a, b| a.uuid.cmp(&b.uuid));
+    out
+}
+
+pub fn set_sriov_numvfs(bdf: &str, numvfs: u32) -> Result<String, String> {
+    let clean = validate_pci_bdf(bdf)?;
+    let dev_dir = Path::new("/sys/bus/pci/devices").join(&clean);
+    let total = fs::read_to_string(dev_dir.join("sriov_totalvfs"))
+        .map_err(|_| format!("SR-IOV not supported on {clean}"))?
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| format!("Invalid sriov_totalvfs on {clean}"))?;
+    if numvfs > total {
+        return Err(format!("Requested {numvfs} VFs exceeds sriov_totalvfs ({total}) on {clean}"));
+    }
+    fs::write(dev_dir.join("sriov_numvfs"), format!("{numvfs}\n"))
+        .map_err(|e| format!("Failed setting sriov_numvfs on {clean}: {e}"))?;
+    Ok(format!("Set SR-IOV VFs on {clean} to {numvfs}/{total}"))
 }

@@ -498,6 +498,17 @@ export async function handleNodeSubmit(e, formId, ctx) {
       return true;
       return true;
     }
+    if (e.target.classList?.contains("sriov-form")) {
+      e.preventDefault();
+      const bdf = e.target.dataset.sriovBdf;
+      const numvfs = Number(new FormData(e.target).get("numvfs") || 0);
+      try {
+        const r = await api("/node/sriov", "POST", { bdf, numvfs });
+        flash(r.message || `Updated SR-IOV on ${bdf}.`);
+        await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return true;
+    }
     if (formId === "peer-proxy-form") {
       e.preventDefault();
       const form = e.target;

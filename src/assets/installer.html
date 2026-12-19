@@ -567,13 +567,24 @@
           <input id="opt-minfree" class="opt-lvm-row" type="number" min="0" placeholder="Auto (12.5% / max 16)" />
           <label for="opt-maxvz" class="opt-lvm-row">maxvz (GiB):</label>
           <input id="opt-maxvz" class="opt-lvm-row" type="number" min="0" placeholder="Auto (remaining free)" />
-          <label for="opt-compress" class="opt-btrfs-row" hidden>compress:</label>
-          <select id="opt-compress" class="opt-btrfs-row" hidden>
+          <label for="opt-compress" class="opt-btrfs-row opt-zfs-row" hidden>compress:</label>
+          <select id="opt-compress" class="opt-btrfs-row opt-zfs-row" hidden>
             <option value="off">off</option>
+            <option value="lz4">lz4</option>
             <option value="zstd" selected>zstd</option>
             <option value="lzo">lzo</option>
             <option value="zlib">zlib</option>
+            <option value="gzip">gzip</option>
+            <option value="on">on</option>
           </select>
+          <label for="opt-ashift" class="opt-zfs-row" hidden>ashift:</label>
+          <select id="opt-ashift" class="opt-zfs-row" hidden>
+            <option value="9">9 (512B)</option>
+            <option value="12" selected>12 (4K)</option>
+            <option value="13">13 (8K)</option>
+          </select>
+          <label for="opt-arc-max" class="opt-zfs-row" hidden>ARC max (MiB):</label>
+          <input id="opt-arc-max" class="opt-zfs-row" type="number" min="0" placeholder="0 (auto)" hidden />
         </div>
         <div class="hint" id="opt-note" style="margin-top:10px;"></div>
       </div>
@@ -638,6 +649,8 @@
         minfreeGb: null,
         maxvzGb: 0,
         compress: "off",
+        ashift: 12,
+        arcMaxMb: 0,
         netMode: "static",
         installing: false,
         uefi: false,
@@ -647,7 +660,11 @@
 
       const isLvmFs = (fs) => fs === "ext4-lvm" || fs === "xfs-lvm";
       const isBtrfsFs = (fs) => fs.startsWith("btrfs");
-      const minDisksForFs = (fs) => (fs === "btrfs-raid10" ? 4 : (fs === "btrfs-raid0" || fs === "btrfs-raid1" ? 2 : 1));
+      const isZfsFs = (fs) => fs.startsWith("zfs");
+      const minDisksForFs = (fs) => ({
+        "btrfs-raid0": 2, "btrfs-raid1": 2, "btrfs-raid10": 4,
+        "zfs-raid0": 2, "zfs-raid1": 2, "zfs-raidz1": 3, "zfs-raid10": 4, "zfs-raidz2": 4, "zfs-raidz3": 5,
+      }[fs] || 1);
       const fsLabel = (fs) => ({
         "ext4-lvm": "ext4 (LVM-Thin)",
         "xfs-lvm": "xfs (LVM-Thin)",
@@ -656,6 +673,13 @@
         "btrfs-raid0": "btrfs (RAID0)",
         "btrfs-raid1": "btrfs (RAID1)",
         "btrfs-raid10": "btrfs (RAID10)",
+        "zfs": "zfs (Single)",
+        "zfs-raid0": "zfs (RAID0)",
+        "zfs-raid1": "zfs (RAID1)",
+        "zfs-raid10": "zfs (RAID10)",
+        "zfs-raidz1": "zfs (RAIDZ-1)",
+        "zfs-raidz2": "zfs (RAIDZ-2)",
+        "zfs-raidz3": "zfs (RAIDZ-3)",
       }[fs] || fs);
 
       function initLocations(tzList = null) {
@@ -685,14 +709,18 @@
         const fs = $("#opt-fs").value;
         const lvm = isLvmFs(fs);
         const br = isBtrfsFs(fs);
-        document.querySelectorAll(".opt-swap-row").forEach((el) => { el.hidden = br; });
+        const zf = isZfsFs(fs);
+        document.querySelectorAll(".opt-swap-row").forEach((el) => { el.hidden = br || zf; });
         document.querySelectorAll(".opt-lvm-row").forEach((el) => { el.hidden = !lvm; });
-        document.querySelectorAll(".opt-btrfs-row").forEach((el) => { el.hidden = !br; });
+        document.querySelectorAll(".opt-btrfs-row").forEach((el) => { el.hidden = !br && !zf; });
+        document.querySelectorAll(".opt-zfs-row").forEach((el) => { el.hidden = !zf; });
         $("#opt-note").textContent = lvm
           ? "Creates VG 'cerove' with root LV, swap LV, and thin pool 'data' registered as local-lvm. minfree stays unallocated in VG."
           : br
             ? "Btrfs root with optional compression. RAID0/RAID1 require 2+ disks; RAID10 requires 4+ disks."
-            : "Simple ext4 root partition with optional swap (no LVM-Thin).";
+            : zf
+              ? "ZFS root 'rpool' (GRUB-compatible) with rpool/data registered as local-zfs, ashift, compression, and optional arc_max."
+              : "Simple ext4 root partition with optional swap (no LVM-Thin).";
       }
 
       function populateFsSelect() {
@@ -705,12 +733,13 @@
           ["btrfs-raid0", "btrfs (RAID0, 2+ disks)", Boolean(c.btrfs)],
           ["btrfs-raid1", "btrfs (RAID1, 2+ disks)", Boolean(c.btrfs)],
           ["btrfs-raid10", "btrfs (RAID10, 4+ disks)", Boolean(c.btrfs)],
-          ["zfs-raid0", "zfs (RAID0) — unavailable on this ISO", false],
-          ["zfs-raid1", "zfs (RAID1) — unavailable on this ISO", false],
-          ["zfs-raid10", "zfs (RAID10) — unavailable on this ISO", false],
-          ["zfs-raidz1", "zfs (RAIDZ-1) — unavailable on this ISO", false],
-          ["zfs-raidz2", "zfs (RAIDZ-2) — unavailable on this ISO", false],
-          ["zfs-raidz3", "zfs (RAIDZ-3) — unavailable on this ISO", false],
+          ["zfs", "zfs (Single)", Boolean(c.zfs)],
+          ["zfs-raid0", "zfs (RAID0, 2+ disks)", Boolean(c.zfs)],
+          ["zfs-raid1", "zfs (RAID1, 2+ disks)", Boolean(c.zfs)],
+          ["zfs-raid10", "zfs (RAID10, 4+ even disks)", Boolean(c.zfs)],
+          ["zfs-raidz1", "zfs (RAIDZ-1, 3+ disks)", Boolean(c.zfs)],
+          ["zfs-raidz2", "zfs (RAIDZ-2, 4+ disks)", Boolean(c.zfs)],
+          ["zfs-raidz3", "zfs (RAIDZ-3, 5+ disks)", Boolean(c.zfs)],
         ];
         $("#opt-fs").innerHTML = opts
           .map(([v, label, ok]) => `<option value="${v}" ${ok ? "" : "disabled"}>${label}</option>`)
@@ -730,6 +759,10 @@
           if (state.maxvzGb > 0) parts.push(`maxvz ${state.maxvzGb} GiB`);
         } else if (isBtrfsFs(state.fsType)) {
           if (state.compress && state.compress !== "off") parts.push(`compress=${state.compress}`);
+        } else if (isZfsFs(state.fsType)) {
+          parts.push(`ashift=${state.ashift}`);
+          if (state.compress && state.compress !== "off") parts.push(`compress=${state.compress}`);
+          if (state.arcMaxMb > 0) parts.push(`arc_max=${state.arcMaxMb}MiB`);
         } else {
           parts.push(state.swapsizeGb === null ? "swap auto" : `swap ${state.swapsizeGb} GiB`);
         }
@@ -896,7 +929,9 @@
         $("#opt-maxroot").value = state.maxrootGb > 0 ? String(state.maxrootGb) : "";
         $("#opt-minfree").value = state.minfreeGb !== null ? String(state.minfreeGb) : "";
         $("#opt-maxvz").value = state.maxvzGb > 0 ? String(state.maxvzGb) : "";
-        $("#opt-compress").value = state.compress && state.compress !== "off" ? state.compress : "zstd";
+        $("#opt-compress").value = state.compress && state.compress !== "off" ? state.compress : "lz4";
+        $("#opt-ashift").value = String(state.ashift || 12);
+        $("#opt-arc-max").value = state.arcMaxMb > 0 ? String(state.arcMaxMb) : "";
         $("#opts-modal").showModal();
       });
       $("#opt-fs").addEventListener("change", syncOptsVisibility);
@@ -911,7 +946,9 @@
         const mfRaw = $("#opt-minfree").value.trim();
         state.minfreeGb = mfRaw === "" ? null : Math.max(0, parseInt(mfRaw, 10) || 0);
         state.maxvzGb = Math.max(0, parseInt($("#opt-maxvz").value || "0", 10) || 0);
-        state.compress = isBtrfsFs(state.fsType) ? ($("#opt-compress").value || "off") : "off";
+        state.compress = (isBtrfsFs(state.fsType) || isZfsFs(state.fsType)) ? ($("#opt-compress").value || "off") : "off";
+        state.ashift = parseInt($("#opt-ashift").value || "12", 10) || 12;
+        state.arcMaxMb = Math.max(0, parseInt($("#opt-arc-max").value || "0", 10) || 0);
         const need = minDisksForFs(state.fsType);
         if (need === 1 && state.selectedDisks.length > 1) state.selectedDisks = [state.selectedDisks[0]];
         renderDisks();
@@ -1017,6 +1054,8 @@
             minfree_gb: state.minfreeGb,
             maxvz_gb: state.maxvzGb || null,
             compress: state.compress,
+            ashift: state.ashift,
+            arc_max_mb: state.arcMaxMb || null,
             country: $("#loc-country").value,
             timezone: $("#loc-tz").value,
             keyboard: $("#loc-kbd").value,

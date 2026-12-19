@@ -146,10 +146,23 @@ async function refreshAll(silent = false) {
       }
     }
     if (!state.dcOptions) lazy.push(api("/datacenter/options").then((r) => { state.dcOptions = r.data || state.dcOptions; }).catch(() => {}));
+    if (!state.machineTypes) {
+      lazy.push(api("/vms/machine-types").then((r) => {
+        state.machineTypes = r.data || ["q35", "pc", "pc-q35-9.2", "pc-i440fx-9.2"];
+        const sel = $("#vm-machine");
+        if (sel && Array.isArray(state.machineTypes) && state.machineTypes.length) {
+          const cur = sel.value || "q35";
+          sel.innerHTML = state.machineTypes.map((m) => `<option value="${esc(m)}" ${m === cur ? "selected" : ""}>${esc(m)}</option>`).join("");
+        }
+      }).catch(() => {}));
+    }
     if (sc === "datacenter" && tb === "options") lazy.push(api("/datacenter/options").then((r) => { state.dcOptions = r.data || state.dcOptions; }).catch(() => {}));
     if (sc === "node" && tb === "options") {
       lazy.push(api("/node/system-info").then((r) => { state.sysInfo = r.data || state.sysInfo; }).catch(() => {}));
       lazy.push(api("/node/ksm").then((r) => { state.ksm = r.data || null; }).catch(() => {}));
+    }
+    if (sc === "node" && tb === "pci") {
+      lazy.push(api("/node/sriov").then((r) => { state.sriov = r.data || { sriov: [], mdev: [] }; }).catch(() => {}));
     }
     if ((sc === "vm" || sc === "ct" || sc === "storage") && tb === "permissions") {
       lazy.push(api("/acls").then((r) => { state.acls = r.data || []; }).catch(() => {}));
