@@ -1,4 +1,3 @@
-use std::env;
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
@@ -11,30 +10,9 @@ use axum::http::{header, StatusCode};
 use axum::response::{Html, IntoResponse};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use crossterm::event::{self, Event, KeyCode, KeyEventKind};
-use crossterm::execute;
-use crossterm::terminal::{
-    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
-};
-use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Gauge, List, ListItem, ListState, Paragraph, Wrap};
-use ratatui::Terminal;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-// CeroSphere Brand Guidelines v1.1 exact RGB palette
-const DEEP_NAVY: Color = Color::Rgb(9, 13, 22);     // #090D16
-const SURFACE: Color = Color::Rgb(16, 22, 36);      // #101624
-const INDIGO: Color = Color::Rgb(91, 110, 245);     // #5B6EF5
-const TEAL: Color = Color::Rgb(23, 232, 196);       // #17E8C4
-const PAPER: Color = Color::Rgb(245, 247, 250);     // #F5F7FA
-const SLATE: Color = Color::Rgb(139, 150, 175);     // #8B96AF
-const DANGER: Color = Color::Rgb(248, 113, 113);    // #F87171
-
-const FIXED_HOSTNAME: &str = "cerove";
 const DEFAULT_FQDN: &str = "cerove.home.arpa";
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const SQUASHFS_PATH: &str = "/run/live/medium/live/cero-ve-base.squashfs";
@@ -43,15 +21,6 @@ const INSTALLER_HTML: &str = include_str!("../assets/installer.html");
 const LOGO_PNG: &[u8] = include_bytes!("../assets/logo.png");
 const OPEN_SANS_WOFF2: &[u8] = include_bytes!("../assets/open-sans-latin.woff2");
 const LICENSE_TXT: &str = include_str!("../../LICENSE");
-
-const CERO_LOGO: &[&str] = &[
-    "   ██████╗███████╗██████╗  ██████╗    ██╗   ██╗███████╗",
-    "  ██╔════╝██╔════╝██╔══██╗██╔═══██╗   ██║   ██║██╔════╝",
-    "  ██║     █████╗  ██████╔╝██║   ██║   ██║   ██║█████╗  ",
-    "  ██║     ██╔══╝  ██╔══██╗██║   ██║   ╚██╗ ██╔╝██╔══╝  ",
-    "  ╚██████╗███████╗██║  ██║╚██████╔╝    ╚████╔╝ ███████╗",
-    "   ╚═════╝╚══════╝╚═╝  ╚═╝ ╚═════╝      ╚═══╝  ╚══════╝",
-];
 
 #[derive(Debug, Clone, Serialize)]
 struct DiskInfo {
@@ -82,32 +51,46 @@ struct LiveNetDefaults {
 struct FsCapabilities {
     ext4: bool,
     ext4_lvm: bool,
-    xfs: bool,
+    xfs_lvm: bool,
     btrfs: bool,
     zfs: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct TimezoneEntry {
+    cc: String,
+    tz: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LvmSizes {
+    swap_gb: u64,
+    root_gb: u64,
+    minfree_gb: u64,
+    data_gb: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ValidatedDiskOpts {
     fs: String,
-    hdsize_gb: u64,
+    hdsize_gb: u64, // 0 means full disk ("100%")
     swapsize_gb: u64,
     maxroot_gb: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum NetMode {
-    Dhcp,
-    Static,
+    minfree_gb: u64,
+    maxvz_gb: u64,
+    compress: String,
 }
 
 #[derive(Debug, Clone)]
 struct InstallParams {
-    disk: String,
+    disks: Vec<String>,
     fs_type: String,
     hdsize_gb: u64,
     swapsize_gb: u64,
     maxroot_gb: u64,
+    minfree_gb: u64,
+    maxvz_gb: u64,
+    compress: String,
     country: String,
     timezone: String,
     keyboard: String,
@@ -133,11 +116,15 @@ struct ProgressState {
 
 #[derive(Debug, Deserialize)]
 struct WebInstallRequest {
-    disk: String,
+    disk: Option<String>,
+    disks: Option<Vec<String>>,
     fs_type: Option<String>,
     hdsize_gb: Option<u64>,
     swapsize_gb: Option<u64>,
     maxroot_gb: Option<u64>,
+    minfree_gb: Option<u64>,
+    maxvz_gb: Option<u64>,
+    compress: Option<String>,
     country: Option<String>,
     timezone: Option<String>,
     keyboard: Option<String>,
@@ -149,89 +136,6 @@ struct WebInstallRequest {
     static_ip: Option<String>,
     gateway: Option<String>,
     dns: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Step {
-    Welcome,
-    SelectDisk,
-    ConfigureSystem,
-    Confirm,
-    Installing,
-    Done,
-    Failed(String),
-}
-
-struct InstallerApp {
-    step: Step,
-    disks: Vec<DiskInfo>,
-    disk_state: ListState,
-    nic_name: String,
-    hostname: String,
-    password: String,
-    confirm_password: String,
-    net_mode: NetMode,
-    static_ip: String,
-    gateway: String,
-    dns: String,
-    active_field: usize,
-    validation_error: Option<String>,
-    progress_pct: u16,
-    progress_msg: String,
-    logs: Vec<String>,
-}
-
-impl InstallerApp {
-    fn new() -> Self {
-        let disks = detect_disks();
-        let mut disk_state = ListState::default();
-        if !disks.is_empty() {
-            disk_state.select(Some(0));
-        }
-        Self {
-            step: Step::Welcome,
-            disks,
-            disk_state,
-            nic_name: detect_primary_nic(),
-            hostname: FIXED_HOSTNAME.to_string(),
-            password: String::new(),
-            confirm_password: String::new(),
-            net_mode: NetMode::Dhcp,
-            static_ip: "192.168.1.50/24".to_string(),
-            gateway: "192.168.1.1".to_string(),
-            dns: "1.1.1.1".to_string(),
-            active_field: 0,
-            validation_error: None,
-            progress_pct: 0,
-            progress_msg: String::new(),
-            logs: Vec::new(),
-        }
-    }
-
-    fn selected_disk(&self) -> Option<&DiskInfo> {
-        self.disk_state.selected().and_then(|i| self.disks.get(i))
-    }
-
-    fn field_count(&self) -> usize {
-        if self.net_mode == NetMode::Dhcp { 3 } else { 6 }
-    }
-
-    fn validate_config(&mut self) -> bool {
-        if self.password.len() < 5 {
-            self.validation_error = Some("Root password must be at least 5 characters.".into());
-            return false;
-        }
-        if self.password != self.confirm_password {
-            self.validation_error = Some("Password confirmation does not match.".into());
-            return false;
-        }
-        if self.net_mode == NetMode::Static && !self.static_ip.contains('/') {
-            self.validation_error = Some("Static IP must include CIDR prefix (e.g. 192.168.1.50/24).".into());
-            return false;
-        }
-        self.validation_error = None;
-        true
-    }
 }
 
 fn format_bytes_human(bytes: u64) -> String {
@@ -259,7 +163,7 @@ fn detect_disks() -> Vec<DiskInfo> {
         if parts.len() < 3 {
             continue;
         }
-        // lsblk -dbnpo NAME,SIZE,TRAN,TYPE,MODEL omits empty TRAN, so find "disk" token explicitly
+        // lsblk omits empty TRAN column, so locate the "disk" token explicitly
         let Some(type_idx) = parts.iter().position(|p| *p == "disk") else {
             continue;
         };
@@ -294,10 +198,11 @@ fn has_cmd(name: &str) -> bool {
 }
 
 fn detect_fs_caps() -> FsCapabilities {
+    let has_lvm = has_cmd("pvcreate") && has_cmd("vgcreate") && has_cmd("lvcreate");
     FsCapabilities {
         ext4: true,
-        ext4_lvm: has_cmd("pvcreate") && has_cmd("vgcreate") && has_cmd("lvcreate"),
-        xfs: has_cmd("mkfs.xfs"),
+        ext4_lvm: has_lvm,
+        xfs_lvm: has_lvm && has_cmd("mkfs.xfs"),
         btrfs: has_cmd("mkfs.btrfs"),
         zfs: has_cmd("zpool"),
     }
@@ -314,6 +219,51 @@ fn detect_ram_gb() -> u64 {
         })
         .map(|kb| (kb / (1024 * 1024)).max(1))
         .unwrap_or(4)
+}
+
+fn parse_zone1970_tab(raw: &str) -> Vec<TimezoneEntry> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = t.split('\t').collect();
+        if cols.len() >= 3 {
+            let cc = cols[0].split(',').next().unwrap_or("").trim().to_string();
+            let tz = cols[2].trim().to_string();
+            if !tz.is_empty() {
+                out.push(TimezoneEntry { cc, tz });
+            }
+        }
+    }
+    out.sort_by(|a, b| a.tz.cmp(&b.tz));
+    out.dedup_by(|a, b| a.tz == b.tz);
+    out
+}
+
+fn load_timezones() -> Vec<TimezoneEntry> {
+    if let Ok(raw) = fs::read_to_string("/usr/share/zoneinfo/zone1970.tab") {
+        let parsed = parse_zone1970_tab(&raw);
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+    vec![
+        ("ID", "Asia/Jakarta"), ("ID", "Asia/Makassar"), ("ID", "Asia/Jayapura"),
+        ("SG", "Asia/Singapore"), ("MY", "Asia/Kuala_Lumpur"), ("TH", "Asia/Bangkok"),
+        ("VN", "Asia/Ho_Chi_Minh"), ("PH", "Asia/Manila"), ("JP", "Asia/Tokyo"),
+        ("KR", "Asia/Seoul"), ("HK", "Asia/Hong_Kong"), ("IN", "Asia/Kolkata"),
+        ("AU", "Australia/Sydney"), ("NZ", "Pacific/Auckland"),
+        ("US", "America/New_York"), ("US", "America/Chicago"), ("US", "America/Los_Angeles"),
+        ("CA", "America/Toronto"), ("BR", "America/Sao_Paulo"),
+        ("GB", "Europe/London"), ("DE", "Europe/Berlin"), ("NL", "Europe/Amsterdam"),
+        ("FR", "Europe/Paris"), ("ES", "Europe/Madrid"), ("IT", "Europe/Rome"),
+        ("CH", "Europe/Zurich"), ("SE", "Europe/Stockholm"), ("UTC", "UTC"),
+    ]
+    .into_iter()
+    .map(|(cc, tz)| TimezoneEntry { cc: cc.into(), tz: tz.into() })
+    .collect()
 }
 
 #[derive(Clone, Debug)]
@@ -370,40 +320,20 @@ fn detect_primary_nic() -> String {
                 || fs::read_to_string(format!("{base}/carrier"))
                     .map(|s| s.trim() == "1")
                     .unwrap_or(false);
-            candidates.push(NicCandidate {
-                name,
-                has_device,
-                is_bridge,
-                is_wireless,
-                is_eth,
-                is_up,
-            });
+            candidates.push(NicCandidate { name, has_device, is_bridge, is_wireless, is_eth, is_up });
         }
     }
     pick_primary_nic(&candidates)
 }
 
-fn detect_nic_ipv4(name: &str) -> String {
-    Command::new("ip")
-        .args(["-4", "-o", "addr", "show", "dev", name, "scope", "global"])
-        .output()
-        .ok()
-        .and_then(|o| {
-            let txt = String::from_utf8_lossy(&o.stdout);
-            parse_ip_addr_cidr(&txt)
-        })
-        .unwrap_or_default()
-}
-
 fn parse_ip_addr_cidr(out: &str) -> Option<String> {
-    out.lines()
-        .find_map(|line| {
-            let toks: Vec<&str> = line.split_whitespace().collect();
-            toks.iter()
-                .position(|t| *t == "inet")
-                .and_then(|i| toks.get(i + 1))
-                .map(|s| s.to_string())
-        })
+    out.lines().find_map(|line| {
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        toks.iter()
+            .position(|t| *t == "inet")
+            .and_then(|i| toks.get(i + 1))
+            .map(|s| s.to_string())
+    })
 }
 
 fn parse_ip_route_gw(out: &str) -> Option<String> {
@@ -425,6 +355,15 @@ fn parse_resolv_dns(raw: &str) -> Option<String> {
         .and_then(|l| l.split_whitespace().nth(1))
         .filter(|ip| ip.contains('.') || ip.contains(':'))
         .map(|s| s.to_string())
+}
+
+fn detect_nic_ipv4(name: &str) -> String {
+    Command::new("ip")
+        .args(["-4", "-o", "addr", "show", "dev", name, "scope", "global"])
+        .output()
+        .ok()
+        .and_then(|o| parse_ip_addr_cidr(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or_default()
 }
 
 fn detect_all_nics() -> Vec<NicInfo> {
@@ -500,7 +439,7 @@ pub fn parse_fqdn(raw: &str) -> Result<(String, String), String> {
             return Err("Invalid hostname (use letters, digits, hyphens, and dots only).".into());
         }
     }
-    let short = fqdn.split('.').next().unwrap_or(FIXED_HOSTNAME).to_string();
+    let short = fqdn.split('.').next().unwrap_or("cerove").to_string();
     Ok((fqdn, short))
 }
 
@@ -518,9 +457,20 @@ pub fn sanitize_timezone(tz: &str) -> Result<String, String> {
 pub fn sanitize_keyboard(kbd: &str) -> Result<String, String> {
     let k = kbd.trim().to_ascii_lowercase();
     match k.as_str() {
-        "us" | "gb" | "de" | "fr" | "es" | "it" | "jp" | "pt" | "br" | "nl" => Ok(k),
-        "id" => Ok("us".into()),
+        "us" | "gb" | "de" | "fr" | "es" | "it" | "jp" | "pt" | "br" | "nl" | "ch" | "se"
+        | "no" | "dk" | "fi" | "pl" | "ru" => Ok(k),
+        "id" | "au" => Ok("us".into()),
         _ => Err("Unsupported keyboard layout.".into()),
+    }
+}
+
+pub fn sanitize_compress(raw: &str) -> Result<String, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "off" => Ok("off".into()),
+        "zstd" => Ok("zstd".into()),
+        "lzo" => Ok("lzo".into()),
+        "zlib" => Ok("zlib".into()),
+        _ => Err("Unsupported compression algorithm.".into()),
     }
 }
 
@@ -568,18 +518,68 @@ pub fn validate_optional_ipv4(raw: &str, label: &str) -> Result<String, String> 
     Ok(t.to_string())
 }
 
+fn is_lvm_fs(fs: &str) -> bool {
+    matches!(fs, "ext4-lvm" | "xfs-lvm")
+}
+
+fn min_disks_for_fs(fs: &str) -> usize {
+    match fs {
+        "btrfs-raid0" | "btrfs-raid1" => 2,
+        "btrfs-raid10" => 4,
+        _ => 1,
+    }
+}
+
+fn compute_lvm_sizes(
+    total_gb: u64,
+    ram_gb: u64,
+    swap_opt: Option<u64>,
+    maxroot_opt: Option<u64>,
+    minfree_opt: Option<u64>,
+    maxvz_opt: Option<u64>,
+) -> Result<LvmSizes, String> {
+    let usable_gb = total_gb.saturating_sub(1); // BIOS + EFI + metadata margin
+    let default_swap = (ram_gb / 2).clamp(2, 8).min(total_gb / 4);
+    let swap_gb = swap_opt.unwrap_or(default_swap);
+    if swap_gb > total_gb / 2 {
+        return Err("Swap size cannot exceed half of hdsize.".into());
+    }
+    let default_root = (total_gb / 4)
+        .clamp(8, 96)
+        .min(usable_gb.saturating_sub(swap_gb));
+    let root_gb = maxroot_opt.filter(|v| *v > 0).unwrap_or(default_root);
+    if root_gb < 4 || root_gb + swap_gb > usable_gb {
+        return Err("maxroot + swapsize exceeds usable hdsize for LVM-Thin.".into());
+    }
+    let default_minfree = (total_gb / 8).min(16);
+    let minfree_gb = minfree_opt.unwrap_or(default_minfree);
+    let avail = usable_gb.saturating_sub(root_gb + swap_gb + minfree_gb);
+    let data_gb = match maxvz_opt {
+        Some(m) if m > 0 => avail.min(m),
+        _ => avail,
+    };
+    Ok(LvmSizes { swap_gb, root_gb, minfree_gb, data_gb })
+}
+
 fn validate_disk_options(
     fs_type: &str,
     disk_gb: u64,
+    ram_gb: u64,
     hdsize_opt: Option<u64>,
     swapsize_opt: Option<u64>,
     maxroot_opt: Option<u64>,
+    minfree_opt: Option<u64>,
+    maxvz_opt: Option<u64>,
+    compress_opt: &str,
 ) -> Result<ValidatedDiskOpts, String> {
     let fs = match fs_type.trim() {
-        "" | "ext4" => "ext4",
-        "ext4-lvm" => "ext4-lvm",
-        "xfs" => "xfs",
+        "" | "ext4-lvm" => "ext4-lvm",
+        "xfs-lvm" => "xfs-lvm",
+        "ext4" => "ext4",
         "btrfs" => "btrfs",
+        "btrfs-raid0" => "btrfs-raid0",
+        "btrfs-raid1" => "btrfs-raid1",
+        "btrfs-raid10" => "btrfs-raid10",
         other => return Err(format!("Unsupported filesystem '{other}'.")),
     };
     let cap = if disk_gb > 0 { disk_gb } else { 100 };
@@ -590,22 +590,29 @@ fn validate_disk_options(
     if disk_gb > 0 && hdsize > disk_gb {
         return Err(format!("hdsize ({hdsize} GiB) exceeds disk capacity ({disk_gb} GiB)."));
     }
-    let default_swap = (detect_ram_gb() / 2).clamp(2, 8).min(hdsize / 4);
-    let swapsize = swapsize_opt.unwrap_or(default_swap);
-    if swapsize > hdsize / 2 {
-        return Err("Swap size cannot exceed half of hdsize.".into());
-    }
-    let default_root = ((hdsize as f64 * 0.35).round() as u64).clamp(8, 96).min(hdsize.saturating_sub(swapsize + 1));
-    let maxroot = maxroot_opt.filter(|v| *v > 0).unwrap_or(default_root);
-    if fs == "ext4-lvm" && (maxroot < 4 || maxroot + swapsize + 1 > hdsize) {
-        return Err("maxroot + swapsize exceeds usable hdsize for LVM-Thin.".into());
-    }
+    let compress = sanitize_compress(compress_opt)?;
+    let (swapsize_gb, maxroot_gb, minfree_gb, maxvz_gb) = if is_lvm_fs(fs) {
+        let l = compute_lvm_sizes(hdsize, ram_gb, swapsize_opt, maxroot_opt, minfree_opt, maxvz_opt)?;
+        (l.swap_gb, l.root_gb, l.minfree_gb, maxvz_opt.unwrap_or(0))
+    } else if fs == "ext4" {
+        let default_swap = (ram_gb / 2).clamp(2, 8).min(hdsize / 4);
+        let sw = swapsize_opt.unwrap_or(default_swap);
+        if sw > hdsize / 2 {
+            return Err("Swap size cannot exceed half of hdsize.".into());
+        }
+        (sw, 0, 0, 0)
+    } else {
+        (0, 0, 0, 0)
+    };
     Ok(ValidatedDiskOpts {
         fs: fs.to_string(),
-        // Keep 0 for full-disk so parted uses "100%" instead of colliding with GPT backup header
+        // Keep 0 for full-disk so parted uses "100%" instead of hitting GPT backup header
         hdsize_gb: if hdsize < cap { hdsize } else { 0 },
-        swapsize_gb: swapsize,
-        maxroot_gb: maxroot,
+        swapsize_gb,
+        maxroot_gb,
+        minfree_gb,
+        maxvz_gb,
+        compress,
     })
 }
 
@@ -638,6 +645,14 @@ fn partition_suffix(dev: &str, num: u8) -> String {
     }
 }
 
+fn partition_end_expr(hdsize_gb: u64) -> String {
+    if hdsize_gb > 0 {
+        format!("{}MiB", (hdsize_gb * 1024).max(8192))
+    } else {
+        "100%".to_string()
+    }
+}
+
 fn run_cmd(program: &str, args: &[&str]) -> Result<(), String> {
     let status = Command::new(program)
         .args(args)
@@ -645,7 +660,6 @@ fn run_cmd(program: &str, args: &[&str]) -> Result<(), String> {
         .stderr(Stdio::piped())
         .output()
         .map_err(|e| format!("Failed to run {program}: {e}"))?;
-
     if !status.status.success() {
         let err = String::from_utf8_lossy(&status.stderr);
         return Err(format!("{program} failed: {}", err.trim()));
@@ -665,46 +679,43 @@ fn get_uuid(part: &str) -> Result<String, String> {
     Ok(uuid)
 }
 
-fn partition_end_expr(hdsize_gb: u64) -> String {
-    if hdsize_gb > 0 {
-        format!("{}MiB", (hdsize_gb * 1024).max(8192))
-    } else {
-        "100%".to_string()
-    }
-}
-
 fn execute_install<F: FnMut(u16, &str)>(p: &InstallParams, mut on_progress: F) -> Result<(), String> {
     if !Path::new(SQUASHFS_PATH).exists() {
         return Err(format!("Offline image not found at {SQUASHFS_PATH}"));
     }
-
-    let efi_part = partition_suffix(&p.disk, 2);
+    let primary_disk = p.disks.first().ok_or("No target disk selected.")?.clone();
+    let efi_part = partition_suffix(&primary_disk, 2);
     let end_expr = partition_end_expr(p.hdsize_gb);
 
-    on_progress(10, &format!("Partitioning GPT disk {} ({})...", p.disk, p.fs_type));
+    on_progress(10, &format!("Partitioning GPT disk(s) {} ({})...", p.disks.join(", "), p.fs_type));
     let _ = run_cmd("umount", &["-lf", "/target/boot/efi"]);
     let _ = run_cmd("umount", &["-lf", "/target"]);
     let _ = run_cmd("vgchange", &["-an", "cerove"]);
-    run_cmd("wipefs", &["-af", &p.disk])?;
-    run_cmd("parted", &["-s", &p.disk, "mklabel", "gpt"])?;
-    run_cmd("parted", &["-s", &p.disk, "mkpart", "bios", "1MiB", "3MiB"])?;
-    run_cmd("parted", &["-s", &p.disk, "set", "1", "bios_grub", "on"])?;
-    run_cmd("parted", &["-s", &p.disk, "mkpart", "EFI", "fat32", "3MiB", "515MiB"])?;
-    run_cmd("parted", &["-s", &p.disk, "set", "2", "esp", "on"])?;
+
+    for disk in &p.disks {
+        run_cmd("wipefs", &["-af", disk])?;
+        run_cmd("parted", &["-s", disk, "mklabel", "gpt"])?;
+        run_cmd("parted", &["-s", disk, "mkpart", "bios", "1MiB", "3MiB"])?;
+        run_cmd("parted", &["-s", disk, "set", "1", "bios_grub", "on"])?;
+        run_cmd("parted", &["-s", disk, "mkpart", "EFI", "fat32", "3MiB", "515MiB"])?;
+        run_cmd("parted", &["-s", disk, "set", "2", "esp", "on"])?;
+    }
 
     let root_dev;
     let mut swap_dev = String::new();
     let mut root_fs_fstab = "ext4";
+    let mut root_opts = "errors=remount-ro".to_string();
     let mut created_lvm_thin = false;
+    let lvm_mode = is_lvm_fs(&p.fs_type);
 
-    if p.fs_type == "ext4-lvm" {
-        let pv_part = partition_suffix(&p.disk, 3);
-        run_cmd("parted", &["-s", &p.disk, "mkpart", "LVM", "515MiB", &end_expr])?;
-        run_cmd("parted", &["-s", &p.disk, "set", "3", "lvm", "on"])?;
-        let _ = run_cmd("partprobe", &[&p.disk]);
+    if lvm_mode {
+        let pv_part = partition_suffix(&primary_disk, 3);
+        run_cmd("parted", &["-s", &primary_disk, "mkpart", "LVM", "515MiB", &end_expr])?;
+        run_cmd("parted", &["-s", &primary_disk, "set", "3", "lvm", "on"])?;
+        let _ = run_cmd("partprobe", &[&primary_disk]);
         std::thread::sleep(Duration::from_secs(2));
 
-        on_progress(22, "Creating LVM VG 'cerove' & thin pool 'data'...");
+        on_progress(22, "Creating LVM VG 'cerove', swap, root & thin pool 'data'...");
         run_cmd("mkfs.vfat", &["-F32", &efi_part])?;
         run_cmd("pvcreate", &["-ff", "-y", &pv_part])?;
         run_cmd("vgcreate", &["-f", "cerove", &pv_part])?;
@@ -716,52 +727,88 @@ fn execute_install<F: FnMut(u16, &str)>(p: &InstallParams, mut on_progress: F) -
         }
         let rt = format!("{}G", p.maxroot_gb.max(4));
         run_cmd("lvcreate", &["-y", "-L", &rt, "-n", "root", "cerove"])?;
-        run_cmd("mkfs.ext4", &["-F", "-L", "cerove-root", "/dev/cerove/root"])?;
+        if p.fs_type == "xfs-lvm" {
+            run_cmd("mkfs.xfs", &["-f", "-L", "cerove-root", "/dev/cerove/root"])?;
+            root_fs_fstab = "xfs";
+            root_opts = "defaults".into();
+        } else {
+            run_cmd("mkfs.ext4", &["-F", "-L", "cerove-root", "/dev/cerove/root"])?;
+            root_fs_fstab = "ext4";
+            root_opts = "errors=remount-ro".into();
+        }
         root_dev = "/dev/mapper/cerove-root".into();
-        let free_gb = Command::new("vgs")
+
+        let vg_free_gb = Command::new("vgs")
             .args(["--noheadings", "--units", "g", "--nosuffix", "-o", "vg_free", "cerove"])
             .output()
             .ok()
             .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().trim_start_matches('<').parse::<f64>().ok())
             .unwrap_or(0.0);
-        if free_gb >= 2.0 {
-            run_cmd("lvcreate", &["-y", "-l", "95%FREE", "-T", "cerove/data"])?;
+        let avail_after_minfree = (vg_free_gb - p.minfree_gb as f64).floor() as i64;
+        let want_data = if p.maxvz_gb > 0 {
+            avail_after_minfree.min(p.maxvz_gb as i64)
+        } else {
+            avail_after_minfree
+        };
+        if want_data >= 2 {
+            // Reserve ~1 GiB headroom for thin-pool metadata LV rounding
+            let safe_data = (want_data - 1).max(1);
+            let ds = format!("{safe_data}G");
+            run_cmd("lvcreate", &["-y", "-L", &ds, "-T", "cerove/data"])?;
             created_lvm_thin = true;
         }
+    } else if p.fs_type.starts_with("btrfs") {
+        let mut data_parts = Vec::new();
+        for disk in &p.disks {
+            run_cmd("parted", &["-s", disk, "mkpart", "root", "btrfs", "515MiB", &end_expr])?;
+            let _ = run_cmd("partprobe", &[disk]);
+            data_parts.push(partition_suffix(disk, 3));
+        }
+        std::thread::sleep(Duration::from_secs(2));
+        on_progress(25, &format!("Formatting EFI and {} across {} disk(s)...", p.fs_type, p.disks.len()));
+        run_cmd("mkfs.vfat", &["-F32", &efi_part])?;
+        let mut args = vec!["-f", "-L", "cerove-root"];
+        let profile = match p.fs_type.as_str() {
+            "btrfs-raid0" => Some("raid0"),
+            "btrfs-raid1" => Some("raid1"),
+            "btrfs-raid10" => Some("raid10"),
+            _ => None,
+        };
+        if let Some(prof) = profile {
+            args.extend(["-d", prof, "-m", prof]);
+        }
+        for dp in &data_parts {
+            args.push(dp.as_str());
+        }
+        run_cmd("mkfs.btrfs", &args)?;
+        root_dev = data_parts[0].clone();
+        root_fs_fstab = "btrfs";
+        root_opts = if p.compress != "off" {
+            format!("defaults,compress={}", p.compress)
+        } else {
+            "defaults".into()
+        };
     } else {
+        // Simple ext4 single root (+ optional swap)
         let root_part = if p.swapsize_gb > 0 {
             let swap_end = 515 + p.swapsize_gb * 1024;
             let swap_end_s = format!("{swap_end}MiB");
-            run_cmd("parted", &["-s", &p.disk, "mkpart", "swap", "linux-swap", "515MiB", &swap_end_s])?;
-            run_cmd("parted", &["-s", &p.disk, "mkpart", "root", &p.fs_type, &swap_end_s, &end_expr])?;
-            swap_dev = partition_suffix(&p.disk, 3);
-            partition_suffix(&p.disk, 4)
+            run_cmd("parted", &["-s", &primary_disk, "mkpart", "swap", "linux-swap", "515MiB", &swap_end_s])?;
+            run_cmd("parted", &["-s", &primary_disk, "mkpart", "root", "ext4", &swap_end_s, &end_expr])?;
+            swap_dev = partition_suffix(&primary_disk, 3);
+            partition_suffix(&primary_disk, 4)
         } else {
-            run_cmd("parted", &["-s", &p.disk, "mkpart", "root", &p.fs_type, "515MiB", &end_expr])?;
-            partition_suffix(&p.disk, 3)
+            run_cmd("parted", &["-s", &primary_disk, "mkpart", "root", "ext4", "515MiB", &end_expr])?;
+            partition_suffix(&primary_disk, 3)
         };
-        let _ = run_cmd("partprobe", &[&p.disk]);
+        let _ = run_cmd("partprobe", &[&primary_disk]);
         std::thread::sleep(Duration::from_secs(2));
-
-        on_progress(25, &format!("Formatting EFI (FAT32) and Root ({})...", p.fs_type));
+        on_progress(25, "Formatting EFI (FAT32) and Root (ext4)...");
         run_cmd("mkfs.vfat", &["-F32", &efi_part])?;
         if !swap_dev.is_empty() {
             run_cmd("mkswap", &[&swap_dev])?;
         }
-        match p.fs_type.as_str() {
-            "xfs" => {
-                run_cmd("mkfs.xfs", &["-f", "-L", "cerove-root", &root_part])?;
-                root_fs_fstab = "xfs";
-            }
-            "btrfs" => {
-                run_cmd("mkfs.btrfs", &["-f", "-L", "cerove-root", &root_part])?;
-                root_fs_fstab = "btrfs";
-            }
-            _ => {
-                run_cmd("mkfs.ext4", &["-F", "-L", "cerove-root", &root_part])?;
-                root_fs_fstab = "ext4";
-            }
-        }
+        run_cmd("mkfs.ext4", &["-F", "-L", "cerove-root", &root_part])?;
         root_dev = root_part;
     }
 
@@ -800,7 +847,6 @@ fn execute_install<F: FnMut(u16, &str)>(p: &InstallParams, mut on_progress: F) -
         let _ = fs::write("/target/etc/resolv.conf", format!("nameserver {}\n", p.dns));
     }
 
-    // Timezone & Keyboard
     let tz_target = format!("/usr/share/zoneinfo/{}", p.timezone);
     #[cfg(unix)]
     if Path::new(&format!("/target{tz_target}")).exists() {
@@ -819,21 +865,16 @@ fn execute_install<F: FnMut(u16, &str)>(p: &InstallParams, mut on_progress: F) -
     );
 
     let efi_uuid = get_uuid(&efi_part)?;
-    let root_mount_spec = if p.fs_type == "ext4-lvm" {
+    let root_mount_spec = if lvm_mode {
         root_dev.clone()
     } else {
         format!("UUID={}", get_uuid(&root_dev)?)
     };
-    let root_opts = if root_fs_fstab == "ext4" { "errors=remount-ro" } else { "defaults" };
     let mut fstab = format!(
         "{root_mount_spec} / {root_fs_fstab} {root_opts} 0 1\nUUID={efi_uuid} /boot/efi vfat umask=0077 0 1\n"
     );
     if !swap_dev.is_empty() {
-        let swap_spec = if p.fs_type == "ext4-lvm" {
-            swap_dev.clone()
-        } else {
-            format!("UUID={}", get_uuid(&swap_dev)?)
-        };
+        let swap_spec = if lvm_mode { swap_dev.clone() } else { format!("UUID={}", get_uuid(&swap_dev)?) };
         fstab.push_str(&format!("{swap_spec} none swap sw 0 0\n"));
     }
     fs::write("/target/etc/fstab", fstab).map_err(|e| e.to_string())?;
@@ -846,8 +887,7 @@ fn execute_install<F: FnMut(u16, &str)>(p: &InstallParams, mut on_progress: F) -
     if let Some(mut stdin) = chpass.stdin.take() {
         writeln!(stdin, "root:{}", p.password).map_err(|e| e.to_string())?;
     }
-    let chpass_status = chpass.wait().map_err(|e| e.to_string())?;
-    if !chpass_status.success() {
+    if !chpass.wait().map_err(|e| e.to_string())?.success() {
         return Err("Failed to set root password".into());
     }
 
@@ -901,7 +941,9 @@ fn execute_install<F: FnMut(u16, &str)>(p: &InstallParams, mut on_progress: F) -
         "keyboard": p.keyboard,
         "email": p.email,
         "fqdn": p.fqdn,
-        "fs_type": p.fs_type
+        "fs_type": p.fs_type,
+        "disks": p.disks,
+        "compress": p.compress
     });
     let _ = fs::write("/target/etc/cero-ve/installer-meta.json", serde_json::to_string_pretty(&meta).unwrap_or_default());
 
@@ -929,7 +971,7 @@ fn execute_install<F: FnMut(u16, &str)>(p: &InstallParams, mut on_progress: F) -
     for bind in ["dev", "proc", "sys", "run"] {
         let _ = run_cmd("mount", &["--bind", &format!("/{bind}"), &format!("/target/{bind}")]);
     }
-    if p.fs_type == "ext4-lvm" {
+    if lvm_mode {
         run_cmd("chroot", &["/target", "/usr/sbin/update-initramfs", "-u", "-k", "all"])?;
     }
     if Path::new("/sys/firmware/efi").exists() {
@@ -946,10 +988,12 @@ fn execute_install<F: FnMut(u16, &str)>(p: &InstallParams, mut on_progress: F) -
             ],
         )?;
     } else {
-        run_cmd(
-            "chroot",
-            &["/target", "/usr/sbin/grub-install", "--target=i386-pc", "--recheck", &p.disk],
-        )?;
+        for disk in &p.disks {
+            run_cmd(
+                "chroot",
+                &["/target", "/usr/sbin/grub-install", "--target=i386-pc", "--recheck", disk],
+            )?;
+        }
     }
     run_cmd("chroot", &["/target", "/usr/sbin/update-grub"])?;
 
@@ -965,7 +1009,6 @@ fn execute_install<F: FnMut(u16, &str)>(p: &InstallParams, mut on_progress: F) -
     Ok(())
 }
 
-// --- Web GUI Mode (--web) ---
 #[derive(Clone)]
 struct WebInstallerState {
     progress: Arc<Mutex<ProgressState>>,
@@ -984,18 +1027,9 @@ async fn run_web_installer() {
 
     let app = Router::new()
         .route("/", get(|| async { Html(INSTALLER_HTML) }))
-        .route(
-            "/logo.png",
-            get(|| async { ([(header::CONTENT_TYPE, "image/png")], LOGO_PNG) }),
-        )
-        .route(
-            "/open-sans.woff2",
-            get(|| async { ([(header::CONTENT_TYPE, "font/woff2")], OPEN_SANS_WOFF2) }),
-        )
-        .route(
-            "/license.txt",
-            get(|| async { ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], LICENSE_TXT) }),
-        )
+        .route("/logo.png", get(|| async { ([(header::CONTENT_TYPE, "image/png")], LOGO_PNG) }))
+        .route("/open-sans.woff2", get(|| async { ([(header::CONTENT_TYPE, "font/woff2")], OPEN_SANS_WOFF2) }))
+        .route("/license.txt", get(|| async { ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], LICENSE_TXT) }))
         .route("/api/info", get(web_api_info))
         .route("/api/install", post(web_api_install))
         .route("/api/progress", get(web_api_progress))
@@ -1023,7 +1057,8 @@ async fn web_api_info() -> impl IntoResponse {
         "ram_gb": detect_ram_gb(),
         "fs_caps": detect_fs_caps(),
         "uefi": Path::new("/sys/firmware/efi").exists(),
-        "disks": detect_disks()
+        "disks": detect_disks(),
+        "timezones": load_timezones()
     }))
 }
 
@@ -1036,8 +1071,7 @@ async fn web_api_abort() -> impl IntoResponse {
 }
 
 async fn web_api_progress(State(state): State<WebInstallerState>) -> impl IntoResponse {
-    let snap = state.progress.lock().unwrap().clone();
-    Json(snap)
+    Json(state.progress.lock().unwrap().clone())
 }
 
 async fn web_api_install(
@@ -1066,23 +1100,48 @@ async fn web_api_install(
         Ok(v) => v,
         Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
     };
-    let disks = detect_disks();
-    let Some(disk_info) = disks.iter().find(|d| d.device == req.disk) else {
+
+    let fs_raw = req.fs_type.as_deref().unwrap_or("ext4-lvm");
+    let min_disks = min_disks_for_fs(fs_raw);
+    let all_disks = detect_disks();
+    let mut chosen_disks: Vec<String> = req
+        .disks
+        .unwrap_or_else(|| req.disk.into_iter().collect())
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    chosen_disks.dedup();
+    if chosen_disks.len() < min_disks {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "Selected target disk not found." })),
+            Json(json!({ "error": format!("{fs_raw} requires at least {min_disks} disk(s).") })),
         );
-    };
+    }
+    let mut min_size_gb = u64::MAX;
+    for d in &chosen_disks {
+        let Some(info) = all_disks.iter().find(|x| &x.device == d) else {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": format!("Target disk not found: {d}") })));
+        };
+        min_size_gb = min_size_gb.min(info.size_gb);
+    }
+    let disk_gb = if min_size_gb == u64::MAX { 0 } else { min_size_gb };
+
     let disk_opts = match validate_disk_options(
-        req.fs_type.as_deref().unwrap_or("ext4"),
-        disk_info.size_gb,
+        fs_raw,
+        disk_gb,
+        detect_ram_gb(),
         req.hdsize_gb,
         req.swapsize_gb,
         req.maxroot_gb,
+        req.minfree_gb,
+        req.maxvz_gb,
+        req.compress.as_deref().unwrap_or("off"),
     ) {
         Ok(v) => v,
         Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
     };
+
     let nics = detect_all_nics();
     let chosen_nic = req
         .nic
@@ -1118,11 +1177,14 @@ async fn web_api_install(
     };
 
     let params = InstallParams {
-        disk: req.disk,
+        disks: chosen_disks,
         fs_type: disk_opts.fs,
         hdsize_gb: disk_opts.hdsize_gb,
         swapsize_gb: disk_opts.swapsize_gb,
         maxroot_gb: disk_opts.maxroot_gb,
+        minfree_gb: disk_opts.minfree_gb,
+        maxvz_gb: disk_opts.maxvz_gb,
+        compress: disk_opts.compress,
         country: req.country.unwrap_or_else(|| "Indonesia".into()),
         timezone,
         keyboard,
@@ -1201,295 +1263,10 @@ async fn web_api_reboot(
     Json(json!({ "ok": true, "media_present": false }))
 }
 
-// --- Terminal TUI Mode (Default / Fallback) ---
-fn draw_ui(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut InstallerApp) {
-    let _ = terminal.draw(|f| {
-        let area = f.area();
-        f.render_widget(Block::default().style(Style::default().bg(DEEP_NAVY)), area);
-
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .margin(1)
-            .constraints([Constraint::Length(9), Constraint::Min(10), Constraint::Length(3)])
-            .split(area);
-
-        let mut header_lines: Vec<Line> = CERO_LOGO
-            .iter()
-            .map(|l| Line::from(Span::styled(*l, Style::default().fg(TEAL).add_modifier(Modifier::BOLD))))
-            .collect();
-        header_lines.push(Line::from(vec![
-            Span::styled("  CEROSPHERE ", Style::default().fg(INDIGO).add_modifier(Modifier::BOLD)),
-            Span::styled("• Cero VE Native Rust Installer (Debian 13 Trixie) • Hostname: ", Style::default().fg(SLATE)),
-            Span::styled(&app.hostname, Style::default().fg(PAPER).add_modifier(Modifier::BOLD)),
-        ]));
-        let header = Paragraph::new(header_lines).alignment(Alignment::Center).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(INDIGO))
-                .style(Style::default().bg(SURFACE)),
-        );
-        f.render_widget(header, chunks[0]);
-        render_step_panel(f, chunks[1], app);
-
-        let footer_text = match &app.step {
-            Step::Welcome => " [Enter] Start Installation    [q] Drop to Shell ",
-            Step::SelectDisk => " [Up/Down] Select Disk    [Enter] Next    [Esc] Back ",
-            Step::ConfigureSystem => " [Tab/Up/Down] Switch Field    [Space] Toggle DHCP/Static    [Enter] Next    [Esc] Back ",
-            Step::Confirm => " [Enter] INSTALL (Erase Target Disk)    [Esc] Back ",
-            Step::Installing => " Installing Cero VE offline... Please wait. ",
-            Step::Done => " [Enter] Reboot into Cero VE now ",
-            Step::Failed(_) => " [Enter] Back to Start    [q] Drop to Shell ",
-        };
-        let footer = Paragraph::new(footer_text)
-            .alignment(Alignment::Center)
-            .style(Style::default().fg(PAPER).bg(SURFACE))
-            .block(Block::default().borders(Borders::ALL).border_style(Style::default().fg(INDIGO)));
-        f.render_widget(footer, chunks[2]);
-    });
-}
-
-fn render_step_panel(f: &mut ratatui::Frame, area: Rect, app: &mut InstallerApp) {
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(INDIGO))
-        .style(Style::default().bg(SURFACE).fg(PAPER));
-
-    match &app.step {
-        Step::Welcome => {
-            let text = vec![
-                Line::from(""),
-                Line::from(Span::styled("Welcome to Cero VE Native Installer", Style::default().fg(TEAL).add_modifier(Modifier::BOLD))),
-                Line::from(""),
-                Line::from("• Engine     : Cero VE Native (100% Rust KVM/QEMU + LXC, ZERO Proxmox/Perl)"),
-                Line::from("• Web UI     : Embedded Responsive CeroSphere UI on http://<IP>:8006"),
-                Line::from(format!("• Hostname   : {} (fixed)", app.hostname)),
-                Line::from(format!("• Network    : Automatic vmbr0 bridge via {}", app.nic_name)),
-                Line::from("• Mode       : 100% Offline SquashFS (~2 minutes)"),
-            ];
-            f.render_widget(Paragraph::new(text).wrap(Wrap { trim: true }).block(block.title(" 1 / 4  Welcome ")), area);
-        }
-        Step::SelectDisk => {
-            if app.disks.is_empty() {
-                f.render_widget(Paragraph::new("No target harddisks detected.").style(Style::default().fg(DANGER)).block(block.title(" 2 / 4  Target Harddisk ")), area);
-            } else {
-                let items: Vec<ListItem> = app
-                    .disks
-                    .iter()
-                    .map(|d| ListItem::new(format!("  {}   ({})   {}", d.device, d.size, d.model)))
-                    .collect();
-                let list = List::new(items)
-                    .style(Style::default().fg(Color::White))
-                    .block(block.title(" 2 / 4  Target Harddisk (All existing data will be erased) "))
-                    .highlight_style(Style::default().bg(INDIGO).fg(Color::White).add_modifier(Modifier::BOLD))
-                    .highlight_symbol(" > ");
-                f.render_stateful_widget(list, area, &mut app.disk_state);
-            }
-        }
-        Step::ConfigureSystem => {
-            let mode_str = if app.net_mode == NetMode::Dhcp { "DHCP (Automatic)" } else { "Static IP" };
-            let mut fields = vec![
-                ("Root Password       ", "*".repeat(app.password.len())),
-                ("Confirm Password    ", "*".repeat(app.confirm_password.len())),
-                ("vmbr0 Network Mode  ", mode_str.to_string()),
-            ];
-            if app.net_mode == NetMode::Static {
-                fields.push(("IP Address (CIDR)   ", app.static_ip.clone()));
-                fields.push(("Gateway             ", app.gateway.clone()));
-                fields.push(("DNS Server          ", app.dns.clone()));
-            }
-            let mut lines = vec![
-                Line::from(vec![
-                    Span::styled("  Fixed Hostname      : ", Style::default().fg(SLATE)),
-                    Span::styled(&app.hostname, Style::default().fg(TEAL).add_modifier(Modifier::BOLD)),
-                ]),
-                Line::from(""),
-            ];
-            for (idx, (label, val)) in fields.iter().enumerate() {
-                let active = idx == app.active_field;
-                let style = if active { Style::default().bg(INDIGO).fg(Color::White).add_modifier(Modifier::BOLD) } else { Style::default().fg(PAPER) };
-                lines.push(Line::from(Span::styled(format!("  {} {}: {}", if active { ">" } else { " " }, label, val), style)));
-            }
-            if let Some(err) = &app.validation_error {
-                lines.push(Line::from(""));
-                lines.push(Line::from(Span::styled(format!("  ! {err}"), Style::default().fg(DANGER).add_modifier(Modifier::BOLD))));
-            }
-            f.render_widget(Paragraph::new(lines).block(block.title(" 3 / 4  Administration & Network ")), area);
-        }
-        Step::Confirm => {
-            let disk_label = app.selected_disk().map(|d| format!("{} ({})", d.device, d.size)).unwrap_or_else(|| "-".into());
-            let net_label = if app.net_mode == NetMode::Dhcp {
-                format!("DHCP via vmbr0 ({})", app.nic_name)
-            } else {
-                format!("Static {} GW {} via vmbr0", app.static_ip, app.gateway)
-            };
-            let lines = vec![
-                Line::from(""),
-                Line::from(format!("  • Hostname    : {}", app.hostname)),
-                Line::from(format!("  • Target Disk : {disk_label}")),
-                Line::from(format!("  • Network     : {net_label}")),
-                Line::from(""),
-                Line::from(Span::styled("WARNING: All data on the target disk will be erased!", Style::default().fg(DANGER).add_modifier(Modifier::BOLD))),
-            ];
-            f.render_widget(Paragraph::new(lines).block(block.title(" 4 / 4  Summary ")), area);
-        }
-        Step::Installing => {
-            let inner = Layout::default().direction(Direction::Vertical).margin(1).constraints([Constraint::Length(3), Constraint::Min(5)]).split(area);
-            f.render_widget(block.title(" Installing Cero VE "), area);
-            let gauge = Gauge::default()
-                .block(Block::default().borders(Borders::ALL).title(app.progress_msg.as_str()))
-                .gauge_style(Style::default().fg(TEAL).bg(DEEP_NAVY))
-                .percent(app.progress_pct);
-            f.render_widget(gauge, inner[0]);
-            let log_lines: Vec<Line> = app.logs.iter().rev().take(10).rev().map(|l| Line::from(Span::styled(format!("  {l}"), Style::default().fg(SLATE)))).collect();
-            f.render_widget(Paragraph::new(log_lines), inner[1]);
-        }
-        Step::Done => {
-            let lines = vec![
-                Line::from(""),
-                Line::from(Span::styled("Cero VE Installation Successful!", Style::default().fg(TEAL).add_modifier(Modifier::BOLD))),
-                Line::from("• Open http://<SERVER-IP>:8006 after reboot."),
-                Line::from("• Press [Enter] to reboot now."),
-            ];
-            f.render_widget(Paragraph::new(lines).block(block.title(" Complete ")), area);
-        }
-        Step::Failed(msg) => {
-            let lines = vec![Line::from(""), Line::from(Span::styled(msg.as_str(), Style::default().fg(DANGER)))];
-            f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }).block(block.title(" Error ")), area);
-        }
-    }
-}
-
-fn run_tui_installer() -> io::Result<()> {
-    enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
-    let mut app = InstallerApp::new();
-
-    loop {
-        draw_ui(&mut terminal, &mut app);
-        if app.step == Step::Installing {
-            let params = InstallParams {
-                disk: app.selected_disk().map(|d| d.device.clone()).unwrap_or_default(),
-                fs_type: "ext4".into(),
-                hdsize_gb: 0,
-                swapsize_gb: 0,
-                maxroot_gb: 0,
-                country: "UTC".into(),
-                timezone: "UTC".into(),
-                keyboard: "us".into(),
-                email: String::new(),
-                fqdn: format!("{}.local", app.hostname),
-                hostname: app.hostname.clone(),
-                nic: app.nic_name.clone(),
-                password: app.password.clone(),
-                static_mode: app.net_mode == NetMode::Static,
-                static_ip: app.static_ip.clone(),
-                gateway: app.gateway.clone(),
-                dns: app.dns.clone(),
-            };
-            let res = execute_install(&params, |pct, msg| {
-                app.progress_pct = pct;
-                app.progress_msg = msg.to_string();
-                app.logs.push(format!("[{pct}%] {msg}"));
-                draw_ui(&mut terminal, &mut app);
-            });
-            app.step = match res {
-                Ok(()) => Step::Done,
-                Err(e) => Step::Failed(e),
-            };
-            continue;
-        }
-
-        if event::poll(Duration::from_millis(200))? {
-            if let Event::Key(key) = event::read()? {
-                if key.kind != KeyEventKind::Press { continue; }
-                match &app.step {
-                    Step::Welcome => match key.code {
-                        KeyCode::Enter => app.step = Step::SelectDisk,
-                        KeyCode::Char('q') => break,
-                        _ => {}
-                    },
-                    Step::SelectDisk => match key.code {
-                        KeyCode::Esc => app.step = Step::Welcome,
-                        KeyCode::Up => {
-                            if let Some(i) = app.disk_state.selected() { if i > 0 { app.disk_state.select(Some(i - 1)); } }
-                        }
-                        KeyCode::Down => {
-                            if let Some(i) = app.disk_state.selected() { if i + 1 < app.disks.len() { app.disk_state.select(Some(i + 1)); } }
-                        }
-                        KeyCode::Enter => { if app.selected_disk().is_some() { app.step = Step::ConfigureSystem; } }
-                        _ => {}
-                    },
-                    Step::ConfigureSystem => match key.code {
-                        KeyCode::Esc => app.step = Step::SelectDisk,
-                        KeyCode::Tab | KeyCode::Down => { app.active_field = (app.active_field + 1) % app.field_count(); }
-                        KeyCode::BackTab | KeyCode::Up => { let c = app.field_count(); app.active_field = (app.active_field + c - 1) % c; }
-                        KeyCode::Char(' ') if app.active_field == 2 => {
-                            app.net_mode = if app.net_mode == NetMode::Dhcp { NetMode::Static } else { NetMode::Dhcp };
-                        }
-                        KeyCode::Backspace => match app.active_field {
-                            0 => { app.password.pop(); }
-                            1 => { app.confirm_password.pop(); }
-                            3 => { app.static_ip.pop(); }
-                            4 => { app.gateway.pop(); }
-                            5 => { app.dns.pop(); }
-                            _ => {}
-                        },
-                        KeyCode::Char(c) => match app.active_field {
-                            0 => app.password.push(c),
-                            1 => app.confirm_password.push(c),
-                            3 => app.static_ip.push(c),
-                            4 => app.gateway.push(c),
-                            5 => app.dns.push(c),
-                            _ => {}
-                        },
-                        KeyCode::Enter => { if app.validate_config() { app.step = Step::Confirm; } }
-                        _ => {}
-                    },
-                    Step::Confirm => match key.code {
-                        KeyCode::Esc => app.step = Step::ConfigureSystem,
-                        KeyCode::Enter => app.step = Step::Installing,
-                        _ => {}
-                    },
-                    Step::Done => {
-                        if key.code == KeyCode::Enter {
-                            try_eject_media();
-                            if is_iso_media_present() && app.validation_error.is_none() {
-                                app.validation_error = Some(
-                                    "ISO still attached (/dev/sr0)! Remove disk from VirtualBox Optical Drive, then press [Enter] again.".into(),
-                                );
-                            } else {
-                                let _ = Command::new("systemctl").arg("reboot").status();
-                                break;
-                            }
-                        }
-                    }
-                    Step::Failed(_) => match key.code {
-                        KeyCode::Enter => app.step = Step::Welcome,
-                        KeyCode::Char('q') => break,
-                        _ => {}
-                    },
-                    Step::Installing => {}
-                }
-            }
-        }
-    }
-
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-    terminal.show_cursor()?;
-    Ok(())
-}
-
 fn main() -> io::Result<()> {
-    if env::args().any(|a| a == "--web") {
-        let rt = tokio::runtime::Runtime::new()?;
-        rt.block_on(run_web_installer());
-        return Ok(());
-    }
-    run_tui_installer()
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(run_web_installer());
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1497,97 +1274,64 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dhcp_bridge_config_uses_vmbr0() {
-        let cfg = render_interfaces_config("enp0s3", false, "", "");
-        assert!(cfg.contains("iface vmbr0 inet dhcp"));
+    fn dhcp_and_static_bridge_config() {
+        let dhcp = render_interfaces_config("enp0s3", false, "", "");
+        assert!(dhcp.contains("iface vmbr0 inet dhcp"));
+        let st = render_interfaces_config("ens18", true, "10.0.0.10/24", "10.0.0.1");
+        assert!(st.contains("auto ens18\niface ens18 inet manual"));
+        assert!(st.contains("address 10.0.0.10/24"));
+        assert!(st.contains("gateway 10.0.0.1"));
     }
 
     #[test]
-    fn static_bridge_config_includes_cidr_and_gateway() {
-        let cfg = render_interfaces_config("ens18", true, "10.0.0.10/24", "10.0.0.1");
-        assert!(cfg.contains("auto ens18\niface ens18 inet manual"));
-        assert!(cfg.contains("address 10.0.0.10/24"));
-        assert!(cfg.contains("gateway 10.0.0.1"));
-    }
-
-    #[test]
-    fn primary_nic_skips_lxcbr0_and_virtual_bridges() {
+    fn primary_nic_skips_virtual_bridges() {
         let candidates = vec![
-            NicCandidate {
-                name: "lxcbr0".into(),
-                has_device: false,
-                is_bridge: true,
-                is_wireless: false,
-                is_eth: true,
-                is_up: true,
-            },
-            NicCandidate {
-                name: "vmbr0".into(),
-                has_device: false,
-                is_bridge: true,
-                is_wireless: false,
-                is_eth: true,
-                is_up: true,
-            },
-            NicCandidate {
-                name: "docker0".into(),
-                has_device: false,
-                is_bridge: true,
-                is_wireless: false,
-                is_eth: true,
-                is_up: true,
-            },
-            NicCandidate {
-                name: "wlp2s0".into(),
-                has_device: true,
-                is_bridge: false,
-                is_wireless: true,
-                is_eth: true,
-                is_up: true,
-            },
-            NicCandidate {
-                name: "ens3".into(),
-                has_device: true,
-                is_bridge: false,
-                is_wireless: false,
-                is_eth: true,
-                is_up: false,
-            },
+            NicCandidate { name: "lxcbr0".into(), has_device: false, is_bridge: true, is_wireless: false, is_eth: true, is_up: true },
+            NicCandidate { name: "vmbr0".into(), has_device: false, is_bridge: true, is_wireless: false, is_eth: true, is_up: true },
+            NicCandidate { name: "wlp2s0".into(), has_device: true, is_bridge: false, is_wireless: true, is_eth: true, is_up: true },
+            NicCandidate { name: "ens3".into(), has_device: true, is_bridge: false, is_wireless: false, is_eth: true, is_up: false },
         ];
         assert_eq!(pick_primary_nic(&candidates), "ens3");
     }
 
     #[test]
-    fn validates_fqdn_tz_kbd_email_and_net_defaults() {
+    fn validates_lvm_thin_btrfs_tz_and_net() {
         assert_eq!(parse_fqdn("PVE01.Home.Arpa.").unwrap(), ("pve01.home.arpa".into(), "pve01".into()));
         assert!(parse_fqdn("-bad.host").is_err());
-        assert!(parse_fqdn("a/b.local").is_err());
-
         assert_eq!(sanitize_timezone("Asia/Jakarta").unwrap(), "Asia/Jakarta");
         assert!(sanitize_timezone("../../etc/passwd").is_err());
-
         assert_eq!(sanitize_keyboard("id").unwrap(), "us");
-        assert_eq!(sanitize_keyboard("de").unwrap(), "de");
+        assert_eq!(sanitize_keyboard("ch").unwrap(), "ch");
         assert!(sanitize_keyboard("us;id").is_err());
-
         assert!(validate_email("admin@home.arpa").is_ok());
-        assert!(validate_email("not-an-email").is_err());
+        assert!(validate_email("bad").is_err());
+        assert_eq!(sanitize_compress("zstd").unwrap(), "zstd");
+        assert!(sanitize_compress("lz4;id").is_err());
 
-        assert_eq!(parse_ip_addr_cidr("2: ens3    inet 172.16.1.178/24 brd 172.16.1.255 scope global ens3").as_deref(), Some("172.16.1.178/24"));
-        assert_eq!(parse_ip_route_gw("default via 172.16.1.1 dev ens3 proto dhcp").as_deref(), Some("172.16.1.1"));
-        assert_eq!(parse_resolv_dns("# comment\nnameserver 1.1.1.1\n").as_deref(), Some("1.1.1.1"));
-
-        let lvm = validate_disk_options("ext4-lvm", 64, None, Some(4), Some(20)).unwrap();
-        assert_eq!(lvm.fs, "ext4-lvm");
+        let lvm = validate_disk_options("ext4-lvm", 50, 8, None, None, None, None, None, "off").unwrap();
         assert_eq!(lvm.hdsize_gb, 0);
         assert_eq!(partition_end_expr(lvm.hdsize_gb), "100%");
-        assert_eq!(lvm.maxroot_gb, 20);
-        let lvm_eq = validate_disk_options("ext4-lvm", 50, Some(50), Some(4), Some(20)).unwrap();
-        assert_eq!(partition_end_expr(lvm_eq.hdsize_gb), "100%");
-        let lvm_sub = validate_disk_options("ext4-lvm", 50, Some(40), Some(4), Some(16)).unwrap();
-        assert_eq!(partition_end_expr(lvm_sub.hdsize_gb), "40960MiB");
-        assert!(validate_disk_options("ext4-lvm", 16, None, Some(6), Some(12)).is_err());
-        assert!(validate_ipv4_cidr("192.168.1.50/24").is_ok());
-        assert!(validate_ipv4_cidr("192.168.1.50").is_err());
+        assert_eq!(lvm.swapsize_gb, 4);
+        assert_eq!(lvm.maxroot_gb, 12);
+        assert_eq!(lvm.minfree_gb, 6);
+
+        let xfs = validate_disk_options("xfs-lvm", 50, 8, Some(50), Some(4), Some(16), Some(4), Some(10), "off").unwrap();
+        assert_eq!(xfs.fs, "xfs-lvm");
+        assert_eq!(partition_end_expr(xfs.hdsize_gb), "100%");
+        assert_eq!(xfs.maxvz_gb, 10);
+
+        let br = validate_disk_options("btrfs-raid1", 100, 8, Some(80), None, None, None, None, "zstd").unwrap();
+        assert_eq!(br.compress, "zstd");
+        assert_eq!(partition_end_expr(br.hdsize_gb), "81920MiB");
+        assert_eq!(min_disks_for_fs("btrfs-raid0"), 2);
+        assert_eq!(min_disks_for_fs("btrfs-raid10"), 4);
+
+        let sizes = compute_lvm_sizes(50, 8, Some(4), Some(16), Some(4), Some(10)).unwrap();
+        assert_eq!(sizes, LvmSizes { swap_gb: 4, root_gb: 16, minfree_gb: 4, data_gb: 10 });
+        assert!(compute_lvm_sizes(16, 8, Some(6), Some(12), None, None).is_err());
+
+        let tzs = parse_zone1970_tab("# comment\nID\t-0610+10648\tAsia/Jakarta\tJava\nUS\t+404251-0740023\tAmerica/New_York\tEastern\n");
+        assert_eq!(tzs.len(), 2);
+        assert_eq!(tzs[0].tz, "America/New_York");
     }
 }

@@ -228,7 +228,7 @@
       }
       .data-tbl tr.selected { background: var(--accent-soft); }
       .data-tbl tr.disk-row { cursor: pointer; }
-      .kv-tbl td:first-child { width: 220px; font-weight: 600; color: var(--muted); background: var(--win-sub); padding: 5px 10px; }
+      .kv-tbl td:first-child { width: 180px; font-weight: 600; color: var(--muted); background: var(--win-sub); padding: 5px 10px; }
       .kv-tbl td:last-child { font-family: var(--font-mono); font-size: 0.85rem; padding: 5px 10px; }
 
       .callout-warn {
@@ -399,7 +399,7 @@
         <!-- Step 2: Target Harddisk -->
         <section id="pane-2" hidden>
           <h1 class="pane-title">Target Harddisk</h1>
-          <p class="pane-sub">Select the installation drive. Click <strong>Options</strong> to change filesystem (ext4, LVM-Thin, XFS, Btrfs) and partition sizes.</p>
+          <p class="pane-sub">Default layout matches Proxmox VE 9 (<code>ext4</code> + LVM-Thin <code>local</code> / <code>local-lvm</code>). Click <strong>Options</strong> to configure filesystems or Btrfs RAID.</p>
           <div class="form-grid" style="max-width:780px;">
             <label for="disk-select">Target Harddisk:</label>
             <div class="form-inline">
@@ -407,11 +407,11 @@
               <button type="button" class="btn" id="open-opts-btn">Options</button>
             </div>
             <label>Selected Layout:</label>
-            <div id="fs-summary" style="font-family:var(--font-mono);font-size:0.86rem;color:var(--accent);font-weight:600;">ext4 (auto swap)</div>
+            <div id="fs-summary" style="font-family:var(--font-mono);font-size:0.86rem;color:var(--accent);font-weight:600;">ext4 (LVM-Thin) · full disk · swap auto</div>
           </div>
-          <div style="margin-top:12px;">
+          <div style="margin-top:10px;">
             <table class="data-tbl">
-              <thead><tr><th>Device</th><th>Capacity</th><th>Bus</th><th>Model</th></tr></thead>
+              <thead><tr><th id="disk-col-sel" style="width:36px;"></th><th>Device</th><th>Capacity</th><th>Bus</th><th>Model</th></tr></thead>
               <tbody id="disk-tbody"></tbody>
             </table>
           </div>
@@ -439,6 +439,13 @@
               <option value="nl">Dutch</option>
               <option value="pt">Portuguese</option>
               <option value="br">Portuguese (Brazil)</option>
+              <option value="ch">Swiss</option>
+              <option value="se">Swedish</option>
+              <option value="no">Norwegian</option>
+              <option value="dk">Danish</option>
+              <option value="fi">Finnish</option>
+              <option value="pl">Polish</option>
+              <option value="ru">Russian</option>
               <option value="jp">Japanese</option>
             </select>
           </div>
@@ -552,10 +559,21 @@
           <select id="opt-fs"></select>
           <label for="opt-hdsize">hdsize (GiB):</label>
           <input id="opt-hdsize" type="number" min="8" placeholder="Full disk" />
-          <label for="opt-swap">swapsize (GiB):</label>
-          <input id="opt-swap" type="number" min="0" placeholder="Auto" />
-          <label for="opt-maxroot">maxroot (GiB):</label>
-          <input id="opt-maxroot" type="number" min="4" placeholder="Auto (LVM-Thin)" />
+          <label for="opt-swap" class="opt-swap-row">swapsize (GiB):</label>
+          <input id="opt-swap" class="opt-swap-row" type="number" min="0" placeholder="Auto" />
+          <label for="opt-maxroot" class="opt-lvm-row">maxroot (GiB):</label>
+          <input id="opt-maxroot" class="opt-lvm-row" type="number" min="4" placeholder="Auto (25% / max 96)" />
+          <label for="opt-minfree" class="opt-lvm-row">minfree (GiB):</label>
+          <input id="opt-minfree" class="opt-lvm-row" type="number" min="0" placeholder="Auto (12.5% / max 16)" />
+          <label for="opt-maxvz" class="opt-lvm-row">maxvz (GiB):</label>
+          <input id="opt-maxvz" class="opt-lvm-row" type="number" min="0" placeholder="Auto (remaining free)" />
+          <label for="opt-compress" class="opt-btrfs-row" hidden>compress:</label>
+          <select id="opt-compress" class="opt-btrfs-row" hidden>
+            <option value="off">off</option>
+            <option value="zstd" selected>zstd</option>
+            <option value="lzo">lzo</option>
+            <option value="zlib">zlib</option>
+          </select>
         </div>
         <div class="hint" id="opt-note" style="margin-top:10px;"></div>
       </div>
@@ -610,13 +628,16 @@
         step: 1,
         disks: [],
         nics: [],
-        fsCaps: { ext4: true, ext4_lvm: false, xfs: false, btrfs: false, zfs: false },
+        fsCaps: { ext4: true, ext4_lvm: true, xfs_lvm: false, btrfs: false, zfs: false },
         ramGb: 4,
-        selectedDisk: "",
-        fsType: "ext4",
+        selectedDisks: [],
+        fsType: "ext4-lvm",
         hdsizeGb: 0,
         swapsizeGb: null,
         maxrootGb: 0,
+        minfreeGb: null,
+        maxvzGb: 0,
+        compress: "off",
         netMode: "static",
         installing: false,
         uefi: false,
@@ -624,64 +645,130 @@
         forceReboot: false,
       };
 
-      function initLocations() {
+      const isLvmFs = (fs) => fs === "ext4-lvm" || fs === "xfs-lvm";
+      const isBtrfsFs = (fs) => fs.startsWith("btrfs");
+      const minDisksForFs = (fs) => (fs === "btrfs-raid10" ? 4 : (fs === "btrfs-raid0" || fs === "btrfs-raid1" ? 2 : 1));
+      const fsLabel = (fs) => ({
+        "ext4-lvm": "ext4 (LVM-Thin)",
+        "xfs-lvm": "xfs (LVM-Thin)",
+        "ext4": "ext4 (Single Root)",
+        "btrfs": "btrfs (Single)",
+        "btrfs-raid0": "btrfs (RAID0)",
+        "btrfs-raid1": "btrfs (RAID1)",
+        "btrfs-raid10": "btrfs (RAID10)",
+      }[fs] || fs);
+
+      function initLocations(tzList = null) {
         const cSel = $("#loc-country");
         const tSel = $("#loc-tz");
-        cSel.innerHTML = LOCATIONS.map(([c]) => `<option value="${c}">${c}</option>`).join("");
-        const allTzs = [...new Set([...LOCATIONS.map((x) => x[1]), ...EXTRA_TZS])];
-        tSel.innerHTML = allTzs.map((t) => `<option value="${t}">${t}</option>`).join("");
-        cSel.addEventListener("change", () => {
-          const hit = LOCATIONS.find((x) => x[0] === cSel.value);
-          if (hit) {
-            tSel.value = hit[1];
-            $("#loc-kbd").value = hit[2];
-          }
-        });
-        cSel.value = "Indonesia";
-        tSel.value = "Asia/Jakarta";
-        $("#loc-kbd").value = "id";
+        if (!cSel.options.length) {
+          cSel.innerHTML = LOCATIONS.map(([c]) => `<option value="${c}">${c}</option>`).join("");
+          cSel.addEventListener("change", () => {
+            const hit = LOCATIONS.find((x) => x[0] === cSel.value);
+            if (hit) {
+              if ([...tSel.options].some((o) => o.value === hit[1])) tSel.value = hit[1];
+              $("#loc-kbd").value = hit[2];
+            }
+          });
+          cSel.value = "Indonesia";
+          $("#loc-kbd").value = "id";
+        }
+        const rawTzs = (Array.isArray(tzList) && tzList.length)
+          ? tzList.map((x) => (typeof x === "string" ? x : x.tz))
+          : [...new Set([...LOCATIONS.map((x) => x[1]), ...EXTRA_TZS])];
+        const prev = tSel.value || "Asia/Jakarta";
+        tSel.innerHTML = [...new Set(rawTzs)].map((t) => `<option value="${t}">${t}</option>`).join("");
+        tSel.value = [...tSel.options].some((o) => o.value === prev) ? prev : "UTC";
+      }
+
+      function syncOptsVisibility() {
+        const fs = $("#opt-fs").value;
+        const lvm = isLvmFs(fs);
+        const br = isBtrfsFs(fs);
+        document.querySelectorAll(".opt-swap-row").forEach((el) => { el.hidden = br; });
+        document.querySelectorAll(".opt-lvm-row").forEach((el) => { el.hidden = !lvm; });
+        document.querySelectorAll(".opt-btrfs-row").forEach((el) => { el.hidden = !br; });
+        $("#opt-note").textContent = lvm
+          ? "Creates VG 'cerove' with root LV, swap LV, and thin pool 'data' registered as local-lvm. minfree stays unallocated in VG."
+          : br
+            ? "Btrfs root with optional compression. RAID0/RAID1 require 2+ disks; RAID10 requires 4+ disks."
+            : "Simple ext4 root partition with optional swap (no LVM-Thin).";
       }
 
       function populateFsSelect() {
         const c = state.fsCaps || {};
         const opts = [
-          ["ext4", "ext4 (Single Root + optional Swap)", true],
-          ["ext4-lvm", "ext4 (LVM-Thin + Swap)", Boolean(c.ext4_lvm)],
-          ["xfs", "XFS", Boolean(c.xfs)],
-          ["btrfs", "Btrfs", Boolean(c.btrfs)],
-          ["zfs", "ZFS (unavailable on this ISO)", Boolean(c.zfs)],
+          ["ext4-lvm", "ext4 (LVM-Thin, default)", Boolean(c.ext4_lvm)],
+          ["xfs-lvm", "xfs (LVM-Thin)", Boolean(c.xfs_lvm)],
+          ["ext4", "ext4 (Single Root)", true],
+          ["btrfs", "btrfs (Single)", Boolean(c.btrfs)],
+          ["btrfs-raid0", "btrfs (RAID0, 2+ disks)", Boolean(c.btrfs)],
+          ["btrfs-raid1", "btrfs (RAID1, 2+ disks)", Boolean(c.btrfs)],
+          ["btrfs-raid10", "btrfs (RAID10, 4+ disks)", Boolean(c.btrfs)],
+          ["zfs-raid0", "zfs (RAID0) — unavailable on this ISO", false],
+          ["zfs-raid1", "zfs (RAID1) — unavailable on this ISO", false],
+          ["zfs-raid10", "zfs (RAID10) — unavailable on this ISO", false],
+          ["zfs-raidz1", "zfs (RAIDZ-1) — unavailable on this ISO", false],
+          ["zfs-raidz2", "zfs (RAIDZ-2) — unavailable on this ISO", false],
+          ["zfs-raidz3", "zfs (RAIDZ-3) — unavailable on this ISO", false],
         ];
         $("#opt-fs").innerHTML = opts
           .map(([v, label, ok]) => `<option value="${v}" ${ok ? "" : "disabled"}>${label}</option>`)
           .join("");
-        if (!opts.some(([v, , ok]) => v === state.fsType && ok)) state.fsType = "ext4";
+        if (!opts.some(([v, , ok]) => v === state.fsType && ok)) state.fsType = c.ext4_lvm ? "ext4-lvm" : "ext4";
         $("#opt-fs").value = state.fsType;
-        $("#opt-maxroot").disabled = state.fsType !== "ext4-lvm";
-        $("#opt-note").textContent = state.fsType === "ext4-lvm"
-          ? "Creates VG 'cerove' with root LV, optional swap LV, and thin pool 'data' registered as local-lvm."
-          : "Leave hdsize blank for full disk. Set swapsize=0 to disable swap partition.";
+        syncOptsVisibility();
       }
 
       function updateFsSummary() {
-        const parts = [state.fsType === "ext4-lvm" ? "ext4 (LVM-Thin)" : state.fsType];
+        const parts = [fsLabel(state.fsType)];
         parts.push(state.hdsizeGb > 0 ? `hdsize ${state.hdsizeGb} GiB` : "full disk");
-        parts.push(state.swapsizeGb === null ? "swap auto" : `swap ${state.swapsizeGb} GiB`);
-        if (state.fsType === "ext4-lvm" && state.maxrootGb > 0) parts.push(`root ${state.maxrootGb} GiB`);
+        if (isLvmFs(state.fsType)) {
+          parts.push(state.swapsizeGb === null ? "swap auto" : `swap ${state.swapsizeGb} GiB`);
+          parts.push(state.maxrootGb > 0 ? `root ${state.maxrootGb} GiB` : "root auto");
+          if (state.minfreeGb !== null) parts.push(`minfree ${state.minfreeGb} GiB`);
+          if (state.maxvzGb > 0) parts.push(`maxvz ${state.maxvzGb} GiB`);
+        } else if (isBtrfsFs(state.fsType)) {
+          if (state.compress && state.compress !== "off") parts.push(`compress=${state.compress}`);
+        } else {
+          parts.push(state.swapsizeGb === null ? "swap auto" : `swap ${state.swapsizeGb} GiB`);
+        }
         $("#fs-summary").textContent = parts.join(" · ");
       }
 
       function renderDisks() {
+        const multi = minDisksForFs(state.fsType) > 1;
+        $("#disk-select").disabled = multi;
+        $("#disk-col-sel").textContent = multi ? "Use" : "";
         $("#disk-select").innerHTML = state.disks
           .map((d) => `<option value="${d.device}">${d.device} — ${d.size} (${d.model})</option>`)
           .join("");
-        $("#disk-select").value = state.selectedDisk;
+        if (state.selectedDisks.length) $("#disk-select").value = state.selectedDisks[0];
         $("#disk-tbody").innerHTML = state.disks
-          .map((d) => `<tr class="disk-row ${d.device === state.selectedDisk ? "selected" : ""}" data-disk="${d.device}">
-            <td><code>${d.device}</code></td><td>${d.size}</td><td><code>${d.tran || "-"}</code></td><td>${d.model}</td>
-          </tr>`).join("");
+          .map((d) => {
+            const sel = state.selectedDisks.includes(d.device);
+            const inp = multi
+              ? `<input type="checkbox" class="disk-chk" value="${d.device}" ${sel ? "checked" : ""} />`
+              : `<input type="radio" name="disk-rad" value="${d.device}" ${sel ? "checked" : ""} />`;
+            return `<tr class="disk-row ${sel ? "selected" : ""}" data-disk="${d.device}">
+              <td>${inp}</td><td><code>${d.device}</code></td><td>${d.size}</td><td><code>${d.tran || "-"}</code></td><td>${d.model}</td>
+            </tr>`;
+          }).join("");
         $("#disk-tbody").querySelectorAll("tr[data-disk]").forEach((tr) => {
-          tr.addEventListener("click", () => {
-            state.selectedDisk = tr.dataset.disk;
+          tr.addEventListener("click", (ev) => {
+            const dev = tr.dataset.disk;
+            if (multi) {
+              const has = state.selectedDisks.includes(dev);
+              if (ev.target.tagName !== "INPUT") {
+                state.selectedDisks = has ? state.selectedDisks.filter((x) => x !== dev) : [...state.selectedDisks, dev];
+              } else {
+                state.selectedDisks = ev.target.checked
+                  ? [...new Set([...state.selectedDisks, dev])]
+                  : state.selectedDisks.filter((x) => x !== dev);
+              }
+            } else {
+              state.selectedDisks = [dev];
+            }
             renderDisks();
           });
         });
@@ -709,16 +796,21 @@
         $("#abort-btn").hidden = n === 7 && state.installing;
 
         if (n === 6) {
-          const d = state.disks.find((x) => x.device === state.selectedDisk);
+          const diskDesc = state.selectedDisks
+            .map((dev) => {
+              const d = state.disks.find((x) => x.device === dev);
+              return `${dev} (${d?.size || "-"})`;
+            })
+            .join(", ");
           const nic = $("#net-nic").value;
           const fqdn = $("#net-fqdn").value.trim();
           const netVal = state.netMode === "static"
             ? `Static ${$("#static-ip").value.trim()} (GW ${$("#static-gw").value.trim() || "-"}, DNS ${$("#static-dns").value.trim() || "-"})`
             : "DHCP (Automatic)";
-          $("#wipe-warn").textContent = `Warning: All existing data and partitions on ${state.selectedDisk} (${d?.size || ""}) will be permanently erased.`;
+          $("#wipe-warn").textContent = `Warning: All existing data and partitions on ${diskDesc} will be permanently erased.`;
           const rows = [
             ["Filesystem", $("#fs-summary").textContent],
-            ["Target Harddisk", `${state.selectedDisk} (${d?.size || "-"} · ${d?.model || "-"})`],
+            ["Target Harddisk(s)", diskDesc],
             ["Country / Time Zone", `${$("#loc-country").value} / ${$("#loc-tz").value}`],
             ["Keyboard Layout", $("#loc-kbd").options[$("#loc-kbd").selectedIndex].text],
             ["Administrator E-Mail", $("#admin-email").value.trim()],
@@ -751,14 +843,16 @@
           state.ramGb = info.ram_gb || 4;
           state.fsCaps = info.fs_caps || state.fsCaps;
           if (info.hostname) $("#net-fqdn").value = info.hostname;
+          if (Array.isArray(info.timezones) && info.timezones.length) initLocations(info.timezones);
 
           state.disks = info.disks || [];
           if (state.disks.length) {
-            state.selectedDisk = state.disks[0].device;
-            renderDisks();
+            state.selectedDisks = [state.disks[0].device];
           } else {
             showErr("err-2", "No target harddisks detected.");
           }
+          populateFsSelect();
+          renderDisks();
 
           state.nics = info.nics || [];
           const nicSel = $("#net-nic");
@@ -784,7 +878,6 @@
             $("#net-live-hint").textContent = "No live DHCP lease detected; enter static IP/CIDR or switch to DHCP.";
           }
 
-          populateFsSelect();
           updateFsSummary();
         } catch (e) {
           $("#eula-text").textContent = "Failed to query installer backend: " + e.message;
@@ -792,7 +885,7 @@
       }
 
       $("#disk-select").addEventListener("change", (e) => {
-        state.selectedDisk = e.target.value;
+        state.selectedDisks = [e.target.value];
         renderDisks();
       });
 
@@ -801,15 +894,12 @@
         $("#opt-hdsize").value = state.hdsizeGb > 0 ? String(state.hdsizeGb) : "";
         $("#opt-swap").value = state.swapsizeGb !== null ? String(state.swapsizeGb) : "";
         $("#opt-maxroot").value = state.maxrootGb > 0 ? String(state.maxrootGb) : "";
+        $("#opt-minfree").value = state.minfreeGb !== null ? String(state.minfreeGb) : "";
+        $("#opt-maxvz").value = state.maxvzGb > 0 ? String(state.maxvzGb) : "";
+        $("#opt-compress").value = state.compress && state.compress !== "off" ? state.compress : "zstd";
         $("#opts-modal").showModal();
       });
-      $("#opt-fs").addEventListener("change", () => {
-        const isLvm = $("#opt-fs").value === "ext4-lvm";
-        $("#opt-maxroot").disabled = !isLvm;
-        $("#opt-note").textContent = isLvm
-          ? "Creates VG 'cerove' with root LV, optional swap LV, and thin pool 'data' registered as local-lvm."
-          : "Leave hdsize blank for full disk. Set swapsize=0 to disable swap partition.";
-      });
+      $("#opt-fs").addEventListener("change", syncOptsVisibility);
       $("#opts-x").addEventListener("click", () => $("#opts-modal").close());
       $("#opts-cancel").addEventListener("click", () => $("#opts-modal").close());
       $("#opts-ok").addEventListener("click", () => {
@@ -818,6 +908,13 @@
         const swRaw = $("#opt-swap").value.trim();
         state.swapsizeGb = swRaw === "" ? null : Math.max(0, parseInt(swRaw, 10) || 0);
         state.maxrootGb = Math.max(0, parseInt($("#opt-maxroot").value || "0", 10) || 0);
+        const mfRaw = $("#opt-minfree").value.trim();
+        state.minfreeGb = mfRaw === "" ? null : Math.max(0, parseInt(mfRaw, 10) || 0);
+        state.maxvzGb = Math.max(0, parseInt($("#opt-maxvz").value || "0", 10) || 0);
+        state.compress = isBtrfsFs(state.fsType) ? ($("#opt-compress").value || "off") : "off";
+        const need = minDisksForFs(state.fsType);
+        if (need === 1 && state.selectedDisks.length > 1) state.selectedDisks = [state.selectedDisks[0]];
+        renderDisks();
         updateFsSummary();
         $("#opts-modal").close();
       });
@@ -842,7 +939,11 @@
 
       $("#next-btn").addEventListener("click", () => {
         if (state.step === 2) {
-          if (!state.selectedDisk) { showErr("err-2", "Select a target harddisk."); return; }
+          const need = minDisksForFs(state.fsType);
+          if (state.selectedDisks.length < need) {
+            showErr("err-2", `${fsLabel(state.fsType)} requires at least ${need} selected disk(s).`);
+            return;
+          }
           showErr("err-2", "");
         }
         if (state.step === 4) {
@@ -907,11 +1008,15 @@
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            disk: state.selectedDisk,
+            disk: state.selectedDisks[0] || "",
+            disks: state.selectedDisks,
             fs_type: state.fsType,
             hdsize_gb: state.hdsizeGb || null,
             swapsize_gb: state.swapsizeGb,
             maxroot_gb: state.maxrootGb || null,
+            minfree_gb: state.minfreeGb,
+            maxvz_gb: state.maxvzGb || null,
+            compress: state.compress,
             country: $("#loc-country").value,
             timezone: $("#loc-tz").value,
             keyboard: $("#loc-kbd").value,

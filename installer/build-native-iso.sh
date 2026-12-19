@@ -114,7 +114,7 @@ echo "=== [2/4] Compressing Ultra-Lightweight Base Image ==="
 mksquashfs "$BASE_ROOT" "${ISO_ROOT}/live/cero-ve-base.squashfs" -comp zstd -b 1M -noappend
 rm -rf "$BASE_ROOT"
 
-echo "=== [3/4] Bootstrapping Live Installer Environment (Graphical GUI + Rust TUI Fallback) ==="
+echo "=== [3/4] Bootstrapping Live Installer Environment (Graphical GUI Installer) ==="
 debootstrap --arch=amd64 trixie "$LIVE_ROOT" http://deb.debian.org/debian
 echo 'Acquire::ForceIPv4 "true";' > "${LIVE_ROOT}/etc/apt/apt.conf.d/99force-ipv4"
 echo "cero-installer" > "${LIVE_ROOT}/etc/hostname"
@@ -129,7 +129,7 @@ export LANG=C.UTF-8
 apt-get update
 apt-get install -y --no-install-recommends \
   zstd busybox e2fsprogs lvm2 thin-provisioning-tools xfsprogs btrfs-progs initramfs-tools parted dosfstools \
-  squashfs-tools util-linux eject iproute2 kbd ncurses-term \
+  squashfs-tools util-linux eject iproute2 kbd ncurses-term tzdata \
   linux-image-amd64 live-boot \
   xserver-xorg-core xserver-xorg-video-fbdev xserver-xorg-video-vesa \
   xserver-xorg-input-libinput xinit openbox chromium fonts-dejavu-core
@@ -152,12 +152,9 @@ chmod 0755 "${LIVE_ROOT}/usr/local/bin/cero-kiosk"
 
 cat <<'EOF' > "${LIVE_ROOT}/usr/local/bin/cero-installer-launch"
 #!/bin/sh
-if grep -q 'cero_tui=1' /proc/cmdline; then
-  exec /usr/bin/cero-installer
-fi
-/usr/bin/cero-installer --web >/var/log/cero-installer-web.log 2>&1 &
+/usr/bin/cero-installer >/var/log/cero-installer-web.log 2>&1 &
 sleep 2
-xinit /usr/local/bin/cero-kiosk -- :0 vt1 || exec /usr/bin/cero-installer
+exec xinit /usr/local/bin/cero-kiosk -- :0 vt1
 EOF
 chmod 0755 "${LIVE_ROOT}/usr/local/bin/cero-installer-launch"
 
@@ -191,11 +188,6 @@ set color_highlight=black/light-cyan
 
 menuentry "Install Cero VE Native (Graphical GUI Installer)" {
     linux /live/vmlinuz boot=live quiet splash
-    initrd /live/initrd.img
-}
-
-menuentry "Install Cero VE Native (Terminal TUI Installer)" {
-    linux /live/vmlinuz boot=live cero_tui=1
     initrd /live/initrd.img
 }
 EOF
