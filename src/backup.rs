@@ -2448,7 +2448,7 @@ const REMOTE_BACKUP_FILE: &str = "/etc/cero-ve/remote-backup.json";
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RemoteBackupConfig {
     #[serde(default)]
-    pub kind: String, // "none" | "s3" | "ssh" | "rclone"
+    pub kind: String, // "none" | "s3" | "ssh" | "rclone" | "pbs"
     #[serde(default)]
     pub endpoint: String,
     #[serde(default)]
@@ -2558,8 +2558,107 @@ pub async fn sync_backup_to_remote(storage: Option<&str>, name: &str) -> Result<
             }
             Ok(format!("Synced {clean} via SSH to {dest}"))
         }
-        _ => Err("Configure a remote backup target (S3, rclone, or SSH) first".into()),
+        "pbs" => {
+            let repo = cfg.bucket_or_path.trim();
+            if repo.is_empty() {
+                return Err("Set PBS Repository (e.g. user@pbs@host:datastore) in Bucket / Remote Path".into());
+            }
+            let stem = clean.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else { '_' }).collect::<String>();
+            let spec = format!("{stem}.blob:{}", src.to_string_lossy());
+            let mut cmd = tokio::process::Command::new("proxmox-backup-client");
+            cmd.env("PBS_REPOSITORY", repo);
+            if !cfg.secret_key.trim().is_empty() {
+                cmd.env("PBS_PASSWORD", cfg.secret_key.trim());
+            }
+            let out = cmd.args(["backup", &spec]).output().await.map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    "proxmox-backup-client not installed on host".to_string()
+                } else {
+                    format!("proxmox-backup-client failed: {e}")
+                }
+            })?;
+            if !out.status.success() {
+                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+            }
+            Ok(format!("Synced {clean} to PBS repository {repo}"))
+        }
+        _ => Err("Configure a remote backup target (S3, rclone, SSH, or PBS) first".into()),
     }
+}
+
+pub async fn verify_backup_in(storage: Option<&str>, name: &str) -> Result<String, String> {
+    let clean = sanitize_filename(name)?;
+    let path = backups_dir_for(storage).join(&clean);
+    let meta = fs::metadata(&path).map_err(|_| format!("Backup '{clean}' not found"))?;
+    if meta.len() == 0 {
+        return Err(format!("Backup '{clean}' is empty (0 bytes)"));
+    }
+    if clean.ends_with(".enc") {
+        return Ok(format!("Encrypted archive '{clean}' readable ({} bytes); content check requires passphrase", meta.len()));
+    }
+    let path_s = path.to_string_lossy().to_string();
+    let (bin, args): (&str, Vec<&str>) = if clean.ends_with(".zst") {
+        ("zstd", vec!["-t", &path_s])
+    } else if clean.ends_with(".gz") || clean.ends_with(".tgz") {
+        ("gzip", vec!["-t", &path_s])
+    } else if clean.ends_with(".xz") {
+        ("xz", vec!["-t", &path_s])
+    } else if clean.ends_with(".lzo") {
+        ("lzop", vec!["-t", &path_s])
+    } else if clean.ends_with(".tar") {
+        ("tar", vec!["-tf", &path_s])
+    } else {
+        let mut buf = [0u8; 4];
+        let mut f = fs::File::open(&path).map_err(|e| format!("Failed reading '{clean}': {e}"))?;
+        use std::io::Read;
+        let n = f.read(&mut buf).map_err(|e| format!("Failed reading '{clean}': {e}"))?;
+        if n == 0 {
+            return Err(format!("Backup '{clean}' is unreadable"));
+        }
+        return Ok(format!("Backup '{clean}' header readable ({} bytes)", meta.len()));
+    };
+    let out = tokio::process::Command::new(bin)
+        .args(&args)
+        .output()
+        .await
+        .map_err(|e| format!("{bin} verification failed: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() { format!("Integrity check failed for '{clean}'") } else { err });
+    }
+    Ok(format!("Backup '{clean}' verified OK ({} bytes)", meta.len()))
+}
+
+pub fn prune_backups_in(
+    storage: Option<&str>,
+    dry_run: bool,
+    keep_last: usize,
+    keep_daily: usize,
+    keep_weekly: usize,
+    keep_monthly: usize,
+    keep_yearly: usize,
+) -> Result<(Vec<String>, Vec<String>), String> {
+    let entries = list_backups_in(storage)?;
+    let to_delete = select_gfs_to_delete_ext(
+        &entries,
+        keep_last,
+        keep_daily,
+        keep_weekly,
+        keep_monthly,
+        keep_yearly,
+    );
+    let del_set: std::collections::HashSet<&str> = to_delete.iter().map(String::as_str).collect();
+    let kept: Vec<String> = entries
+        .iter()
+        .filter(|e| !del_set.contains(e.name.as_str()))
+        .map(|e| e.name.clone())
+        .collect();
+    if !dry_run {
+        for name in &to_delete {
+            delete_backup_in(storage, name)?;
+        }
+    }
+    Ok((to_delete, kept))
 }
 
 /// File-Level Restore: list files inside a .tar.zst / .tar.gz backup archive (up to 500 entries).

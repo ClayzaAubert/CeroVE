@@ -201,13 +201,76 @@ export function getCpuModelOptions(current = "") {
 export function applyUiLang(lang) {
   state.uiLang = lang === "id" ? "id" : "en";
   try { localStorage.setItem("cero-lang", state.uiLang); } catch {}
-  const map = state.uiLang === "id"
-    ? { "open-vm-modal-btn": "Buat VM", "open-ct-modal-btn": "Buat CT", "open-settings-btn": "Setelan", "logout-btn": "Keluar" }
-    : { "open-vm-modal-btn": "Create VM", "open-ct-modal-btn": "Create CT", "open-settings-btn": "Settings", "logout-btn": "Logout" };
+  const isId = state.uiLang === "id";
+  const map = isId
+    ? {
+        "open-vm-modal-btn": "Buat VM",
+        "open-ct-modal-btn": "Buat CT",
+        "open-help-btn": "Bantuan",
+        "open-settings-btn": "Setelan",
+        "logout-btn": "Keluar",
+        "toggle-dock-btn": "Buka / Tutup",
+        "usm-title": "Setelan Saya",
+        "usm-reset-layout-btn": "Reset Tata Letak",
+        "usm-save-btn": "Simpan",
+      }
+    : {
+        "open-vm-modal-btn": "Create VM",
+        "open-ct-modal-btn": "Create CT",
+        "open-help-btn": "Help",
+        "open-settings-btn": "Settings",
+        "logout-btn": "Logout",
+        "toggle-dock-btn": "Expand / Collapse",
+        "usm-title": "My Settings",
+        "usm-reset-layout-btn": "Reset Layout",
+        "usm-save-btn": "Save",
+      };
   for (const [id, txt] of Object.entries(map)) {
     const el = document.getElementById(id);
     if (el) el.textContent = txt;
   }
+  const srch = document.getElementById("tree-search");
+  if (srch) srch.placeholder = isId ? "Cari VM, CT, ID, tag, atau node..." : "Search VM, CT, ID, tag, or node...";
+  const tvOpts = isId
+    ? { server: "Tampilan Server", folder: "Tampilan Folder", storage: "Tampilan Storage", pool: "Tampilan Pool", tag: "Tampilan Tag" }
+    : { server: "Server View", folder: "Folder View", storage: "Storage View", pool: "Pool View", tag: "Tag View" };
+  document.querySelectorAll("#tree-view-select option").forEach((o) => {
+    if (tvOpts[o.value]) o.textContent = tvOpts[o.value];
+  });
+  const dkMap = isId ? { tasks: "Tugas", log: "Log Klaster" } : { tasks: "Tasks", log: "Cluster Log" };
+  document.querySelectorAll(".dock-tab").forEach((b) => {
+    if (dkMap[b.dataset.dockTab]) b.textContent = dkMap[b.dataset.dockTab];
+  });
+}
+
+export function renderHelpContent(scopeType, tab) {
+  const tips = {
+    "dc:summary": "Ringkasan klaster, kapasitas CPU/RAM/Disk gabungan, dan daftar guest. Gunakan tombol Bulk Actions untuk start/stop/backup/migrate banyak guest sekaligus.",
+    "dc:storage": "Kelola storage pool (dir/NFS/SMB/ZFS/LVM-Thin/Ceph). Pembuatan ZFS pool mendukung pilihan ashift, compression, dan checksum.",
+    "dc:backup": "Jadwalkan backup GFS, simulasi retensi, jalankan Prune manual/dry-run, atau atur target remote (S3/rclone/SSH/PBS).",
+    "dc:sdn": "Buat VNet (vxlan/simple/vlan/qinq), metadata opsional BGP ASN/EVPN peers, serta alokasi IP bebas berikutnya via IPAM.",
+    "dc:notifications": "Atur Webhook/Gotify/SMTP, template subjek/isi ({title}, {message}), matcher routing, dan uji per-target atau per-matcher.",
+    "dc:permissions": "Atur user, grup, API token, realm (LDAP/AD/OIDC), role RBAC, 2FA TOTP, dan ACL per-objek (termasuk /sdn/zones/localnetwork).",
+    "node:summary": "Pantau CPU, Memory, Disk, Power Usage, serta grafik real-time per node.",
+    "node:network": "Ubah interface/bridge/bond/VLAN secara bertahap. Perubahan aktif setelah menekan Apply Configuration (ifreload).",
+    "node:updates": "Kelola repositori APT Debian/Cero VE, cek riwayat APT, changelog paket, dan jalankan pembaruan sistem.",
+    "node:syslog": "Lihat log journalctl host. Auto-refresh menahan posisi scroll saat membaca log lama.",
+    "storage:backups": "Pulihkan, cek konfigurasi, kunci proteksi, verifikasi integritas arsip (Verify), enkripsi AES-256, atau sinkronisasi ke remote.",
+    "peernode:summary": "Kelola node cluster peer lewat proxy API terenkripsi. Edit DNS/Timezone, bridge jaringan, firewall, dan guest langsung dari panel ini.",
+  };
+  const key = `${scopeType}:${tab}`;
+  const isId = state.uiLang === "id";
+  const body = tips[key] || (isId
+    ? `Konteks aktif: ${scopeType} / ${tab}. Pilih menu kiri untuk berpindah tab atau gunakan pencarian global di bar atas.`
+    : `Active context: ${scopeType} / ${tab}. Use the left context navigation or top global search bar to navigate.`);
+  return `<p style="margin:0 0 10px;"><strong>${esc(key)}</strong></p>
+    <p class="helper-text" style="margin:0 0 12px;">${esc(body)}</p>
+    <div class="table-wrap"><table><thead><tr><th>${isId ? "Pintasan / Aksi" : "Shortcut / Tip"}</th><th>${isId ? "Fungsi" : "Function"}</th></tr></thead><tbody>
+      <tr><td><code>Ctrl + Alt + Del</code></td><td>${isId ? "Kirim kombo reboot ke konsol noVNC aktif" : "Send reboot combo to active noVNC console"}</td></tr>
+      <tr><td><code>Esc</code></td><td>${isId ? "Tutup modal dialog aktif" : "Close active modal dialog"}</td></tr>
+      <tr><td><code>Search bar</code></td><td>${isId ? "Cari VM, CT, ID, tag, atau node lintas klaster" : "Search VM, CT, ID, tag, or node across cluster"}</td></tr>
+      <tr><td><code>Double-click row</code></td><td>${isId ? "Edit cepat properti Hardware / Options VM & CT" : "Quick-edit VM & CT Hardware / Options rows"}</td></tr>
+    </tbody></table></div>`;
 }
 
 export function renderTaskFilterBar() {

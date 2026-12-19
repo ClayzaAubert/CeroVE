@@ -538,7 +538,14 @@ pub struct LvmThinView {
     pub data_pct: String,
 }
 
-pub fn create_zfs_pool_opts(name: &str, raid_level: &str, devices: &[String], ashift: Option<u8>, compression: Option<&str>) -> Result<String, String> {
+pub fn create_zfs_pool_opts(
+    name: &str,
+    raid_level: &str,
+    devices: &[String],
+    ashift: Option<u8>,
+    compression: Option<&str>,
+    checksum: Option<&str>,
+) -> Result<String, String> {
     let clean = sanitize_tag(name)?;
     if devices.is_empty() {
         return Err("Select at least one block device".into());
@@ -548,6 +555,10 @@ pub fn create_zfs_pool_opts(name: &str, raid_level: &str, devices: &[String], as
         c @ ("on" | "off" | "lz4" | "zstd" | "gzip") => c,
         _ => "lz4",
     };
+    let csum = match checksum.unwrap_or("on") {
+        c @ ("on" | "off" | "fletcher4" | "sha256" | "skein" | "blake3") => c,
+        _ => "on",
+    };
     let mut args = vec![
         "create".to_string(),
         "-f".to_string(),
@@ -555,6 +566,8 @@ pub fn create_zfs_pool_opts(name: &str, raid_level: &str, devices: &[String], as
         format!("ashift={ashift_s}"),
         "-O".to_string(),
         format!("compression={comp}"),
+        "-O".to_string(),
+        format!("checksum={csum}"),
         clean.clone(),
     ];
     match raid_level {
@@ -571,11 +584,11 @@ pub fn create_zfs_pool_opts(name: &str, raid_level: &str, devices: &[String], as
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
-    Ok(format!("Created ZFS pool '{clean}' ({raid_level}, ashift={ashift_s}, compression={comp})"))
+    Ok(format!("Created ZFS pool '{clean}' ({raid_level}, ashift={ashift_s}, compression={comp}, checksum={csum})"))
 }
 
 pub fn create_zfs_pool(name: &str, raid_level: &str, devices: &[String]) -> Result<String, String> {
-    create_zfs_pool_opts(name, raid_level, devices, None, None)
+    create_zfs_pool_opts(name, raid_level, devices, None, None, None)
 }
 
 pub fn list_lvm_thin() -> Vec<LvmThinView> {

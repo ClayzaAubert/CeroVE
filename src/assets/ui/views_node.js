@@ -363,7 +363,13 @@ export function renderPeerView(t, host, toolbar) {
           </tbody></table></div></section>`;
       } else if (state.tab === "network") {
         const ifaces = Array.isArray(pd) ? pd : [];
-        html = `<section class="panel"><div class="panel-head"><h2>Peer '${esc(peer.name)}' Network Interfaces</h2></div>
+        html = `<section class="panel"><div class="panel-head"><h2>Peer '${esc(peer.name)}' Network Interfaces</h2><button type="button" class="btn-primary btn-xs" data-quick-modal="peer-net-add" data-modal-title="Add Bridge on ${esc(peer.name)}">Add Bridge</button></div>
+          <template data-modal-tpl="peer-net-add"><form id="peer-proxy-form" data-peer-node="${esc(peer.name)}" data-peer-method="POST" data-peer-path="/api/v1/network/bridge">
+            <div class="field-row"><div class="field-group"><label>Bridge Name</label><input name="name" required placeholder="vmbr1" /></div><div class="field-group"><label>Ports (opt.)</label><input name="ports" placeholder="enp0s3" /></div></div>
+            <div class="field-row"><div class="field-group"><label>IPv4 CIDR (opt.)</label><input name="cidr" placeholder="192.168.10.1/24" /></div><div class="field-group"><label>Gateway (opt.)</label><input name="gateway" placeholder="192.168.10.254" /></div></div>
+            <label class="check-row" style="margin-bottom:8px;"><input type="checkbox" name="autostart" value="1" checked /> Autostart</label>
+            <div class="modal-footer"><button type="button" class="btn-secondary" data-close-modal="quick-form-modal">Cancel</button><div class="spacer"></div><button type="submit" class="btn-primary">Create Bridge</button></div>
+          </form></template>
           <div class="table-wrap"><table><thead><tr><th>Interface</th><th>Type / State</th><th>Address</th></tr></thead><tbody>
           ${ifaces.map((n) => {
             const v4 = Array.isArray(n.ipv4) ? n.ipv4 : [n.ipv4 || n.cidr || n.address];
@@ -411,9 +417,15 @@ export function renderPeerView(t, host, toolbar) {
           ${state.peerDetailStatus === "error" ? `<div class="error-inline">${esc(state.peerDetailError || "Peer unreachable")} <button type="button" class="btn-secondary btn-xs" data-peer-retry="1">Retry</button></div>` : `<div class="shell-box" data-scroll-key="peer-ceph" style="height:260px;">${esc(cp.summary || (state.peerDetailStatus === "loading" ? "Loading Ceph status..." : "No Ceph cluster configured on peer."))}</div>`}</section>`;
       } else if (state.tab === "firewall") {
         const fw = Array.isArray(pd) ? pd.filter((r) => r.scope === "node") : [];
-        html = `<section class="panel"><div class="panel-head"><h2>Peer '${esc(peer.name)}' Node Firewall Rules</h2></div>
-          <div class="table-wrap"><table><thead><tr><th>Dir</th><th>Action</th><th>Source</th><th>Proto / Port</th><th>Comment</th></tr></thead><tbody>
-          ${fw.map((r) => `<tr><td>${esc(r.direction)}</td><td><strong>${esc(r.action)}</strong></td><td><code>${esc(r.target_ip || "any")}</code></td><td>${esc(r.macro_name || `${r.protocol}:${r.port || "any"}`)}</td><td>${esc(r.comment || "-")}</td></tr>`).join("") || peerFallbackRow(5, `No node firewall rules on '${esc(peer.name)}'.`)}
+        html = `<section class="panel"><div class="panel-head"><h2>Peer '${esc(peer.name)}' Node Firewall Rules</h2><button type="button" class="btn-primary btn-xs" data-quick-modal="peer-fw-add" data-modal-title="Add Node Firewall Rule on ${esc(peer.name)}">Add Rule</button></div>
+          <template data-modal-tpl="peer-fw-add"><form id="peer-proxy-form" data-peer-node="${esc(peer.name)}" data-peer-method="POST" data-peer-path="/api/v1/firewall">
+            <input type="hidden" name="scope" value="node" />
+            <div class="field-row"><div class="field-group"><label>Direction</label><select name="direction"><option value="IN">IN</option><option value="OUT">OUT</option></select></div><div class="field-group"><label>Action</label><select name="action"><option value="ACCEPT">ACCEPT</option><option value="DROP">DROP</option><option value="REJECT">REJECT</option></select></div><div class="field-group"><label>Proto</label><select name="protocol"><option value="tcp">tcp</option><option value="udp">udp</option><option value="icmp">icmp</option></select></div></div>
+            <div class="field-row"><div class="field-group"><label>Dest IP/CIDR (opt.)</label><input name="target_ip" placeholder="any" /></div><div class="field-group"><label>Port(s)</label><input name="port" placeholder="80,443 or any" /></div><div class="field-group"><label>Comment</label><input name="comment" /></div></div>
+            <div class="modal-footer"><button type="button" class="btn-secondary" data-close-modal="quick-form-modal">Cancel</button><div class="spacer"></div><button type="submit" class="btn-primary">Add Rule</button></div>
+          </form></template>
+          <div class="table-wrap"><table><thead><tr><th>Dir</th><th>Action</th><th>Source</th><th>Proto / Port</th><th>Comment</th><th>Action</th></tr></thead><tbody>
+          ${fw.map((r) => `<tr><td>${esc(r.direction)}</td><td><strong>${esc(r.action)}</strong></td><td><code>${esc(r.target_ip || "any")}</code></td><td>${esc(r.macro_name || `${r.protocol}:${r.port || "any"}`)}</td><td>${esc(r.comment || "-")}</td><td><button type="button" class="btn-danger btn-xs" data-peer-node="${esc(peer.name)}" data-peer-method="DELETE" data-peer-path="/api/v1/firewall/${encodeURIComponent(r.id)}">Delete</button></td></tr>`).join("") || peerFallbackRow(6, `No node firewall rules on '${esc(peer.name)}'.`)}
           </tbody></table></div></section>`;
       } else if (state.tab === "replication") {
         const reps = Array.isArray(pd) ? pd : [];
@@ -434,7 +446,13 @@ export function renderPeerView(t, host, toolbar) {
           ${ptasks.slice(0, 30).map((tk) => `<tr data-task-view="${esc(tk.id)}" data-task-node="${esc(peer.name)}" tabindex="0" style="cursor:pointer;"><td>${formatTime(tk.started_at)}</td><td><code>${esc(tk.action)}</code></td><td><code>${esc(tk.target)}</code></td><td><span class="status-tag status-${tk.status === "ok" || tk.status === "running" ? "running" : "stopped"}">${esc(tk.status)}</span></td><td>${esc(tk.output || "-")}</td></tr>`).join("") || peerFallbackRow(5, "No remote tasks found.")}
           </tbody></table></div></section>`;
       } else {
-        html = `<section class="panel"><div class="panel-head"><h2>Peer Node '${esc(peer.name)}' (${esc(peer.endpoint || "")})</h2><span class="status-tag status-${peer.online ? "running" : "stopped"}">${peer.online ? "Online" : "Offline"}</span></div>
+        html = `<section class="panel"><div class="panel-head"><h2>Peer Node '${esc(peer.name)}' (${esc(peer.endpoint || "")})</h2><div class="action-row"><button type="button" class="btn-secondary btn-xs" data-quick-modal="peer-sys-edit" data-modal-title="Edit DNS / Hosts / Timezone on ${esc(peer.name)}">Edit System</button><span class="status-tag status-${peer.online ? "running" : "stopped"}">${peer.online ? "Online" : "Offline"}</span></div></div>
+          <template data-modal-tpl="peer-sys-edit"><form id="peer-proxy-form" data-peer-node="${esc(peer.name)}" data-peer-method="POST" data-peer-path="/api/v1/node/system-info">
+            <div class="field-group"><label>DNS Servers (blank = unchanged)</label><input name="dns" placeholder="1.1.1.1, 8.8.8.8" /></div>
+            <div class="field-group"><label>Timezone (blank = unchanged)</label><input name="timezone" placeholder="Asia/Jakarta" /></div>
+            <div class="field-group"><label>/etc/hosts (blank = unchanged)</label><textarea name="hosts" rows="4" placeholder="127.0.0.1 localhost"></textarea></div>
+            <div class="modal-footer"><button type="button" class="btn-secondary" data-close-modal="quick-form-modal">Cancel</button><div class="spacer"></div><button type="submit" class="btn-primary">Save</button></div>
+          </form></template>
           <div class="gauge-grid" style="margin-bottom:12px;">
             ${renderRingGauge("CPU", pt.cpu_usage_pct || 0, `${pt.cpu_cores || 0} Cores`, "var(--accent)")}
             ${renderRingGauge("Memory", pct(pt.mem_used_bytes, pt.mem_total_bytes), `${formatBytes(pt.mem_used_bytes)} / ${formatBytes(pt.mem_total_bytes)}`, "var(--indigo)")}
@@ -475,7 +493,12 @@ export function renderPeerView(t, host, toolbar) {
           <div id="inline-vnc-screen" class="vnc-screen" style="height:460px;"></div>
           <p class="helper-text" id="inline-vnc-status" style="margin-top:8px;">${running ? `Click 'Connect noVNC' to stream VM ${esc(pId)} from peer '${esc(pNode)}'.` : `Start VM ${esc(pId)} on peer '${esc(pNode)}' first.`}</p></section>`;
       } else if (state.tab === "hardware" && isVm) {
-        html = `<section class="panel"><div class="panel-head"><h2>Remote VM Hardware on '${esc(pNode)}'</h2></div>
+        html = `<section class="panel"><div class="panel-head"><h2>Remote VM Hardware on '${esc(pNode)}'</h2><button type="button" class="btn-secondary btn-xs" data-quick-modal="peer-vm-edit" data-modal-title="Edit VM ${esc(pId)} on ${esc(pNode)}">Edit</button></div>
+          <template data-modal-tpl="peer-vm-edit"><form id="peer-proxy-form" data-peer-node="${esc(pNode)}" data-peer-method="PUT" data-peer-path="${base}">
+            <div class="field-row"><div class="field-group"><label>Cores</label><input name="cores" type="number" min="1" max="128" value="${obj?.cores || 1}" /></div><div class="field-group"><label>Memory (MiB)</label><input name="memory_mb" type="number" min="128" value="${obj?.memory_mb || 1024}" /></div></div>
+            <div class="field-row"><div class="field-group"><label>Bridge</label><input name="bridge" value="${esc(obj?.bridge || "vmbr0")}" /></div><div class="field-group"><label>NIC Model</label><select name="nic_model"><option value="virtio" ${(obj?.nic_model || "virtio") === "virtio" ? "selected" : ""}>virtio</option><option value="e1000" ${obj?.nic_model === "e1000" ? "selected" : ""}>e1000</option><option value="rtl8139" ${obj?.nic_model === "rtl8139" ? "selected" : ""}>rtl8139</option></select></div></div>
+            <div class="modal-footer"><button type="button" class="btn-secondary" data-close-modal="quick-form-modal">Cancel</button><div class="spacer"></div><button type="submit" class="btn-primary">Save</button></div>
+          </form></template>
           <table class="kv-table"><tbody>
             <tr><td>Processors</td><td>${obj?.cores || 1} core(s) [<code>${esc(obj?.cpu_type || "host")}</code>]</td></tr>
             <tr><td>Memory</td><td>${obj?.memory_mb || "-"} MiB</td></tr>
@@ -484,7 +507,11 @@ export function renderPeerView(t, host, toolbar) {
             <tr><td>BIOS / ISO</td><td>${esc(obj?.bios || "seabios")} · <code>${esc(obj?.iso || "none")}</code></td></tr>
           </tbody></table></section>`;
       } else if (state.tab === "resources" && !isVm) {
-        html = `<section class="panel"><div class="panel-head"><h2>Remote CT Resources on '${esc(pNode)}'</h2></div>
+        html = `<section class="panel"><div class="panel-head"><h2>Remote CT Resources on '${esc(pNode)}'</h2><button type="button" class="btn-secondary btn-xs" data-quick-modal="peer-ct-edit" data-modal-title="Edit CT ${esc(pId)} on ${esc(pNode)}">Edit</button></div>
+          <template data-modal-tpl="peer-ct-edit"><form id="peer-proxy-form" data-peer-node="${esc(pNode)}" data-peer-method="PUT" data-peer-path="${base}">
+            <div class="field-row"><div class="field-group"><label>Cores</label><input name="cores" type="number" min="1" max="128" value="${obj?.cores || 1}" /></div><div class="field-group"><label>Memory (MiB)</label><input name="memory_max_mb" type="number" min="64" value="${obj?.memory_max_mb || 512}" /></div><div class="field-group"><label>Swap (MiB)</label><input name="swap_max_mb" type="number" min="0" value="${obj?.swap_max_mb || 0}" /></div></div>
+            <div class="modal-footer"><button type="button" class="btn-secondary" data-close-modal="quick-form-modal">Cancel</button><div class="spacer"></div><button type="submit" class="btn-primary">Save</button></div>
+          </form></template>
           <table class="kv-table"><tbody>
             <tr><td>Memory / Swap</td><td>${obj?.memory_max_mb || "-"} MiB / ${obj?.swap_max_mb || 0} MiB</td></tr>
             <tr><td>Cores</td><td>${obj?.cores || 1}</td></tr>
@@ -492,7 +519,12 @@ export function renderPeerView(t, host, toolbar) {
             <tr><td>Network</td><td><code>${esc(obj?.bridge || "vmbr0")}</code> · <code>${esc(obj?.ipv4 || "DHCP")}</code></td></tr>
           </tbody></table></section>`;
       } else if (state.tab === "options") {
-        html = `<section class="panel"><div class="panel-head"><h2>Remote Guest Options on '${esc(pNode)}'</h2></div>
+        html = `<section class="panel"><div class="panel-head"><h2>Remote Guest Options on '${esc(pNode)}'</h2><button type="button" class="btn-secondary btn-xs" data-quick-modal="peer-opt-edit" data-modal-title="Edit Options on ${esc(pNode)}">Edit</button></div>
+          <template data-modal-tpl="peer-opt-edit"><form id="peer-proxy-form" data-peer-node="${esc(pNode)}" data-peer-method="PUT" data-peer-path="${base}">
+            <div class="field-row"><label class="check-row"><input type="checkbox" name="onboot" value="1" ${obj?.onboot ? "checked" : ""} /> Start at boot</label><label class="check-row"><input type="checkbox" name="protection" value="1" ${obj?.protection ? "checked" : ""} /> Protection</label></div>
+            <div class="field-group"><label>Startup order</label><input name="startup_order" type="number" min="0" value="${esc(obj?.startup_order || 0)}" /></div>
+            <div class="modal-footer"><button type="button" class="btn-secondary" data-close-modal="quick-form-modal">Cancel</button><div class="spacer"></div><button type="submit" class="btn-primary">Save</button></div>
+          </form></template>
           <table class="kv-table"><tbody>
             <tr><td>Start at boot</td><td>${obj?.onboot ? "Yes" : "No"}</td></tr>
             <tr><td>Protection</td><td>${obj?.protection ? "Protected" : "No"}</td></tr>

@@ -89,6 +89,10 @@ pub struct NotificationConfig {
     #[serde(default = "default_notify_true")]
     pub notify_on_ha: bool,
     #[serde(default)]
+    pub subject_template: String,
+    #[serde(default)]
+    pub body_template: String,
+    #[serde(default)]
     pub matchers: Vec<NotificationMatcher>,
 }
 
@@ -465,17 +469,73 @@ pub fn allowed_notification_targets(cfg: &NotificationConfig, title: &str, messa
     out
 }
 
-pub async fn dispatch_notification(title: &str, message: &str) -> Result<Vec<String>, String> {
+pub fn render_notify_template(tpl: &str, title: &str, message: &str) -> String {
+    if tpl.trim().is_empty() {
+        return String::new();
+    }
+    tpl.replace("{title}", title).replace("{message}", message)
+}
+
+fn targets_for_matcher(target: &str) -> Vec<&'static str> {
+    match target.trim().to_lowercase().as_str() {
+        "webhook" => vec!["webhook"],
+        "gotify" => vec!["gotify"],
+        "smtp" => vec!["smtp"],
+        _ => vec!["webhook", "gotify", "smtp"],
+    }
+}
+
+pub fn resolve_notification_targets(
+    cfg: &NotificationConfig,
+    title: &str,
+    message: &str,
+    target_filter: Option<&str>,
+    matcher_name: Option<&str>,
+) -> Result<Vec<&'static str>, String> {
+    if let Some(tf) = target_filter.map(str::trim).filter(|s| !s.is_empty()) {
+        return match tf.to_lowercase().as_str() {
+            "webhook" => Ok(vec!["webhook"]),
+            "gotify" => Ok(vec!["gotify"]),
+            "smtp" => Ok(vec!["smtp"]),
+            "all" => Ok(vec!["webhook", "gotify", "smtp"]),
+            _ => Err(format!("Unknown notification target '{tf}'")),
+        };
+    }
+    if let Some(mn) = matcher_name.map(str::trim).filter(|s| !s.is_empty()) {
+        let m = cfg
+            .matchers
+            .iter()
+            .find(|x| x.name.eq_ignore_ascii_case(mn))
+            .ok_or_else(|| format!("Notification matcher '{mn}' not found"))?;
+        return Ok(targets_for_matcher(&m.target));
+    }
+    Ok(allowed_notification_targets(cfg, title, message))
+}
+
+pub async fn dispatch_notification_filtered(
+    title: &str,
+    message: &str,
+    target_filter: Option<&str>,
+    matcher_name: Option<&str>,
+) -> Result<Vec<String>, String> {
     let cfg = get_notification_config();
-    let targets = allowed_notification_targets(&cfg, title, message);
+    let targets = resolve_notification_targets(&cfg, title, message, target_filter, matcher_name)?;
+    let rendered_subject = {
+        let s = render_notify_template(&cfg.subject_template, title, message);
+        if s.is_empty() { format!("[Cero VE] {title}") } else { s }
+    };
+    let rendered_body = {
+        let b = render_notify_template(&cfg.body_template, title, message);
+        if b.is_empty() { message.to_string() } else { b }
+    };
     let mut delivered = Vec::new();
     let mut errors = Vec::new();
 
     if targets.contains(&"webhook") && !cfg.webhook_url.trim().is_empty() {
         let body = serde_json::json!({
-            "title": title,
-            "text": format!("{title}: {message}"),
-            "content": format!("**{title}**\n{message}")
+            "title": rendered_subject,
+            "text": format!("{rendered_subject}: {rendered_body}"),
+            "content": format!("**{rendered_subject}**\n{rendered_body}")
         })
         .to_string();
         let out = tokio::process::Command::new("curl")
@@ -492,7 +552,7 @@ pub async fn dispatch_notification(title: &str, message: &str) -> Result<Vec<Str
     if targets.contains(&"gotify") && !cfg.gotify_url.trim().is_empty() && !cfg.gotify_token.trim().is_empty() {
         use tokio::io::AsyncWriteExt;
         let url = format!("{}/message", cfg.gotify_url.trim().trim_end_matches('/'));
-        let body = serde_json::json!({ "title": title, "message": message, "priority": 5 }).to_string();
+        let body = serde_json::json!({ "title": rendered_subject, "message": rendered_body, "priority": 5 }).to_string();
         let hdr_cfg = crate::cluster::curl_cfg_header("X-Gotify-Key", cfg.gotify_token.trim()).unwrap_or_default();
         let out = match tokio::process::Command::new("curl")
             .args(["-sf", "--max-time", "6", "-X", "POST", "-K", "-", "-H", "Content-Type: application/json", "-d", &body, &url])
@@ -523,7 +583,7 @@ pub async fn dispatch_notification(title: &str, message: &str) -> Result<Vec<Str
         let raw_from = if cfg.smtp_from.trim().is_empty() { "cerove@localhost" } else { cfg.smtp_from.trim() };
         let safe_from = sanitize_hdr(raw_from);
         let safe_to = sanitize_hdr(cfg.smtp_to.trim());
-        let safe_title = sanitize_hdr(title);
+        let safe_subject = sanitize_hdr(&rendered_subject);
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -531,7 +591,7 @@ pub async fn dispatch_notification(title: &str, message: &str) -> Result<Vec<Str
         let _ = fs::create_dir_all("/run/cero-ve");
         let mail_path = format!("/run/cero-ve/notify-{}-{stamp}.eml", std::process::id());
         let netrc_path = format!("/run/cero-ve/notify-{}-{stamp}.netrc", std::process::id());
-        let eml = format!("From: {safe_from}\r\nTo: {safe_to}\r\nSubject: [Cero VE] {safe_title}\r\n\r\n{message}\r\n");
+        let eml = format!("From: {safe_from}\r\nTo: {safe_to}\r\nSubject: {safe_subject}\r\n\r\n{rendered_body}\r\n");
         let _ = fs::write(&mail_path, eml);
         #[cfg(unix)]
         {
@@ -585,6 +645,10 @@ pub async fn dispatch_notification(title: &str, message: &str) -> Result<Vec<Str
         return Err(errors.join("; "));
     }
     Ok(delivered)
+}
+
+pub async fn dispatch_notification(title: &str, message: &str) -> Result<Vec<String>, String> {
+    dispatch_notification_filtered(title, message, None, None).await
 }
 
 fn escape_prom_label(s: &str) -> String {
@@ -1360,5 +1424,9 @@ mod tests {
         });
         assert_eq!(allowed_notification_targets(&cfg, "Backup failed", "error"), vec!["smtp"]);
         assert!(allowed_notification_targets(&cfg, "HA failover", "node2").is_empty());
+        assert_eq!(render_notify_template("[Alert] {title}", "Disk", "Full"), "[Alert] Disk");
+        assert_eq!(resolve_notification_targets(&cfg, "any", "any", Some("webhook"), None).unwrap(), vec!["webhook"]);
+        assert_eq!(resolve_notification_targets(&cfg, "any", "any", None, Some("backup-only")).unwrap(), vec!["smtp"]);
+        assert!(resolve_notification_targets(&cfg, "any", "any", None, Some("missing")).is_err());
     }
 }

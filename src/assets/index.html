@@ -67,6 +67,7 @@
           <button type="button" class="btn-primary btn-sm" id="open-vm-modal-btn">Create VM</button>
           <button type="button" class="btn-secondary btn-sm" id="open-ct-modal-btn">Create CT</button>
           <button type="button" class="btn-secondary btn-sm" id="toggle-theme-btn">Dark</button>
+          <button type="button" class="btn-secondary btn-sm" id="open-help-btn">Help</button>
           <button type="button" class="btn-secondary btn-sm" id="open-settings-btn">Settings</button>
           <span class="user-pill" id="user-pill">root@cerove</span>
           <button type="button" class="btn-secondary btn-sm" id="logout-btn">Logout</button>
@@ -517,6 +518,7 @@
           <div class="field-group"><label for="clm-storage">Target Storage</label><select id="clm-storage" name="target_storage"><option value="">Same as source</option></select></div>
           <div class="field-group" id="clm-mode-wrap"><label for="clm-linked">Clone Mode</label><select id="clm-linked" name="linked"><option value="0">Full Clone</option><option value="1">Linked Clone (qcow2 backing)</option></select></div>
         </div>
+        <p class="error-inline" id="clm-space-warn" hidden></p>
         <div class="modal-footer">
           <button type="button" class="btn-secondary" data-close-modal="clone-modal">Cancel</button>
           <div class="spacer"></div>
@@ -539,6 +541,7 @@
           <div class="field-group"><label for="mgm-target">Target Node</label><select id="mgm-target" name="target_node" required></select></div>
         </div>
         <label class="check-row" style="margin-bottom:10px;"><input type="checkbox" name="online" id="mgm-online" value="1" checked /> Online / Live Migration (pre-copy + QMP RAM / CRIU)</label>
+        <p class="error-inline" id="mgm-space-warn" hidden></p>
         <div class="modal-footer">
           <button type="button" class="btn-secondary" data-close-modal="migrate-modal">Cancel</button>
           <div class="spacer"></div>
@@ -691,6 +694,40 @@
           <button type="button" class="btn-secondary" id="usm-reset-layout-btn">Reset Layout</button>
           <div class="spacer"></div>
           <button type="button" class="btn-primary" id="usm-save-btn">Save</button>
+        </div>
+      </div>
+    </dialog>
+
+    <!-- Inline Contextual Help Modal -->
+    <dialog class="modal modal-wizard" id="help-modal" aria-labelledby="hm-title">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h2 id="hm-title">Cero VE Help</h2>
+          <button type="button" class="icon-btn" data-close-modal="help-modal" aria-label="Close">&times;</button>
+        </div>
+        <div id="hm-body" style="max-height:460px;overflow:auto;"></div>
+        <div class="modal-footer">
+          <div class="spacer"></div>
+          <button type="button" class="btn-secondary" data-close-modal="help-modal">Close</button>
+        </div>
+      </div>
+    </dialog>
+
+    <!-- Bulk Action Progress & Results Modal -->
+    <dialog class="modal modal-wizard" id="bulk-results-modal" aria-labelledby="brm-title">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h2 id="brm-title">Bulk Action Progress</h2>
+          <button type="button" class="icon-btn" data-close-modal="bulk-results-modal" aria-label="Close">&times;</button>
+        </div>
+        <div class="progress-bar" style="margin-bottom:8px;"><div class="progress-fill" id="brm-bar" style="width:0%"></div></div>
+        <p class="helper-text" id="brm-summary" style="margin:0 0 8px;">Preparing...</p>
+        <div class="table-wrap" style="max-height:280px;overflow:auto;">
+          <table><thead><tr><th>Guest</th><th>Status</th><th>Detail</th></tr></thead><tbody id="brm-tbody"></tbody></table>
+        </div>
+        <div class="modal-footer">
+          <div class="spacer"></div>
+          <button type="button" class="btn-primary" id="brm-close-btn" data-close-modal="bulk-results-modal">Close</button>
         </div>
       </div>
     </dialog>

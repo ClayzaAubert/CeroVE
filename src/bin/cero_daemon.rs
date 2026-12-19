@@ -35,9 +35,9 @@ use cero_core::auth::{
 use cero_core::backup::{
     add_schedule, backups_dir_for, create_ct_backup_opts, create_vm_backup_opts, delete_backup_in,
     delete_schedule, encrypt_backup_in, extract_backup_file, get_remote_backup_config,
-    inspect_backup_config, list_backup_files, list_backups_in, list_schedules,
+    inspect_backup_config, list_backup_files, list_backups_in, list_schedules, prune_backups_in,
     restore_backup_opts_ext, run_schedule_now, save_remote_backup_config,
-    set_backup_protection_in, sync_backup_to_remote, AddScheduleRequest, RemoteBackupConfig,
+    set_backup_protection_in, sync_backup_to_remote, verify_backup_in, AddScheduleRequest, RemoteBackupConfig,
     RestoreOptions,
 };
 use cero_core::cluster::{
@@ -96,7 +96,7 @@ use cero_core::raid::{
     MountDiskRequest, SpindownRequest,
 };
 use cero_core::sdn::{
-    add_replication_job, add_vnet, apply_sdn, delete_replication_job, delete_vnet,
+    add_replication_job, add_vnet, allocate_sdn_ip, apply_sdn, delete_replication_job, delete_vnet,
     list_replication_jobs, list_sdn_ipam, list_vnets, AddReplicationRequest, AddVnetRequest,
 };
 use cero_core::smb::{
@@ -109,13 +109,13 @@ use cero_core::storage::{
     sanitize_filename, save_snippet_in, DownloadIsoRequest,
 };
 use cero_core::storage_pools::{
-    add_pool, create_lvm_thin, create_zfs_pool, create_zfs_snapshot, delete_pool,
+    add_pool, create_lvm_thin, create_zfs_pool_opts, create_zfs_snapshot, delete_pool,
     list_iscsi_sessions, list_lvm_thin, list_pools, list_zfs_pools, list_zfs_snapshots,
     login_iscsi, logout_iscsi, update_pool, zfs_scrub, zfs_snapshot_action, AddPoolRequest,
     UpdatePoolRequest,
 };
 use cero_core::system::{
-    add_apt_repo, add_apt_repo_preset, apt_upgrade_status, dispatch_notification,
+    add_apt_repo, add_apt_repo_preset, apt_upgrade_status, dispatch_notification_filtered,
     get_apt_changelog, get_datacenter_options, get_host_system_info, get_ksm_status, get_metric_server_config,
     get_notification_config, get_tls_cert_info, list_apt_history, list_apt_repos, list_apt_updates, list_notes,
     list_services, node_power_action, read_syslog, refresh_apt_updates,
@@ -282,6 +282,12 @@ struct ZfsCreateRequest {
     raid_level: Option<String>,
     devices: Vec<String>,
     #[serde(default)]
+    ashift: Option<u8>,
+    #[serde(default)]
+    compression: Option<String>,
+    #[serde(default)]
+    checksum: Option<String>,
+    #[serde(default)]
     add_storage: Option<bool>,
 }
 
@@ -428,6 +434,44 @@ struct KsmUpdateRequest {
 struct TestNotifyRequest {
     title: Option<String>,
     message: Option<String>,
+    #[serde(default)]
+    target: Option<String>,
+    #[serde(default)]
+    matcher: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SdnAllocRequest {
+    vnet: String,
+}
+
+#[derive(Deserialize)]
+struct BackupVerifyRequest {
+    name: String,
+    #[serde(default)]
+    storage: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct BackupPruneRequest {
+    #[serde(default)]
+    storage: Option<String>,
+    #[serde(default = "default_true_opt")]
+    dry_run: bool,
+    #[serde(default)]
+    keep_last: usize,
+    #[serde(default)]
+    keep_daily: usize,
+    #[serde(default)]
+    keep_weekly: usize,
+    #[serde(default)]
+    keep_monthly: usize,
+    #[serde(default)]
+    keep_yearly: usize,
+}
+
+fn default_true_opt() -> bool {
+    true
 }
 
 #[derive(Deserialize)]
@@ -590,6 +634,7 @@ async fn main() {
         .route("/api/v1/firewall/{id}", put(api_update_fw).delete(api_delete_fw))
         .route("/api/v1/sdn", get(api_list_sdn).post(api_add_sdn))
         .route("/api/v1/sdn/ipam", get(api_sdn_ipam))
+        .route("/api/v1/sdn/ipam/allocate", post(api_sdn_ipam_allocate))
         .route("/api/v1/sdn/apply", post(api_apply_sdn))
         .route("/api/v1/sdn/{name}", delete(api_delete_sdn))
         .route("/api/v1/replication", get(api_list_rep).post(api_add_rep))
@@ -665,6 +710,8 @@ async fn main() {
         .route("/api/v1/containers/{name}/{action}", post(api_ct_action))
         .route("/api/v1/backups", get(api_list_backups))
         .route("/api/v1/backups/remote-config", get(api_get_remote_backup).put(api_save_remote_backup))
+        .route("/api/v1/backups/verify", post(api_verify_backup))
+        .route("/api/v1/backups/prune", post(api_prune_backups))
         .route("/api/v1/backups/upload", post(api_upload_backup).layer(DefaultBodyLimit::disable()))
         .route("/api/v1/backups/{name}", delete(api_delete_backup))
         .route("/api/v1/backups/{name}/restore", post(api_restore_backup))
@@ -2609,7 +2656,14 @@ async fn api_delete_pool(
 async fn api_create_zfs_pool(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<ZfsCreateRequest>) -> impl IntoResponse {
     if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
     let raid = req.raid_level.as_deref().unwrap_or("single");
-    let res = create_zfs_pool(&req.name, raid, &req.devices);
+    let res = create_zfs_pool_opts(
+        &req.name,
+        raid,
+        &req.devices,
+        req.ashift,
+        req.compression.as_deref(),
+        req.checksum.as_deref(),
+    );
     if res.is_ok() && req.add_storage.unwrap_or(true) {
         let _ = add_pool(AddPoolRequest {
             id: req.name.clone(),
@@ -4470,7 +4524,9 @@ async fn api_test_notifications(
     let req = body.map(|Json(b)| b);
     let title = req.as_ref().and_then(|r| r.title.as_deref()).unwrap_or("Cero VE Test Alert");
     let msg = req.as_ref().and_then(|r| r.message.as_deref()).unwrap_or("Notification delivery check from Cero VE.");
-    match dispatch_notification(title, msg).await {
+    let target = req.as_ref().and_then(|r| r.target.as_deref());
+    let matcher = req.as_ref().and_then(|r| r.matcher.as_deref());
+    match dispatch_notification_filtered(title, msg, target, matcher).await {
         Ok(targets) => Json(json!({ "ok": true, "delivered": targets })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
@@ -4513,6 +4569,74 @@ async fn api_save_fw_options(State(state): State<AppState>, headers: HeaderMap, 
 async fn api_sdn_ipam(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
     Json(json!({ "data": list_sdn_ipam() })).into_response()
+}
+
+async fn api_sdn_ipam_allocate(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<SdnAllocRequest>,
+) -> impl IntoResponse {
+    if let Err(e) = require_write(&state, &headers).await { return e.into_response(); }
+    match allocate_sdn_ip(&req.vnet) {
+        Ok(ip) => Json(json!({ "ok": true, "vnet": req.vnet, "ip": ip })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_verify_backup(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<BackupVerifyRequest>,
+) -> impl IntoResponse {
+    let info = match require_auth(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    if !can_access_storage(&info, req.storage.as_deref(), false) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /storage/{}", req.storage.as_deref().unwrap_or("local")) }))).into_response();
+    }
+    let res = verify_backup_in(req.storage.as_deref(), &req.name).await;
+    state.tasks.record_instant("backup-verify", &req.name, &res.as_ref().map(|_| ()).map_err(|e| e.clone())).await;
+    match res {
+        Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_prune_backups(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<BackupPruneRequest>,
+) -> impl IntoResponse {
+    let info = if req.dry_run {
+        match require_auth(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() }
+    } else {
+        match require_write(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() }
+    };
+    if !can_access_storage(&info, req.storage.as_deref(), !req.dry_run) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /storage/{}", req.storage.as_deref().unwrap_or("local")) }))).into_response();
+    }
+    let st = req.storage.clone();
+    let dry = req.dry_run;
+    let res = tokio::task::spawn_blocking(move || {
+        prune_backups_in(
+            st.as_deref(),
+            dry,
+            req.keep_last,
+            req.keep_daily,
+            req.keep_weekly,
+            req.keep_monthly,
+            req.keep_yearly,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .and_then(|r| r);
+    if !dry {
+        state.tasks.record_instant("backup-prune", req.storage.as_deref().unwrap_or("local"), &res.as_ref().map(|_| ()).map_err(|e| e.clone())).await;
+        record_audit(&info.username, "backup-prune", req.storage.as_deref().unwrap_or("local"), res.is_ok(), "");
+    }
+    match res {
+        Ok((pruned, kept)) => Json(json!({ "ok": true, "dry_run": dry, "pruned": pruned, "kept": kept })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
 }
 
 async fn api_list_ha_affinity(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {

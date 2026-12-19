@@ -24,6 +24,10 @@ pub struct SdnVnet {
     pub dhcp_range: String,
     #[serde(default)]
     pub snat: bool,
+    #[serde(default)]
+    pub bgp_asn: u32,
+    #[serde(default)]
+    pub evpn_peers: String,
 }
 
 fn default_vxlan_kind() -> String {
@@ -41,6 +45,8 @@ pub struct AddVnetRequest {
     pub cidr: Option<String>,
     pub dhcp_range: Option<String>,
     pub snat: Option<bool>,
+    pub bgp_asn: Option<u32>,
+    pub evpn_peers: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -187,6 +193,12 @@ pub fn add_vnet(req: AddVnetRequest) -> Result<SdnVnet, String> {
         return Err("Invalid SDN peers/uplink value".into());
     }
     let dhcp_range = validate_dhcp_range(req.dhcp_range.as_deref().unwrap_or(""))?;
+    let evpn_peers = req.evpn_peers.unwrap_or_default().trim().to_string();
+    if evpn_peers.starts_with('-')
+        || !evpn_peers.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ',' | ':' | '-' | '_'))
+    {
+        return Err("Invalid EVPN peer list".into());
+    }
     let item = SdnVnet {
         name,
         zone: req
@@ -200,6 +212,8 @@ pub fn add_vnet(req: AddVnetRequest) -> Result<SdnVnet, String> {
         cidr: cidr_s,
         dhcp_range,
         snat: req.snat.unwrap_or(false),
+        bgp_asn: req.bgp_asn.unwrap_or(0),
+        evpn_peers,
     };
     list.push(item.clone());
     save_vnets(&list)?;
@@ -452,6 +466,54 @@ pub fn list_sdn_ipam() -> Vec<SdnIpamEntry> {
     out
 }
 
+pub fn allocate_next_ip(cidr: &str, used_ips: &[String]) -> Result<String, String> {
+    let Some((ip_s, pfx_s)) = cidr.trim().split_once('/') else {
+        return Err("VNet CIDR must be IPv4/prefix (e.g. 10.99.0.1/24)".into());
+    };
+    let gw_ip: std::net::Ipv4Addr = ip_s.trim().parse().map_err(|_| "Invalid VNet IPv4 address".to_string())?;
+    let pfx: u32 = pfx_s.trim().parse().map_err(|_| "Invalid VNet prefix".to_string())?;
+    if pfx > 30 {
+        return Err("IPAM allocation requires subnet prefix /30 or wider".into());
+    }
+    let mask = if pfx == 0 { 0 } else { !0u32 << (32 - pfx) };
+    let net = u32::from(gw_ip) & mask;
+    let bcast = net | !mask;
+    let mut used = std::collections::HashSet::new();
+    used.insert(gw_ip);
+    for raw in used_ips {
+        let bare = raw.split('/').next().unwrap_or(raw).trim();
+        if let Ok(ip) = bare.parse::<std::net::Ipv4Addr>() {
+            used.insert(ip);
+        }
+    }
+    let mut cur = net.saturating_add(1);
+    while cur < bcast {
+        let cand = std::net::Ipv4Addr::from(cur);
+        if !used.contains(&cand) {
+            return Ok(cand.to_string());
+        }
+        cur = cur.saturating_add(1);
+    }
+    Err(format!("No free IPv4 addresses left in {cidr}"))
+}
+
+pub fn allocate_sdn_ip(vnet_name: &str) -> Result<String, String> {
+    let clean = sanitize_tag(vnet_name)?;
+    let vnet = list_vnets()
+        .into_iter()
+        .find(|v| v.name == clean)
+        .ok_or_else(|| format!("VNet '{clean}' not found"))?;
+    if vnet.cidr.trim().is_empty() {
+        return Err(format!("VNet '{clean}' has no CIDR configured"));
+    }
+    let used: Vec<String> = list_sdn_ipam()
+        .into_iter()
+        .filter(|e| e.vnet == clean)
+        .map(|e| e.ip)
+        .collect();
+    allocate_next_ip(&vnet.cidr, &used)
+}
+
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -606,5 +668,14 @@ mod tests {
         assert!(super::ip_matches_cidr("10.0.0.1", "10.0.0.1/32"));
         assert!(!super::ip_matches_cidr("10.0.0.10", "10.0.0.1/32"));
         assert!(super::ip_matches_cidr("10.10.20.55/24", "10.10.20.0/24"));
+    }
+
+    #[test]
+    fn allocates_next_free_sdn_ip() {
+        let used = vec!["10.99.0.2/24".to_string(), "dhcp".to_string()];
+        assert_eq!(super::allocate_next_ip("10.99.0.1/24", &used).unwrap(), "10.99.0.3");
+        assert!(super::allocate_next_ip("10.99.0.1/31", &[]).is_err());
+        let full = vec!["10.99.0.2".to_string()];
+        assert!(super::allocate_next_ip("10.99.0.1/30", &full).is_err());
     }
 }

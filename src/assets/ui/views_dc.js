@@ -355,9 +355,23 @@ export function renderDatacenterView(t, host, toolbar) {
           <tbody>${simRows.slice(0, 20).map((r) => `<tr><td><code>${esc(r.name)}</code></td><td>${formatDateTime(r.ts)}</td><td><span class="status-tag status-${r.action === "keep" ? "running" : "stopped"}">${esc(r.action)}</span></td></tr>`).join("")}</tbody></table></div>
         </section>
         <section class="panel">
-          <div class="panel-head"><h2>Remote Backup Target (S3 / rclone / SSH) &amp; AES-256 Encryption</h2></div>
+          <div class="panel-head"><h2>Prune Job (Manual / Dry-Run)</h2><span class="helper-text" style="margin:0;">Applies GFS retention directly on selected storage pool</span></div>
+          <form id="prune-run-form" class="field-row" style="margin-bottom:8px;align-items:end;">
+            <div class="field-group" style="margin:0;"><label>Storage</label><select name="storage">${(state.pools.length ? state.pools : [{ id: "local" }]).map((p) => `<option value="${esc(p.id)}">${esc(p.id)}</option>`).join("")}</select></div>
+            <div class="field-group" style="margin:0;"><label>Keep Last</label><input name="keep_last" type="number" min="0" max="100" value="5" style="width:68px;" /></div>
+            <div class="field-group" style="margin:0;"><label>Daily</label><input name="keep_daily" type="number" min="0" max="365" value="0" style="width:64px;" /></div>
+            <div class="field-group" style="margin:0;"><label>Weekly</label><input name="keep_weekly" type="number" min="0" max="52" value="0" style="width:64px;" /></div>
+            <div class="field-group" style="margin:0;"><label>Monthly</label><input name="keep_monthly" type="number" min="0" max="24" value="0" style="width:64px;" /></div>
+            <div class="field-group" style="margin:0;"><label>Yearly</label><input name="keep_yearly" type="number" min="0" max="10" value="0" style="width:64px;" /></div>
+            <label class="check-row" style="margin-bottom:8px;"><input type="checkbox" name="dry_run" value="1" checked /> Dry-Run (no delete)</label>
+            <button type="submit" class="btn-secondary">Run Prune</button>
+          </form>
+          <div id="prune-run-result" class="helper-text" style="margin:0;">${esc(state.lastPruneResult || "")}</div>
+        </section>
+        <section class="panel">
+          <div class="panel-head"><h2>Remote Backup Target (S3 / rclone / SSH / PBS) &amp; AES-256 Encryption</h2></div>
           <form id="remote-bak-form" class="field-row" style="align-items:end;">
-            <div class="field-group" style="margin:0;"><label>Remote Kind</label><select name="kind"><option value="none" ${(state.remoteBackup?.kind || "none") === "none" ? "selected" : ""}>Disabled</option><option value="s3" ${state.remoteBackup?.kind === "s3" ? "selected" : ""}>S3 / MinIO / R2</option><option value="rclone" ${state.remoteBackup?.kind === "rclone" ? "selected" : ""}>rclone Remote</option><option value="ssh" ${state.remoteBackup?.kind === "ssh" ? "selected" : ""}>SSH / SFTP</option></select></div>
+            <div class="field-group" style="margin:0;"><label>Remote Kind</label><select name="kind"><option value="none" ${(state.remoteBackup?.kind || "none") === "none" ? "selected" : ""}>Disabled</option><option value="s3" ${state.remoteBackup?.kind === "s3" ? "selected" : ""}>S3 / MinIO / R2</option><option value="rclone" ${state.remoteBackup?.kind === "rclone" ? "selected" : ""}>rclone Remote</option><option value="ssh" ${state.remoteBackup?.kind === "ssh" ? "selected" : ""}>SSH / SFTP</option><option value="pbs" ${state.remoteBackup?.kind === "pbs" ? "selected" : ""}>PBS (Proxmox Backup Server)</option></select></div>
             <div class="field-group" style="margin:0;"><label>Endpoint URL (S3 opt.)</label><input name="endpoint" value="${esc(state.remoteBackup?.endpoint || "")}" placeholder="https://s3.example.com" /></div>
             <div class="field-group" style="margin:0;"><label>Bucket / Remote Path</label><input name="bucket_or_path" value="${esc(state.remoteBackup?.bucket_or_path || "")}" placeholder="my-bucket/cero or root@bak:/backups" /></div>
             <div class="field-group" style="margin:0;"><label>Access Key</label><input name="access_key" value="${esc(state.remoteBackup?.access_key || "")}" placeholder="Optional" /></div>
@@ -390,7 +404,7 @@ export function renderDatacenterView(t, host, toolbar) {
           <button type="button" class="sub-tab ${ssub === "vnets" ? "active" : ""}" data-sdn-sub="vnets">VNets &amp; Subnets (${state.sdn.length})</button>
           <button type="button" class="sub-tab ${ssub === "ipam" ? "active" : ""}" data-sdn-sub="ipam">IPAM / Apply (${(state.sdnIpam || []).length})</button>
         </div>
-        ${ssub === "zones" ? `<section class="panel"><div class="panel-head"><h2>SDN Zone Drivers (Persistent Network Fabrics)</h2><button type="button" class="btn-primary btn-sm" id="apply-sdn-btn">Apply SDN</button></div>
+        ${ssub === "zones" ? `<section class="panel"><div class="panel-head"><h2>SDN Zone Drivers (Persistent Network Fabrics)</h2><div class="action-row"><button type="button" class="btn-secondary btn-sm" data-goto-acl="/sdn/zones/localnetwork">Zone Permissions</button><button type="button" class="btn-primary btn-sm" id="apply-sdn-btn">Apply SDN</button></div></div>
           <div class="table-wrap"><table><thead><tr><th>Zone Type</th><th>Isolation / Encap</th><th>SNAT / DHCP</th><th>Configured VNets</th></tr></thead><tbody>
             <tr><td><code>vxlan</code></td><td>UDP VXLAN Mesh (VNI 1-16M)</td><td>Optional Subnet GW</td><td>${state.sdn.filter((v) => (v.zone_kind || v.zone) === "vxlan").length}</td></tr>
             <tr><td><code>simple</code></td><td>Host NAT Bridge + dnsmasq</td><td>Built-in DHCP + SNAT</td><td>${state.sdn.filter((v) => (v.zone_kind || v.zone) === "simple").length}</td></tr>
@@ -407,14 +421,16 @@ export function renderDatacenterView(t, host, toolbar) {
             <div class="field-group" style="margin:0;"><label>Peers / Parent Bridge</label><input name="peers" placeholder="192.168.1.51 or vmbr0" /></div>
             <div class="field-group" style="margin:0;"><label>Subnet Gateway CIDR</label><input name="cidr" placeholder="10.99.0.1/24" /></div>
             <div class="field-group" style="margin:0;"><label>DHCP Range (Simple)</label><input name="dhcp_range" placeholder="10.99.0.50,10.99.0.200" /></div>
+            <div class="field-group" style="margin:0;"><label>BGP ASN (meta)</label><input name="bgp_asn" type="number" min="0" max="4294967295" placeholder="65000" style="width:92px;" /></div>
+            <div class="field-group" style="margin:0;"><label>EVPN Peers (meta)</label><input name="evpn_peers" placeholder="10.0.0.2,10.0.0.3" style="width:136px;" /></div>
             <label class="check-row" style="margin-bottom:8px;"><input type="checkbox" name="snat" value="1" checked /> SNAT</label>
             <button type="submit" class="btn-primary">Add VNet</button>
           </form>
           <div class="table-wrap"><table><thead><tr><th>VNet</th><th>Zone Type</th><th>VNI / Tag</th><th>Peers / Dev</th><th>CIDR / DHCP</th><th>Action</th></tr></thead>
-          <tbody>${state.sdn.map((v) => `<tr><td><strong>${esc(v.name)}</strong></td><td><code>${esc(v.zone_kind || v.zone)}</code></td><td><code>${v.zone_kind === "qinq" ? `S:${v.s_vlan}/C:${v.vni}` : v.vni}</code></td><td><code>${esc(v.peers || "-")}</code></td><td><code>${esc(v.cidr || "-")}${v.dhcp_range ? ` (DHCP ${esc(v.dhcp_range)})` : ""}${v.snat ? " [SNAT]" : ""}</code></td><td><button type="button" class="btn-danger btn-xs" data-sdn-del="${esc(v.name)}">Delete</button></td></tr>`).join("") || `<tr><td colspan="6">No SDN VNets configured.</td></tr>`}</tbody></table></div>
+          <tbody>${state.sdn.map((v) => `<tr><td><strong>${esc(v.name)}</strong></td><td><code>${esc(v.zone_kind || v.zone)}</code></td><td><code>${v.zone_kind === "qinq" ? `S:${v.s_vlan}/C:${v.vni}` : v.vni}</code></td><td><code>${esc(v.peers || "-")}${v.bgp_asn ? ` · ASN:${v.bgp_asn}` : ""}${v.evpn_peers ? ` · EVPN:${esc(v.evpn_peers)}` : ""}</code></td><td><code>${esc(v.cidr || "-")}${v.dhcp_range ? ` (DHCP ${esc(v.dhcp_range)})` : ""}${v.snat ? " [SNAT]" : ""}</code></td><td><button type="button" class="btn-danger btn-xs" data-sdn-del="${esc(v.name)}">Delete</button></td></tr>`).join("") || `<tr><td colspan="6">No SDN VNets configured.</td></tr>`}</tbody></table></div>
         </section>` : ""}
         ${ssub === "ipam" ? `<section class="panel">
-          <div class="panel-head"><h2>SDN IPAM (Live DHCP Leases &amp; Guest IP Allocations)</h2><button type="button" class="btn-primary btn-sm" id="apply-sdn-btn">Apply SDN</button></div>
+          <div class="panel-head"><h2>SDN IPAM (Live DHCP Leases &amp; Guest IP Allocations)</h2><div class="action-row">${state.sdn.filter((v) => v.cidr).map((v) => `<button type="button" class="btn-secondary btn-xs" data-sdn-alloc="${esc(v.name)}">Alloc Next IP (${esc(v.name)})</button>`).join("")}<button type="button" class="btn-primary btn-sm" id="apply-sdn-btn">Apply SDN</button></div></div>
           <div class="table-wrap"><table><thead><tr><th>VNet / Bridge</th><th>IP Address</th><th>MAC Address</th><th>Guest</th><th>Source</th></tr></thead>
           <tbody>${(state.sdnIpam || []).map((ip) => `<tr><td><code>${esc(ip.vnet)}</code></td><td><strong><code>${esc(ip.ip)}</code></strong></td><td><code>${esc(ip.mac || "-")}</code></td><td>${esc(ip.guest)}</td><td><span class="tag-pill">${esc(ip.source)}</span></td></tr>`).join("") || `<tr><td colspan="5">No IPAM allocations recorded.</td></tr>`}</tbody></table></div>
         </section>` : ""}`;
@@ -553,7 +569,7 @@ export function renderDatacenterView(t, host, toolbar) {
         </form></section>`;
     } else if (state.tab === "notifications") {
       const n = state.notifications || {};
-      html = `<section class="panel"><div class="panel-head"><h2>Notifications (Webhook / Gotify / SMTP Email)</h2><button type="button" class="btn-secondary btn-sm" id="notif-test-btn">Send Test Alert</button></div>
+      html = `<section class="panel"><div class="panel-head"><h2>Notifications (Webhook / Gotify / SMTP Email)</h2><div class="action-row"><button type="button" class="btn-secondary btn-xs" data-notif-test-target="webhook">Test Webhook</button><button type="button" class="btn-secondary btn-xs" data-notif-test-target="gotify">Test Gotify</button><button type="button" class="btn-secondary btn-xs" data-notif-test-target="smtp">Test SMTP</button><button type="button" class="btn-secondary btn-sm" id="notif-test-btn">Send Test Alert</button></div></div>
         <form id="notif-form">
           <div class="field-group"><label>Webhook URL (Slack / Discord / ntfy / Generic JSON)</label><input name="webhook_url" type="url" value="${esc(n.webhook_url || "")}" placeholder="https://hooks.example.com/cero" /></div>
           <div class="field-row">
@@ -570,6 +586,10 @@ export function renderDatacenterView(t, host, toolbar) {
             <div class="field-group"><label>Mail From</label><input name="smtp_from" value="${esc(n.smtp_from || "")}" placeholder="cerove@example.com" /></div>
             <div class="field-group"><label>Mail To (Recipient)</label><input name="smtp_to" value="${esc(n.smtp_to || "")}" placeholder="admin@example.com" /></div>
           </div>
+          <div class="field-row">
+            <div class="field-group"><label>Subject Template (opt.)</label><input name="subject_template" value="${esc(n.subject_template || "")}" placeholder="[Cero VE] {title}" /></div>
+            <div class="field-group"><label>Body Template (opt.)</label><input name="body_template" value="${esc(n.body_template || "")}" placeholder="{message}" /></div>
+          </div>
           <label class="check-row"><input type="checkbox" name="notify_on_backup" value="1" ${n.notify_on_backup !== false ? "checked" : ""} /> Notify on scheduled backup events</label><br/>
           <label class="check-row" style="margin-bottom:12px;"><input type="checkbox" name="notify_on_ha" value="1" ${n.notify_on_ha !== false ? "checked" : ""} /> Notify on HA auto-recovery events</label><br/>
           <button type="submit" class="btn-primary">Save Notification Settings</button>
@@ -585,7 +605,7 @@ export function renderDatacenterView(t, host, toolbar) {
             <button type="submit" class="btn-primary">Add Matcher</button>
           </form>
           <div class="table-wrap"><table><thead><tr><th>Name</th><th>Enabled</th><th>Match Field</th><th>Severity</th><th>Target</th><th>Comment</th><th>Action</th></tr></thead>
-          <tbody>${(n.matchers || []).map((m, idx) => `<tr><td><strong>${esc(m.name)}</strong></td><td>${m.enabled !== false ? "Yes" : "No"}</td><td><code>${esc(m.match_field || "*")}</code></td><td><code>${esc(m.match_severity || "any")}</code></td><td><code>${esc(m.target || "all")}</code></td><td>${esc(m.comment || "-")}</td><td><button type="button" class="btn-danger btn-xs" data-matcher-del="${idx}">Remove</button></td></tr>`).join("") || `<tr><td colspan="7">No matchers configured (all enabled targets receive alerts).</td></tr>`}</tbody></table></div>
+          <tbody>${(n.matchers || []).map((m, idx) => `<tr><td><strong>${esc(m.name)}</strong></td><td>${m.enabled !== false ? "Yes" : "No"}</td><td><code>${esc(m.match_field || "*")}</code></td><td><code>${esc(m.match_severity || "any")}</code></td><td><code>${esc(m.target || "all")}</code></td><td>${esc(m.comment || "-")}</td><td><div class="action-row"><button type="button" class="btn-secondary btn-xs" data-matcher-test="${esc(m.name)}">Test</button><button type="button" class="btn-danger btn-xs" data-matcher-del="${idx}">Remove</button></div></td></tr>`).join("") || `<tr><td colspan="7">No matchers configured (all enabled targets receive alerts).</td></tr>`}</tbody></table></div>
         </section>`;
     } else if (state.tab === "mappings") {
       html = `<section class="panel"><div class="panel-head"><h2>Resource Mappings (PCI / USB / Directory)</h2>${renderTableFilter("tbl-mappings", "Filter mappings...")}</div>
@@ -649,6 +669,9 @@ export function renderDatacenterView(t, host, toolbar) {
         <form id="zfs-create-form" class="field-row" style="margin-top:10px;align-items:end;">
           <div class="field-group" style="margin:0;"><label>Create ZFS Pool Name</label><input name="name" placeholder="tank" required /></div>
           <div class="field-group" style="margin:0;"><label>RAID Level</label><select name="raid_level"><option value="single">Single</option><option value="mirror">Mirror (RAID1)</option><option value="raidz">RAIDZ1</option><option value="raidz2">RAIDZ2</option><option value="raidz3">RAIDZ3</option></select></div>
+          <div class="field-group" style="margin:0;"><label>ashift</label><select name="ashift"><option value="9">9 (512B)</option><option value="12" selected>12 (4K)</option><option value="13">13 (8K)</option></select></div>
+          <div class="field-group" style="margin:0;"><label>Compression</label><select name="compression"><option value="lz4" selected>lz4</option><option value="zstd">zstd</option><option value="on">on</option><option value="gzip">gzip</option><option value="off">off</option></select></div>
+          <div class="field-group" style="margin:0;"><label>Checksum</label><select name="checksum"><option value="on" selected>on</option><option value="fletcher4">fletcher4</option><option value="sha256">sha256</option><option value="skein">skein</option><option value="blake3">blake3</option><option value="off">off</option></select></div>
           <div class="field-group" style="margin:0;"><label>Devices (comma)</label><input name="devices" placeholder="/dev/sdb,/dev/sdc" required /></div>
           <button type="submit" class="btn-primary">Create ZFS Pool</button>
         </form></section>

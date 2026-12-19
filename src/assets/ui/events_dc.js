@@ -309,6 +309,44 @@ export async function handleDcClick(e, ctx) {
       catch (err) { state.error = err.message; renderMain(); }
       return true;
     }
+    const matcherTest = e.target.closest("[data-matcher-test]");
+    if (matcherTest) {
+      flash(`Testing matcher '${matcherTest.dataset.matcherTest}'...`);
+      try {
+        const r = await api("/notifications/test", "POST", { matcher: matcherTest.dataset.matcherTest });
+        flash(`Matcher '${matcherTest.dataset.matcherTest}' delivered via: ${(r.delivered || []).join(", ")}`);
+      } catch (err) { state.error = err.message; renderMain(); }
+      return true;
+    }
+    const notifTargetTest = e.target.closest("[data-notif-test-target]");
+    if (notifTargetTest) {
+      const tgt = notifTargetTest.dataset.notifTestTarget;
+      flash(`Testing notification target '${tgt}'...`);
+      try {
+        const r = await api("/notifications/test", "POST", { target: tgt });
+        flash(`Test '${tgt}' delivered via: ${(r.delivered || []).join(", ")}`);
+      } catch (err) { state.error = err.message; renderMain(); }
+      return true;
+    }
+    const gotoAcl = e.target.closest("[data-goto-acl]");
+    if (gotoAcl) {
+      state.scopeType = "datacenter";
+      state.tab = "permissions";
+      state.permSubTab = "acls";
+      renderAll();
+      const pInp = document.querySelector('#acl-form input[name="path"]');
+      if (pInp) { pInp.value = gotoAcl.dataset.gotoAcl; pInp.focus(); }
+      return true;
+    }
+    const sdnAlloc = e.target.closest("[data-sdn-alloc]");
+    if (sdnAlloc) {
+      const vnet = sdnAlloc.dataset.sdnAlloc;
+      try {
+        const r = await api("/sdn/ipam/allocate", "POST", { vnet });
+        await uiAlert(`Next Free IP on '${vnet}': ${r.ip}`, "SDN IPAM Allocate");
+      } catch (err) { state.error = err.message; renderMain(); }
+      return true;
+    }
     const matcherDel = e.target.closest("[data-matcher-del]");
     if (matcherDel) {
       const idx = Number(matcherDel.dataset.matcherDel);
@@ -571,7 +609,14 @@ export async function handleDcSubmit(e, formId, ctx) {
       const devices = String(fd.get("devices") || "").split(",").map((s) => s.trim()).filter(Boolean);
       if (!(await uiConfirm("Create ZFS Pool", `WARNING: Creating ZFS pool will erase ${devices.join(", ")}. Continue?`))) return true;
       try {
-        const r = await api("/storage/zfs", "POST", { name: String(fd.get("name")), raid_level: String(fd.get("raid_level") || "single"), devices });
+        const r = await api("/storage/zfs", "POST", {
+          name: String(fd.get("name")),
+          raid_level: String(fd.get("raid_level") || "single"),
+          ashift: Number(fd.get("ashift") || 12),
+          compression: String(fd.get("compression") || "lz4"),
+          checksum: String(fd.get("checksum") || "on"),
+          devices,
+        });
         e.target.reset(); flash(r.message || "ZFS pool created."); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
       return true;
@@ -669,6 +714,33 @@ export async function handleDcSubmit(e, formId, ctx) {
       return true;
       return true;
     }
+    if (formId === "prune-run-form") {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      const dry_run = fd.get("dry_run") === "1";
+      const storage = String(fd.get("storage") || "local");
+      if (!dry_run && !(await uiConfirm(`Permanently delete unretained backups on '${storage}'?`, "Run Backup Prune"))) return true;
+      try {
+        const r = await api("/backups/prune", "POST", {
+          storage,
+          dry_run,
+          keep_last: Number(fd.get("keep_last") || 0),
+          keep_daily: Number(fd.get("keep_daily") || 0),
+          keep_weekly: Number(fd.get("keep_weekly") || 0),
+          keep_monthly: Number(fd.get("keep_monthly") || 0),
+          keep_yearly: Number(fd.get("keep_yearly") || 0),
+        });
+        const pruned = r.pruned || [];
+        const kept = r.kept || [];
+        const outEl = $("#prune-run-result");
+        const msg = `${dry_run ? "[Dry-Run] " : ""}Storage '${storage}': keep ${kept.length}, ${dry_run ? "would prune" : "pruned"} ${pruned.length}${pruned.length ? ` (${pruned.join(", ")})` : ""}.`;
+        state.lastPruneResult = msg;
+        if (outEl) outEl.textContent = msg;
+        flash(msg);
+        if (!dry_run) await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return true;
+    }
     if (formId === "prune-sim-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
@@ -719,6 +791,8 @@ export async function handleDcSubmit(e, formId, ctx) {
           smtp_to: String(fd.get("smtp_to") || ""),
           notify_on_backup: fd.get("notify_on_backup") === "1",
           notify_on_ha: fd.get("notify_on_ha") === "1",
+          subject_template: String(fd.get("subject_template") || "").trim(),
+          body_template: String(fd.get("body_template") || "").trim(),
           matchers: state.notifications?.matchers || [],
         });
         flash("Notification settings saved."); await refreshAll();
@@ -886,6 +960,8 @@ export async function handleDcSubmit(e, formId, ctx) {
           peers: String(fd.get("peers") || ""),
           cidr: String(fd.get("cidr") || ""),
           dhcp_range: String(fd.get("dhcp_range") || ""),
+          bgp_asn: Number(fd.get("bgp_asn") || 0),
+          evpn_peers: String(fd.get("evpn_peers") || "").trim(),
           snat: fd.get("snat") === "1",
         });
         e.target.reset(); flash("SDN VNet saved. Click 'Apply SDN' to activate."); await refreshAll();
@@ -994,32 +1070,50 @@ export async function handleDcSubmit(e, formId, ctx) {
       if (!selected.length) return true;
       if (act === "migrate" && !targetNode) { await uiAlert("Target Required", "Specify Target Cluster Peer node."); return true; }
       $("#bulk-modal")?.close();
-      flash(`Running bulk ${act} on ${selected.length} guest(s)...`);
-      if (act === "backup") {
-        let ok = 0; const errs = [];
-        for (const item of selected) {
-          const [kind, id] = item.split(":");
-          try {
+      const resModal = $("#bulk-results-modal");
+      const bar = $("#brm-bar");
+      const sum = $("#brm-summary");
+      const tbody = $("#brm-tbody");
+      if ($("#brm-title")) $("#brm-title").textContent = `Bulk ${act} Progress (${selected.length} guest${selected.length === 1 ? "" : "s"})`;
+      if (bar) bar.style.width = "0%";
+      if (sum) sum.textContent = `Running 0 / ${selected.length}...`;
+      if (tbody) {
+        tbody.innerHTML = selected.map((item, i) => `<tr id="brm-row-${i}"><td><code>${esc(item)}</code></td><td><span class="status-tag status-stopped">pending</span></td><td>-</td></tr>`).join("");
+      }
+      resModal?.showModal();
+      let ok = 0;
+      const errs = [];
+      for (let i = 0; i < selected.length; i += 1) {
+        const item = selected[i];
+        const [kind, id] = item.split(":");
+        const row = document.getElementById(`brm-row-${i}`);
+        try {
+          if (act === "backup") {
             const path = kind === "vm" ? `/vms/${id}/backup` : `/containers/${encodeURIComponent(id)}/backup`;
             await api(path, "POST");
-            ok += 1;
-          } catch (err) { errs.push(`${item}: ${err.message || "failed"}`); }
+          } else {
+            const payload = {
+              action: act,
+              vms: kind === "vm" ? [Number(id)] : [],
+              cts: kind === "ct" ? [id] : [],
+              target_node: targetNode || null,
+            };
+            const r = await api("/cluster/bulk", "POST", payload);
+            if ((r.errors || []).length) throw new Error(r.errors.join("; "));
+          }
+          ok += 1;
+          if (row) row.innerHTML = `<td><code>${esc(item)}</code></td><td><span class="status-tag status-running">ok</span></td><td>Done</td>`;
+        } catch (err) {
+          const msg = err.message || "failed";
+          errs.push(`${item}: ${msg}`);
+          if (row) row.innerHTML = `<td><code>${esc(item)}</code></td><td><span class="status-tag status-stopped">error</span></td><td>${esc(msg)}</td>`;
         }
-        if (errs.length) state.error = `Bulk ${act}: ${ok} ok, ${errs.length} failed (${errs.join("; ")})`;
-        flash(`Bulk ${act} finished: ${ok} ok${errs.length ? `, ${errs.length} failed` : ""}.`);
-      } else {
-        const vms = selected.filter((s) => s.startsWith("vm:")).map((s) => Number(s.slice(3)));
-        const cts = selected.filter((s) => s.startsWith("ct:")).map((s) => s.slice(3));
-        try {
-          const r = await api("/cluster/bulk", "POST", { action: act, vms, cts, target_node: targetNode || null });
-          const errs = r.errors || [];
-          const ok = r.succeeded || 0;
-          if (errs.length) state.error = `Bulk ${act}: ${ok} ok, ${errs.length} failed (${errs.join("; ")})`;
-          flash(`Bulk ${act} finished: ${ok} ok${errs.length ? `, ${errs.length} failed` : ""}.`);
-        } catch (err) { state.error = err.message; renderMain(); }
+        if (bar) bar.style.width = `${Math.round(((i + 1) / selected.length) * 100)}%`;
+        if (sum) sum.textContent = `Completed ${i + 1} / ${selected.length}: ${ok} ok, ${errs.length} failed`;
       }
+      if (errs.length) state.error = `Bulk ${act}: ${ok} ok, ${errs.length} failed (${errs.join("; ")})`;
+      flash(`Bulk ${act} finished: ${ok} ok${errs.length ? `, ${errs.length} failed` : ""}.`);
       await refreshAll();
-      return true;
       return true;
     }
     if (formId === "edit-pool-form") {

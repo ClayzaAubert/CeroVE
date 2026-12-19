@@ -1,4 +1,4 @@
-import { $, api, applyUiLang, bumpAuthEpoch, esc, flash, formatBytes, getAuthEpoch, getNotesKey, hydrateGuestRrd, loadUiPrefs, openQuickFormModal, pct, saveUiPref, setAuthErrCallback, setRenderMainCallback, state, storageQS, syncCtNetModeFields, syncVmNetModeFields, uiAlert, uiConfirm, uiConfirmId, uiPrompt } from "./ui/core.js";
+import { $, api, applyUiLang, bumpAuthEpoch, esc, flash, formatBytes, getAuthEpoch, getNotesKey, hydrateGuestRrd, loadUiPrefs, openQuickFormModal, pct, renderHelpContent, saveUiPref, setAuthErrCallback, setRenderMainCallback, state, storageQS, syncCtNetModeFields, syncVmNetModeFields, uiAlert, uiConfirm, uiConfirmId, uiPrompt } from "./ui/core.js";
 import { appendShell, clearActiveRfb, closeActiveConsoles, connectInlineVnc, connectShell, getActiveRfb, getInlineRfb, getShellWs, hasActiveConsole, openVncConsole, renderShellPane, sendRfbCombo, setConsoleRenderMain } from "./ui/console.js";
 import { initSplitters, renderContextNav, renderSearchPopover, renderTasksDock, renderTree } from "./ui/tree.js";
 import { renderDatacenterView } from "./ui/views_dc.js";
@@ -10,7 +10,7 @@ import { handleRowEditSubmit, openRowEditor } from "./ui/row_editor.js";
 import { bindWizards } from "./ui/wizards.js";
 import { handleDcClick, handleDcSubmit } from "./ui/events_dc.js";
 import { handleNodeClick, handleNodeSubmit } from "./ui/events_node.js";
-import { handleGuestClick, handleGuestSubmit } from "./ui/events_guest.js";
+import { handleGuestClick, handleGuestSubmit, updateCloneSpaceWarn, updateMigrateSpaceWarn } from "./ui/events_guest.js";
 
 setAuthErrCallback(renderAuth);
 setRenderMainCallback(renderMain);
@@ -949,6 +949,12 @@ function bindEvents() {
       searchPop.hidden = true;
     }
 
+    if (e.target.id === "open-help-btn") {
+      if ($("#hm-title")) $("#hm-title").textContent = state.uiLang === "id" ? "Bantuan Cero VE" : "Cero VE Help";
+      if ($("#hm-body")) $("#hm-body").innerHTML = renderHelpContent(state.scopeType, state.tab);
+      $("#help-modal")?.showModal();
+      return;
+    }
     if (e.target.id === "open-settings-btn") {
       const modal = $("#user-settings-modal");
       if ($("#usm-theme")) $("#usm-theme").value = document.documentElement.getAttribute("data-theme") || "light";
@@ -1383,6 +1389,9 @@ async function boot() {
     const cachedPeers = JSON.parse(sessionStorage.getItem("cero-cluster-peers") || "null");
     if (Array.isArray(cachedPeers)) state.clusterPeers = cachedPeers;
   } catch {}
+  $("#clm-storage")?.addEventListener("change", updateCloneSpaceWarn);
+  $("#clm-linked")?.addEventListener("change", updateCloneSpaceWarn);
+  $("#mgm-target")?.addEventListener("change", updateMigrateSpaceWarn);
   bindEvents();
   initSplitters();
   loadUiPrefs();

@@ -484,6 +484,33 @@ export async function handleNodeSubmit(e, formId, ctx) {
       return true;
       return true;
     }
+    if (formId === "peer-proxy-form") {
+      e.preventDefault();
+      const form = e.target;
+      const node = form.dataset.peerNode;
+      const method = form.dataset.peerMethod || "POST";
+      const path = form.dataset.peerPath;
+      const fd = new FormData(form);
+      const body = {};
+      const numKeys = new Set(["cores", "memory_mb", "memory_max_mb", "swap_max_mb", "startup_order"]);
+      const boolKeys = new Set(["onboot", "protection", "autostart"]);
+      for (const [k, v] of fd.entries()) {
+        if (boolKeys.has(k)) continue;
+        const s = String(v).trim();
+        if (path === "/api/v1/node/system-info" && s === "") continue;
+        body[k] = numKeys.has(k) ? Number(s || 0) : s;
+      }
+      form.querySelectorAll('input[type="checkbox"]').forEach((cb) => {
+        if (cb.name) body[cb.name] = cb.checked;
+      });
+      try {
+        await api("/cluster/proxy", "POST", { node, method, path, body });
+        $("#quick-form-modal")?.close();
+        flash(`Saved change on peer '${node}'.`);
+        await refreshAll();
+      } catch (err) { await uiAlert(err.message || "Peer update failed.", "Peer Update Failed"); }
+      return true;
+    }
     if (formId === "edit-net-form") {
       e.preventDefault();
       const fd = new FormData(e.target);

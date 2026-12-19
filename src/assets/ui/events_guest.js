@@ -1,5 +1,64 @@
-import { $, api, esc, flash, state, storageQS, uiAlert, uiConfirm, uiConfirmId, uiPrompt } from "./core.js";
+import { $, api, esc, flash, formatBytes, state, storageQS, uiAlert, uiConfirm, uiConfirmId, uiPrompt } from "./core.js";
 import { closeActiveConsoles, connectInlineVnc, connectShell, getInlineRfb, openVncConsole } from "./console.js";
+
+export function updateCloneSpaceWarn() {
+  const warn = $("#clm-space-warn");
+  if (!warn) return;
+  const kind = $("#clm-kind")?.value;
+  const srcId = $("#clm-source")?.value;
+  const linked = $("#clm-linked")?.value === "1";
+  const tgtPoolId = $("#clm-storage")?.value || "";
+  if (linked) { warn.hidden = true; warn.textContent = ""; return; }
+  const guest = kind === "vm"
+    ? state.vms.find((v) => String(v.id) === String(srcId))
+    : state.containers.find((c) => c.name === srcId);
+  const needBytes = (guest?.disk_gb || 0) * 1024 * 1024 * 1024;
+  const poolId = tgtPoolId || guest?.storage || "local";
+  const pool = state.pools.find((p) => p.id === poolId);
+  const freeBytes = pool && pool.total_bytes > 0 ? Math.max(0, pool.total_bytes - (pool.used_bytes || 0)) : 0;
+  if (needBytes > 0 && freeBytes > 0 && needBytes > freeBytes) {
+    warn.textContent = `Warning: '${poolId}' has ${formatBytes(freeBytes)} free, clone disk requires ${formatBytes(needBytes)}.`;
+    warn.hidden = false;
+  } else {
+    warn.hidden = true;
+    warn.textContent = "";
+  }
+}
+
+export function updateMigrateSpaceWarn() {
+  const warn = $("#mgm-space-warn");
+  if (!warn) return;
+  const kind = $("#mgm-kind")?.value;
+  const srcId = $("#mgm-source")?.value;
+  const tgtNode = $("#mgm-target")?.value || "";
+  const localHost = state.telemetry?.hostname || "cerove";
+  const peer = tgtNode === localHost
+    ? { telemetry: state.telemetry }
+    : (state.clusterPeers || []).find((p) => p.name === tgtNode);
+  const pt = peer?.telemetry;
+  const guest = kind === "vm"
+    ? state.vms.find((v) => String(v.id) === String(srcId))
+    : state.containers.find((c) => c.name === srcId);
+  if (!guest || !pt) { warn.hidden = true; warn.textContent = ""; return; }
+  const msgs = [];
+  const needDisk = (guest.disk_gb || 0) * 1024 * 1024 * 1024;
+  const freeDisk = pt.disk_total_bytes > 0 ? Math.max(0, pt.disk_total_bytes - (pt.disk_used_bytes || 0)) : 0;
+  if (needDisk > 0 && freeDisk > 0 && needDisk > freeDisk) {
+    msgs.push(`disk ${formatBytes(needDisk)} > target free ${formatBytes(freeDisk)}`);
+  }
+  const needRam = ((guest.memory_mb || guest.memory_max_mb || 0)) * 1024 * 1024;
+  const freeRam = pt.mem_total_bytes > 0 ? Math.max(0, pt.mem_total_bytes - (pt.mem_used_bytes || 0)) : 0;
+  if (needRam > 0 && freeRam > 0 && needRam > freeRam) {
+    msgs.push(`RAM ${formatBytes(needRam)} > target available ${formatBytes(freeRam)}`);
+  }
+  if (msgs.length) {
+    warn.textContent = `Warning on '${tgtNode}': ${msgs.join("; ")}.`;
+    warn.hidden = false;
+  } else {
+    warn.hidden = true;
+    warn.textContent = "";
+  }
+}
 
 export async function handleGuestClick(e, ctx) {
   const { refreshAll, renderMain, renderAll, openTaskViewer, openCreateVmModal, openCreateCtModal, renderTplCatalog } = ctx;
@@ -360,6 +419,7 @@ export async function handleGuestClick(e, ctx) {
       if ($("#clm-name")) $("#clm-name").value = `vm-${id}-clone`;
       if ($("#clm-mode-wrap")) $("#clm-mode-wrap").hidden = false;
       if ($("#clm-storage")) $("#clm-storage").innerHTML = [`<option value="">Same as source</option>`, ...pools.map((p) => `<option value="${esc(p.id)}">${esc(p.id)} (${esc(p.kind)})</option>`)].join("");
+      updateCloneSpaceWarn();
       $("#clone-modal")?.showModal();
       return true;
     }
@@ -386,6 +446,7 @@ export async function handleGuestClick(e, ctx) {
           ? allNodes.map((p) => `<option value="${esc(p.name)}">${esc(p.name)} (${p.online ? "Online" : "Offline"})</option>`).join("")
           : `<option value="">-- Join a peer in Datacenter -> Cluster first --</option>`;
       }
+      updateMigrateSpaceWarn();
       $("#migrate-modal")?.showModal();
       return true;
     }
@@ -400,6 +461,7 @@ export async function handleGuestClick(e, ctx) {
       if ($("#clm-name")) $("#clm-name").value = `${name}-clone`;
       if ($("#clm-mode-wrap")) $("#clm-mode-wrap").hidden = true;
       if ($("#clm-storage")) $("#clm-storage").innerHTML = [`<option value="">Same / local</option>`, ...pools.map((p) => `<option value="${esc(p.id)}">${esc(p.id)} (${esc(p.kind)})</option>`)].join("");
+      updateCloneSpaceWarn();
       $("#clone-modal")?.showModal();
       return true;
     }
@@ -448,7 +510,21 @@ export async function handleGuestClick(e, ctx) {
           ? allNodes.map((p) => `<option value="${esc(p.name)}">${esc(p.name)} (${p.online ? "Online" : "Offline"})</option>`).join("")
           : `<option value="">-- Join a peer in Datacenter -> Cluster first --</option>`;
       }
+      updateMigrateSpaceWarn();
       $("#migrate-modal")?.showModal();
+      return true;
+    }
+    const bakVerify = e.target.closest("[data-bak-verify]");
+    if (bakVerify) {
+      const name = bakVerify.dataset.bakVerify;
+      const storage = state.scopeType === "storage" ? state.scopeId : null;
+      flash(`Verifying integrity of ${name}...`);
+      try {
+        const r = await api("/backups/verify", "POST", { name, storage });
+        flash(r.message || `Verified ${name}.`);
+      } catch (err) {
+        await uiAlert(`Verification failed for ${name}: ${err.message}`, "Backup Verify");
+      }
       return true;
     }
     const bakFiles = e.target.closest("[data-bak-files]");
