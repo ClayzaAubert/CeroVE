@@ -1,4 +1,4 @@
-import { api, esc, filterTaskList, formatBytes, formatTabTitle, formatUptime, ico, pct, renderFwRuleForm, renderFwRuleRows, renderNotesPanel, renderObjectAclSection, renderTagPills, renderTaskFilterBar, state } from "./core.js";
+import { api, esc, filterTaskList, formatBytes, formatTabTitle, formatUptime, getCpuModelOptions, ico, pct, renderFwRuleForm, renderFwRuleRows, renderNotesPanel, renderObjectAclSection, renderTagPills, renderTaskFilterBar, state } from "./core.js";
 import { renderSvgChart } from "./charts.js";
 import { renderShellPane } from "./console.js";
 
@@ -114,8 +114,7 @@ export function renderVmView(t, host, toolbar) {
             <button type="submit" class="btn-primary">Execute</button>
           </form></section>`;
       } else if (state.tab === "options") {
-        const cpuOpts = ["host","x86-64-v2-AES","x86-64-v2","x86-64-v3","x86-64-v4","kvm64","qemu64","max","EPYC","EPYC-Rome","EPYC-Milan","Skylake-Client","Cascadelake-Server","SapphireRapids"];
-        if (vm.cpu_type && !cpuOpts.includes(vm.cpu_type)) cpuOpts.unshift(vm.cpu_type);
+        const cpuOpts = getCpuModelOptions(vm.cpu_type);
         const vmOptEditable = ["vm-opt-name", "vm-opt-os_type", "vm-opt-protection", "vm-opt-onboot", "vm-opt-startup", "vm-opt-hookscript", "vm-opt-tags", "vm-opt-boot_order", "vm-opt-tablet_rtc", "vm-opt-display", "vm-opt-cpu_type", "vm-opt-agent_rng"].includes(state.selectedHwRow);
         html = `<section class="panel"><div class="panel-head"><h2>VM Options</h2>
           <div class="action-row">
@@ -167,20 +166,20 @@ export function renderVmView(t, host, toolbar) {
             <button type="button" class="btn-secondary btn-sm" data-toggle-drawer="vm-hw">Edit All</button>
             <button type="button" class="btn-secondary btn-sm" data-toggle-drawer="vm-cdrom">CD/DVD ISO (Live)</button>
             ${vm.status === "running" ? `<button type="button" class="btn-secondary btn-sm" data-toggle-drawer="vm-hotplug">Live Hotplug</button>` : ""}
-            <button type="button" class="btn-secondary btn-sm" data-toggle-drawer="vm-disk">Add Disk</button>
-            <button type="button" class="btn-secondary btn-sm" data-toggle-drawer="vm-nic">Add NIC</button>
+            <button type="button" class="btn-secondary btn-sm" data-quick-modal="vm-add-disk" data-modal-title="Add Hard Disk">Add Disk</button>
+            <button type="button" class="btn-secondary btn-sm" data-quick-modal="vm-add-nic" data-modal-title="Add Network Device">Add NIC</button>
             <button type="button" class="btn-secondary btn-sm" data-toggle-drawer="vm-resize">Resize Disk</button>
             <button type="button" class="btn-secondary btn-sm" data-toggle-drawer="vm-move">Move Disk</button>
             <button type="button" class="btn-secondary btn-sm" data-toggle-drawer="vm-import">Import Disk</button>
           </div></div>
-          ${state.openDrawer === "vm-nic" ? `<form id="add-vm-nic-form" class="drawer-form field-row" style="align-items:end;">
+          <template data-modal-tpl="vm-add-nic"><form id="add-vm-nic-form" class="field-row" style="align-items:end;">
             <div class="field-group" style="margin:0;"><label>Bridge</label><select name="bridge">${bridges.map((b) => `<option value="${esc(b)}">${esc(b)}</option>`).join("")}</select></div>
             <div class="field-group" style="margin:0;"><label>Model</label><select name="model"><option value="virtio">VirtIO</option><option value="e1000">Intel E1000</option><option value="vmxnet3">vmxnet3</option><option value="rtl8139">RTL8139</option></select></div>
             <div class="field-group" style="margin:0;"><label>VLAN Tag</label><input name="vlan" type="number" min="1" max="4094" placeholder="none" /></div>
             <div class="field-group" style="margin:0;"><label>MAC Address</label><input name="mac" placeholder="auto" /></div>
             <div class="field-group" style="margin:0;"><label>Rate (MB/s)</label><input name="rate" type="number" min="0" value="0" /></div>
             <button type="submit" class="btn-primary">Attach NIC</button>
-          </form>` : ""}
+          </form></template>
           ${state.openDrawer === "vm-cdrom" ? `<form id="vm-cdrom-form" class="drawer-form field-row" style="align-items:end;">
             <div class="field-group" style="margin:0;flex:1;"><label>CD/DVD ISO Image (${vm.status === "running" ? "live QMP swap/eject" : "offline"})</label><select name="iso"><option value="">(Eject / Empty Drive)</option>${state.isos.map((i) => `<option value="${esc(i.name)}" ${vm.iso === i.name ? "selected" : ""}>${esc(i.name)} (${formatBytes(i.size_bytes)})</option>`).join("")}</select></div>
             <button type="submit" class="btn-primary">Apply CD/DVD</button>
@@ -188,7 +187,7 @@ export function renderVmView(t, host, toolbar) {
           ${state.openDrawer === "vm-hw" ? `<form id="edit-vm-form" class="drawer-form field-row" style="align-items:end;">
             <div class="field-group" style="margin:0;"><label>Sockets</label><input name="sockets" type="number" min="1" max="4" value="${vm.sockets || 1}" /></div>
             <div class="field-group" style="margin:0;"><label>Cores</label><input name="cores" type="number" min="1" max="128" value="${vm.cores}" /></div>
-            <div class="field-group" style="margin:0;"><label>CPU Type</label><select name="cpu_type">${["host","x86-64-v2-AES","x86-64-v2","x86-64-v3","x86-64-v4","kvm64","qemu64","max","EPYC","EPYC-Rome","EPYC-Milan","Skylake-Client","Cascadelake-Server","SapphireRapids"].map((c) => `<option value="${c}" ${vm.cpu_type === c ? "selected" : ""}>${c}</option>`).join("")}</select></div>
+            <div class="field-group" style="margin:0;"><label>CPU Type</label><select name="cpu_type">${getCpuModelOptions(vm.cpu_type).map((c) => `<option value="${esc(c)}" ${vm.cpu_type === c ? "selected" : ""}>${esc(c)}</option>`).join("")}</select></div>
             <div class="field-group" style="margin:0;"><label>CPU Limit (0=unlim)</label><input name="cpu_limit" type="number" min="0" max="128" step="0.5" value="${vm.cpu_limit || 0}" style="width:90px;" /></div>
             <div class="field-group" style="margin:0;"><label>CPU Units</label><input name="cpu_units" type="number" min="8" max="10000" value="${vm.cpu_units || 1024}" style="width:90px;" /></div>
             <div class="field-group" style="margin:0;"><label>Memory (MiB)</label><input name="memory_mb" type="number" min="256" step="256" value="${vm.memory_mb}" /></div>
@@ -228,12 +227,12 @@ export function renderVmView(t, host, toolbar) {
             <label class="check-row" style="margin-bottom:8px;"><input type="checkbox" name="delete_source" value="1" checked /> Delete source</label>
             <button type="submit" class="btn-primary">${vm.status === "running" ? "Live Move Disk (QMP)" : "Move Disk"}</button>
           </form>` : ""}
-          ${state.openDrawer === "vm-disk" ? `<form id="add-disk-form" class="drawer-form field-row" style="align-items:end;">
+          <template data-modal-tpl="vm-add-disk"><form id="add-disk-form" class="field-row" style="align-items:end;">
             <div class="field-group" style="margin:0;"><label>Storage Pool</label><select name="storage">${poolsList.map((p) => `<option value="${esc(p.id)}" ${(vm.storage || "local") === p.id ? "selected" : ""}>${esc(p.id)}</option>`).join("")}</select></div>
             <div class="field-group" style="margin:0;"><label>Bus / Device</label><select name="bus"><option value="scsi">VirtIO SCSI</option><option value="virtio" selected>VirtIO Block</option><option value="sata">SATA / IDE</option></select></div>
             <div class="field-group" style="margin:0;"><label>Extra Disk Size (GiB)</label><input name="size_gb" type="number" min="1" value="20" /></div>
             <button type="submit" class="btn-primary">Attach Disk</button>
-          </form>` : ""}
+          </form></template>
           ${state.openDrawer === "vm-resize" ? `<form id="resize-disk-form" class="drawer-form field-row" style="align-items:end;">
             <div class="field-group" style="margin:0;"><label>Target Disk</label><select name="disk_idx"><option value="0">0: Boot Disk (${vm.disk_gb}G)</option>${(vm.extra_disks || []).map((sz, i) => `<option value="${i + 1}">${i + 1}: Extra Disk (${sz}G)</option>`).join("")}</select></div>
             <div class="field-group" style="margin:0;"><label>Increment (+GiB)</label><input name="size_gb" type="number" min="1" value="10" /></div>

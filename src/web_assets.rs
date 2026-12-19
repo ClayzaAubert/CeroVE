@@ -15,6 +15,10 @@ pub fn lookup(path: &str) -> Option<(&'static str, &'static [u8], bool)> {
         "/assets/ui/views_ct.js" => Some(("application/javascript; charset=utf-8", include_bytes!("assets/ui/views_ct.js"), false)),
         "/assets/ui/views_storage.js" => Some(("application/javascript; charset=utf-8", include_bytes!("assets/ui/views_storage.js"), false)),
         "/assets/ui/row_editor.js" => Some(("application/javascript; charset=utf-8", include_bytes!("assets/ui/row_editor.js"), false)),
+        "/assets/ui/wizards.js" => Some(("application/javascript; charset=utf-8", include_bytes!("assets/ui/wizards.js"), false)),
+        "/assets/ui/events_dc.js" => Some(("application/javascript; charset=utf-8", include_bytes!("assets/ui/events_dc.js"), false)),
+        "/assets/ui/events_node.js" => Some(("application/javascript; charset=utf-8", include_bytes!("assets/ui/events_node.js"), false)),
+        "/assets/ui/events_guest.js" => Some(("application/javascript; charset=utf-8", include_bytes!("assets/ui/events_guest.js"), false)),
         "/assets/logo.png" => Some(("image/png", include_bytes!("assets/logo.png"), true)),
         "/assets/open-sans-latin.woff2" => Some(("font/woff2", include_bytes!("assets/open-sans-latin.woff2"), true)),
         _ => None,
@@ -39,6 +43,10 @@ mod tests {
             "/assets/ui/views_ct.js",
             "/assets/ui/views_storage.js",
             "/assets/ui/row_editor.js",
+            "/assets/ui/wizards.js",
+            "/assets/ui/events_dc.js",
+            "/assets/ui/events_node.js",
+            "/assets/ui/events_guest.js",
         ];
         for p in js_paths {
             let (ct, body, imm) = lookup(p).expect("missing js asset");

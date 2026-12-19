@@ -69,14 +69,17 @@ export function renderSvgChart(title, values, fixedMax, strokeColor, unit) {
         .join(" ")
     : `0,${h - 5} ${w},${h - 5}`;
 
+  const encodedVals = esc(JSON.stringify(values));
   return `
     <div class="metric-block">
       <div class="metric-label"><span>${esc(title)} <span class="muted" style="font-size:0.72rem;">(max ${maxVal}${unit})</span></span><strong>${latest}${unit}</strong></div>
-      <svg viewBox="0 0 ${w} ${h}" width="100%" height="${h}" style="display:block;">
+      <svg class="perf-svg" viewBox="0 0 ${w} ${h}" width="100%" height="${h}" style="display:block;" data-chart-title="${esc(title)}" data-chart-unit="${esc(unit)}" data-chart-max="${maxVal}" data-chart-vals="${encodedVals}">
         <line x1="0" y1="${(h * 0.25).toFixed(0)}" x2="${w}" y2="${(h * 0.25).toFixed(0)}" stroke="var(--border)" stroke-dasharray="2,3" stroke-width="1" />
         <line x1="0" y1="${(h * 0.5).toFixed(0)}" x2="${w}" y2="${(h * 0.5).toFixed(0)}" stroke="var(--border)" stroke-dasharray="2,3" stroke-width="1" />
         <line x1="0" y1="${(h * 0.75).toFixed(0)}" x2="${w}" y2="${(h * 0.75).toFixed(0)}" stroke="var(--border)" stroke-dasharray="2,3" stroke-width="1" />
         <polyline fill="none" stroke="${strokeColor}" stroke-width="2" points="${pts}" />
+        <line class="chart-cross" y1="0" y2="${h}" stroke="var(--accent)" stroke-dasharray="2,2" stroke-width="1" hidden />
+        <circle class="chart-dot" r="3" fill="${strokeColor}" hidden />
       </svg>
     </div>`;
 }

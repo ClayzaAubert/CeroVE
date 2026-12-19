@@ -196,6 +196,23 @@ fn default_cpu_units() -> u32 {
 
 pub fn resolve_qemu_cpu_model(raw: &str) -> String {
     let t = raw.trim();
+    if let Some(m) = list_custom_cpu_models().into_iter().find(|c| c.id == t) {
+        let base = if m.reported_model.trim().is_empty() { "host" } else { m.reported_model.trim() };
+        let mut parts = vec![sanitize_cpu_token(base)];
+        for fl in m.flags.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let clean = sanitize_cpu_token(fl);
+            if !clean.is_empty() {
+                parts.push(clean);
+            }
+        }
+        if !m.phys_bits.trim().is_empty() {
+            let pb = sanitize_cpu_token(m.phys_bits.trim());
+            if !pb.is_empty() {
+                parts.push(format!("phys-bits={pb}"));
+            }
+        }
+        return parts.join(",");
+    }
     match t {
         "" | "host" => "host".into(),
         "kvm64" | "qemu64" | "max" | "x86-64-v2" | "x86-64-v2-AES" | "x86-64-v3"
@@ -203,13 +220,16 @@ pub fn resolve_qemu_cpu_model(raw: &str) -> String {
         | "SapphireRapids" => t.into(),
         "Skylake-Client" => "Skylake-Client-IBRS".into(),
         _ => {
-            let clean: String = t
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ',' | '=' | '+'))
-                .collect();
+            let clean = sanitize_cpu_token(t);
             if clean.is_empty() { "host".into() } else { clean }
         }
     }
+}
+
+fn sanitize_cpu_token(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ',' | '=' | '+'))
+        .collect()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1480,15 +1500,68 @@ pub async fn qmp_live_delete_snapshot(id: u32, tag: &str) -> Result<(), String> 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResourceMapping {
     pub id: String,
-    pub kind: String,      // "pci" | "usb"
-    pub device_id: String, // BDF "0000:01:00.0" or USB "046d:c52b"
+    pub kind: String,      // "pci" | "usb" | "dir"
+    pub device_id: String, // BDF "0000:01:00.0", USB "046d:c52b", or host path "/mnt/..."
     #[serde(default)]
     pub node: String,
     #[serde(default)]
     pub comment: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustomCpuModel {
+    pub id: String,
+    #[serde(default)]
+    pub reported_model: String,
+    #[serde(default)]
+    pub flags: String,
+    #[serde(default)]
+    pub phys_bits: String,
+    #[serde(default)]
+    pub comment: String,
+}
+
 const MAPPINGS_FILE: &str = "/etc/cero-ve/mappings.json";
+const CPU_MODELS_FILE: &str = "/etc/cero-ve/cpu-models.json";
+
+pub fn list_custom_cpu_models() -> Vec<CustomCpuModel> {
+    fs::read_to_string(CPU_MODELS_FILE)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn upsert_custom_cpu_model(mut m: CustomCpuModel) -> Result<Vec<CustomCpuModel>, String> {
+    m.id = sanitize_tag(&m.id)?;
+    m.reported_model = sanitize_cpu_token(&m.reported_model);
+    if m.reported_model.is_empty() {
+        m.reported_model = "host".into();
+    }
+    m.flags = m.flags
+        .split(',')
+        .map(|s| sanitize_cpu_token(s.trim()))
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(",");
+    m.phys_bits = m.phys_bits.trim().chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    let _ = fs::create_dir_all("/etc/cero-ve");
+    let mut list = list_custom_cpu_models();
+    list.retain(|x| x.id != m.id);
+    list.push(m);
+    fs::write(CPU_MODELS_FILE, serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    Ok(list)
+}
+
+pub fn delete_custom_cpu_model(id: &str) -> Result<Vec<CustomCpuModel>, String> {
+    let clean = sanitize_tag(id)?;
+    let mut list = list_custom_cpu_models();
+    list.retain(|x| x.id != clean);
+    let _ = fs::create_dir_all("/etc/cero-ve");
+    fs::write(CPU_MODELS_FILE, serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    Ok(list)
+}
 
 pub fn list_mappings() -> Vec<ResourceMapping> {
     fs::read_to_string(MAPPINGS_FILE)
@@ -1499,11 +1572,14 @@ pub fn list_mappings() -> Vec<ResourceMapping> {
 
 pub fn upsert_mapping(mut m: ResourceMapping) -> Result<Vec<ResourceMapping>, String> {
     m.id = sanitize_tag(&m.id)?;
-    if !matches!(m.kind.as_str(), "pci" | "usb") {
-        return Err("Mapping kind must be 'pci' or 'usb'".into());
+    if !matches!(m.kind.as_str(), "pci" | "usb" | "dir") {
+        return Err("Mapping kind must be 'pci', 'usb', or 'dir'".into());
     }
     if m.device_id.trim().is_empty() {
-        return Err("Device ID (BDF or vid:pid) is required".into());
+        return Err("Device ID (BDF, vid:pid, or directory path) is required".into());
+    }
+    if m.kind == "dir" && !m.device_id.trim().starts_with('/') {
+        return Err("Directory mapping path must start with '/'".into());
     }
     let _ = fs::create_dir_all("/etc/cero-ve");
     let mut list = list_mappings();
@@ -4204,5 +4280,18 @@ mod tests {
         assert_eq!(legacy.net_mode, "bridge");
         let req: UpdateVmRequest = serde_json::from_str(r#"{"iso":"ubuntu.iso","net_mode":"nat"}"#).unwrap();
         assert!(!req.is_cdrom_only());
+    }
+
+    #[test]
+    fn sanitizes_custom_cpu_tokens_and_rejects_relative_dir_mapping() {
+        assert_eq!(sanitize_cpu_token("host,+aes,-svm; rm -rf /"), "host,+aes,-svmrm-rf");
+        let err = upsert_mapping(ResourceMapping {
+            id: "bad-dir".into(),
+            kind: "dir".into(),
+            device_id: "relative/path".into(),
+            node: "cerove".into(),
+            comment: "".into(),
+        });
+        assert!(err.is_err());
     }
 }

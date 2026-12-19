@@ -637,6 +637,8 @@ body.role-vmuser #ceph-install-btn,
 body.role-vmuser #ceph-boot-btn,
 body.role-vmuser #ceph-join-btn { display: none !important; }
 .muted, .muted-text { color: var(--text-muted); }
+.chart-tooltip { position: fixed; pointer-events: none; z-index: 90; background: var(--surface); color: var(--text); border: 1px solid var(--border-control); border-radius: 4px; padding: 4px 8px; font-size: 0.76rem; font-variant-numeric: tabular-nums; box-shadow: 0 4px 12px rgba(0, 0, 0, 0.22); white-space: nowrap; }
+.perf-svg { cursor: crosshair; }
 .search-hit:hover { background: var(--surface-alt); }
 body.popout-mode .pve-shell { grid-template-rows: 46px 1fr 0 0; }
 body.popout-mode .pve-body { grid-template-columns: 1fr; }

@@ -171,9 +171,15 @@ export function renderTree() {
           </button>`);
         }
         if (nd.online && (!q || `localnetwork ${nd.name}`.toLowerCase().includes(q))) {
-          items.push(`<button type="button" class="tree-item tree-indent-2 ${isActive(nodeSc, nd.name) && state.tab === "network" ? "active" : ""}" data-scope="${nodeSc}" data-id="${esc(nd.name)}" data-target-tab="network">
-            ${ico("localnetwork", "ico-muted")}<span>localnetwork (${esc(nd.name)})</span>
-          </button>`);
+          if (nd.isLocal) {
+            items.push(`<button type="button" class="tree-item tree-indent-2 ${isActive("localnet", nd.name) ? "active" : ""}" data-scope="localnet" data-id="${esc(nd.name)}">
+              ${ico("localnetwork", "ico-muted")}<span>localnetwork (${esc(nd.name)})</span>
+            </button>`);
+          } else {
+            items.push(`<button type="button" class="tree-item tree-indent-2 ${isActive(nodeSc, nd.name) && state.tab === "network" ? "active" : ""}" data-scope="${nodeSc}" data-id="${esc(nd.name)}" data-target-tab="network">
+              ${ico("localnetwork", "ico-muted")}<span>localnetwork (${esc(nd.name)})</span>
+            </button>`);
+          }
         }
         for (const p of nd.pools || []) {
           const stSc = nd.isLocal ? "storage" : "peerstorage";
@@ -225,6 +231,8 @@ export function getContextTabs() {
         ],
       },
       { key: "metrics", label: "Metric Server" },
+      { key: "mappings", label: "Resource Mappings" },
+      { key: "cpumodels", label: "CPU Models" },
       {
         key: "sdn", label: "SDN", subKey: "sdnSubTab", subVal: "zones",
         children: [
@@ -247,6 +255,7 @@ export function getContextTabs() {
           { key: "certificates", label: "Certificates" },
           { key: "options", label: "DNS / Hosts / Time" },
           { key: "syslog", label: "System Log" },
+          { key: "accesslog", label: "Access Log" },
         ],
       },
       { key: "updates", label: "Updates" },
@@ -342,6 +351,12 @@ export function getContextTabs() {
       ["firewall", "Firewall"],
     ]);
   }
+  if (state.scopeType === "localnet") {
+    return leaf([
+      ["content", "Content"],
+      ["permissions", "Permissions"],
+    ]);
+  }
   return leaf([
     ["summary", "Summary"],
     ["vmdisks", "VM Disks"],
@@ -367,6 +382,7 @@ export function renderContextNav() {
   const labels = {
     datacenter: "Datacenter",
     node: `Node '${state.scopeId}'`,
+    localnet: `localnetwork (${state.scopeId})`,
     peernode: `Node '${state.scopeId}'`,
     vm: `VM ${state.scopeId}`,
     peervm: `VM ${pPool || state.scopeId}`,

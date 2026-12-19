@@ -1,10 +1,25 @@
-import { api, esc, filterTaskList, formatBytes, formatTabTitle, formatTime, formatUptime, pct, peerFallbackRow, renderFwRuleForm, renderFwRuleRows, renderNotesPanel, renderTagPills, renderTaskFilterBar, state } from "./core.js";
+import { api, esc, filterTaskList, formatBytes, formatTabTitle, formatTime, formatUptime, pct, peerFallbackRow, renderFwRuleForm, renderFwRuleRows, renderNotesPanel, renderObjectAclSection, renderTableFilter, renderTagPills, renderTaskFilterBar, state } from "./core.js";
 import { renderPowerCard, renderRingGauge, renderSvgChart } from "./charts.js";
 import { renderShellPane } from "./console.js";
 
 export function renderNodeView(t, host, toolbar) {
   let heading = `${state.scopeType.toUpperCase()} - ${state.tab}`;
   let html = "";
+  if (state.scopeType === "localnet") {
+    heading = `localnetwork (${host}) - ${formatTabTitle(state.tab)}`;
+    if (state.tab === "permissions") {
+      html = renderObjectAclSection("/sdn/zones/localnetwork", "localnetwork Permissions");
+    } else {
+      const bridges = (state.interfaces || []).filter((n) => ["bridge", "vlan", "bond"].includes(n.kind) || /^vmbr|^vnet/.test(n.name || ""));
+      html = `<section class="panel"><div class="panel-head"><h2>Host Bridges, VLANs &amp; Bonds</h2>${renderTableFilter("tbl-localnet-if", "Filter interfaces...")}</div>
+        <div class="table-wrap"><table><thead><tr><th class="sortable-th" data-sort-tbody="tbl-localnet-if" data-sort-col-idx="0">Interface</th><th class="sortable-th" data-sort-tbody="tbl-localnet-if" data-sort-col-idx="1">Type</th><th class="sortable-th" data-sort-tbody="tbl-localnet-if" data-sort-col-idx="2">State</th><th>Ports / Slaves</th><th>CIDR</th></tr></thead>
+        <tbody id="tbl-localnet-if">${bridges.map((n) => `<tr><td><strong>${esc(n.name)}</strong></td><td><code>${esc(n.kind)}</code></td><td><span class="status-tag status-${n.state === "UP" ? "running" : "stopped"}">${esc(n.state)}</span></td><td><code>${esc(n.ports || "-")}</code></td><td><code>${esc([...(n.ipv4 || []), ...(n.ipv6 || [])].join(", ") || "-")}</code></td></tr>`).join("") || `<tr><td colspan="5">No local bridges/VLANs detected.</td></tr>`}</tbody></table></div></section>
+        <section class="panel"><div class="panel-head"><h2>SDN VNets</h2></div>
+        <div class="table-wrap"><table><thead><tr><th>VNet</th><th>Zone</th><th>VNI / Tag</th><th>CIDR / DHCP</th></tr></thead>
+        <tbody>${(state.sdn || []).map((v) => `<tr><td><strong>${esc(v.name)}</strong></td><td><code>${esc(v.zone_kind || v.zone)}</code></td><td><code>${v.zone_kind === "qinq" ? `S:${v.s_vlan}/C:${v.vni}` : v.vni}</code></td><td><code>${esc(v.cidr || "-")}${v.dhcp_range ? ` (DHCP ${esc(v.dhcp_range)})` : ""}</code></td></tr>`).join("") || `<tr><td colspan="4">No SDN VNets configured.</td></tr>`}</tbody></table></div></section>`;
+    }
+    return { html, heading };
+  }
     heading = `Node '${host}' - ${formatTabTitle(state.tab)}`;
     toolbar.innerHTML = `<button type="button" class="btn-secondary btn-sm" data-open-bulk="1">Bulk Actions</button>
       <button type="button" class="btn-secondary btn-sm" data-node-shell="1">Shell</button>
@@ -67,35 +82,39 @@ export function renderNodeView(t, host, toolbar) {
           <div class="panel-head">
             <h2>Network Interfaces &amp; Linux Bridges</h2>
             <div class="action-row">
+              ${renderTableFilter("tbl-net", "Filter interfaces...")}
+              <button type="button" class="btn-secondary btn-sm" data-quick-modal="net-bridge" data-modal-title="Create Linux Bridge">Create Bridge</button>
+              <button type="button" class="btn-secondary btn-sm" data-quick-modal="net-bond" data-modal-title="Create Linux Bond">Create Bond</button>
+              <button type="button" class="btn-secondary btn-sm" data-quick-modal="net-vlan" data-modal-title="Create Linux VLAN">Create VLAN</button>
               ${state.netPendingDiff ? `<button type="button" class="btn-secondary btn-sm" id="revert-net-btn">Revert Pending</button>` : ""}
               <button type="button" class="btn-primary btn-sm" id="apply-net-btn">Apply Configuration (ifreload)</button>
             </div>
           </div>
           ${state.netPendingDiff ? `<div class="pending-box" style="margin-bottom:12px;"><strong>Pending Network Changes (/etc/network/interfaces.new):</strong><pre style="margin:6px 0 0;font-family:var(--font-mono);font-size:0.75rem;white-space:pre-wrap;max-height:140px;overflow:auto;">${esc(state.netPendingDiff)}</pre></div>` : ""}
-          <form id="add-bridge-form" class="field-row" style="margin-bottom:10px;align-items:end;">
+          <template data-modal-tpl="net-bridge"><form id="add-bridge-form" class="field-row" style="align-items:end;">
             <div class="field-group" style="margin:0;"><label>Bridge Name</label><input name="name" required placeholder="vmbr1" /></div>
             <div class="field-group" style="margin:0;"><label>Bridge Ports</label><input name="ports" placeholder="none or enp0s8" /></div>
             <div class="field-group" style="margin:0;"><label>IPv4 / CIDR</label><input name="cidr" placeholder="10.10.0.1/24" /></div>
             <div class="field-group" style="margin:0;"><label>Gateway</label><input name="gateway" placeholder="10.10.0.254" /></div>
             <label class="check-row" style="margin-bottom:6px;"><input type="checkbox" name="vlan_aware" value="1" /> VLAN aware</label>
-            <button type="submit" class="btn-secondary">Create Bridge</button>
-          </form>
-          <form id="add-bond-form" class="field-row" style="margin-bottom:10px;align-items:end;">
+            <button type="submit" class="btn-primary">Create Bridge</button>
+          </form></template>
+          <template data-modal-tpl="net-bond"><form id="add-bond-form" class="field-row" style="align-items:end;">
             <div class="field-group" style="margin:0;"><label>Linux Bond</label><input name="name" required placeholder="bond0" /></div>
             <div class="field-group" style="margin:0;"><label>Slaves</label><input name="slaves" required placeholder="enp0s3 enp0s8" /></div>
             <div class="field-group" style="margin:0;"><label>Mode</label><select name="mode"><option value="802.3ad">LACP (802.3ad)</option><option value="active-backup">Active-Backup</option><option value="balance-rr">Balance-RR</option></select></div>
             <div class="field-group" style="margin:0;"><label>Hash Policy</label><select name="xmit_hash_policy"><option value="layer2+3">layer2+3</option><option value="layer3+4">layer3+4</option><option value="layer2">layer2</option></select></div>
             <div class="field-group" style="margin:0;"><label>LACP Rate</label><select name="lacp_rate"><option value="fast">fast (1s)</option><option value="slow">slow (30s)</option></select></div>
-            <button type="submit" class="btn-secondary">Create Bond</button>
-          </form>
-          <form id="add-vlan-form" class="field-row" style="margin-bottom:12px;align-items:end;">
+            <button type="submit" class="btn-primary">Create Bond</button>
+          </form></template>
+          <template data-modal-tpl="net-vlan"><form id="add-vlan-form" class="field-row" style="align-items:end;">
             <div class="field-group" style="margin:0;"><label>Linux VLAN</label><input name="name" required placeholder="vmbr0.10" /></div>
             <div class="field-group" style="margin:0;"><label>Raw Device</label><input name="raw_device" placeholder="vmbr0" /></div>
             <div class="field-group" style="margin:0;"><label>IPv4 / CIDR</label><input name="cidr" placeholder="10.10.10.1/24" /></div>
-            <button type="submit" class="btn-secondary">Create VLAN</button>
-          </form>
-          <div class="table-wrap"><table><thead><tr><th>Name</th><th>Type</th><th>Active</th><th>Autostart</th><th>Ports / Slaves</th><th>CIDR (IPv4 / IPv6)</th><th>Gateway</th><th>MTU / Comment</th><th>Action</th></tr></thead>
-          <tbody>${state.interfaces.map((n) => `<tr data-net-row-edit="${esc(n.name)}"><td><strong>${esc(n.name)}</strong></td><td>${esc(n.kind)}</td><td><span class="status-tag status-${n.state === "UP" ? "running" : "stopped"}">${esc(n.state)}</span></td><td>${n.autostart ? "Yes" : "No"}${n.vlan_aware ? " · VLAN" : ""}</td><td><code>${esc(n.ports || "-")}</code></td><td><code>${esc([...(n.ipv4 || []), ...(n.ipv6 || [])].join(", ") || "-")}</code></td><td><code>${esc(n.gateway || "-")}</code></td><td>${n.mtu || "-"}${n.comment ? ` · ${esc(n.comment)}` : ""}</td><td><div class="action-row"><button type="button" class="btn-secondary btn-xs" data-net-edit="${esc(n.name)}">Edit</button>${n.name === "vmbr0" ? "" : `<button type="button" class="btn-danger btn-xs" data-net-del="${esc(n.name)}">Remove</button>`}</div></td></tr>`).join("") || `<tr><td colspan="9">No interfaces detected.</td></tr>`}</tbody></table></div>
+            <button type="submit" class="btn-primary">Create VLAN</button>
+          </form></template>
+          <div class="table-wrap"><table><thead><tr><th class="sortable-th" data-sort-tbody="tbl-net" data-sort-col-idx="0">Name</th><th class="sortable-th" data-sort-tbody="tbl-net" data-sort-col-idx="1">Type</th><th class="sortable-th" data-sort-tbody="tbl-net" data-sort-col-idx="2">Active</th><th class="sortable-th" data-sort-tbody="tbl-net" data-sort-col-idx="3">Autostart</th><th>Ports / Slaves</th><th>CIDR (IPv4 / IPv6)</th><th>Gateway</th><th>MTU / Comment</th><th>Action</th></tr></thead>
+          <tbody id="tbl-net">${state.interfaces.map((n) => `<tr data-net-row-edit="${esc(n.name)}"><td><strong>${esc(n.name)}</strong></td><td>${esc(n.kind)}</td><td><span class="status-tag status-${n.state === "UP" ? "running" : "stopped"}">${esc(n.state)}</span></td><td>${n.autostart ? "Yes" : "No"}${n.vlan_aware ? " · VLAN" : ""}</td><td><code>${esc(n.ports || "-")}</code></td><td><code>${esc([...(n.ipv4 || []), ...(n.ipv6 || [])].join(", ") || "-")}</code></td><td><code>${esc(n.gateway || "-")}</code></td><td>${n.mtu || "-"}${n.comment ? ` · ${esc(n.comment)}` : ""}</td><td><div class="action-row"><button type="button" class="btn-secondary btn-xs" data-net-edit="${esc(n.name)}">Edit</button>${n.name === "vmbr0" ? "" : `<button type="button" class="btn-danger btn-xs" data-net-del="${esc(n.name)}">Remove</button>`}</div></td></tr>`).join("") || `<tr><td colspan="9">No interfaces detected.</td></tr>`}</tbody></table></div>
           ${state.openDrawer === "edit-net" && state.editingNet ? `<form id="edit-net-form" class="drawer-form field-row" style="margin-top:10px;align-items:end;"><input type="hidden" name="name" value="${esc(state.editingNet.name)}" /><div class="field-group" style="margin:0;"><label>Edit ${esc(state.editingNet.name)} IPv4/CIDR</label><input name="cidr" value="${esc((state.editingNet.ipv4 || [])[0] || "")}" placeholder="192.168.100.10/24" /></div><div class="field-group" style="margin:0;"><label>Gateway (IPv4)</label><input name="gateway" value="${esc(state.editingNet.gateway || "")}" /></div><div class="field-group" style="margin:0;"><label>IPv6/CIDR</label><input name="ipv6_cidr" value="${esc((state.editingNet.ipv6 || [])[0] || "")}" placeholder="fd00::10/64" /></div><div class="field-group" style="margin:0;"><label>Gateway (IPv6)</label><input name="ipv6_gateway" value="${esc(state.editingNet.ipv6_gateway || "")}" placeholder="fd00::1" /></div><div class="field-group" style="margin:0;"><label>Bridge Ports</label><input name="ports" value="${esc(state.editingNet.ports || "")}" /></div><div class="field-group" style="margin:0;"><label>MTU</label><input name="mtu" type="number" min="576" max="65536" value="${state.editingNet.mtu || 1500}" style="width:86px;" /></div><div class="field-group" style="margin:0;"><label>Comment</label><input name="comment" value="${esc(state.editingNet.comment || "")}" /></div><label class="check-row" style="margin-bottom:8px;"><input type="checkbox" name="dhcp" value="1" ${state.editingNet.dhcp ? "checked" : ""} /> DHCP</label><label class="check-row" style="margin-bottom:8px;"><input type="checkbox" name="autostart" value="1" ${state.editingNet.autostart !== false ? "checked" : ""} /> Autostart</label><label class="check-row" style="margin-bottom:8px;"><input type="checkbox" name="vlan_aware" value="1" ${state.editingNet.vlan_aware ? "checked" : ""} /> VLAN Aware</label><button type="submit" class="btn-primary">Stage Changes</button></form>` : ""}
         </section>`;
     } else if (state.tab === "shell") {
@@ -119,9 +138,9 @@ export function renderNodeView(t, host, toolbar) {
           <tr data-hw-row="host-hosts" data-row-edit="node-opt|host-hosts" tabindex="0" class="${state.selectedHwRow === "host-hosts" ? "hw-row-selected" : ""}"><td>Hosts (/etc/hosts)</td><td><code>${esc((state.sysInfo?.hosts || "-").replace(/\s+/g, " ").trim())}</code></td></tr>
         </tbody></table></div></section>`;
     } else if (state.tab === "services") {
-      html = `<section class="panel"><div class="panel-head"><h2>System Services</h2></div>
-        <div class="table-wrap"><table><thead><tr><th>Service</th><th>Status</th><th>Boot</th><th>Description</th><th>Actions</th></tr></thead>
-        <tbody>${state.services.map((s) => `<tr><td><code>${esc(s.name)}</code></td><td><span class="status-tag status-${s.active === "active" ? "running" : "stopped"}">${esc(s.active)}</span></td><td>${esc(s.enabled)}</td><td>${esc(s.description)}</td><td><div class="action-row"><button type="button" class="btn-secondary btn-xs" data-svc-act="restart" data-svc-name="${esc(s.name)}">Restart</button><button type="button" class="btn-secondary btn-xs" data-svc-act="start" data-svc-name="${esc(s.name)}">Start</button><button type="button" class="btn-danger btn-xs" data-svc-act="stop" data-svc-name="${esc(s.name)}">Stop</button></div></td></tr>`).join("") || `<tr><td colspan="5">No services reported.</td></tr>`}</tbody></table></div></section>
+      html = `<section class="panel"><div class="panel-head"><h2>System Services</h2>${renderTableFilter("tbl-svc", "Filter services...")}</div>
+        <div class="table-wrap"><table><thead><tr><th class="sortable-th" data-sort-tbody="tbl-svc" data-sort-col-idx="0">Service</th><th class="sortable-th" data-sort-tbody="tbl-svc" data-sort-col-idx="1">Status</th><th class="sortable-th" data-sort-tbody="tbl-svc" data-sort-col-idx="2">Boot</th><th>Description</th><th>Actions</th></tr></thead>
+        <tbody id="tbl-svc">${state.services.map((s) => `<tr><td><code>${esc(s.name)}</code></td><td><span class="status-tag status-${s.active === "active" ? "running" : "stopped"}">${esc(s.active)}</span></td><td>${esc(s.enabled)}</td><td>${esc(s.description)}</td><td><div class="action-row"><button type="button" class="btn-secondary btn-xs" data-svc-act="restart" data-svc-name="${esc(s.name)}">Restart</button><button type="button" class="btn-secondary btn-xs" data-svc-act="start" data-svc-name="${esc(s.name)}">Start</button><button type="button" class="btn-danger btn-xs" data-svc-act="stop" data-svc-name="${esc(s.name)}">Stop</button></div></td></tr>`).join("") || `<tr><td colspan="5">No services reported.</td></tr>`}</tbody></table></div></section>
         <section class="panel"><div class="panel-head"><h2>Host Time, DNS &amp; Hosts</h2><div class="action-row"><span class="helper-text" style="margin:0;"><code>${esc(state.sysInfo?.time || "")}</code></span><button type="button" class="btn-secondary btn-xs" data-toggle-drawer="host-sys-edit">Edit DNS / Hosts / Timezone</button></div></div>
         ${state.openDrawer === "host-sys-edit" ? `<form id="host-sys-form" class="drawer-form">
           <div class="field-group"><label>Timezone (e.g. Asia/Jakarta, UTC)</label><input name="timezone" placeholder="Asia/Jakarta" /></div>
@@ -177,17 +196,27 @@ export function renderNodeView(t, host, toolbar) {
         </form>
         <div class="table-wrap"><table><thead><tr><th>ID</th><th>Source</th><th>Target</th><th>Interval</th><th>Status</th><th>Action</th></tr></thead>
         <tbody>${state.replications.map((r) => `<tr><td>${r.id}</td><td><code>${esc(r.dataset)}</code></td><td><code>${esc(r.target_host)}:${esc(r.target_dataset)}</code></td><td>${r.interval_mins}m</td><td>${esc(r.last_status || "pending")}</td><td><button type="button" class="btn-danger btn-xs" data-rep-del="${r.id}">Delete</button></td></tr>`).join("") || `<tr><td colspan="6">No ZFS replication jobs configured.</td></tr>`}</tbody></table></div></section>`;
+    } else if (state.tab === "accesslog") {
+      html = `<section class="panel"><div class="panel-head"><h2>Access &amp; Security Audit Log</h2>${renderTableFilter("tbl-accesslog", "Filter user, action, target...")}</div>
+        <div class="table-wrap"><table><thead><tr><th class="sortable-th" data-sort-tbody="tbl-accesslog" data-sort-col-idx="0">Time</th><th class="sortable-th" data-sort-tbody="tbl-accesslog" data-sort-col-idx="1">User</th><th class="sortable-th" data-sort-tbody="tbl-accesslog" data-sort-col-idx="2">Action</th><th class="sortable-th" data-sort-tbody="tbl-accesslog" data-sort-col-idx="3">Target</th><th class="sortable-th" data-sort-tbody="tbl-accesslog" data-sort-col-idx="4">Result</th><th>Detail</th></tr></thead>
+        <tbody id="tbl-accesslog">${(state.auditLog || []).map((ev) => `<tr><td>${formatTime(ev.ts)}</td><td><strong>${esc(ev.user)}</strong></td><td><code>${esc(ev.action)}</code></td><td><code>${esc(ev.target)}</code></td><td><span class="status-tag status-${ev.ok ? "running" : "stopped"}">${ev.ok ? "ok" : "denied"}</span></td><td>${esc(ev.detail || "-")}</td></tr>`).join("") || `<tr><td colspan="6">No access log entries recorded yet.</td></tr>`}</tbody></table></div></section>`;
     } else if (state.tab === "syslog") {
       html = `<section class="panel"><div class="panel-head"><h2>System Log (journalctl)</h2><button type="button" class="btn-secondary btn-sm" id="refresh-syslog-btn">Refresh</button></div>
         <div class="shell-box" data-scroll-key="node-syslog" style="height:420px;">${esc((state.syslog || []).join("\n") || "Click Refresh to load journalctl entries.")}</div></section>`;
     } else if (state.tab === "updates") {
-      html = `<section class="panel"><div class="panel-head"><h2>APT Package Updates</h2>
-        <div class="action-row">${state.upgrading ? `<span class="status-tag status-running">Upgrading in background...</span>` : ""}<button type="button" class="btn-secondary btn-sm" id="refresh-apt-btn">Refresh (apt-get update)</button><button type="button" class="btn-primary btn-sm" id="upgrade-apt-btn" ${state.upgrading ? "disabled" : ""}>${state.upgrading ? "Upgrading..." : "Upgrade All"}</button></div></div>
+      const usub = state.updatesSubTab || "packages";
+      html = `<div class="sub-tabs">
+          <button type="button" class="sub-tab ${usub === "packages" ? "active" : ""}" data-updates-sub="packages">Packages (${state.updates.length})</button>
+          <button type="button" class="sub-tab ${usub === "repos" ? "active" : ""}" data-updates-sub="repos">Repositories (${(state.aptRepos || []).length})</button>
+          <button type="button" class="sub-tab ${usub === "history" ? "active" : ""}" data-updates-sub="history">History (${(state.aptHistory || []).length})</button>
+        </div>
+        ${usub === "packages" ? `<section class="panel"><div class="panel-head"><h2>APT Package Updates</h2>
+        <div class="action-row">${renderTableFilter("tbl-apt", "Filter packages...")}${state.upgrading ? `<span class="status-tag status-running">Upgrading in background...</span>` : ""}<button type="button" class="btn-secondary btn-sm" id="refresh-apt-btn">Refresh (apt-get update)</button><button type="button" class="btn-primary btn-sm" id="upgrade-apt-btn" ${state.upgrading ? "disabled" : ""}>${state.upgrading ? "Upgrading..." : "Upgrade All"}</button></div></div>
         <p class="helper-text">Cero VE Repository: <code>deb [trusted=yes] https://cerosphere.github.io/CeroVE/apt ./</code> + Debian 13 <code>trixie-security</code> (No-Subscription, Free Forever)</p>
-        <div class="table-wrap"><table><thead><tr><th>Upgradable Packages (${state.updates.length})</th></tr></thead>
-        <tbody>${state.updates.map((u) => `<tr><td><code>${esc(u)}</code></td></tr>`).join("") || `<tr><td>System is up to date.</td></tr>`}</tbody></table></div>
-        ${state.upgrading || state.upgradeLog.length ? `<div style="margin-top:12px;"><div class="metric-label"><span>Live Upgrade Log (systemd-run)</span><span>${state.upgrading ? "Running" : "Last Run"}</span></div><div class="shell-box" data-scroll-key="node-upgrade-log" data-auto-follow="1" style="height:200px;">${esc(state.upgradeLog.join("\n") || "Starting apt-get upgrade...")}</div></div>` : ""}</section>
-        <section class="panel"><div class="panel-head"><h2>APT Repositories (<code>/etc/apt/sources.list*</code>)</h2>
+        <div class="table-wrap"><table><thead><tr><th class="sortable-th" data-sort-tbody="tbl-apt" data-sort-col-idx="0">Upgradable Packages (${state.updates.length})</th><th>Changelog</th></tr></thead>
+        <tbody id="tbl-apt">${state.updates.map((u) => { const pkgName = String(u).trim().split(/[\s/]+/)[0]; return `<tr><td><code>${esc(u)}</code></td><td><button type="button" class="btn-secondary btn-xs" data-apt-changelog="${esc(pkgName)}">Changelog</button></td></tr>`; }).join("") || `<tr><td colspan="2">System is up to date.</td></tr>`}</tbody></table></div>
+        ${state.upgrading || state.upgradeLog.length ? `<div style="margin-top:12px;"><div class="metric-label"><span>Live Upgrade Log (systemd-run)</span><span>${state.upgrading ? "Running" : "Last Run"}</span></div><div class="shell-box" data-scroll-key="node-upgrade-log" data-auto-follow="1" style="height:200px;">${esc(state.upgradeLog.join("\n") || "Starting apt-get upgrade...")}</div></div>` : ""}</section>` : ""}
+        ${usub === "repos" ? `<section class="panel"><div class="panel-head"><h2>APT Repositories (<code>/etc/apt/sources.list*</code>)</h2>
           <div class="action-row">
             <button type="button" class="btn-secondary btn-xs" data-apt-preset="debian-security">+ Security (DEB822)</button>
             <button type="button" class="btn-secondary btn-xs" data-apt-preset="debian-updates">+ Updates (DEB822)</button>
@@ -199,7 +228,10 @@ export function renderNodeView(t, host, toolbar) {
             <button type="submit" class="btn-secondary">Add Repository</button>
           </form>
           <div class="table-wrap"><table><thead><tr><th>Enabled</th><th>Type</th><th>URI</th><th>Suites</th><th>Components</th><th>File</th><th>Toggle</th></tr></thead>
-          <tbody>${(state.aptRepos || []).map((r) => `<tr><td><span class="status-tag status-${r.enabled ? "running" : "stopped"}">${r.enabled ? "Enabled" : "Disabled"}</span></td><td><code>${esc(r.kind)}</code>${String(r.file || "").endsWith(".sources") ? ` <span class="tag-pill">DEB822</span>` : ""}</td><td><code>${esc(r.uri)}</code></td><td><code>${esc(r.suites)}</code></td><td><code>${esc(r.components)}</code></td><td><code>${esc(r.file)}</code></td><td><button type="button" class="btn-secondary btn-xs" data-repo-toggle="${r.index}|${esc(r.file)}|${r.enabled ? "0" : "1"}">${r.enabled ? "Disable" : "Enable"}</button></td></tr>`).join("") || `<tr><td colspan="7">No APT repositories found.</td></tr>`}</tbody></table></div></section>`;
+          <tbody>${(state.aptRepos || []).map((r) => `<tr><td><span class="status-tag status-${r.enabled ? "running" : "stopped"}">${r.enabled ? "Enabled" : "Disabled"}</span></td><td><code>${esc(r.kind)}</code>${String(r.file || "").endsWith(".sources") ? ` <span class="tag-pill">DEB822</span>` : ""}</td><td><code>${esc(r.uri)}</code></td><td><code>${esc(r.suites)}</code></td><td><code>${esc(r.components)}</code></td><td><code>${esc(r.file)}</code></td><td><button type="button" class="btn-secondary btn-xs" data-repo-toggle="${r.index}|${esc(r.file)}|${r.enabled ? "0" : "1"}">${r.enabled ? "Disable" : "Enable"}</button></td></tr>`).join("") || `<tr><td colspan="7">No APT repositories found.</td></tr>`}</tbody></table></div></section>` : ""}
+        ${usub === "history" ? `<section class="panel"><div class="panel-head"><h2>APT History (<code>/var/log/apt/history.log</code>)</h2>${renderTableFilter("tbl-apt-hist", "Filter history...")}</div>
+          <div class="table-wrap"><table><thead><tr><th class="sortable-th" data-sort-tbody="tbl-apt-hist" data-sort-col-idx="0">Start Date</th><th>Command</th><th>Install</th><th>Upgrade</th><th>Remove</th></tr></thead>
+          <tbody id="tbl-apt-hist">${(state.aptHistory || []).map((h) => `<tr><td><code>${esc(h.start_date || "-")}</code></td><td><code>${esc(h.command || "-")}</code></td><td><code>${esc(h.install || "-")}</code></td><td><code>${esc(h.upgrade || "-")}</code></td><td><code>${esc(h.remove || h.purge || "-")}</code></td></tr>`).join("") || `<tr><td colspan="5">No APT history entries found.</td></tr>`}</tbody></table></div></section>` : ""}`;
     } else if (state.tab === "tasks") {
       const filteredTasks = filterTaskList(state.tasks);
       html = `<section class="panel"><div class="panel-head"><h2>Node Task History (Click row to inspect UPID log)</h2>${renderTaskFilterBar()}</div>
@@ -221,11 +253,11 @@ export function renderNodeView(t, host, toolbar) {
       html = `<section class="panel"><div class="panel-head"><h2>Host PCIe / GPU Devices (VFIO Passthrough)</h2></div>
         <div class="table-wrap"><table><thead><tr><th>BDF Address</th><th>Device</th></tr></thead>
         <tbody>${state.pciDevices.map((d) => `<tr><td><code>${esc(d.bdf)}</code></td><td>${esc(d.description)}</td></tr>`).join("") || `<tr><td colspan="2">No PCI devices reported (lspci).</td></tr>`}</tbody></table></div></section>
-        <section class="panel"><div class="panel-head"><h2>PVE 9 Hardware Resource Mappings (PCI / USB)</h2></div>
+        <section class="panel"><div class="panel-head"><h2>PVE 9 Hardware Resource Mappings (PCI / USB / Dir)</h2></div>
         <form id="mapping-form" class="field-row" style="margin-bottom:10px;align-items:end;">
           <div class="field-group" style="margin:0;"><label>Mapping ID</label><input name="id" required placeholder="gpu-rtx" /></div>
-          <div class="field-group" style="margin:0;"><label>Kind</label><select name="kind"><option value="pci">PCI / GPU</option><option value="usb">USB Device</option></select></div>
-          <div class="field-group" style="margin:0;"><label>Device ID (BDF or vid:pid)</label><input name="device_id" required placeholder="0000:01:00.0 or 046d:c52b" /></div>
+          <div class="field-group" style="margin:0;"><label>Kind</label><select name="kind"><option value="pci">PCI / GPU</option><option value="usb">USB Device</option><option value="dir">Directory Path</option></select></div>
+          <div class="field-group" style="margin:0;"><label>Device ID (BDF, vid:pid, or /path)</label><input name="device_id" required placeholder="0000:01:00.0 or 046d:c52b" /></div>
           <div class="field-group" style="margin:0;"><label>Comment</label><input name="comment" placeholder="GPU passthrough" /></div>
           <button type="submit" class="btn-primary">Save Mapping</button>
         </form>

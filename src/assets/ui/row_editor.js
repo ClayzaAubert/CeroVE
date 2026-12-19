@@ -1,8 +1,7 @@
 // Proxmox-style single-property / per-row editor modal
 
-import { $, api, esc, flash, formatBytes, state, syncCtNetModeFields, syncVmNetModeFields } from "./core.js";
+import { $, api, esc, flash, formatBytes, getCpuModelOptions, state, syncCtNetModeFields, syncVmNetModeFields } from "./core.js";
 
-const CPU_OPTS = ["host", "x86-64-v2-AES", "x86-64-v2", "x86-64-v3", "x86-64-v4", "kvm64", "qemu64", "max", "EPYC", "EPYC-Rome", "EPYC-Milan", "Skylake-Client", "Cascadelake-Server", "SapphireRapids"];
 const NIC_MODELS = ["virtio", "e1000", "vmxnet3", "rtl8139"];
 
 const opt = (val, label, cur) => `<option value="${esc(val)}" ${String(val) === String(cur) ? "selected" : ""}>${esc(label)}</option>`;
@@ -11,7 +10,7 @@ const ynSel = (name, cur, yLbl = "Yes", nLbl = "No") => `<select name="${name}">
 
 function buildVmHwEditor(vm, key) {
   const bridges = state.telemetry?.bridges || ["vmbr0"];
-  const cpus = vm.cpu_type && !CPU_OPTS.includes(vm.cpu_type) ? [vm.cpu_type, ...CPU_OPTS] : CPU_OPTS;
+  const cpus = getCpuModelOptions(vm.cpu_type);
   if (key === "mem") {
     return ["Edit: Memory", [
       fg("Memory (MiB)", `<input name="memory_mb" type="number" min="256" step="256" value="${vm.memory_mb}" required />`),
@@ -64,7 +63,7 @@ function buildVmHwEditor(vm, key) {
 }
 
 function buildVmOptEditor(vm, key) {
-  const cpus = vm.cpu_type && !CPU_OPTS.includes(vm.cpu_type) ? [vm.cpu_type, ...CPU_OPTS] : CPU_OPTS;
+  const cpus = getCpuModelOptions(vm.cpu_type);
   if (key === "name") return ["Edit: Name", fg("VM Name", `<input name="name" value="${esc(vm.name)}" required />`, true)];
   if (key === "os_type") return ["Edit: OS Type", fg("OS Type", `<select name="os_type">${opt("linux", "Linux", vm.os_type || "linux")}${opt("windows", "Windows (Hyper-V)", vm.os_type)}${opt("other", "Other", vm.os_type)}</select>`, true)];
   if (key === "protection") return ["Edit: Protection", fg("Protection", ynSel("protection", vm.protection, "Yes (Locked)", "No"), true)];

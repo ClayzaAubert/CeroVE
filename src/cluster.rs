@@ -2359,6 +2359,7 @@ pub async fn sync_cluster_configs() -> Result<usize, String> {
         ("/etc/cero-ve/sdn.json", "/etc/cero-ve/sdn.json"),
         ("/etc/cero-ve/backup-schedules.json", "/etc/cero-ve/backup-schedules.json"),
         ("/etc/cero-ve/mappings.json", "/etc/cero-ve/mappings.json"),
+        ("/etc/cero-ve/cpu-models.json", "/etc/cero-ve/cpu-models.json"),
         ("/etc/cero-ve/resource-pools.json", "/etc/cero-ve/resource-pools.json"),
         ("/etc/cero-ve/ha-watchdog.json", "/etc/cero-ve/ha-watchdog.json"),
         ("/etc/cero-ve/ha-maintenance.json", "/etc/cero-ve/ha-maintenance.json"),

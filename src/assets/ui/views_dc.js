@@ -1,4 +1,4 @@
-import { computePruneSim, esc, formatBytes, formatDateTime, formatTabTitle, formatTime, formatUptime, pct, renderFwRuleForm, renderFwRuleRows, renderNotesPanel, renderTagPills, sortArrow, sortRows, state } from "./core.js";
+import { computePruneSim, esc, formatBytes, formatDateTime, formatTabTitle, formatTime, formatUptime, pct, renderFwRuleForm, renderFwRuleRows, renderNotesPanel, renderTableFilter, renderTagPills, sortArrow, sortRows, state } from "./core.js";
 import { renderRingGauge } from "./charts.js";
 
 export function renderDatacenterView(t, host, toolbar) {
@@ -270,11 +270,11 @@ export function renderDatacenterView(t, host, toolbar) {
           <button type="button" class="sub-tab ${fsub === "log" ? "active" : ""}" data-fw-sub="log">Firewall Log</button>
         </div>
         ${fsub === "rules" ? `<section class="panel">
-          <div class="panel-head"><h2>Datacenter Firewall Rules (Compiled nftables IPv4/IPv6 + Macros + IPSet + Aliases + Groups)</h2><button type="button" class="btn-primary btn-sm" id="apply-fw-btn">Apply to nftables</button></div>
+          <div class="panel-head"><h2>Datacenter Firewall Rules (Compiled nftables IPv4/IPv6 + Macros + IPSet + Aliases + Groups)</h2><div class="action-row">${renderTableFilter("tbl-dc-fw", "Filter rules...")}<button type="button" class="btn-secondary btn-sm" data-quick-modal="dc-fw" data-modal-title="Add Datacenter Firewall Rule">Add Rule</button><button type="button" class="btn-primary btn-sm" id="apply-fw-btn">Apply to nftables</button></div></div>
           <p class="helper-text">Ports 22 (SSH) and 8006 (Cero VE UI) are protected. Dest/Source IP accepts CIDR, Alias, or <code>+ipset_name</code>.</p>
-          ${renderFwRuleForm("datacenter", "any, lan_net, or +mgmt", "btn-primary")}
-          <div class="table-wrap"><table><thead><tr><th>On</th><th>Order</th><th>#</th><th>Dir</th><th>Action</th><th>Source / Port</th><th>Dest / Alias / IPSet</th><th>Macro / Group / Proto</th><th>Dest Port</th><th>Log</th><th>Comment</th><th>Actions</th></tr></thead>
-          <tbody>${renderFwRuleRows(state.firewall.filter((r) => !r.scope || r.scope === "datacenter"), "No firewall rules configured.")}</tbody></table></div>
+          <template data-modal-tpl="dc-fw">${renderFwRuleForm("datacenter", "any, lan_net, or +mgmt", "btn-primary")}</template>
+          <div class="table-wrap"><table><thead><tr><th>On</th><th>Order</th><th class="sortable-th" data-sort-tbody="tbl-dc-fw" data-sort-col-idx="2">#</th><th class="sortable-th" data-sort-tbody="tbl-dc-fw" data-sort-col-idx="3">Dir</th><th class="sortable-th" data-sort-tbody="tbl-dc-fw" data-sort-col-idx="4">Action</th><th class="sortable-th" data-sort-tbody="tbl-dc-fw" data-sort-col-idx="5">Source / Port</th><th class="sortable-th" data-sort-tbody="tbl-dc-fw" data-sort-col-idx="6">Dest / Alias / IPSet</th><th>Macro / Group / Proto</th><th>Dest Port</th><th>Log</th><th>Comment</th><th>Actions</th></tr></thead>
+          <tbody id="tbl-dc-fw">${renderFwRuleRows(state.firewall.filter((r) => !r.scope || r.scope === "datacenter"), "No firewall rules configured.")}</tbody></table></div>
         </section>` : ""}
         ${fsub === "ipsets" ? `<section class="panel"><div class="panel-head"><h2>Firewall IPSets (Reference in rules as <code>+name</code>)</h2></div>
           <form id="fw-ipset-form" class="field-row" style="margin-bottom:10px;align-items:end;">
@@ -451,7 +451,7 @@ export function renderDatacenterView(t, host, toolbar) {
           <tbody>${(state.groups || []).map((g) => `<tr><td><strong>@${esc(g.name)}</strong></td><td><code>${esc((g.members || []).join(", ") || "-")}</code></td><td>${esc(g.comment || "-")}</td><td><button type="button" class="btn-danger btn-xs" data-group-del="${esc(g.name)}">Remove</button></td></tr>`).join("") || `<tr><td colspan="4">No user groups created.</td></tr>`}</tbody></table></div>
         </section>` : ""}
         ${psub === "users" ? `<section class="panel">
-          <div class="panel-head"><h2>Users (RBAC + Argon2id + 2FA TOTP)</h2></div>
+          <div class="panel-head"><h2>Users (RBAC + Argon2id + 2FA TOTP)</h2>${renderTableFilter("tbl-users", "Filter users...")}</div>
           ${state.lastTotpSecret ? `<div class="pending-box" style="margin-bottom:10px;">Save 2FA TOTP Base32 Secret now (Authenticator App): <code>${esc(state.lastTotpSecret)}</code>${(state.lastRecoveryCodes || []).length ? `<br/>Single-use Recovery Codes: <code>${esc(state.lastRecoveryCodes.join("  "))}</code>` : ""}</div>` : ""}
           <form id="user-form" class="field-row" style="margin-bottom:12px;align-items:end;">
             <div class="field-group" style="margin:0;"><label>Username</label><input name="username" required placeholder="ops" /></div>
@@ -460,8 +460,8 @@ export function renderDatacenterView(t, host, toolbar) {
             <div class="field-group" style="margin:0;"><label>2FA TOTP</label><select name="enable_totp"><option value="0" selected>Disabled</option><option value="1">Enable TOTP</option></select></div>
             <button type="submit" class="btn-primary">Add User</button>
           </form>
-          <div class="table-wrap"><table><thead><tr><th>Username</th><th>Role</th><th>Enabled</th><th>2FA</th><th>Comment</th><th>Actions</th></tr></thead>
-          <tbody>${state.users.map((u) => `<tr><td><strong>${esc(u.username)}</strong></td><td><code>${esc(u.role)}</code></td><td>${u.enabled !== false ? "Yes" : "No"}</td><td>${u.totp_enabled ? "TOTP" : "-"}</td><td>${esc(u.comment || "-")}</td><td><div class="action-row"><button type="button" class="btn-secondary btn-xs" data-user-edit="${esc(u.username)}">Edit / Password</button>${u.username === "root" ? "" : `<button type="button" class="btn-danger btn-xs" data-user-del="${esc(u.username)}">Remove</button>`}</div></td></tr>`).join("")}</tbody></table></div>
+          <div class="table-wrap"><table><thead><tr><th class="sortable-th" data-sort-tbody="tbl-users" data-sort-col-idx="0">Username</th><th class="sortable-th" data-sort-tbody="tbl-users" data-sort-col-idx="1">Role</th><th class="sortable-th" data-sort-tbody="tbl-users" data-sort-col-idx="2">Enabled</th><th class="sortable-th" data-sort-tbody="tbl-users" data-sort-col-idx="3">2FA</th><th>Comment</th><th>Actions</th></tr></thead>
+          <tbody id="tbl-users">${state.users.map((u) => `<tr><td><strong>${esc(u.username)}</strong></td><td><code>${esc(u.role)}</code></td><td>${u.enabled !== false ? "Yes" : "No"}</td><td>${u.totp_enabled ? "TOTP" : "-"}</td><td>${esc(u.comment || "-")}</td><td><div class="action-row"><button type="button" class="btn-secondary btn-xs" data-user-edit="${esc(u.username)}">Edit / Password</button>${u.username === "root" ? "" : `<button type="button" class="btn-danger btn-xs" data-user-del="${esc(u.username)}">Remove</button>`}</div></td></tr>`).join("")}</tbody></table></div>
         </section>` : ""}
         ${psub === "tokens" ? `<section class="panel">
           <div class="panel-head"><h2>API Tokens</h2></div>
@@ -573,7 +573,43 @@ export function renderDatacenterView(t, host, toolbar) {
           <label class="check-row"><input type="checkbox" name="notify_on_backup" value="1" ${n.notify_on_backup !== false ? "checked" : ""} /> Notify on scheduled backup events</label><br/>
           <label class="check-row" style="margin-bottom:12px;"><input type="checkbox" name="notify_on_ha" value="1" ${n.notify_on_ha !== false ? "checked" : ""} /> Notify on HA auto-recovery events</label><br/>
           <button type="submit" class="btn-primary">Save Notification Settings</button>
-        </form></section>`;
+        </form></section>
+        <section class="panel"><div class="panel-head"><h2>Notification Matchers (PVE 9 Routing Rules)</h2></div>
+          <p class="helper-text">When one or more matchers are enabled, only matched targets receive alerts. Leave empty to notify all configured targets.</p>
+          <form id="notif-matcher-form" class="field-row" style="margin-bottom:10px;align-items:end;">
+            <div class="field-group" style="margin:0;"><label>Matcher Name</label><input name="name" required placeholder="backup-smtp" /></div>
+            <div class="field-group" style="margin:0;"><label>Match Field / Keyword</label><input name="match_field" placeholder="backup or ha (blank = any)" /></div>
+            <div class="field-group" style="margin:0;"><label>Severity (opt.)</label><select name="match_severity"><option value="">Any</option><option value="info">info</option><option value="notice">notice</option><option value="warning">warning</option><option value="error">error</option></select></div>
+            <div class="field-group" style="margin:0;"><label>Target</label><select name="target"><option value="all">all</option><option value="webhook">webhook</option><option value="gotify">gotify</option><option value="smtp">smtp</option></select></div>
+            <div class="field-group" style="margin:0;"><label>Comment</label><input name="comment" placeholder="Route rule" /></div>
+            <button type="submit" class="btn-primary">Add Matcher</button>
+          </form>
+          <div class="table-wrap"><table><thead><tr><th>Name</th><th>Enabled</th><th>Match Field</th><th>Severity</th><th>Target</th><th>Comment</th><th>Action</th></tr></thead>
+          <tbody>${(n.matchers || []).map((m, idx) => `<tr><td><strong>${esc(m.name)}</strong></td><td>${m.enabled !== false ? "Yes" : "No"}</td><td><code>${esc(m.match_field || "*")}</code></td><td><code>${esc(m.match_severity || "any")}</code></td><td><code>${esc(m.target || "all")}</code></td><td>${esc(m.comment || "-")}</td><td><button type="button" class="btn-danger btn-xs" data-matcher-del="${idx}">Remove</button></td></tr>`).join("") || `<tr><td colspan="7">No matchers configured (all enabled targets receive alerts).</td></tr>`}</tbody></table></div>
+        </section>`;
+    } else if (state.tab === "mappings") {
+      html = `<section class="panel"><div class="panel-head"><h2>Resource Mappings (PCI / USB / Directory)</h2>${renderTableFilter("tbl-mappings", "Filter mappings...")}</div>
+        <form id="mapping-form" class="field-row" style="margin-bottom:12px;align-items:end;">
+          <div class="field-group" style="margin:0;"><label>Mapping ID</label><input name="id" required placeholder="gpu-rtx or shared-dir" /></div>
+          <div class="field-group" style="margin:0;"><label>Kind</label><select name="kind"><option value="pci">PCI / GPU</option><option value="usb">USB Device</option><option value="dir">Directory Path</option></select></div>
+          <div class="field-group" style="margin:0;flex:1;"><label>Device ID (BDF, vid:pid, or /abs/path)</label><input name="device_id" required placeholder="0000:01:00.0, 046d:c52b, or /mnt/data" /></div>
+          <div class="field-group" style="margin:0;"><label>Comment</label><input name="comment" placeholder="Optional note" /></div>
+          <button type="submit" class="btn-primary">Save Mapping</button>
+        </form>
+        <div class="table-wrap"><table><thead><tr><th class="sortable-th" data-sort-tbody="tbl-mappings" data-sort-col-idx="0">ID</th><th class="sortable-th" data-sort-tbody="tbl-mappings" data-sort-col-idx="1">Kind</th><th class="sortable-th" data-sort-tbody="tbl-mappings" data-sort-col-idx="2">Device / Path</th><th class="sortable-th" data-sort-tbody="tbl-mappings" data-sort-col-idx="3">Node</th><th>Comment</th><th>Action</th></tr></thead>
+        <tbody id="tbl-mappings">${(state.mappings || []).map((m) => `<tr><td><strong>${esc(m.id)}</strong></td><td><code>${esc(m.kind)}</code></td><td><code>${esc(m.device_id)}</code></td><td><code>${esc(m.node || host)}</code></td><td>${esc(m.comment || "-")}</td><td><button type="button" class="btn-danger btn-xs" data-mapping-del="${esc(m.id)}">Delete</button></td></tr>`).join("") || `<tr><td colspan="6">No resource mappings defined.</td></tr>`}</tbody></table></div></section>`;
+    } else if (state.tab === "cpumodels") {
+      html = `<section class="panel"><div class="panel-head"><h2>Custom CPU Models (QEMU / KVM)</h2>${renderTableFilter("tbl-cpumodels", "Filter models...")}</div>
+        <form id="cpu-model-form" class="field-row" style="margin-bottom:12px;align-items:end;">
+          <div class="field-group" style="margin:0;"><label>Model ID</label><input name="id" required placeholder="custom-aes" /></div>
+          <div class="field-group" style="margin:0;"><label>Reported Model</label><input name="reported_model" value="host" placeholder="host or x86-64-v3" /></div>
+          <div class="field-group" style="margin:0;flex:1;"><label>CPU Flags (comma)</label><input name="flags" placeholder="+aes,+avx2,-svm" /></div>
+          <div class="field-group" style="margin:0;"><label>Phys Bits</label><input name="phys_bits" placeholder="host or 40" style="width:92px;" /></div>
+          <div class="field-group" style="margin:0;"><label>Comment</label><input name="comment" placeholder="Optional note" /></div>
+          <button type="submit" class="btn-primary">Save Model</button>
+        </form>
+        <div class="table-wrap"><table><thead><tr><th class="sortable-th" data-sort-tbody="tbl-cpumodels" data-sort-col-idx="0">ID</th><th class="sortable-th" data-sort-tbody="tbl-cpumodels" data-sort-col-idx="1">Reported Model</th><th>Flags</th><th>Phys Bits</th><th>Comment</th><th>Action</th></tr></thead>
+        <tbody id="tbl-cpumodels">${(state.cpuModels || []).map((m) => `<tr><td><strong>${esc(m.id)}</strong></td><td><code>${esc(m.reported_model || "host")}</code></td><td><code>${esc(m.flags || "-")}</code></td><td><code>${esc(m.phys_bits || "-")}</code></td><td>${esc(m.comment || "-")}</td><td><button type="button" class="btn-danger btn-xs" data-cpumodel-del="${esc(m.id)}">Delete</button></td></tr>`).join("") || `<tr><td colspan="6">No custom CPU models defined.</td></tr>`}</tbody></table></div></section>`;
     } else if (state.tab === "metrics") {
       const mc = state.metricConfig || { kind: "disabled", url: "", org: "", bucket: "", token: "", prefix: "cero" };
       html = `<section class="panel"><div class="panel-head"><h2>Metric Server (Prometheus + InfluxDB v2 / Graphite Export)</h2></div>
@@ -588,8 +624,8 @@ export function renderDatacenterView(t, host, toolbar) {
           <button type="submit" class="btn-primary">Save Metric Server</button>
         </form></section>`;
     } else {
-      html = `<section class="panel"><div class="panel-head"><h2>Storage Pools (Dir / NFS / SMB / ZFS / LVM-Thin / Ceph RBD / CephFS)</h2></div>
-        <form id="pool-form" class="field-row" style="margin-bottom:12px;align-items:end;">
+      html = `<section class="panel"><div class="panel-head"><h2>Storage Pools (Dir / NFS / SMB / ZFS / LVM-Thin / Ceph RBD / CephFS)</h2><button type="button" class="btn-primary btn-sm" data-quick-modal="dc-pool" data-modal-title="Add Storage Pool">Add Storage</button></div>
+        <template data-modal-tpl="dc-pool"><form id="pool-form" class="field-row" style="align-items:end;">
           <div class="field-group" style="margin:0;"><label>Pool ID</label><input name="id" required placeholder="nas-nfs" /></div>
           <div class="field-group" style="margin:0;"><label>Type</label><select name="kind"><option value="dir">Directory</option><option value="nfs">NFS</option><option value="cifs">SMB / CIFS</option><option value="zfs">ZFS Pool (ZVOL)</option><option value="lvmthin">LVM-Thin</option><option value="rbd">Ceph RBD</option><option value="cephfs">CephFS</option></select></div>
           <div class="field-group" style="margin:0;"><label>Target / Export</label><input name="target" required placeholder="192.168.1.10:/export or //ip/share" /></div>
@@ -597,7 +633,7 @@ export function renderDatacenterView(t, host, toolbar) {
           <div class="field-group" style="margin:0;"><label>Password (SMB opt.)</label><input name="password" type="password" placeholder="Optional" /></div>
           <div class="field-group" style="margin:0;"><label>Content</label><input name="content" value="images, backups" /></div>
           <button type="submit" class="btn-primary">Add Storage</button>
-        </form>
+        </form></template>
         <div class="table-wrap"><table><thead><tr><th>ID</th><th>Type</th><th>Target</th><th>Mountpoint</th><th>Content</th><th>Enabled</th><th>Action</th></tr></thead>
         <tbody>${state.pools.map((p) => `<tr><td><strong>${esc(p.id)}</strong></td><td><code>${esc(p.kind)}</code></td><td><code>${esc(p.target)}</code></td><td><code>${esc(p.mountpoint)}</code></td><td>${esc(p.content)}</td><td><span class="status-tag status-${p.enabled !== false ? "running" : "stopped"}">${p.enabled !== false ? "Yes" : "No"}</span></td><td>${p.id === "local" ? "-" : `<div class="action-row"><button type="button" class="btn-secondary btn-xs" data-pool-edit="${esc(p.id)}">Edit</button><button type="button" class="btn-danger btn-xs" data-pool-del="${esc(p.id)}">Remove</button></div>`}</td></tr>`).join("")}</tbody></table></div>
         ${state.openDrawer === "edit-pool" && state.editingPool ? `<form id="edit-pool-form" class="drawer-form field-row" style="margin-top:10px;align-items:end;"><input type="hidden" name="id" value="${esc(state.editingPool.id)}" /><div class="field-group" style="margin:0;flex:1;"><label>Edit Pool '${esc(state.editingPool.id)}' Content</label><input name="content" value="${esc(state.editingPool.content || "images, backups")}" /></div><label class="check-row" style="margin-bottom:8px;"><input type="checkbox" name="enabled" value="1" ${state.editingPool.enabled !== false ? "checked" : ""} /> Enabled</label><button type="submit" class="btn-primary">Save Pool</button></form>` : ""}</section>

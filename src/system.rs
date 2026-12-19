@@ -50,6 +50,21 @@ fn default_notify_true() -> bool {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NotificationMatcher {
+    pub name: String,
+    #[serde(default = "default_notify_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub match_severity: String, // "" (any) | "info" | "warning" | "error"
+    #[serde(default)]
+    pub match_field: String,    // "" (any) | substring such as "backup" | "ha" | "test"
+    #[serde(default)]
+    pub target: String,         // "all" | "webhook" | "gotify" | "smtp"
+    #[serde(default)]
+    pub comment: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NotificationConfig {
     #[serde(default)]
     pub webhook_url: String,
@@ -73,6 +88,8 @@ pub struct NotificationConfig {
     pub notify_on_backup: bool,
     #[serde(default = "default_notify_true")]
     pub notify_on_ha: bool,
+    #[serde(default)]
+    pub matchers: Vec<NotificationMatcher>,
 }
 
 pub fn list_services() -> Vec<ServiceStatus> {
@@ -416,12 +433,45 @@ pub fn save_notification_config(cfg: NotificationConfig) -> Result<NotificationC
     Ok(cfg)
 }
 
+pub fn allowed_notification_targets(cfg: &NotificationConfig, title: &str, message: &str) -> Vec<&'static str> {
+    if cfg.matchers.is_empty() {
+        return vec!["webhook", "gotify", "smtp"];
+    }
+    let hay = format!("{title} {message}").to_lowercase();
+    let mut out = Vec::new();
+    for m in &cfg.matchers {
+        if !m.enabled {
+            continue;
+        }
+        let sev = m.match_severity.trim().to_lowercase();
+        let fld = m.match_field.trim().to_lowercase();
+        if !sev.is_empty() && !hay.contains(&sev) {
+            continue;
+        }
+        if !fld.is_empty() && !hay.contains(&fld) {
+            continue;
+        }
+        match m.target.trim().to_lowercase().as_str() {
+            "webhook" => { if !out.contains(&"webhook") { out.push("webhook"); } }
+            "gotify" => { if !out.contains(&"gotify") { out.push("gotify"); } }
+            "smtp" => { if !out.contains(&"smtp") { out.push("smtp"); } }
+            _ => {
+                for t in ["webhook", "gotify", "smtp"] {
+                    if !out.contains(&t) { out.push(t); }
+                }
+            }
+        }
+    }
+    out
+}
+
 pub async fn dispatch_notification(title: &str, message: &str) -> Result<Vec<String>, String> {
     let cfg = get_notification_config();
+    let targets = allowed_notification_targets(&cfg, title, message);
     let mut delivered = Vec::new();
     let mut errors = Vec::new();
 
-    if !cfg.webhook_url.trim().is_empty() {
+    if targets.contains(&"webhook") && !cfg.webhook_url.trim().is_empty() {
         let body = serde_json::json!({
             "title": title,
             "text": format!("{title}: {message}"),
@@ -439,7 +489,7 @@ pub async fn dispatch_notification(title: &str, message: &str) -> Result<Vec<Str
         }
     }
 
-    if !cfg.gotify_url.trim().is_empty() && !cfg.gotify_token.trim().is_empty() {
+    if targets.contains(&"gotify") && !cfg.gotify_url.trim().is_empty() && !cfg.gotify_token.trim().is_empty() {
         use tokio::io::AsyncWriteExt;
         let url = format!("{}/message", cfg.gotify_url.trim().trim_end_matches('/'));
         let body = serde_json::json!({ "title": title, "message": message, "priority": 5 }).to_string();
@@ -466,7 +516,7 @@ pub async fn dispatch_notification(title: &str, message: &str) -> Result<Vec<Str
         }
     }
 
-    if !cfg.smtp_host.trim().is_empty() && !cfg.smtp_to.trim().is_empty() {
+    if targets.contains(&"smtp") && !cfg.smtp_host.trim().is_empty() && !cfg.smtp_to.trim().is_empty() {
         let port = if cfg.smtp_port == 0 { 587 } else { cfg.smtp_port };
         let scheme = if port == 465 { "smtps" } else { "smtp" };
         let sanitize_hdr = |s: &str| s.chars().filter(|c| !matches!(c, '\r' | '\n' | '\0')).collect::<String>();
@@ -1186,6 +1236,89 @@ pub fn add_apt_repo_preset(preset: &str) -> Result<Vec<AptRepoEntry>, String> {
     Ok(list_apt_repos())
 }
 
+pub fn parse_apt_history(raw: &str, limit: usize) -> Vec<serde_json::Value> {
+    let mut entries = Vec::new();
+    let mut cur = serde_json::Map::new();
+    let push_cur = |entries: &mut Vec<serde_json::Value>, cur: &mut serde_json::Map<String, serde_json::Value>| {
+        if !cur.is_empty() {
+            entries.push(serde_json::Value::Object(std::mem::take(cur)));
+        }
+    };
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            push_cur(&mut entries, &mut cur);
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let key = match k.trim() {
+                "Start-Date" => "start_date",
+                "End-Date" => "end_date",
+                "Commandline" => "command",
+                "Requested-By" => "requested_by",
+                "Install" => "install",
+                "Upgrade" => "upgrade",
+                "Remove" => "remove",
+                "Purge" => "purge",
+                "Error" => "error",
+                _ => continue,
+            };
+            cur.insert(key.into(), serde_json::Value::String(v.trim().to_string()));
+        }
+    }
+    push_cur(&mut entries, &mut cur);
+    entries.reverse();
+    entries.truncate(limit);
+    entries
+}
+
+pub fn list_apt_history(limit: usize) -> Vec<serde_json::Value> {
+    let raw = fs::read_to_string("/var/log/apt/history.log").unwrap_or_default();
+    parse_apt_history(&raw, limit)
+}
+
+pub fn sanitize_apt_pkg_name(pkg: &str) -> Result<String, String> {
+    let t = pkg.trim();
+    if t.is_empty() || t.len() > 128 || t.starts_with('-') {
+        return Err("Invalid package name".into());
+    }
+    if !t.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '+' | ':' | '-' | '_')) {
+        return Err("Invalid characters in package name".into());
+    }
+    Ok(t.to_string())
+}
+
+pub fn get_apt_changelog(pkg: &str) -> Result<String, String> {
+    let clean = sanitize_apt_pkg_name(pkg)?;
+    let base_pkg = clean.split(':').next().unwrap_or(&clean);
+    for cand in [
+        format!("/usr/share/doc/{base_pkg}/changelog.Debian.gz"),
+        format!("/usr/share/doc/{base_pkg}/changelog.gz"),
+    ] {
+        if Path::new(&cand).exists() {
+            if let Ok(out) = Command::new("gzip").args(["-dc", &cand]).output() {
+                if out.status.success() {
+                    let txt = String::from_utf8_lossy(&out.stdout);
+                    let snippet: String = txt.lines().take(200).collect::<Vec<_>>().join("\n");
+                    if !snippet.trim().is_empty() {
+                        return Ok(snippet);
+                    }
+                }
+            }
+        }
+    }
+    let out = Command::new("timeout")
+        .args(["8", "apt-get", "changelog", base_pkg])
+        .output()
+        .map_err(|e| format!("apt-get changelog failed: {e}"))?;
+    if out.status.success() {
+        let txt = String::from_utf8_lossy(&out.stdout);
+        return Ok(txt.lines().take(250).collect::<Vec<_>>().join("\n"));
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    Err(format!("Changelog unavailable for '{base_pkg}': {}", err.trim()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1203,5 +1336,29 @@ mod tests {
         assert_eq!(validated.next_id_min, 200);
         assert_eq!(validated.next_id_max, 200);
         assert_eq!(validated.mac_prefix, "52:54:00");
+    }
+
+    #[test]
+    fn parses_apt_history_and_validates_pkg_and_matchers() {
+        let raw = "Start-Date: 2026-12-18  14:00:00\nCommandline: apt-get upgrade -y\nUpgrade: curl:amd64 (8.0, 8.1)\nEnd-Date: 2026-12-18  14:00:05\n\nStart-Date: 2026-12-19  01:00:00\nCommandline: apt-get install htop\nInstall: htop:amd64 (3.3)\nEnd-Date: 2026-12-19  01:00:02\n";
+        let hist = parse_apt_history(raw, 10);
+        assert_eq!(hist.len(), 2);
+        assert_eq!(hist[0]["command"], "apt-get install htop");
+        assert!(sanitize_apt_pkg_name("curl:amd64").is_ok());
+        assert!(sanitize_apt_pkg_name("--purge").is_err());
+        assert!(sanitize_apt_pkg_name("curl;id").is_err());
+
+        let mut cfg = NotificationConfig::default();
+        assert_eq!(allowed_notification_targets(&cfg, "Backup OK", "done"), vec!["webhook", "gotify", "smtp"]);
+        cfg.matchers.push(NotificationMatcher {
+            name: "backup-only".into(),
+            enabled: true,
+            match_severity: "".into(),
+            match_field: "backup".into(),
+            target: "smtp".into(),
+            comment: "".into(),
+        });
+        assert_eq!(allowed_notification_targets(&cfg, "Backup failed", "error"), vec!["smtp"]);
+        assert!(allowed_notification_targets(&cfg, "HA failover", "node2").is_empty());
     }
 }

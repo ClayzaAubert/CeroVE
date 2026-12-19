@@ -65,14 +65,14 @@ use cero_core::firewall::{
 };
 use cero_core::kvm::{
     add_vm_disk_opts, change_vm_cdrom, clone_vm_full_opts, convert_to_template, create_snapshot,
-    create_vm, delete_mapping, delete_snapshot, delete_vm, dump_cloudinit_config,
-    generate_cloudinit_iso, get_vm_config, import_vm_disk, list_mappings, list_pci_devices,
+    create_vm, delete_custom_cpu_model, delete_mapping, delete_snapshot, delete_vm, dump_cloudinit_config,
+    generate_cloudinit_iso, get_vm_config, import_vm_disk, list_custom_cpu_models, list_mappings, list_pci_devices,
     list_snapshots, list_usb_devices, list_vms, move_vm_disk_live_opts, qga_exec,
     qmp_hotplug_disk, qmp_hotplug_memory, qmp_hotplug_nic, qmp_hotplug_vcpu,
     qmp_live_delete_snapshot, qmp_live_rollback, qmp_live_snapshot_opts, qmp_monitor_command,
     qmp_shutdown, qmp_simple_action, record_snapshot_meta, remove_vm_extra_disk,
     resize_vm_disk_idx, revert_vm_pending, rollback_snapshot, sanitize_tag, start_vm, stop_vm,
-    update_vm, upsert_mapping, vm_serial_path, CloudInitConfig, CreateVmRequest, ResourceMapping,
+    update_vm, upsert_custom_cpu_model, upsert_mapping, vm_serial_path, CloudInitConfig, CreateVmRequest, CustomCpuModel, ResourceMapping,
     UpdateVmRequest,
 };
 use cero_core::lxc::{
@@ -116,8 +116,8 @@ use cero_core::storage_pools::{
 };
 use cero_core::system::{
     add_apt_repo, add_apt_repo_preset, apt_upgrade_status, dispatch_notification,
-    get_datacenter_options, get_host_system_info, get_ksm_status, get_metric_server_config,
-    get_notification_config, get_tls_cert_info, list_apt_repos, list_apt_updates, list_notes,
+    get_apt_changelog, get_datacenter_options, get_host_system_info, get_ksm_status, get_metric_server_config,
+    get_notification_config, get_tls_cert_info, list_apt_history, list_apt_repos, list_apt_updates, list_notes,
     list_services, node_power_action, read_syslog, refresh_apt_updates,
     render_prometheus_metrics, save_datacenter_options, save_metric_server_config, save_note,
     save_notification_config, service_action, set_host_timezone, set_ksm, toggle_apt_repo,
@@ -521,6 +521,10 @@ async fn main() {
         .route("/api/v1/node/apt-repos", get(api_list_apt_repos).post(api_add_apt_repo))
         .route("/api/v1/node/apt-repos/toggle", post(api_toggle_apt_repo))
         .route("/api/v1/node/apt-repos/preset", post(api_add_apt_repo_preset))
+        .route("/api/v1/node/apt-history", get(api_apt_history))
+        .route("/api/v1/node/apt-changelog", get(api_apt_changelog))
+        .route("/api/v1/cluster/cpu-models", get(api_list_cpu_models).post(api_upsert_cpu_model))
+        .route("/api/v1/cluster/cpu-models/{id}", delete(api_delete_cpu_model))
         .route("/api/v1/datacenter/options", get(api_get_dc_options).put(api_save_dc_options))
         .route("/api/v1/node/certificates", get(api_get_certificates))
         .route("/api/v1/node/certificates/upload", post(api_upload_certificate))
@@ -4142,6 +4146,67 @@ async fn api_add_apt_repo_preset(
             record_audit(&info.username, "apt-repo-preset", &req.preset, true, "enabled DEB822 preset");
             state.tasks.record_instant("apt-repo-preset", &req.preset, &Ok(())).await;
             (StatusCode::CREATED, Json(json!({ "data": repos }))).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct AptChangelogQuery {
+    pkg: String,
+}
+
+async fn api_apt_history(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": list_apt_history(100) })).into_response()
+}
+
+async fn api_apt_changelog(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<AptChangelogQuery>,
+) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    let pkg = q.pkg;
+    let res = tokio::task::spawn_blocking(move || get_apt_changelog(&pkg)).await;
+    match res {
+        Ok(Ok(text)) => Json(json!({ "data": text })).into_response(),
+        Ok(Err(e)) => (StatusCode::NOT_FOUND, Json(json!({ "error": e }))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+async fn api_list_cpu_models(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": list_custom_cpu_models() })).into_response()
+}
+
+async fn api_upsert_cpu_model(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CustomCpuModel>,
+) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let cid = req.id.clone();
+    match upsert_custom_cpu_model(req) {
+        Ok(list) => {
+            record_audit(&info.username, "cpu-model-upsert", &cid, true, "");
+            (StatusCode::CREATED, Json(json!({ "data": list }))).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_delete_cpu_model(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    match delete_custom_cpu_model(&id) {
+        Ok(list) => {
+            record_audit(&info.username, "cpu-model-delete", &id, true, "");
+            Json(json!({ "data": list })).into_response()
         }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }

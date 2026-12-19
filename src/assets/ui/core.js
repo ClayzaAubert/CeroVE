@@ -132,6 +132,12 @@ export const state = {
   taskLogText: "",
   taskFilterStatus: "all",
   taskFilterQuery: "",
+  cpuModels: [],
+  aptHistory: [],
+  updatesSubTab: "packages",
+  localnetSubTab: "content",
+  uiLang: "en",
+  prefConsole: "novnc",
   notesPreview: true,
   lastCreatedToken: "",
   lastTotpSecret: "",
@@ -166,6 +172,42 @@ export function filterTaskList(tasks = []) {
     const hay = `${tk.id || ""} ${tk.node || ""} ${tk.user || ""} ${tk.action || tk.kind || ""} ${tk.target || ""} ${tk.output || tk.message || ""}`.toLowerCase();
     return hay.includes(q);
   });
+}
+
+export function renderTableFilter(tbodyId, placeholder = "Filter...") {
+  return `<input type="search" data-table-filter="${esc(tbodyId)}" placeholder="${esc(placeholder)}" aria-label="${esc(placeholder)}" style="min-height:28px;padding:0 8px;width:185px;" />`;
+}
+
+export function openQuickFormModal(title, html) {
+  const modal = $("#quick-form-modal");
+  const titleEl = $("#qfm-title");
+  const bodyEl = $("#qfm-body");
+  if (!modal || !bodyEl) return;
+  if (titleEl) titleEl.textContent = title;
+  bodyEl.innerHTML = html;
+  modal.showModal();
+  const first = bodyEl.querySelector("input:not([type=hidden]),select,textarea");
+  first?.focus();
+}
+
+export function getCpuModelOptions(current = "") {
+  const builtin = ["host", "x86-64-v2-AES", "x86-64-v2", "x86-64-v3", "x86-64-v4", "kvm64", "qemu64", "max", "EPYC", "EPYC-Rome", "EPYC-Milan", "Skylake-Client", "Cascadelake-Server", "SapphireRapids"];
+  const custom = (state.cpuModels || []).map((m) => m.id).filter(Boolean);
+  const merged = [...builtin, ...custom];
+  if (current && !merged.includes(current)) merged.unshift(current);
+  return merged;
+}
+
+export function applyUiLang(lang) {
+  state.uiLang = lang === "id" ? "id" : "en";
+  try { localStorage.setItem("cero-lang", state.uiLang); } catch {}
+  const map = state.uiLang === "id"
+    ? { "open-vm-modal-btn": "Buat VM", "open-ct-modal-btn": "Buat CT", "open-settings-btn": "Setelan", "logout-btn": "Keluar" }
+    : { "open-vm-modal-btn": "Create VM", "open-ct-modal-btn": "Create CT", "open-settings-btn": "Settings", "logout-btn": "Logout" };
+  for (const [id, txt] of Object.entries(map)) {
+    const el = document.getElementById(id);
+    if (el) el.textContent = txt;
+  }
 }
 
 export function renderTaskFilterBar() {
@@ -482,6 +524,10 @@ export const ICONS = {
   chevRight: '<path d="m9 6 6 6-6 6"/>',
   chevDown: '<path d="m6 9 6 6 6-6"/>',
   power: '<path d="M13 2 4 14h7l-1 8 9-12h-7l1-8z"/>',
+  mappings: '<rect x="3" y="4" width="7" height="7" rx="1"/><rect x="14" y="13" width="7" height="7" rx="1"/><path d="M10 7.5h4.5a2 2 0 0 1 2 2V13"/>',
+  cpumodels: '<rect x="6" y="6" width="12" height="12" rx="1"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/>',
+  accesslog: '<path d="M12 2 4 5v6c0 5.5 3.8 10.2 8 11 4.2-.8 8-5.5 8-11V5l-8-3z"/><path d="M9 12h6M9 9h4M9 15h5"/>',
+  content: '<path d="M4 6h16M4 12h16M4 18h10"/>',
 };
 
 export const TAB_TITLES = {
@@ -523,6 +569,10 @@ export const TAB_TITLES = {
   isos: "ISO Images",
   cttemplates: "CT Templates",
   snippets: "Snippets",
+  mappings: "Resource Mappings",
+  cpumodels: "CPU Models",
+  accesslog: "Access Log",
+  content: "Content",
 };
 
 export function formatTabTitle(tab) {
@@ -686,6 +736,10 @@ export function loadUiPrefs() {
     if (tc && typeof tc === "object" && !Array.isArray(tc)) state.collapsedNodes = tc;
     const cc = JSON.parse(localStorage.getItem("cero-ctx-expanded") || "null");
     if (cc && typeof cc === "object" && !Array.isArray(cc)) state.expandedCtxGroups = cc;
+    const lang = localStorage.getItem("cero-lang");
+    if (lang === "id" || lang === "en") applyUiLang(lang);
+    const pcon = localStorage.getItem("cero-pref-console");
+    if (pcon === "novnc" || pcon === "xtermjs") state.prefConsole = pcon;
   } catch {}
 }
 
