@@ -545,6 +545,42 @@ fn min_disks_for_fs(fs: &str) -> usize {
     }
 }
 
+fn build_zfs_pool_create_args(
+    ashift: u8,
+    compress: &str,
+    use_grub2_compat: bool,
+    vdevs: &[String],
+) -> Vec<String> {
+    let ashift_s = format!("ashift={}", ashift.clamp(9, 16));
+    let zfs_comp = match compress {
+        "lz4" | "gzip" | "on" | "off" => compress,
+        "zstd" if !use_grub2_compat => "zstd",
+        _ => "lz4",
+    };
+    let mut args: Vec<String> = vec![
+        "create".into(), "-f".into(),
+        "-o".into(), ashift_s,
+        "-o".into(), "autotrim=on".into(),
+    ];
+    if use_grub2_compat {
+        // GRUB2 rejects large_dnode, so never pass dnodesize=auto with compatibility=grub2
+        args.push("-o".into());
+        args.push("compatibility=grub2".into());
+    }
+    args.extend([
+        "-O".into(), "acltype=posixacl".into(),
+        "-O".into(), "xattr=sa".into(),
+        "-O".into(), format!("compression={zfs_comp}"),
+        "-O".into(), "relatime=on".into(),
+        "-O".into(), "atime=off".into(),
+        "-O".into(), "mountpoint=none".into(),
+        "-R".into(), "/target".into(),
+        "rpool".into(),
+    ]);
+    args.extend(vdevs.iter().cloned());
+    args
+}
+
 fn build_zfs_vdev_args(fs: &str, parts: &[String]) -> Result<Vec<String>, String> {
     let min = min_disks_for_fs(fs);
     if parts.len() < min {
@@ -846,34 +882,8 @@ fn execute_install<F: FnMut(u16, &str)>(p: &InstallParams, mut on_progress: F) -
         }
         let _ = run_cmd("modprobe", &["zfs"]);
         let vdevs = build_zfs_vdev_args(&p.fs_type, &data_parts)?;
-        let ashift_s = format!("ashift={}", p.ashift.clamp(9, 16));
-        let zfs_comp = match p.compress.as_str() {
-            "lz4" | "gzip" | "on" | "off" => p.compress.as_str(),
-            "zstd" if !Path::new("/usr/share/zfs/compatibility.d/grub2").exists() => "zstd",
-            _ => "lz4",
-        };
-        let comp_arg = format!("compression={zfs_comp}");
-        let mut args: Vec<String> = vec![
-            "create".into(), "-f".into(),
-            "-o".into(), ashift_s,
-            "-o".into(), "autotrim=on".into(),
-        ];
-        if Path::new("/usr/share/zfs/compatibility.d/grub2").exists() {
-            args.push("-o".into());
-            args.push("compatibility=grub2".into());
-        }
-        args.extend([
-            "-O".into(), "acltype=posixacl".into(),
-            "-O".into(), "xattr=sa".into(),
-            "-O".into(), "dnodesize=auto".into(),
-            "-O".into(), comp_arg,
-            "-O".into(), "relatime=on".into(),
-            "-O".into(), "atime=off".into(),
-            "-O".into(), "mountpoint=none".into(),
-            "-R".into(), "/target".into(),
-            "rpool".into(),
-        ]);
-        args.extend(vdevs);
+        let use_grub2_compat = Path::new("/usr/share/zfs/compatibility.d/grub2").exists();
+        let args = build_zfs_pool_create_args(p.ashift, &p.compress, use_grub2_compat, &vdevs);
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         run_cmd("zpool", &refs)?;
         run_cmd("zfs", &["create", "-o", "mountpoint=none", "rpool/ROOT"])?;
@@ -1547,6 +1557,10 @@ mod tests {
         assert_eq!(build_zfs_vdev_args("zfs-raidz1", &["/dev/a".into(), "/dev/b".into(), "/dev/c".into()]).unwrap()[0], "raidz1");
         assert_eq!(min_disks_for_fs("zfs-raidz2"), 4);
         assert_eq!(min_disks_for_fs("zfs-raidz3"), 5);
+        let pool_args = build_zfs_pool_create_args(12, "zstd", true, &["mirror".into(), "/dev/sda3".into(), "/dev/sdb3".into()]);
+        assert!(pool_args.contains(&"compatibility=grub2".to_string()));
+        assert!(pool_args.contains(&"compression=lz4".to_string()));
+        assert!(!pool_args.iter().any(|a| a.contains("dnodesize=")));
 
         let sizes = compute_lvm_sizes(50, 8, Some(4), Some(16), Some(4), Some(10)).unwrap();
         assert_eq!(sizes, LvmSizes { swap_gb: 4, root_gb: 16, minfree_gb: 4, data_gb: 10 });
