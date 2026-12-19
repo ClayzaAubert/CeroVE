@@ -2,7 +2,7 @@ name: Build & Release Cero VE (100% Rust Hypervisor + NAS)
 
 on:
   push:
-    branches: [main, beta]
+    branches: [main]
     tags: ['v*']
   pull_request:
     branches: [main]
