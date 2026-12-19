@@ -20,6 +20,9 @@ export async function handleDcClick(e, ctx) {
     const sdnSub = e.target.closest("[data-sdn-sub]");
     if (sdnSub) {
       state.sdnSubTab = sdnSub.dataset.sdnSub;
+      if (state.sdnSubTab === "frr" && !state.frrConfig) {
+        api("/sdn/frr").then((r) => { state.frrConfig = r.data || null; renderMain(); }).catch(() => {});
+      }
       renderContextNav();
       renderMain();
       return true;
@@ -328,35 +331,34 @@ export async function handleDcClick(e, ctx) {
       } catch (err) { state.error = err.message; renderMain(); }
       return true;
     }
+    if (e.target.id === "frr-refresh-btn") {
+      try {
+        const r = await api("/sdn/frr");
+        state.frrConfig = r.data || null;
+        renderMain();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return true;
+    }
+    if (e.target.id === "frr-copy-btn") {
+      const txt = state.frrConfig?.config || "";
+      navigator.clipboard?.writeText(txt).catch(() => {});
+      flash(txt ? "FRR config copied." : "No FRR config to copy.");
+      return true;
+    }
     if (e.target.id === "sdn-frr-btn") {
       try {
         const r = await api("/sdn/frr");
-        const d = r.data || {};
-        if ($("#cp-title")) $("#cp-title").textContent = "FRR / BGP / EVPN Configuration";
-        if ($("#cp-body")) {
-          const hdr = `FRR Installed: ${d.installed ? "yes" : "no"} | Active: ${d.active ? "yes" : "no"} | Path: ${d.path || "/etc/cero-ve/frr.conf"}\n\n`;
-          $("#cp-body").textContent = hdr + (d.config || "(No VNets with BGP ASN > 0 configured.)");
-        }
-        $("#config-preview-modal")?.showModal();
+        state.frrConfig = r.data || {};
+        state.sdnSubTab = "frr";
+        renderMain();
       } catch (err) { state.error = err.message; renderMain(); }
       return true;
     }
     if (e.target.id === "pbs-list-btn") {
       try {
         const r = await api("/backups/pbs-snapshots");
-        const d = r.data || {};
-        if ($("#cp-title")) $("#cp-title").textContent = "PBS Datastore Snapshots";
-        if ($("#cp-body")) {
-          const lines = [
-            `proxmox-backup-client installed: ${d.installed ? "yes" : "no"}`,
-            `configured: ${d.configured ? "yes" : "no"}`,
-            `status: ${d.message || "ok"}`,
-            "",
-            Array.isArray(d.snapshots) && d.snapshots.length ? JSON.stringify(d.snapshots, null, 2) : "(No snapshots listed.)",
-          ];
-          $("#cp-body").textContent = lines.join("\n");
-        }
-        $("#config-preview-modal")?.showModal();
+        state.pbsSnapshots = r.data || { installed: false, configured: false, snapshots: [] };
+        renderMain();
       } catch (err) { state.error = err.message; renderMain(); }
       return true;
     }

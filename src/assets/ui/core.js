@@ -152,6 +152,13 @@ export const state = {
   dcOptions: null,
   roles: [],
   sdnSubTab: "zones",
+  cephSubTab: "status",
+  pbsSnapshots: null,
+  pbsFilterNs: "",
+  frrConfig: null,
+  cephDiag: null,
+  hiddenCols: {},
+  tableFilters: {},
   searchTag: "",
   vmBakStorage: "local",
   ctBakStorage: "local",
@@ -326,17 +333,242 @@ const I18N_ID = {
   "Users": "Pengguna",
   "Groups": "Grup",
   "Roles": "Peran",
+  "Pools": "Pool",
+  "Monitors": "Monitor",
+  "OSDs": "OSD",
+  "Aliases": "Alias",
+  "Security Groups": "Grup Keamanan",
+  "Firewall Log": "Log Firewall",
+  "System Services": "Layanan Sistem",
+  "Hardware": "Perangkat Keras",
+  "Cloud-Init": "Cloud-Init",
+  "Console": "Konsol",
+  "Monitor": "Monitor",
+  "Snapshots": "Snapshot",
+  "Firewall": "Firewall",
+  "Resources": "Sumber Daya",
+  "DNS": "DNS",
+  "Columns": "Kolom",
+  "Filter rows...": "Filter baris...",
+  "Filter...": "Filter...",
+  "Filter rules...": "Filter aturan...",
+  "Filter users...": "Filter pengguna...",
+  "Filter mappings...": "Filter pemetaan...",
+  "Filter namespace...": "Filter namespace...",
+  "Controllers / FRR": "Kontroler / FRR",
+  "CephFS / MDS": "CephFS / MDS",
+  "Object / RGW": "Objek / RGW",
+  "Two-Factor (TFA)": "Dua Faktor (TFA)",
+  "API Tokens": "Token API",
+  "Realms": "Realm",
+  "2FA & Audit": "2FA & Audit",
+  "Permissions / ACLs": "Izin / ACL",
+  "Datacenter Summary": "Ringkasan Datacenter",
+  "Datacenter Firewall Rules": "Aturan Firewall Datacenter",
+  "Datacenter Firewall Options": "Opsi Firewall Datacenter",
+  "Datacenter Options": "Opsi Datacenter",
+  "Cluster Nodes": "Node Klaster",
+  "Cluster Log": "Log Klaster",
+  "Join Information": "Info Gabung Klaster",
+  "Storage Pools": "Pool Penyimpanan",
+  "Backup Jobs": "Tugas Cadangan",
+  "Retention / Prune": "Retensi / Prune",
+  "ZFS Storage Replication": "Replikasi ZFS",
+  "HA Resources": "Sumber Daya HA",
+  "HA Groups": "Grup HA",
+  "HA Affinity Rules": "Aturan Afinitas HA",
+  "Notification Targets": "Target Notifikasi",
+  "Notification Matchers": "Matcher Notifikasi",
+  "Custom CPU Models": "Model CPU Kustom",
+  "Add Job": "Tambah Tugas",
+  "Add Group": "Tambah Grup",
+  "Add Alias": "Tambah Alias",
+  "Add User": "Tambah Pengguna",
+  "Add Realm": "Tambah Realm",
+  "Add ACL": "Tambah ACL",
+  "Add Disk": "Tambah Disk",
+  "Add NIC": "Tambah NIC",
+  "Add Share": "Tambah Share",
+  "Add Bridge": "Tambah Bridge",
+  "Add Bond": "Tambah Bond",
+  "Add VLAN": "Tambah VLAN",
+  "Save Options": "Simpan Opsi",
+  "Save Group": "Simpan Grup",
+  "Save Pool": "Simpan Pool",
+  "Save Mapping": "Simpan Pemetaan",
+  "Save Policy": "Simpan Kebijakan",
+  "Save Watchdog": "Simpan Watchdog",
+  "Save IPSet": "Simpan IPSet",
+  "Save ACME Account": "Simpan Akun ACME",
+  "Apply": "Terapkan",
+  "Apply Configuration": "Terapkan Konfigurasi",
+  "Apply to nftables": "Terapkan ke nftables",
+  "Apply nftables": "Terapkan nftables",
+  "Apply Live (No Reboot)": "Terapkan Langsung (Tanpa Reboot)",
+  "Revert": "Batalkan",
+  "Revert Pending": "Batalkan Tertunda",
+  "Create API Token": "Buat Token API",
+  "Create OSD": "Buat OSD",
+  "Create Pool": "Buat Pool",
+  "Create CephFS": "Buat CephFS",
+  "Install Ceph": "Pasang Ceph",
+  "Install Samba": "Pasang Samba",
+  "Bootstrap MON + MGR": "Bootstrap MON + MGR",
+  "Join / Sync Cluster": "Gabung / Sinkron Klaster",
+  "Copy Config": "Salin Konfigurasi",
+  "Edit All": "Ubah Semua",
+  "Resize Disk": "Ubah Ukuran Disk",
+  "Move Disk": "Pindah Disk",
+  "Import Disk": "Impor Disk",
+  "Live Hotplug": "Hotplug Langsung",
+  "Backup Now": "Cadangkan Sekarang",
+  "Take Snapshot": "Ambil Snapshot",
+  "Rollback": "Kembalikan",
+  "Detach": "Lepas",
+  "Revoke": "Cabut",
+  "Lock": "Kunci",
+  "Unlock": "Buka Kunci",
+  "Note": "Catatan",
+  "Show Config": "Lihat Konfigurasi",
+  "File Restore": "Pulihkan Berkas",
+  "Sync Remote": "Sinkron Remote",
+  "Order / Renew Certificate": "Pesan / Perpanjang Sertifikat",
+  "Connect noVNC": "Hubungkan noVNC",
+  "Pop-out Window": "Jendela Terpisah",
+  "Pop-out Modal": "Modal Terpisah",
+  "Clipboard": "Papan Klip",
+  "Scale": "Skala",
+  "Fullscreen": "Layar Penuh",
+  "Execute": "Jalankan",
+  "Upgrade": "Tingkatkan",
+  "Dump Config": "Tampilkan Konfigurasi",
+  "Regenerate & Reload Cloud-Init": "Buat Ulang & Muat Cloud-Init",
+  "Set VFs": "Atur VF",
+  "Restart": "Mulai Ulang",
+  "Reload": "Muat Ulang",
+  "Start All": "Mulai Semua",
+  "Stop All": "Hentikan Semua",
+  "Pause": "Jeda",
+  "Resume": "Lanjutkan",
+  "Hibernate": "Hibernasi",
+  "Migrate": "Migrasi",
+  "Clone": "Klon",
+  "Convert to Template": "Ubah ke Templat",
+  "Username": "Nama Pengguna",
+  "Password": "Kata Sandi",
+  "Role": "Peran",
+  "Description": "Deskripsi",
+  "Path": "Jalur",
+  "Device": "Perangkat",
+  "Model": "Model",
+  "Bridge": "Bridge",
+  "VLAN Tag": "Tag VLAN",
+  "MAC Address": "Alamat MAC",
+  "Memory": "Memori",
+  "Processors": "Prosesor",
+  "Cores": "Core",
+  "Sockets": "Socket",
+  "Boot Order": "Urutan Boot",
+  "Display": "Tampilan",
+  "Machine": "Mesin",
+  "Tags": "Tag",
+  "Protection": "Proteksi",
+  "Start at boot": "Mulai saat boot",
+  "Hookscript": "Hookscript",
+  "Source": "Sumber",
+  "Interval": "Interval",
+  "Archive": "Arsip",
+  "Notes": "Catatan",
+  "Guest": "Guest",
+  "Guests": "Guest",
+  "Host": "Host",
+  "User": "Pengguna",
+  "Token ID": "ID Token",
+  "Expires": "Kedaluwarsa",
+  "Created": "Dibuat",
+  "Realm": "Realm",
+  "Endpoint": "Endpoint",
+  "Interface": "Antarmuka",
+  "Address": "Alamat",
+  "Version": "Versi",
+  "Package": "Paket",
+  "Unit": "Unit",
+  "Weight": "Bobot",
+  "Driver": "Driver",
+  "Pool Name": "Nama Pool",
+  "Pool ID": "ID Pool",
+  "Snapshot Tree": "Pohon Snapshot",
+  "Date": "Tanggal",
+  "Detail": "Detail",
+  "Result": "Hasil",
+  "Privileges": "Hak Akses",
+  "Members": "Anggota",
+  "Propagate": "Sebarkan",
+  "Namespace": "Namespace",
+  "Snapshot ID": "ID Snapshot",
+  "Owner": "Pemilik",
+  "Format": "Format",
+  "Content": "Konten",
+  "Used": "Terpakai",
+  "Free": "Tersedia",
+  "Available": "Tersedia",
+  "Total": "Total",
+  "Load / State": "Muat / Status",
+  "Kind": "Jenis",
+  "Device Class": "Kelas Perangkat",
+  "VNet": "VNet",
+  "Zone Type": "Tipe Zona",
+  "Peers / Dev": "Peer / Dev",
+  "Dir": "Arah",
+  "Dest Port": "Port Tujuan",
+  "Log": "Log",
+  "Subject": "Subjek",
+  "Issuer": "Penerbit",
+  "Validity": "Masa Berlaku",
+  "Optional": "Opsional",
+  "No data": "Tidak ada data",
+  "Storage Pool": "Pool Penyimpanan",
+  "Mount / Usage": "Mount / Penggunaan",
+  "EFI Disk": "Disk EFI",
+  "Hard Disk": "Hard Disk",
+  "Network Device": "Perangkat Jaringan",
+  "Input Policy": "Kebijakan Masuk",
+  "Output Policy": "Kebijakan Keluar",
+  "Log Level": "Level Log",
+  "Firewall Enabled": "Firewall Aktif",
+  "Enable TOTP": "Aktifkan TOTP",
+  "Disable TOTP": "Nonaktifkan TOTP",
+  "Help": "Bantuan",
+  "Settings": "Setelan",
+  "Logout": "Keluar",
+  "Create VM": "Buat VM",
+  "Create CT": "Buat CT",
+  "Expand / Collapse": "Buka / Tutup",
+  "Reset Layout": "Reset Tata Letak",
+  "My Settings": "Setelan Saya",
+  "Dry-Run (no delete)": "Uji Coba (tanpa hapus)",
+  "Auto-encrypt backups": "Enkripsi cadangan otomatis",
+  "Auto-sync remote": "Sinkron remote otomatis",
+  "Previous": "Sebelumnya",
+  "Next": "Berikutnya",
+  "Reset": "Atur Ulang",
+  "Confirm": "Konfirmasi",
+  "Save Tag Styles": "Simpan Gaya Tag",
+  "Tag Colors (tag:#hex, comma-separated)": "Warna Tag (tag:#hex, dipisah koma)",
+  "Load Snapshots": "Muat Snapshot",
+  "Refresh Logs": "Muat Ulang Log",
 };
 
 export function applyDomI18n(root = document) {
   if (state.uiLang !== "id") return;
-  const targets = root.querySelectorAll("h2, h3, th, button, label, .ctx-item, .ctx-item span, .gauge-title, .sub-tab, .dock-tab");
+  const targets = root.querySelectorAll("h2, h3, th, button, label, summary, .ctx-item, .ctx-item span, .gauge-title, .sub-tab, .dock-tab, [data-i18n]");
   targets.forEach((el) => {
     if (el.closest("code, pre, .shell-box, td")) return;
     if (el.children.length > 0) {
       el.childNodes.forEach((n) => {
         if (n.nodeType === 3) {
-          const t = n.nodeValue.trim();
+          const raw = n.nodeValue.trim();
+          const t = raw.replace(/\s*[▲▼]$/, "");
           if (t && I18N_ID[t]) n.nodeValue = n.nodeValue.replace(t, I18N_ID[t]);
         }
       });
@@ -345,6 +577,15 @@ export function applyDomI18n(root = document) {
     const txt = (el.textContent || "").trim();
     if (txt && I18N_ID[txt]) el.textContent = I18N_ID[txt];
   });
+  root.querySelectorAll("input[placeholder], textarea[placeholder], [title], [aria-label]").forEach((el) => {
+    if (el.closest("code, pre, .shell-box")) return;
+    const ph = el.getAttribute("placeholder");
+    if (ph && I18N_ID[ph.trim()]) el.setAttribute("placeholder", I18N_ID[ph.trim()]);
+    const ti = el.getAttribute("title");
+    if (ti && I18N_ID[ti.trim()]) el.setAttribute("title", I18N_ID[ti.trim()]);
+    const al = el.getAttribute("aria-label");
+    if (al && I18N_ID[al.trim()]) el.setAttribute("aria-label", I18N_ID[al.trim()]);
+  });
   const mh = document.getElementById("main-heading");
   if (mh) {
     const parts = (mh.textContent || "").split(" - ");
@@ -352,6 +593,140 @@ export function applyDomI18n(root = document) {
       mh.textContent = `${parts[0]} - ${I18N_ID[parts[1].trim()]}`;
     }
   }
+}
+
+export function applyHiddenCols(table, key) {
+  const hidden = state.hiddenCols?.[key] || [];
+  const rows = table.querySelectorAll("tr");
+  rows.forEach((tr) => {
+    const cells = tr.children;
+    if (cells.length === 1 && cells[0].colSpan > 1) return;
+    for (let i = 0; i < cells.length; i++) {
+      cells[i].classList.toggle("col-hidden", hidden.includes(i));
+    }
+  });
+}
+
+export function enhanceDataTables(root) {
+  if (!root) return;
+  const skipLabels = new Set(["", "action", "actions", "on", "order", "configure", "aksi"]);
+  const tables = root.querySelectorAll(".table-wrap > table:not(.kv-table):not([data-no-enhance])");
+  tables.forEach((table, tIdx) => {
+    const ths = [...table.querySelectorAll(":scope > thead > tr:first-child > th")];
+    const tbody = table.querySelector(":scope > tbody");
+    if (ths.length < 2 || !tbody) return;
+    const panel = table.closest("section.panel");
+    const hSlug = (panel?.querySelector(".panel-head h2")?.textContent || `t${tIdx}`)
+      .toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 36);
+    const tblKey = table.dataset.tblKey || `${state.scopeType}:${state.tab}:${hSlug}:${tIdx}`;
+    table.dataset.tblKey = tblKey;
+    if (!tbody.id) tbody.id = `auto-tb-${tblKey.replace(/[^a-z0-9_-]/gi, "_")}`;
+
+    ths.forEach((th, idx) => {
+      const label = (th.textContent || "").trim().toLowerCase();
+      const hasSort = th.hasAttribute("data-sort-table") || th.hasAttribute("data-sort-tbody");
+      if (!hasSort && !skipLabels.has(label) && !th.querySelector("input,button,select")) {
+        th.classList.add("sortable-th");
+        th.dataset.sortTbody = tbody.id;
+        th.dataset.sortColIdx = String(idx);
+        if (!th.hasAttribute("tabindex")) th.setAttribute("tabindex", "0");
+        if (!th.hasAttribute("aria-sort")) th.setAttribute("aria-sort", "none");
+      }
+      if (!th.querySelector(".col-resizer")) {
+        const handle = document.createElement("span");
+        handle.className = "col-resizer";
+        handle.setAttribute("aria-hidden", "true");
+        handle.addEventListener("pointerdown", (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          const startX = ev.clientX;
+          const startW = th.getBoundingClientRect().width;
+          const onMove = (mv) => {
+            const nextW = Math.max(56, Math.round(startW + (mv.clientX - startX)));
+            th.style.width = `${nextW}px`;
+            th.style.minWidth = `${nextW}px`;
+          };
+          const onUp = () => {
+            window.removeEventListener("pointermove", onMove);
+            window.removeEventListener("pointerup", onUp);
+          };
+          window.addEventListener("pointermove", onMove);
+          window.addEventListener("pointerup", onUp);
+        });
+        handle.addEventListener("click", (ev) => ev.stopPropagation());
+        th.appendChild(handle);
+      }
+    });
+
+    if (ths.length >= 4 && panel) {
+      let head = panel.querySelector(".panel-head");
+      let actions = head?.querySelector(".action-row");
+      if (head && !actions) {
+        actions = document.createElement("div");
+        actions.className = "action-row";
+        head.appendChild(actions);
+      }
+      const existingFilter = panel.querySelector(`[data-table-filter="${tbody.id}"], #dc-search-input, #task-filter-status, #pbs-ns-filter`);
+      if (actions && !existingFilter) {
+        const inp = document.createElement("input");
+        inp.type = "search";
+        inp.className = "auto-tbl-filter";
+        inp.dataset.tableFilter = tbody.id;
+        inp.placeholder = "Filter rows...";
+        inp.setAttribute("aria-label", "Filter rows...");
+        actions.prepend(inp);
+      }
+      if (actions && !panel.querySelector(`.col-picker-menu[data-col-for="${tblKey}"]`)) {
+        const hidden = state.hiddenCols?.[tblKey] || [];
+        const det = document.createElement("details");
+        det.className = "btn-menu col-picker-menu";
+        det.dataset.colFor = tblKey;
+        const sum = document.createElement("summary");
+        sum.className = "btn-secondary btn-xs";
+        sum.textContent = "Columns";
+        const pop = document.createElement("div");
+        pop.className = "btn-menu-pop col-picker-list";
+        ths.forEach((th, idx) => {
+          const title = (th.textContent || "").trim();
+          if (!title) return;
+          const lbl = document.createElement("label");
+          lbl.className = "check-row";
+          const cb = document.createElement("input");
+          cb.type = "checkbox";
+          cb.checked = !hidden.includes(idx);
+          cb.addEventListener("change", () => {
+            const cur = new Set(state.hiddenCols?.[tblKey] || []);
+            if (cb.checked) cur.delete(idx);
+            else if (ths.length - cur.size > 1) cur.add(idx);
+            else { cb.checked = true; return; }
+            state.hiddenCols[tblKey] = [...cur].sort((a, b) => a - b);
+            saveUiPref("cero-hidden-cols", state.hiddenCols);
+            applyHiddenCols(table, tblKey);
+          });
+          const sp = document.createElement("span");
+          sp.textContent = title;
+          lbl.appendChild(cb);
+          lbl.appendChild(sp);
+          pop.appendChild(lbl);
+        });
+        det.appendChild(sum);
+        det.appendChild(pop);
+        actions.appendChild(det);
+      }
+    }
+
+    const filterInput = panel?.querySelector(`[data-table-filter="${tbody.id}"]`);
+    const savedQ = state.tableFilters?.[tbody.id] || "";
+    if (filterInput && savedQ) {
+      filterInput.value = savedQ;
+      const q = savedQ.trim().toLowerCase();
+      tbody.querySelectorAll("tr").forEach((tr) => {
+        if (tr.children.length === 1 && tr.children[0].colSpan > 1) return;
+        tr.hidden = q ? !tr.textContent.toLowerCase().includes(q) : false;
+      });
+    }
+    applyHiddenCols(table, tblKey);
+  });
 }
 
 export function renderHelpContent(scopeType, tab) {
@@ -377,9 +752,14 @@ export function renderHelpContent(scopeType, tab) {
   return `<p style="margin:0 0 10px;"><strong>${esc(key)}</strong></p>
     <p class="helper-text" style="margin:0 0 12px;">${esc(body)}</p>
     <div class="table-wrap"><table><thead><tr><th>${isId ? "Pintasan / Aksi" : "Shortcut / Tip"}</th><th>${isId ? "Fungsi" : "Function"}</th></tr></thead><tbody>
+      <tr><td><code>/</code></td><td>${isId ? "Fokus ke pencarian global VM/CT/node" : "Focus global VM/CT/node search bar"}</td></tr>
+      <tr><td><code>f</code></td><td>${isId ? "Fokus ke filter tabel aktif" : "Focus active table filter input"}</td></tr>
+      <tr><td><code>r</code></td><td>${isId ? "Muat ulang data dari node" : "Refresh data from host"}</td></tr>
+      <tr><td><code>j / k</code></td><td>${isId ? "Pindah pilihan baris tabel atas / bawah" : "Move focused table row down / up"}</td></tr>
+      <tr><td><code>Enter</code></td><td>${isId ? "Buka editor atau detail log pada baris aktif" : "Open row editor or task log on focused row"}</td></tr>
+      <tr><td><code>?</code></td><td>${isId ? "Tampilkan dialog bantuan kontekstual ini" : "Open this contextual help dialog"}</td></tr>
       <tr><td><code>Ctrl + Alt + Del</code></td><td>${isId ? "Kirim kombo reboot ke konsol noVNC aktif" : "Send reboot combo to active noVNC console"}</td></tr>
-      <tr><td><code>Esc</code></td><td>${isId ? "Tutup modal dialog aktif" : "Close active modal dialog"}</td></tr>
-      <tr><td><code>Search bar</code></td><td>${isId ? "Cari VM, CT, ID, tag, atau node lintas klaster" : "Search VM, CT, ID, tag, or node across cluster"}</td></tr>
+      <tr><td><code>Esc</code></td><td>${isId ? "Tutup modal dialog atau menu aktif" : "Close active modal dialog or menu"}</td></tr>
       <tr><td><code>Double-click row</code></td><td>${isId ? "Edit cepat properti Hardware / Options VM & CT" : "Quick-edit VM & CT Hardware / Options rows"}</td></tr>
     </tbody></table></div>`;
 }
@@ -914,6 +1294,8 @@ export function loadUiPrefs() {
     if (lang === "id" || lang === "en") applyUiLang(lang);
     const pcon = localStorage.getItem("cero-pref-console");
     if (pcon === "novnc" || pcon === "xtermjs") state.prefConsole = pcon;
+    const hc = JSON.parse(localStorage.getItem("cero-hidden-cols") || "null");
+    if (hc && typeof hc === "object" && !Array.isArray(hc)) state.hiddenCols = hc;
   } catch {}
 }
 

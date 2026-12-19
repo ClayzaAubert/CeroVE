@@ -13,6 +13,23 @@ export async function handleNodeClick(e, ctx) {
       } catch (err) { state.error = err.message; renderMain(); }
       return true;
     }
+    const cephSub = e.target.closest("[data-ceph-sub]");
+    if (cephSub) {
+      state.cephSubTab = cephSub.dataset.cephSub || "status";
+      if (["log", "osds", "rgw"].includes(state.cephSubTab) && !state.cephDiag) {
+        api("/ceph/diagnostics").then((r) => { state.cephDiag = r.data || null; renderMain(); }).catch(() => {});
+      }
+      renderMain();
+      return true;
+    }
+    if (e.target.id === "ceph-diag-refresh-btn") {
+      try {
+        const r = await api("/ceph/diagnostics");
+        state.cephDiag = r.data || null;
+        renderMain();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return true;
+    }
     if (e.target.id === "ceph-diag-btn") {
       try {
         const r = await api("/ceph/diagnostics");

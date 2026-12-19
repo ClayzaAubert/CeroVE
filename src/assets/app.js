@@ -1,4 +1,4 @@
-import { $, api, applyDomI18n, applyUiLang, bumpAuthEpoch, esc, flash, formatBytes, getAuthEpoch, getNotesKey, hydrateGuestRrd, loadUiPrefs, openQuickFormModal, pct, renderHelpContent, saveUiPref, setAuthErrCallback, setRenderMainCallback, state, storageQS, syncCtNetModeFields, syncVmNetModeFields, uiAlert, uiConfirm, uiConfirmId, uiPrompt } from "./ui/core.js";
+import { $, api, applyDomI18n, applyUiLang, bumpAuthEpoch, enhanceDataTables, esc, flash, formatBytes, getAuthEpoch, getNotesKey, hydrateGuestRrd, loadUiPrefs, openQuickFormModal, pct, renderHelpContent, saveUiPref, setAuthErrCallback, setRenderMainCallback, state, storageQS, syncCtNetModeFields, syncVmNetModeFields, uiAlert, uiConfirm, uiConfirmId, uiPrompt } from "./ui/core.js";
 import { appendShell, clearActiveRfb, closeActiveConsoles, connectInlineVnc, connectShell, getActiveRfb, getInlineRfb, getShellWs, hasActiveConsole, openVncConsole, renderShellPane, sendRfbCombo, setConsoleRenderMain } from "./ui/console.js";
 import { initSplitters, renderContextNav, renderSearchPopover, renderTasksDock, renderTree } from "./ui/tree.js";
 import { renderDatacenterView } from "./ui/views_dc.js";
@@ -207,7 +207,10 @@ async function refreshAll(silent = false) {
     if ((sc === "datacenter" || sc === "node" || sc === "vm" || sc === "ct") && tb === "replication") lazy.push(api("/replication").then((r) => { state.replications = r.data || []; }).catch(() => {}));
     if (sc === "datacenter" && (tb === "summary" || tb === "sdn")) {
       lazy.push(api("/sdn").then((r) => { state.sdn = r.data || []; }).catch(() => {}));
-      if (tb === "sdn") lazy.push(api("/sdn/ipam").then((r) => { state.sdnIpam = r.data || []; }).catch(() => {}));
+      if (tb === "sdn") {
+        lazy.push(api("/sdn/ipam").then((r) => { state.sdnIpam = r.data || []; }).catch(() => {}));
+        if (state.sdnSubTab === "frr") lazy.push(api("/sdn/frr").then((r) => { state.frrConfig = r.data || null; }).catch(() => {}));
+      }
     }
     if (sc === "datacenter" && tb === "permissions") {
       lazy.push(api("/users").then((r) => { state.users = r.data || []; }).catch(() => {}));
@@ -272,6 +275,9 @@ async function refreshAll(silent = false) {
       lazy.push(api("/ceph/status").then((r) => { state.ceph = r.data || null; }).catch(() => {}));
       lazy.push(api("/ceph/pools").then((r) => { state.cephPools = r.data || []; }).catch(() => {}));
       lazy.push(api("/ceph/osds").then((r) => { state.cephOsds = r.data || []; }).catch(() => {}));
+      if (["log", "osds", "rgw"].includes(state.cephSubTab)) {
+        lazy.push(api("/ceph/diagnostics").then((r) => { state.cephDiag = r.data || null; }).catch(() => {}));
+      }
     }
     if (sc === "node" && tb === "certificates") lazy.push(api("/node/certificates").then((r) => { state.tlsCert = r.data || null; }).catch(() => {}));
     if (sc === "vm" && tb === "hardware") {
@@ -459,6 +465,7 @@ function renderMain() {
   }
   syncVmNetModeFields($("#edit-vm-form"));
   syncCtNetModeFields($("#ct-edit-form"));
+  enhanceDataTables(mainEl);
   applyDomI18n(document.querySelector(".pve-context-pane") || document);
   applyDomI18n(mainEl);
   applyDomI18n(toolbar);
@@ -608,6 +615,49 @@ function bindEvents() {
         return;
       }
     }
+    const inTypingCtx = ["INPUT", "TEXTAREA", "SELECT"].includes(e.target?.tagName || "") || Boolean(e.target?.closest?.("[contenteditable], .xterm"));
+    if (!inTypingCtx && !e.ctrlKey && !e.metaKey && !e.altKey && !document.querySelector("dialog[open]")) {
+      if (e.key === "?") {
+        e.preventDefault();
+        if ($("#hm-title")) $("#hm-title").textContent = state.uiLang === "id" ? "Bantuan Cero VE" : "Cero VE Help";
+        if ($("#hm-body")) $("#hm-body").innerHTML = renderHelpContent(state.scopeType, state.tab);
+        $("#help-modal")?.showModal();
+        return;
+      }
+      if (e.key === "f") {
+        const flt = $("#main-content")?.querySelector("[data-table-filter], #dc-search-input, #task-filter-query, #pbs-ns-filter");
+        if (flt) {
+          e.preventDefault();
+          flt.focus();
+          flt.select?.();
+          return;
+        }
+      }
+      if (e.key === "r") {
+        e.preventDefault();
+        refreshAll();
+        flash(state.uiLang === "id" ? "Memuat ulang..." : "Refreshing...");
+        return;
+      }
+      if (e.key === "j" || e.key === "k") {
+        const rows = [...($("#main-content")?.querySelectorAll("tbody tr") || [])].filter((tr) => !tr.hidden && !(tr.children.length === 1 && tr.children[0].colSpan > 1));
+        if (rows.length) {
+          e.preventDefault();
+          const curIdx = rows.findIndex((tr) => tr.classList.contains("kb-row-focus"));
+          const nextIdx = e.key === "j" ? Math.min(rows.length - 1, curIdx + 1) : Math.max(0, curIdx <= 0 ? 0 : curIdx - 1);
+          rows.forEach((tr) => tr.classList.remove("kb-row-focus"));
+          rows[nextIdx].classList.add("kb-row-focus");
+          rows[nextIdx].setAttribute("tabindex", "0");
+          rows[nextIdx].focus();
+          return;
+        }
+      }
+    }
+    if ((e.key === "Enter" || e.key === " ") && e.target?.matches?.("th.sortable-th[data-sort-tbody], th.sortable-th[data-sort-table]")) {
+      e.preventDefault();
+      e.target.click();
+      return;
+    }
     if (e.key === "Escape") {
       if ($("#vnc-modal")?.open && getActiveRfb()) return;
       clearActiveRfb();
@@ -635,6 +685,12 @@ function bindEvents() {
         e.preventDefault();
         const [kind, key] = editTr.dataset.rowEdit.split("|");
         openRowEditor(kind, key);
+        return;
+      }
+      const taskTr = e.target.closest("tr[data-task-view]");
+      if (taskTr && !e.target.closest("button,a,input,select,textarea")) {
+        e.preventDefault();
+        openTaskViewer(taskTr.dataset.taskView, taskTr.dataset.taskNode || "");
         return;
       }
     }
@@ -938,10 +994,13 @@ function bindEvents() {
 
   document.addEventListener("input", (e) => {
     if (e.target.dataset?.tableFilter) {
-      const tbody = document.getElementById(e.target.dataset.tableFilter);
+      const fid = e.target.dataset.tableFilter;
+      state.tableFilters[fid] = e.target.value;
+      const tbody = document.getElementById(fid);
       const q = e.target.value.trim().toLowerCase();
       if (tbody) {
         tbody.querySelectorAll("tr").forEach((tr) => {
+          if (tr.children.length === 1 && tr.children[0].colSpan > 1) return;
           tr.hidden = Boolean(q) && !tr.textContent.toLowerCase().includes(q);
         });
       }
@@ -955,6 +1014,13 @@ function bindEvents() {
       const pos = e.target.selectionStart ?? e.target.value.length;
       renderMain();
       const inp = $("#task-filter-query");
+      if (inp) { inp.focus(); inp.setSelectionRange(pos, pos); }
+    }
+    if (e.target.id === "pbs-ns-filter") {
+      state.pbsFilterNs = e.target.value;
+      const pos = e.target.selectionStart ?? e.target.value.length;
+      renderMain();
+      const inp = $("#pbs-ns-filter");
       if (inp) { inp.focus(); inp.setSelectionRange(pos, pos); }
     }
   });
@@ -996,11 +1062,13 @@ function bindEvents() {
       return;
     }
     if (e.target.id === "usm-reset-layout-btn") {
-      ["cero-w-tree", "cero-w-ctx", "cero-h-dock", "cero-dock-collapsed", "cero-tree-collapsed", "cero-ctx-expanded"].forEach((k) => {
+      ["cero-w-tree", "cero-w-ctx", "cero-h-dock", "cero-dock-collapsed", "cero-tree-collapsed", "cero-ctx-expanded", "cero-hidden-cols"].forEach((k) => {
         try { localStorage.removeItem(k); } catch {}
       });
       state.collapsedNodes = {};
       state.expandedCtxGroups = {};
+      state.hiddenCols = {};
+      state.tableFilters = {};
       state.dockCollapsed = false;
       $("#app-shell")?.classList.remove("dock-collapsed");
       $("#app-shell")?.style.removeProperty("--tree-w");
@@ -1018,6 +1086,10 @@ function bindEvents() {
       const col = Number(sortTbodyTh.dataset.sortColIdx || 0);
       if (tbody) {
         const asc = sortTbodyTh.dataset.sortDir !== "asc";
+        sortTbodyTh.closest("tr")?.querySelectorAll("th[data-sort-tbody]").forEach((h) => {
+          h.setAttribute("aria-sort", h === sortTbodyTh ? (asc ? "ascending" : "descending") : "none");
+          if (h !== sortTbodyTh) delete h.dataset.sortDir;
+        });
         sortTbodyTh.dataset.sortDir = asc ? "asc" : "desc";
         const rows = [...tbody.querySelectorAll("tr")];
         rows.sort((a, b) => {

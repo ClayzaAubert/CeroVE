@@ -381,6 +381,28 @@ export function renderDatacenterView(t, host, toolbar) {
             <label class="check-row" style="margin-bottom:8px;"><input type="checkbox" name="auto_sync" value="1" ${state.remoteBackup?.auto_sync ? "checked" : ""} /> Auto-sync remote</label>
             <button type="submit" class="btn-primary">Save Remote &amp; Encryption</button>
           </form>
+        </section>
+        <section class="panel">
+          <div class="panel-head"><h2>PBS Datastore &amp; Namespace Browser</h2>
+            <div class="action-row">
+              <input id="pbs-ns-filter" type="search" value="${esc(state.pbsFilterNs || "")}" placeholder="Filter namespace..." aria-label="Filter namespace..." style="min-height:26px;padding:0 8px;width:160px;" />
+              <button type="button" class="btn-secondary btn-sm" id="pbs-list-btn">Load Snapshots</button>
+            </div>
+          </div>
+          ${(() => {
+            const pd = state.pbsSnapshots;
+            if (!pd) return `<p class="helper-text" style="margin:0;">Save a PBS target above, then click 'Load Snapshots' to query datastore snapshots via <code>proxmox-backup-client</code>. Sync and GC job scheduling are not yet exposed by <code>cero-daemon</code>.</p>`;
+            const nsQ = String(state.pbsFilterNs || "").trim().toLowerCase();
+            const raw = Array.isArray(pd.snapshots) ? pd.snapshots : [];
+            const snaps = nsQ ? raw.filter((s) => String(s.ns || s.namespace || "").toLowerCase().includes(nsQ)) : raw;
+            return `<p class="helper-text" style="margin:0 0 8px;"><code>proxmox-backup-client</code>: <strong>${pd.installed ? "installed" : "not installed"}</strong> · Configured: <strong>${pd.configured ? "yes" : "no"}</strong>${pd.repository ? ` · Repo: <code>${esc(pd.repository)}</code>` : ""}${pd.message ? ` · ${esc(pd.message)}` : ""}</p>
+              <div class="table-wrap"><table><thead><tr><th>Namespace</th><th>Snapshot ID</th><th>Owner</th><th>Size</th><th>Date</th><th>Comment</th></tr></thead>
+              <tbody>${snaps.map((s) => {
+                const sid = `${s["backup-type"] || s.type || ""}/${s["backup-id"] || s.id || ""}/${s["backup-time"] || s.time || ""}`;
+                const ts = typeof s["backup-time"] === "number" ? formatDateTime(s["backup-time"]) : esc(s["backup-time"] || s.date || "-");
+                return `<tr><td><code>${esc(s.ns || s.namespace || "/")}</code></td><td><code>${esc(sid)}</code></td><td>${esc(s.owner || "-")}</td><td>${s.size ? formatBytes(s.size) : "-"}</td><td>${ts}</td><td>${esc(s.comment || "-")}</td></tr>`;
+              }).join("") || `<tr><td colspan="6">No PBS snapshots matching filter.</td></tr>`}</tbody></table></div>`;
+          })()}
         </section>`;
     } else if (state.tab === "replication") {
       html = `
@@ -403,6 +425,7 @@ export function renderDatacenterView(t, host, toolbar) {
           <button type="button" class="sub-tab ${ssub === "zones" ? "active" : ""}" data-sdn-sub="zones">Zones</button>
           <button type="button" class="sub-tab ${ssub === "vnets" ? "active" : ""}" data-sdn-sub="vnets">VNets &amp; Subnets (${state.sdn.length})</button>
           <button type="button" class="sub-tab ${ssub === "ipam" ? "active" : ""}" data-sdn-sub="ipam">IPAM / Apply (${(state.sdnIpam || []).length})</button>
+          <button type="button" class="sub-tab ${ssub === "frr" ? "active" : ""}" data-sdn-sub="frr">Controllers / FRR</button>
         </div>
         ${ssub === "zones" ? `<section class="panel"><div class="panel-head"><h2>SDN Zone Drivers (Persistent Network Fabrics)</h2><div class="action-row"><button type="button" class="btn-secondary btn-sm" id="sdn-frr-btn">FRR / EVPN Config</button><button type="button" class="btn-secondary btn-sm" data-goto-acl="/sdn/zones/localnetwork">Zone Permissions</button><button type="button" class="btn-primary btn-sm" id="apply-sdn-btn">Apply SDN</button></div></div>
           <div class="table-wrap"><table><thead><tr><th>Zone Type</th><th>Isolation / Encap</th><th>SNAT / DHCP</th><th>Configured VNets</th></tr></thead><tbody>
@@ -433,7 +456,24 @@ export function renderDatacenterView(t, host, toolbar) {
           <div class="panel-head"><h2>SDN IPAM (Live DHCP Leases &amp; Guest IP Allocations)</h2><div class="action-row">${state.sdn.filter((v) => v.cidr).map((v) => `<button type="button" class="btn-secondary btn-xs" data-sdn-alloc="${esc(v.name)}">Alloc Next IP (${esc(v.name)})</button>`).join("")}<button type="button" class="btn-primary btn-sm" id="apply-sdn-btn">Apply SDN</button></div></div>
           <div class="table-wrap"><table><thead><tr><th>VNet / Bridge</th><th>IP Address</th><th>MAC Address</th><th>Guest</th><th>Source</th></tr></thead>
           <tbody>${(state.sdnIpam || []).map((ip) => `<tr><td><code>${esc(ip.vnet)}</code></td><td><strong><code>${esc(ip.ip)}</code></strong></td><td><code>${esc(ip.mac || "-")}</code></td><td>${esc(ip.guest)}</td><td><span class="tag-pill">${esc(ip.source)}</span></td></tr>`).join("") || `<tr><td colspan="5">No IPAM allocations recorded.</td></tr>`}</tbody></table></div>
-        </section>` : ""}`;
+        </section>` : ""}
+        ${ssub === "frr" ? (() => {
+          const frr = state.frrConfig;
+          const bgpVnets = state.sdn.filter((v) => v.bgp_asn || v.evpn_peers);
+          return `<section class="panel">
+            <div class="panel-head"><h2>FRR / BGP / EVPN Controllers</h2>
+              <div class="action-row">
+                ${frr ? `<span class="status-tag status-${frr.active ? "running" : "stopped"}">${frr.installed ? (frr.active ? "FRR Active" : "FRR Inactive") : "FRR Not Installed"}</span>` : ""}
+                <button type="button" class="btn-secondary btn-sm" id="frr-refresh-btn">Refresh</button>
+                <button type="button" class="btn-secondary btn-sm" id="frr-copy-btn">Copy Config</button>
+                <button type="button" class="btn-primary btn-sm" id="apply-sdn-btn">Apply SDN</button>
+              </div>
+            </div>
+            <div class="table-wrap" style="margin-bottom:10px;"><table><thead><tr><th>VNet</th><th>Zone Type</th><th>VNI / Tag</th><th>BGP ASN</th><th>EVPN Peers</th></tr></thead>
+            <tbody>${bgpVnets.map((v) => `<tr><td><strong>${esc(v.name)}</strong></td><td><code>${esc(v.zone_kind || v.zone)}</code></td><td><code>${esc(v.vni)}</code></td><td><code>${esc(v.bgp_asn || "-")}</code></td><td><code>${esc(v.evpn_peers || "-")}</code></td></tr>`).join("") || `<tr><td colspan="5">No VNets with BGP ASN or EVPN peers configured. Add them under VNets &amp; Subnets.</td></tr>`}</tbody></table></div>
+            <div class="shell-box" data-scroll-key="sdn-frr" style="height:260px;">${esc(frr ? (`Path: ${frr.path || "/etc/cero-ve/frr.conf"}\n\n` + (frr.config || "(No VNets with BGP ASN > 0 configured.)")) : "Click 'Refresh' to render FRR configuration.")}</div>
+          </section>`;
+        })() : ""}`;
     } else if (state.tab === "permissions") {
       const psub = state.permSubTab || "users";
       html = `
@@ -454,7 +494,8 @@ export function renderDatacenterView(t, host, toolbar) {
         ${psub === "tfa" ? `<section class="panel"><div class="panel-head"><h2>Two-Factor Authentication (TOTP / Authenticator App)</h2></div>
           ${state.lastTotpSecret ? `<div class="notice" style="margin-bottom:10px;">Save 2FA TOTP Base32 Secret now: <code>${esc(state.lastTotpSecret)}</code><br/><span style="font-size:0.75rem;">URI: <code>otpauth://totp/CeroVE:${encodeURIComponent(state.lastTotpUser || "user")}?secret=${encodeURIComponent(state.lastTotpSecret)}&amp;issuer=CeroVE</code></span></div>` : ""}
           <div class="table-wrap"><table><thead><tr><th>User</th><th>Role</th><th>2FA Status</th><th>Action</th></tr></thead>
-          <tbody>${state.users.map((u) => `<tr><td><strong>${esc(u.username)}</strong></td><td><code>${esc(u.role)}</code></td><td><span class="status-tag status-${u.totp_enabled ? "running" : "stopped"}">${u.totp_enabled ? "TOTP Enabled" : "Disabled"}</span></td><td><button type="button" class="btn-${u.totp_enabled ? "danger" : "primary"} btn-xs" data-user-tfa="${esc(u.username)}|${u.totp_enabled ? "0" : "1"}">${u.totp_enabled ? "Disable TOTP" : "Enable TOTP"}</button></td></tr>`).join("")}</tbody></table></div></section>` : ""}
+          <tbody>${state.users.map((u) => `<tr><td><strong>${esc(u.username)}</strong></td><td><code>${esc(u.role)}</code></td><td><span class="status-tag status-${u.totp_enabled ? "running" : "stopped"}">${u.totp_enabled ? "TOTP Enabled" : "Disabled"}</span></td><td><button type="button" class="btn-${u.totp_enabled ? "danger" : "primary"} btn-xs" data-user-tfa="${esc(u.username)}|${u.totp_enabled ? "0" : "1"}">${u.totp_enabled ? "Disable TOTP" : "Enable TOTP"}</button></td></tr>`).join("")}</tbody></table></div>
+          <p class="helper-text" style="margin-top:10px;">WebAuthn / FIDO2 hardware security keys are not yet implemented in <code>cero-daemon</code>; use RFC 6238 TOTP and single-use recovery codes above.</p></section>` : ""}
         ${psub === "groups" ? `<section class="panel">
           <div class="panel-head"><h2>User Groups (Use <code>@groupname</code> in Object ACLs)</h2></div>
           <form id="group-form" class="field-row" style="margin-bottom:12px;align-items:end;">
@@ -506,6 +547,7 @@ export function renderDatacenterView(t, host, toolbar) {
           </form>
           <div class="table-wrap"><table><thead><tr><th>Realm</th><th>Type</th><th>Endpoint</th><th>Base DN / Client</th><th>Action</th></tr></thead>
           <tbody><tr><td><strong>pam</strong></td><td><code>local</code></td><td><code>/etc/cero-ve/users.json</code></td><td><code>Argon2id + Linux PAM</code></td><td>Built-in</td></tr>${state.realms.map((r) => `<tr><td><strong>${esc(r.name)}</strong></td><td><code>${esc(r.kind)}</code></td><td><code>${esc(r.endpoint)}</code></td><td><code>${esc(r.base_dn_or_client)}</code></td><td><button type="button" class="btn-danger btn-xs" data-realm-del="${esc(r.name)}">Remove</button></td></tr>`).join("")}</tbody></table></div>
+          <p class="helper-text" style="margin-top:10px;">Scheduled LDAP / AD Realm Sync Jobs are not yet implemented in <code>cero-daemon</code>; realm definitions authenticate users directly on login.</p>
         </section>` : ""}
         ${psub === "acls" ? `<section class="panel">
           <div class="panel-head"><h2>Object-Level ACLs (Path Permissions)</h2></div>

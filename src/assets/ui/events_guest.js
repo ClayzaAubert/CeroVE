@@ -142,6 +142,33 @@ export async function handleGuestClick(e, ctx) {
       window.open(`/?vnc=${encodeURIComponent(popVncBtn.dataset.popoutVnc)}${qs}`, "_blank", "width=1024,height=720");
       return true;
     }
+    const spiceBtn = e.target.closest("[data-vm-spice]");
+    if (spiceBtn) {
+      const vid = Number(spiceBtn.dataset.vmSpice);
+      const vname = String(spiceBtn.dataset.vmName || `vm-${vid}`).replace(/[\r\n]/g, "");
+      const spicePort = 6100 + (vid % 500);
+      const vv = [
+        "[virt-viewer]",
+        "type=spice",
+        "host=127.0.0.1",
+        `port=${spicePort}`,
+        `title=Cero VE VM ${vid} (${vname})`,
+        "delete-this-file=1",
+        "fullscreen=0",
+        "",
+      ].join("\n");
+      const blob = new Blob([vv], { type: "application/x-virt-viewer;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `cero-vm-${vid}.vv`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      flash(`Downloaded cero-vm-${vid}.vv (tunnel 127.0.0.1:${spicePort} via SSH for remote virt-viewer).`);
+      return true;
+    }
     const peerShBtn = e.target.closest("[data-peer-shell]");
     if (peerShBtn) {
       state.tab = "shell";

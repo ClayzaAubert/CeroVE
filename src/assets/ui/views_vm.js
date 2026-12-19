@@ -103,9 +103,10 @@ export function renderVmView(t, host, toolbar) {
             <button type="button" class="btn-secondary btn-sm" id="inline-vnc-fs">Fullscreen</button>
             <button type="button" class="btn-secondary btn-sm" data-popout-vnc="${vm.id}">Pop-out Window</button>
             <button type="button" class="btn-secondary btn-sm" data-vm-vnc="${vm.id}" data-vm-name="${esc(vm.name)}">Pop-out Modal</button>
+            ${(vm.display === "spice" || vm.display === "qxl") ? `<button type="button" class="btn-secondary btn-sm" data-vm-spice="${vm.id}" data-vm-name="${esc(vm.name)}">SPICE (.vv)</button>` : ""}
           </div></div>
           ${state.shellTarget === `serial:${vm.id}` ? renderShellPane(`serial:${vm.id}`) : `<div id="inline-vnc-screen" class="vnc-screen" style="height:460px;"></div>`}
-          <p class="helper-text" id="inline-vnc-status" style="margin-top:8px;">${vm.status === "running" ? `Ready on VNC port ${vm.vnc_port} &amp; Serial0 socket. Click 'Connect noVNC' or 'Serial0 (xterm.js)'.` : `Start VM ${vm.id} first to open console.`}</p></section>`;
+          <p class="helper-text" id="inline-vnc-status" style="margin-top:8px;">${vm.status === "running" ? `Ready on VNC port ${vm.vnc_port} &amp; Serial0 socket.${vm.display === "spice" ? ` SPICE listens on 127.0.0.1:${6100 + (vm.id % 500)} (use SSH tunnel for remote virt-viewer).` : ""} Click 'Connect noVNC' or 'Serial0 (xterm.js)'.` : `Start VM ${vm.id} first to open console.`}</p></section>`;
       } else if (state.tab === "monitor") {
         html = `<section class="panel"><div class="panel-head"><h2>VM ${vm.id} QEMU Monitor (HMP / QMP)</h2></div>
           <div class="shell-box" data-scroll-key="vm-monitor" style="height:260px;margin-bottom:10px;">${esc(state.monitorLog || "Type a QEMU monitor command below (e.g. info status, info block, info network, info balloon, sendkey ctrl-alt-delete)")}</div>
@@ -159,7 +160,7 @@ export function renderVmView(t, host, toolbar) {
       } else if (state.tab === "hardware") {
         const bridges = t?.bridges || ["vmbr0"];
         const poolsList = state.pools.length ? state.pools : [{ id: "local", kind: "dir" }];
-        const vmHwEditable = ["mem", "cpu", "bios", "iso", "disk0", "net0", "rng0"].includes(state.selectedHwRow);
+        const vmHwEditable = ["mem", "cpu", "bios", "efidisk0", "iso", "disk0", "net0", "rng0"].includes(state.selectedHwRow);
         html = `<section class="panel"><div class="panel-head"><h2>Hardware</h2>
           <div class="action-row">
             <button type="button" class="btn-primary btn-sm" data-edit-selected ${vmHwEditable ? "" : "disabled"}>Edit</button>
@@ -246,6 +247,7 @@ export function renderVmView(t, host, toolbar) {
             <tr data-hw-row="mem" data-row-edit="vm-hw|mem" tabindex="0" class="${state.selectedHwRow === "mem" ? "hw-row-selected" : ""}"><td>Memory</td><td><strong>${vm.memory_mb} MiB</strong>${vm.balloon_min_mb ? ` (balloon min ${vm.balloon_min_mb} MiB)` : ""}${vm.numa ? " · NUMA" : ""}${pendLine(["memory_mb", "balloon_min_mb", "numa"])}</td></tr>
             <tr data-hw-row="cpu" data-row-edit="vm-hw|cpu" tabindex="0" class="${state.selectedHwRow === "cpu" ? "hw-row-selected" : ""}"><td>Processors</td><td>${(vm.sockets || 1) * vm.cores} (${vm.sockets || 1} sockets, ${vm.cores} cores) [<code>${esc(vm.cpu_type)}</code>]${vm.cpu_limit ? ` · limit=${vm.cpu_limit}` : ""}${pendLine(["sockets", "cores", "cpu_type", "cpu_limit", "cpu_units"])}</td></tr>
             <tr data-hw-row="bios" data-row-edit="vm-hw|bios" tabindex="0" class="${state.selectedHwRow === "bios" ? "hw-row-selected" : ""}"><td>BIOS / Machine</td><td>${vm.bios === "ovmf" ? `OVMF (UEFI${vm.secure_boot ? " + Secure Boot" : ""})` : "Default (SeaBIOS)"} · <code>${esc(vm.machine)}</code>${pendLine(["bios", "secure_boot"])}</td></tr>
+            ${vm.bios === "ovmf" ? `<tr data-hw-row="efidisk0" data-row-edit="vm-hw|bios" tabindex="0" class="${state.selectedHwRow === "efidisk0" ? "hw-row-selected" : ""}"><td>EFI Disk (efidisk0)</td><td><code>${esc(vm.storage || "local")}:vm-${vm.id}-efivars.qcow2,efitype=4m${vm.secure_boot ? ",pre-enrolled-keys=1" : ""}</code></td></tr>` : ""}
             <tr data-hw-row="iso" data-row-edit="vm-hw|iso" tabindex="0" class="${state.selectedHwRow === "iso" ? "hw-row-selected" : ""}"><td>CD/DVD Drive (ide2)</td><td><code>${esc(vm.iso || "none")}</code>${pendLine(["iso"])}</td></tr>
             ${vm.cloudinit ? `<tr data-hw-row="ci"><td>Cloud-Init Drive (ide0)</td><td><code>${esc(vm.storage || "local")}:vm-${vm.id}-cloudinit.iso</code> (user=${esc(vm.cloudinit.user || "ubuntu")}) <button type="button" class="btn-danger btn-xs" data-vm-rm-ci="${vm.id}">Remove</button></td></tr>` : ""}
             <tr data-hw-row="disk0" data-row-edit="vm-hw|disk0" tabindex="0" class="${state.selectedHwRow === "disk0" ? "hw-row-selected" : ""}"><td>Hard Disk (${esc(vm.disk_bus)}0)</td><td><code>${esc(vm.volume_uri || `${vm.storage || "local"}:vm-${vm.id}.qcow2`)},size=${vm.disk_gb}G${vm.disk_cache ? `,cache=${esc(vm.disk_cache)}` : ""}${vm.iothread ? ",iothread=1" : ""}${vm.discard !== false ? ",discard=on" : ""}${vm.io_mbps ? `,mbps=${vm.io_mbps}` : ""}</code>${pendLine(["discard", "io_mbps", "io_iops"])}</td></tr>
