@@ -46,7 +46,7 @@
         line-height: 1.45;
         display: grid;
         place-items: center;
-        padding: 18px;
+        padding: 10px;
         user-select: none;
       }
       button, input, select, textarea { font: inherit; color: inherit; }
@@ -55,7 +55,7 @@
       .installer-win {
         width: 100%;
         max-width: 920px;
-        height: 660px;
+        height: min(650px, calc(100vh - 20px));
         background: var(--win);
         border: 1px solid var(--border);
         border-radius: 4px;
@@ -132,14 +132,14 @@
 
       /* Main step body */
       .win-body {
-        padding: 20px 26px;
+        padding: 16px 24px;
         overflow-y: auto;
         display: flex;
         flex-direction: column;
-        gap: 12px;
+        gap: 10px;
       }
-      .pane-title { margin: 0; font-size: 1.18rem; font-weight: 700; color: var(--text); }
-      .pane-sub { margin: 2px 0 12px; font-size: 0.88rem; color: var(--muted); }
+      .pane-title { margin: 0; font-size: 1.15rem; font-weight: 700; color: var(--text); }
+      .pane-sub { margin: 2px 0 8px; font-size: 0.86rem; color: var(--muted); }
 
       /* EULA box */
       .eula-box {
@@ -264,8 +264,8 @@
         border: 1px solid var(--border);
         border-left: 4px solid var(--accent);
         border-radius: 3px;
-        padding: 16px 20px;
-        min-height: 112px;
+        padding: 12px 16px;
+        min-height: 84px;
         display: flex;
         flex-direction: column;
         justify-content: center;
@@ -288,7 +288,7 @@
         border: 1px solid var(--border);
         border-radius: 3px;
         padding: 10px 12px;
-        height: 155px;
+        height: 130px;
         overflow-y: auto;
         font-family: var(--font-mono);
         font-size: 0.78rem;

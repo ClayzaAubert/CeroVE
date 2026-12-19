@@ -602,7 +602,8 @@ fn validate_disk_options(
     }
     Ok(ValidatedDiskOpts {
         fs: fs.to_string(),
-        hdsize_gb: hdsize,
+        // Keep 0 for full-disk so parted uses "100%" instead of colliding with GPT backup header
+        hdsize_gb: if hdsize < cap { hdsize } else { 0 },
         swapsize_gb: swapsize,
         maxroot_gb: maxroot,
     })
@@ -664,19 +665,26 @@ fn get_uuid(part: &str) -> Result<String, String> {
     Ok(uuid)
 }
 
+fn partition_end_expr(hdsize_gb: u64) -> String {
+    if hdsize_gb > 0 {
+        format!("{}MiB", (hdsize_gb * 1024).max(8192))
+    } else {
+        "100%".to_string()
+    }
+}
+
 fn execute_install<F: FnMut(u16, &str)>(p: &InstallParams, mut on_progress: F) -> Result<(), String> {
     if !Path::new(SQUASHFS_PATH).exists() {
         return Err(format!("Offline image not found at {SQUASHFS_PATH}"));
     }
 
     let efi_part = partition_suffix(&p.disk, 2);
-    let end_expr = if p.hdsize_gb > 0 {
-        format!("{}MiB", (p.hdsize_gb * 1024).max(8192))
-    } else {
-        "100%".to_string()
-    };
+    let end_expr = partition_end_expr(p.hdsize_gb);
 
     on_progress(10, &format!("Partitioning GPT disk {} ({})...", p.disk, p.fs_type));
+    let _ = run_cmd("umount", &["-lf", "/target/boot/efi"]);
+    let _ = run_cmd("umount", &["-lf", "/target"]);
+    let _ = run_cmd("vgchange", &["-an", "cerove"]);
     run_cmd("wipefs", &["-af", &p.disk])?;
     run_cmd("parted", &["-s", &p.disk, "mklabel", "gpt"])?;
     run_cmd("parted", &["-s", &p.disk, "mkpart", "bios", "1MiB", "3MiB"])?;
@@ -714,7 +722,7 @@ fn execute_install<F: FnMut(u16, &str)>(p: &InstallParams, mut on_progress: F) -
             .args(["--noheadings", "--units", "g", "--nosuffix", "-o", "vg_free", "cerove"])
             .output()
             .ok()
-            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<f64>().ok())
+            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().trim_start_matches('<').parse::<f64>().ok())
             .unwrap_or(0.0);
         if free_gb >= 2.0 {
             run_cmd("lvcreate", &["-y", "-l", "95%FREE", "-T", "cerove/data"])?;
@@ -922,7 +930,7 @@ fn execute_install<F: FnMut(u16, &str)>(p: &InstallParams, mut on_progress: F) -
         let _ = run_cmd("mount", &["--bind", &format!("/{bind}"), &format!("/target/{bind}")]);
     }
     if p.fs_type == "ext4-lvm" {
-        let _ = run_cmd("chroot", &["/target", "/usr/sbin/update-initramfs", "-u", "-k", "all"]);
+        run_cmd("chroot", &["/target", "/usr/sbin/update-initramfs", "-u", "-k", "all"])?;
     }
     if Path::new("/sys/firmware/efi").exists() {
         run_cmd(
@@ -1571,7 +1579,13 @@ mod tests {
 
         let lvm = validate_disk_options("ext4-lvm", 64, None, Some(4), Some(20)).unwrap();
         assert_eq!(lvm.fs, "ext4-lvm");
+        assert_eq!(lvm.hdsize_gb, 0);
+        assert_eq!(partition_end_expr(lvm.hdsize_gb), "100%");
         assert_eq!(lvm.maxroot_gb, 20);
+        let lvm_eq = validate_disk_options("ext4-lvm", 50, Some(50), Some(4), Some(20)).unwrap();
+        assert_eq!(partition_end_expr(lvm_eq.hdsize_gb), "100%");
+        let lvm_sub = validate_disk_options("ext4-lvm", 50, Some(40), Some(4), Some(16)).unwrap();
+        assert_eq!(partition_end_expr(lvm_sub.hdsize_gb), "40960MiB");
         assert!(validate_disk_options("ext4-lvm", 16, None, Some(6), Some(12)).is_err());
         assert!(validate_ipv4_cidr("192.168.1.50/24").is_ok());
         assert!(validate_ipv4_cidr("192.168.1.50").is_err());
