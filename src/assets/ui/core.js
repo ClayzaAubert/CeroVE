@@ -137,6 +137,7 @@ export const state = {
   updatesSubTab: "packages",
   localnetSubTab: "content",
   uiLang: "en",
+  loginOpenId: false,
   prefConsole: "novnc",
   notesPreview: true,
   lastCreatedToken: "",
@@ -210,6 +211,7 @@ export function getCpuModelOptions(current = "") {
 
 export function applyUiLang(lang) {
   state.uiLang = lang === "id" ? "id" : "en";
+  document.documentElement.lang = state.uiLang;
   try { localStorage.setItem("cero-lang", state.uiLang); } catch {}
   const isId = state.uiLang === "id";
   const map = isId
@@ -223,6 +225,14 @@ export function applyUiLang(lang) {
         "usm-title": "Setelan Saya",
         "usm-reset-layout-btn": "Reset Tata Letak",
         "usm-save-btn": "Simpan",
+        "login-title": "Login Cero VE",
+        "login-user-label": "Pengguna:",
+        "login-pass-label": "Kata sandi:",
+        "login-totp-label": "Kode 2FA:",
+        "login-realm-label": "Realm:",
+        "login-lang-label": "Bahasa:",
+        "login-save-label": "Simpan nama pengguna",
+        "webauthn-login-btn": "Kunci Keamanan",
       }
     : {
         "open-vm-modal-btn": "Create VM",
@@ -234,11 +244,31 @@ export function applyUiLang(lang) {
         "usm-title": "My Settings",
         "usm-reset-layout-btn": "Reset Layout",
         "usm-save-btn": "Save",
+        "login-title": "Cero VE Login",
+        "login-user-label": "User name:",
+        "login-pass-label": "Password:",
+        "login-totp-label": "2FA Code:",
+        "login-realm-label": "Realm:",
+        "login-lang-label": "Language:",
+        "login-save-label": "Save User name",
+        "webauthn-login-btn": "Security Key",
       };
   for (const [id, txt] of Object.entries(map)) {
     const el = document.getElementById(id);
     if (el) el.textContent = txt;
   }
+  const loginLang = document.getElementById("login-lang");
+  if (loginLang) loginLang.value = state.uiLang;
+  const loginSubmit = document.getElementById("login-submit-btn");
+  if (loginSubmit && loginSubmit.getAttribute("aria-busy") !== "true") {
+    loginSubmit.textContent = state.loginOpenId
+      ? (isId ? "Login (pengalihan OpenID)" : "Login (OpenID redirect)")
+      : "Login";
+  }
+  const pamOpt = document.querySelector('#login-realm option[value="pam"]');
+  if (pamOpt) pamOpt.textContent = isId ? "Autentikasi standar Linux PAM" : "Linux PAM standard authentication";
+  const totpInput = document.getElementById("login-totp");
+  if (totpInput) totpInput.placeholder = isId ? "6 digit TOTP atau kode pemulihan" : "6-digit TOTP or recovery code";
   const srch = document.getElementById("tree-search");
   if (srch) srch.placeholder = isId ? "Cari VM, CT, ID, tag, atau node..." : "Search VM, CT, ID, tag, or node...";
   const tvOpts = isId
@@ -706,6 +736,10 @@ const I18N_ID = {
   "Sync Realm": "Sinkron Realm",
   "Register Security Key": "Daftarkan Kunci Keamanan",
   "Sign in with Security Key": "Masuk dengan Kunci Keamanan",
+  "Security Key": "Kunci Keamanan",
+  "User name": "Nama pengguna",
+  "Save User name": "Simpan nama pengguna",
+  "Cero VE Login": "Login Cero VE",
 };
 
 export function applyDomI18n(root = document) {

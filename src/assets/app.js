@@ -382,15 +382,90 @@ async function refreshAll(silent = false) {
   }
 }
 
+function syncLoginRealmUi() {
+  const realmVal = $("#login-realm")?.value || "pam";
+  const isOidc = realmVal.startsWith("oidc:");
+  state.loginOpenId = isOidc;
+  const userRow = $("#login-user-row");
+  const passRow = $("#login-pass-row");
+  const saveWrap = $("#login-save-wrap");
+  const userIn = $("#login-user");
+  const passIn = $("#login-pass");
+  if (userRow) userRow.hidden = isOidc;
+  if (passRow) passRow.hidden = isOidc;
+  if (saveWrap) saveWrap.hidden = isOidc;
+  if (userIn) userIn.disabled = isOidc;
+  if (passIn) passIn.disabled = isOidc;
+  if (isOidc && $("#login-totp-group")) $("#login-totp-group").hidden = true;
+  const submit = $("#login-submit-btn");
+  if (submit && submit.getAttribute("aria-busy") !== "true") {
+    submit.textContent = isOidc
+      ? (state.uiLang === "id" ? "Login (pengalihan OpenID)" : "Login (OpenID redirect)")
+      : "Login";
+  }
+}
+
+function setLoginBusy(busy) {
+  const submit = $("#login-submit-btn");
+  const waBtn = $("#webauthn-login-btn");
+  if (submit) {
+    submit.disabled = busy;
+    submit.setAttribute("aria-busy", busy ? "true" : "false");
+    submit.textContent = busy
+      ? (state.uiLang === "id" ? "Mohon tunggu..." : "Please wait...")
+      : (state.loginOpenId
+          ? (state.uiLang === "id" ? "Login (pengalihan OpenID)" : "Login (OpenID redirect)")
+          : "Login");
+  }
+  if (waBtn) waBtn.disabled = busy;
+}
+
+function clearLoginInvalid() {
+  ["#login-user", "#login-pass", "#login-totp"].forEach((s) => $(s)?.removeAttribute("aria-invalid"));
+}
+
+function showLoginError(msg, markInvalid = false) {
+  const errEl = $("#login-error");
+  if (errEl) {
+    const prefix = state.uiLang === "id" ? "Login gagal: " : "Login failed: ";
+    const text = String(msg || "");
+    errEl.textContent = text.toLowerCase().startsWith("login ") ? text : prefix + text;
+    errEl.hidden = false;
+  }
+  if (markInvalid) {
+    ["#login-user", "#login-pass"].forEach((s) => {
+      const el = $(s);
+      if (el && !el.disabled) el.setAttribute("aria-invalid", "true");
+    });
+    if ($("#login-totp-group") && !$("#login-totp-group").hidden) {
+      $("#login-totp")?.setAttribute("aria-invalid", "true");
+    }
+  }
+}
+
 function renderAuth() {
   const showLogin = state.authChecked && !state.authed;
-  $("#login-screen").hidden = !showLogin;
+  const loginScreen = $("#login-screen");
+  const wasHidden = loginScreen?.hidden !== false;
+  if (loginScreen) loginScreen.hidden = !showLogin;
   const shell = $("#app-shell");
   if (shell) {
     shell.hidden = false;
     shell.inert = !state.authed;
   }
   document.body.classList.toggle("auth-locked", showLogin);
+  if (showLogin && wasHidden) {
+    syncLoginRealmUi();
+    requestAnimationFrame(() => {
+      if (loginScreen && !loginScreen.contains(document.activeElement)) {
+        const userEl = $("#login-user");
+        const passEl = $("#login-pass");
+        if (state.loginOpenId) $("#login-realm")?.focus();
+        else if (userEl?.value.trim()) passEl?.focus();
+        else userEl?.focus();
+      }
+    });
+  }
   if ($("#logout-btn")) $("#logout-btn").hidden = !state.authed;
   const pill = $("#user-pill");
   if (pill) {
@@ -546,15 +621,48 @@ async function openTaskViewer(taskId, taskNode = "") {
 }
 
 function bindEvents() {
+  $("#login-realm")?.addEventListener("change", syncLoginRealmUi);
+  $("#login-lang")?.addEventListener("change", (e) => applyUiLang(e.target.value));
+  ["#login-user", "#login-pass", "#login-totp"].forEach((s) => {
+    $(s)?.addEventListener("input", clearLoginInvalid);
+  });
+  $("#login-user")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !$("#login-pass")?.value) {
+      e.preventDefault();
+      $("#login-pass")?.focus();
+    }
+  });
+  $("#login-screen")?.addEventListener("keydown", (e) => {
+    if (e.key !== "Tab") return;
+    const form = $("#login-form");
+    if (!form) return;
+    const items = [...form.querySelectorAll('input, select, button, a[href]')]
+      .filter((el) => !el.disabled && !el.closest("[hidden]") && el.offsetParent !== null);
+    if (!items.length) return;
+    const first = items[0];
+    const last = items[items.length - 1];
+    if (e.shiftKey && (document.activeElement === first || !form.contains(document.activeElement))) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && (document.activeElement === last || !form.contains(document.activeElement))) {
+      e.preventDefault();
+      first.focus();
+    }
+  });
+
   $("#webauthn-login-btn")?.addEventListener("click", async () => {
     const errEl = $("#login-error");
     const uname = ($("#login-user")?.value || "root").trim();
     if (!window.PublicKeyCredential || !navigator.credentials?.get) {
-      if (errEl) { errEl.textContent = "WebAuthn requires HTTPS (or localhost) in a supported browser."; errEl.hidden = false; }
+      showLoginError(state.uiLang === "id"
+        ? "WebAuthn memerlukan HTTPS (atau localhost) pada browser yang didukung."
+        : "WebAuthn requires HTTPS (or localhost) in a supported browser.");
       return;
     }
     try {
       if (errEl) errEl.hidden = true;
+      clearLoginInvalid();
+      setLoginBusy(true);
       const start = await api("/auth/webauthn/login/start", "POST", { username: uname });
       const opt = start.data;
       const assertion = await navigator.credentials.get({
@@ -565,7 +673,7 @@ function bindEvents() {
           timeout: opt.timeout || 60000,
         },
       });
-      await api("/auth/webauthn/login/finish", "POST", {
+      const finishRes = await api("/auth/webauthn/login/finish", "POST", {
         challenge: opt.challenge,
         id: bytesToB64u(assertion.rawId),
         clientDataJSON: bytesToB64u(assertion.response.clientDataJSON),
@@ -573,11 +681,18 @@ function bindEvents() {
         signature: bytesToB64u(assertion.response.signature),
       });
       bumpAuthEpoch();
-      state.authed = true;
+      state.refreshing = false;
       state.authChecked = true;
+      if (finishRes.username) state.currentUser = finishRes.username;
+      if (finishRes.role) state.currentRole = finishRes.role;
+      state.authed = true;
+      renderAuth();
       await refreshAll();
+      maybeEnterPopoutMode();
     } catch (err) {
-      if (errEl) { errEl.textContent = err.message || "Security key sign-in failed."; errEl.hidden = false; }
+      showLoginError(err.message || (state.uiLang === "id" ? "Login kunci keamanan gagal." : "Security key sign-in failed."));
+    } finally {
+      setLoginBusy(false);
     }
   });
 
@@ -587,11 +702,14 @@ function bindEvents() {
     const realmVal = String(fd.get("realm") || "pam");
     if (realmVal.startsWith("oidc:")) {
       const oidcRealm = realmVal.slice(5);
+      setLoginBusy(true);
       window.location.href = `/api/v1/auth/oidc/start?realm=${encodeURIComponent(oidcRealm)}`;
       return;
     }
     $("#login-error").hidden = true;
+    clearLoginInvalid();
     const uname = String(fd.get("username") || "root").trim();
+    setLoginBusy(true);
     try {
       const loginRes = await api("/auth/login", "POST", {
         username: uname,
@@ -618,8 +736,9 @@ function bindEvents() {
         $("#login-totp-group").hidden = false;
         $("#login-totp")?.focus();
       }
-      $("#login-error").textContent = err.message;
-      $("#login-error").hidden = false;
+      showLoginError(err.message, true);
+    } finally {
+      setLoginBusy(false);
     }
   });
 
@@ -1536,13 +1655,12 @@ async function boot() {
     const realms = Array.isArray(j.data) ? j.data : [];
     const sel = $("#login-realm");
     if (sel && realms.length) {
-      sel.innerHTML = `<option value="pam">Linux PAM / Local</option>` + realms.map((r) => `<option value="${r.kind === "oidc" ? `oidc:${esc(r.name)}` : esc(r.name)}">${esc(r.name)} (${esc((r.kind || "").toUpperCase())})</option>`).join("");
+      const pamTxt = state.uiLang === "id" ? "Autentikasi standar Linux PAM" : "Linux PAM standard authentication";
+      sel.innerHTML = `<option value="pam">${pamTxt}</option>` + realms.map((r) => `<option value="${r.kind === "oidc" ? `oidc:${esc(r.name)}` : esc(r.name)}">${esc(r.name)} (${esc((r.kind || "").toUpperCase())})</option>`).join("");
+      syncLoginRealmUi();
     }
-    const wrap = $("#oidc-login-wrap");
-    const oidcRealms = realms.filter((r) => r.kind === "oidc");
-    if (wrap && oidcRealms.length) {
-      wrap.innerHTML = oidcRealms.map((r) => `<a class="btn-secondary" style="width:100%;text-align:center;" href="/api/v1/auth/oidc/start?realm=${encodeURIComponent(r.name)}">Sign in with SSO (${esc(r.name)})</a>`).join("");
-    }
+    const waBtn = $("#webauthn-login-btn");
+    if (waBtn) waBtn.hidden = !j.webauthn_enabled;
   }).catch(() => {});
   await refreshAll();
   if (maybeEnterPopoutMode()) return;

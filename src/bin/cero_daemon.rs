@@ -4616,7 +4616,8 @@ async fn api_realms_public() -> impl IntoResponse {
         .into_iter()
         .map(|r| json!({ "name": r.name, "kind": r.kind }))
         .collect();
-    Json(json!({ "data": realms, "version": env!("CARGO_PKG_VERSION") }))
+    let webauthn_enabled = !list_webauthn_creds(None).is_empty();
+    Json(json!({ "data": realms, "version": env!("CARGO_PKG_VERSION"), "webauthn_enabled": webauthn_enabled }))
 }
 
 async fn api_task_detail(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> impl IntoResponse {

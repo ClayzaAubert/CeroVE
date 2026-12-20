@@ -10,40 +10,47 @@
   </head>
   <body>
     <div id="login-screen" class="login-screen" hidden>
-      <form id="login-form" class="login-card">
+      <form id="login-form" class="login-card" role="dialog" aria-modal="true" aria-labelledby="login-title">
         <div class="login-header">
-          <div class="brand">
-            <img src="/assets/logo.png" alt="CeroSphere" width="28" height="22" class="brand-logo" />
-            <span class="brand-name"><strong>cero</strong><span>ve</span></span>
-          </div>
-          <h1 class="login-title">Cero VE Login</h1>
+          <h2 class="login-title" id="login-title">Cero VE Login</h2>
         </div>
         <div class="login-body">
-          <div class="login-row">
-            <label for="login-user">User name:</label>
-            <input id="login-user" name="username" type="text" value="root" required />
+          <div class="login-row" id="login-user-row">
+            <label for="login-user" id="login-user-label">User name:</label>
+            <input id="login-user" name="username" type="text" value="root" autocomplete="username" required />
           </div>
-          <div class="login-row">
-            <label for="login-pass">Password:</label>
-            <input id="login-pass" name="password" type="password" required placeholder="Root password" />
+          <div class="login-row" id="login-pass-row">
+            <label for="login-pass" id="login-pass-label">Password:</label>
+            <input id="login-pass" name="password" type="password" autocomplete="current-password" required />
           </div>
           <div class="login-row" id="login-totp-group" hidden>
-            <label for="login-totp">2FA Code:</label>
-            <input id="login-totp" name="totp_code" type="text" maxlength="16" placeholder="6-digit TOTP or recovery code" />
+            <label for="login-totp" id="login-totp-label">2FA Code:</label>
+            <input id="login-totp" name="totp_code" type="text" maxlength="16" autocomplete="one-time-code" inputmode="numeric" placeholder="6-digit TOTP or recovery code" />
           </div>
           <div class="login-row">
-            <label for="login-realm">Realm:</label>
+            <label for="login-realm" id="login-realm-label">Realm:</label>
             <select id="login-realm" name="realm">
-              <option value="pam">Linux PAM / Local</option>
+              <option value="pam">Linux PAM standard authentication</option>
             </select>
           </div>
-          <p class="error-inline" id="login-error" hidden></p>
-          <button type="button" class="btn-secondary" id="webauthn-login-btn" style="width:100%;margin-top:8px;">Sign in with Security Key</button>
-          <div id="oidc-login-wrap" style="margin-top:8px;display:flex;flex-direction:column;gap:6px;"></div>
+          <div class="login-row">
+            <label for="login-lang" id="login-lang-label">Language:</label>
+            <select id="login-lang" name="lang">
+              <option value="en">English</option>
+              <option value="id">Bahasa Indonesia</option>
+            </select>
+          </div>
+          <p class="error-inline" id="login-error" role="alert" aria-live="assertive" hidden></p>
         </div>
         <div class="login-footer">
-          <label class="check-row"><input type="checkbox" id="login-save-user" checked /> Save User name</label>
-          <button type="submit" class="btn-primary">Login</button>
+          <button type="button" class="btn-secondary btn-sm" id="webauthn-login-btn" hidden>Security Key</button>
+          <div class="login-footer-right">
+            <label class="check-row login-save-row" id="login-save-wrap" for="login-save-user">
+              <span id="login-save-label">Save User name</span>
+              <input type="checkbox" id="login-save-user" checked />
+            </label>
+            <button type="submit" class="btn-primary btn-sm" id="login-submit-btn">Login</button>
+          </div>
         </div>
       </form>
     </div>

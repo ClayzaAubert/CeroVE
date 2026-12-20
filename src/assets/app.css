@@ -7,6 +7,7 @@
 }
 
 :root {
+  color-scheme: dark;
   --font-display: "Open Sans", "Helvetica Neue", Helvetica, Arial, sans-serif;
   --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   /* CeroSphere Brand Guidelines v1.1 */
@@ -29,6 +30,7 @@
 }
 
 [data-theme="light"] {
+  color-scheme: light;
   --bg: #f5f7fa;
   --surface: #ffffff;
   --surface-alt: #e9eef5;
@@ -64,10 +66,11 @@ button, input, select, textarea { font: inherit; color: inherit; }
 textarea { background: var(--bg); border: 1px solid var(--border-control); border-radius: 4px; padding: 6px 8px; }
 button:not(:disabled), select:not(:disabled) { cursor: pointer; }
 button:disabled { cursor: not-allowed; opacity: 0.55; }
+input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); cursor: pointer; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 
-/* Proxmox-style Login Modal over Blurred Dashboard */
-body.auth-locked .pve-shell { filter: blur(3px); pointer-events: none; user-select: none; }
+/* 1:1 Proxmox VE LoginWindow over Blurred Dashboard (single compositor blur) */
+body.auth-locked .pve-shell { filter: blur(2.5px); pointer-events: none; user-select: none; }
 .login-screen {
   position: fixed;
   inset: 0;
@@ -75,41 +78,47 @@ body.auth-locked .pve-shell { filter: blur(3px); pointer-events: none; user-sele
   display: grid;
   place-items: center;
   padding: 20px;
-  background: rgba(9, 13, 22, 0.34);
-  backdrop-filter: blur(3px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: rgba(9, 13, 22, 0.30);
 }
 .login-card {
   width: 100%;
-  max-width: 440px;
+  max-width: 400px;
+  margin: auto;
   background: var(--surface);
   border: 1px solid var(--border-control);
-  border-radius: 6px;
+  border-radius: 4px;
   padding: 0;
   overflow: hidden;
-  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.28);
+  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.34);
 }
 .login-header {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  padding: 10px 16px;
+  padding: 9px 14px;
   background: var(--surface-alt);
   border-bottom: 1px solid var(--border);
 }
-.login-title { margin: 0; font-size: 0.94rem; font-weight: 600; }
-.login-body { padding: 16px 16px 8px; }
-.login-row { display: grid; grid-template-columns: 112px 1fr; align-items: center; gap: 10px; margin-bottom: 10px; }
-.login-row label { font-size: 0.82rem; color: var(--text); font-weight: 500; }
-.login-row input, .login-row select { width: 100%; min-height: 32px; padding: 4px 10px; border: 1px solid var(--border-control); border-radius: 4px; background: var(--bg); }
+.login-title { margin: 0; font-size: 0.9rem; font-weight: 600; color: var(--text); }
+.login-body { padding: 14px 16px 10px; }
+.login-row { display: grid; grid-template-columns: 92px minmax(0, 1fr); align-items: center; gap: 8px 10px; margin-bottom: 8px; }
+.login-row label { font-size: 0.82rem; color: var(--text); font-weight: 500; text-align: right; white-space: nowrap; }
+.login-row input, .login-row select { width: 100%; min-height: 30px; padding: 4px 8px; border: 1px solid var(--border-control); border-radius: 3px; background: var(--bg); }
+input[aria-invalid="true"], select[aria-invalid="true"], .login-row input[aria-invalid="true"], .login-row select[aria-invalid="true"] { border-color: var(--danger); }
+.login-body .error-inline { margin: 8px 0 0; }
 .login-footer {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 10px 16px;
+  justify-content: flex-end;
+  gap: 10px;
+  padding: 8px 14px;
   background: var(--surface-alt);
   border-top: 1px solid var(--border);
 }
+.login-footer-right { display: flex; align-items: center; gap: 12px; margin-left: auto; }
+.login-save-row { margin: 0; gap: 6px; font-size: 0.82rem; color: var(--text); }
+#webauthn-login-btn { margin-right: auto; }
 
 /* 1:1 Proxmox 3-Pane Shell with Drag-Resizable Splitters */
 .pve-shell {
@@ -555,6 +564,9 @@ tr[data-task-view]:hover td { background: var(--surface-alt); }
 }
 @media (max-width: 480px) {
   .login-row { grid-template-columns: 1fr; gap: 4px; }
+  .login-row label { text-align: left; }
+  .login-row input, .login-row select, .login-save-row, #login-submit-btn, #webauthn-login-btn { min-height: 44px; }
+  .login-footer { flex-wrap: wrap; }
   .auto-tbl-filter, #pbs-ns-filter { width: 100%; min-width: 0; min-height: 40px; flex: 1 1 140px; }
   .pve-topbar .action-row { flex-wrap: wrap; gap: 4px; }
   .pve-topbar-right .btn-sm { padding: 0 10px; font-size: 0.78rem; }
