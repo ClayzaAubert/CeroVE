@@ -432,6 +432,80 @@ pub fn render_frr_config(vnets: &[SdnVnet]) -> String {
     out
 }
 
+pub fn enable_frr_bgpd_line(daemons_txt: &str, enable: bool) -> String {
+    let target = if enable { "bgpd=yes" } else { "bgpd=no" };
+    let mut found = false;
+    let mut lines: Vec<String> = daemons_txt
+        .lines()
+        .map(|ln| {
+            let t = ln.trim();
+            if t.starts_with("bgpd=") || t.starts_with("bgpd =") {
+                found = true;
+                target.to_string()
+            } else {
+                ln.to_string()
+            }
+        })
+        .collect();
+    if !found {
+        lines.push(target.to_string());
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
+pub fn apply_frr_live() -> Result<String, String> {
+    let frr_cfg = render_frr_config(&list_vnets());
+    let _ = fs::create_dir_all("/etc/cero-ve");
+    if frr_cfg.is_empty() {
+        let _ = fs::remove_file("/etc/cero-ve/frr.conf");
+        return Err("No VNets with BGP ASN > 0 configured; add BGP ASN under VNets & Subnets first".into());
+    }
+    fs::write("/etc/cero-ve/frr.conf", &frr_cfg)
+        .map_err(|e| format!("write /etc/cero-ve/frr.conf: {e}"))?;
+    let installed = Command::new("which")
+        .arg("vtysh")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !installed {
+        return Err("FRR (vtysh) not installed on host; generated config saved to /etc/cero-ve/frr.conf".into());
+    }
+    let tmp = "/run/cero-frr-check.conf";
+    fs::write(tmp, &frr_cfg).map_err(|e| format!("write temp FRR config: {e}"))?;
+    let dry = Command::new("vtysh")
+        .args(["--dryrun", "-f", tmp])
+        .output()
+        .map_err(|e| format!("vtysh dryrun failed: {e}"))?;
+    let _ = fs::remove_file(tmp);
+    if !dry.status.success() {
+        let msg = String::from_utf8_lossy(&dry.stderr).trim().to_string();
+        let out = String::from_utf8_lossy(&dry.stdout).trim().to_string();
+        return Err(format!("FRR config validation failed: {}", if msg.is_empty() { out } else { msg }));
+    }
+    let daemons_path = std::path::Path::new("/etc/frr/daemons");
+    if daemons_path.exists() {
+        let cur = fs::read_to_string(daemons_path).unwrap_or_default();
+        let next = enable_frr_bgpd_line(&cur, true);
+        if next != cur {
+            fs::write(daemons_path, next).map_err(|e| format!("write /etc/frr/daemons: {e}"))?;
+        }
+    }
+    let _ = fs::create_dir_all("/etc/frr");
+    fs::write("/etc/frr/frr.conf", &frr_cfg)
+        .map_err(|e| format!("write /etc/frr/frr.conf: {e}"))?;
+    let _ = Command::new("systemctl").args(["enable", "--now", "frr"]).status();
+    let rel = Command::new("systemctl")
+        .args(["reload-or-restart", "frr"])
+        .output()
+        .map_err(|e| format!("reload frr failed: {e}"))?;
+    if !rel.status.success() {
+        return Err(String::from_utf8_lossy(&rel.stderr).trim().to_string());
+    }
+    Ok("FRR BGP/EVPN validated, bgpd enabled, and frr reloaded".into())
+}
+
 pub fn frr_status() -> serde_json::Value {
     let installed = Command::new("which")
         .arg("vtysh")
@@ -447,6 +521,23 @@ pub fn frr_status() -> serde_json::Value {
     } else {
         false
     };
+    let bgpd_enabled = fs::read_to_string("/etc/frr/daemons")
+        .ok()
+        .map(|s| s.lines().any(|l| l.trim().eq_ignore_ascii_case("bgpd=yes")))
+        .unwrap_or(false);
+    let bgp_summary = if active {
+        Command::new("vtysh")
+            .args(["-c", "show bgp l2vpn evpn summary"])
+            .output()
+            .ok()
+            .map(|o| {
+                let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                if s.is_empty() { String::from_utf8_lossy(&o.stderr).trim().to_string() } else { s }
+            })
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     let generated = render_frr_config(&list_vnets());
     let path = if installed && std::path::Path::new("/etc/frr/frr.conf").exists() {
         "/etc/frr/frr.conf"
@@ -457,6 +548,8 @@ pub fn frr_status() -> serde_json::Value {
     serde_json::json!({
         "installed": installed,
         "active": active,
+        "bgpd_enabled": bgpd_enabled,
+        "bgp_summary": bgp_summary,
         "path": path,
         "config": if !generated.is_empty() { generated } else { on_disk },
     })
@@ -758,6 +851,16 @@ mod tests {
         assert!(super::allocate_next_ip("10.99.0.1/31", &[]).is_err());
         let full = vec!["10.99.0.2".to_string()];
         assert!(super::allocate_next_ip("10.99.0.1/30", &full).is_err());
+    }
+
+    #[test]
+    fn toggles_frr_bgpd_daemon_flag() {
+        let orig = "zebra=yes\nbgpd=no\nospfd=no\n";
+        let on = super::enable_frr_bgpd_line(orig, true);
+        assert!(on.contains("bgpd=yes"));
+        assert!(!on.contains("bgpd=no"));
+        let appended = super::enable_frr_bgpd_line("zebra=yes\n", true);
+        assert!(appended.contains("bgpd=yes"));
     }
 
     #[test]

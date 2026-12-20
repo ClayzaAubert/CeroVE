@@ -52,6 +52,41 @@ export async function handleNodeClick(e, ctx) {
       } catch (err) { state.error = err.message; renderMain(); }
       return true;
     }
+    const cephOsdAct = e.target.closest("[data-ceph-osd-act]");
+    if (cephOsdAct) {
+      const [id, act] = cephOsdAct.dataset.cephOsdAct.split("|");
+      const body = {};
+      if (act === "reweight") {
+        const w = await uiPrompt("Reweight Ceph OSD", `New CRUSH weight for osd.${id} (0.0 - 100.0):`, "1.0");
+        if (w === null) return true;
+        body.weight = Number(w);
+      } else if (act === "destroy") {
+        if (!(await uiConfirm("Destroy Ceph OSD", `Purge osd.${id} permanently?`))) return true;
+      }
+      try {
+        const r = await api(`/ceph/osds/${encodeURIComponent(id)}/${encodeURIComponent(act)}`, "POST", body);
+        flash(r.message || `OSD ${id} ${act} completed.`);
+        await refreshAll();
+      } catch (err) { await uiAlert("Ceph OSD Action Failed", err.message); }
+      return true;
+    }
+    const cephPoolEdit = e.target.closest("[data-ceph-pool-edit]");
+    if (cephPoolEdit) {
+      const pname = cephPoolEdit.dataset.cephPoolEdit;
+      const spec = await uiPrompt("Edit Ceph Pool", `Set size,min_size,pg_num for '${pname}' (blank to skip):`, "3,2,32");
+      if (spec === null) return true;
+      const [sz, msz, pg] = spec.split(",").map((x) => x.trim());
+      const body = {};
+      if (sz) body.size = Number(sz);
+      if (msz) body.min_size = Number(msz);
+      if (pg) body.pg_num = Number(pg);
+      try {
+        const r = await api(`/ceph/pools/${encodeURIComponent(pname)}`, "PUT", body);
+        flash(r.message || `Updated pool '${pname}'.`);
+        await refreshAll();
+      } catch (err) { await uiAlert("Update Ceph Pool Failed", err.message); }
+      return true;
+    }
     const cephPoolDel = e.target.closest("[data-ceph-pool-del]");
     if (cephPoolDel && (await uiConfirm("Delete Ceph Pool", `Permanently delete Ceph pool '${cephPoolDel.dataset.cephPoolDel}'?`))) {
       try {

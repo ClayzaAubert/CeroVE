@@ -61,10 +61,10 @@ use cero_core::esxi::{
     ImportEsxiVmRequest, UpsertEsxiSourceRequest,
 };
 use cero_core::enterprise::{
-    add_realm, bootstrap_ceph_mon, ceph_crush_and_logs, ceph_status, create_ceph_osd, create_ceph_pool, create_cephfs,
+    add_realm, bootstrap_ceph_mon, ceph_crush_and_logs, ceph_osd_action, ceph_status, create_ceph_osd, create_ceph_pool, create_cephfs,
     delete_ceph_pool, delete_realm, get_acme_config, init_corosync, install_ceph,
     list_ceph_osds, list_ceph_pools, list_realms, quorum_status, read_or_render_corosync_conf, renew_acme_cert,
-    save_acme_config, sync_ceph_to_cluster, AcmeConfig, AddRealmRequest,
+    save_acme_config, sync_ceph_to_cluster, update_ceph_pool, AcmeConfig, AddRealmRequest, UpdateCephPoolRequest,
 };
 use cero_core::firewall::{
     add_alias, add_ipset, add_rule, add_security_group_v2, apply_nftables, delete_alias,
@@ -107,7 +107,7 @@ use cero_core::raid::{
 };
 use cero_core::sdn::{
     add_replication_job, add_vnet, allocate_sdn_ip, apply_sdn, delete_replication_job, delete_vnet,
-    frr_status, list_replication_jobs, list_sdn_ipam, list_vnets, AddReplicationRequest, AddVnetRequest,
+    apply_frr_live, frr_status, list_replication_jobs, list_sdn_ipam, list_vnets, AddReplicationRequest, AddVnetRequest,
 };
 use cero_core::smb::{
     add_share, delete_share, delete_smb_user, install_samba, set_smb_user, smb_status,
@@ -602,8 +602,9 @@ async fn main() {
         .route("/api/v1/ceph/join", post(api_ceph_join))
         .route("/api/v1/ceph/osd", post(api_ceph_osd))
         .route("/api/v1/ceph/osds", get(api_list_ceph_osds))
+        .route("/api/v1/ceph/osds/{id}/{action}", post(api_ceph_osd_action))
         .route("/api/v1/ceph/pools", get(api_list_ceph_pools).post(api_create_ceph_pool))
-        .route("/api/v1/ceph/pools/{name}", delete(api_delete_ceph_pool))
+        .route("/api/v1/ceph/pools/{name}", put(api_update_ceph_pool).delete(api_delete_ceph_pool))
         .route("/api/v1/ceph/fs", post(api_create_cephfs))
         .route("/api/v1/metrics/config", get(api_get_metrics_config).put(api_save_metrics_config))
         .route("/api/v1/cluster/quorum", get(api_quorum_status))
@@ -659,6 +660,7 @@ async fn main() {
         .route("/api/v1/sdn/ipam", get(api_sdn_ipam))
         .route("/api/v1/sdn/ipam/allocate", post(api_sdn_ipam_allocate))
         .route("/api/v1/sdn/frr", get(api_sdn_frr))
+        .route("/api/v1/sdn/frr/apply", post(api_sdn_frr_apply))
         .route("/api/v1/sdn/apply", post(api_apply_sdn))
         .route("/api/v1/sdn/{name}", delete(api_delete_sdn))
         .route("/api/v1/replication", get(api_list_rep).post(api_add_rep))
@@ -4993,6 +4995,71 @@ async fn api_sdn_ipam_allocate(
 async fn api_sdn_frr(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
     Json(json!({ "data": frr_status() })).into_response()
+}
+
+async fn api_sdn_frr_apply(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = apply_frr_live();
+    state.tasks.record_instant("sdn-frr-apply", "frr", &res.as_ref().map(|_| ()).map_err(|e| e.clone())).await;
+    match res {
+        Ok(msg) => {
+            record_audit(&info.username, "sdn-frr-apply", "frr", true, &msg);
+            Json(json!({ "ok": true, "message": msg, "data": frr_status() })).into_response()
+        }
+        Err(e) => {
+            record_audit(&info.username, "sdn-frr-apply", "frr", false, &e);
+            (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct CephOsdActionReq {
+    weight: Option<f64>,
+}
+
+async fn api_ceph_osd_action(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, action)): Path<(u32, String)>,
+    body: Option<Json<CephOsdActionReq>>,
+) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let weight = body.and_then(|b| b.weight);
+    let target = format!("osd.{id}");
+    let res = ceph_osd_action(id, &action, weight);
+    state.tasks.record_instant(&format!("ceph-osd-{action}"), &target, &res.as_ref().map(|_| ()).map_err(|e| e.clone())).await;
+    match res {
+        Ok(msg) => {
+            record_audit(&info.username, &format!("ceph-osd-{action}"), &target, true, &msg);
+            Json(json!({ "ok": true, "message": msg })).into_response()
+        }
+        Err(e) => {
+            record_audit(&info.username, &format!("ceph-osd-{action}"), &target, false, &e);
+            (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response()
+        }
+    }
+}
+
+async fn api_update_ceph_pool(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(req): Json<UpdateCephPoolRequest>,
+) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = update_ceph_pool(&name, req);
+    state.tasks.record_instant("ceph-pool-update", &name, &res.as_ref().map(|_| ()).map_err(|e| e.clone())).await;
+    match res {
+        Ok(msg) => {
+            record_audit(&info.username, "ceph-pool-update", &name, true, &msg);
+            Json(json!({ "ok": true, "message": msg })).into_response()
+        }
+        Err(e) => {
+            record_audit(&info.username, "ceph-pool-update", &name, false, &e);
+            (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response()
+        }
+    }
 }
 
 async fn api_pbs_snapshots(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {

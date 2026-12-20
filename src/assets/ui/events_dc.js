@@ -408,6 +408,15 @@ export async function handleDcClick(e, ctx) {
       } catch (err) { state.error = err.message; renderMain(); }
       return true;
     }
+    if (e.target.id === "frr-apply-btn") {
+      try {
+        const r = await api("/sdn/frr/apply", "POST", {});
+        state.frrConfig = r.data || state.frrConfig;
+        flash(r.message || "FRR applied.");
+        renderMain();
+      } catch (err) { await uiAlert("Apply FRR Failed", err.message); await refreshAll(); }
+      return true;
+    }
     if (e.target.id === "pbs-list-btn") {
       try {
         const r = await api("/backups/pbs-snapshots");

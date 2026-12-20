@@ -762,6 +762,9 @@ const I18N_ID = {
   "Add ESXi Source": "Tambah Sumber ESXi",
   "Browse VMs": "Lihat VM",
   "Import VM": "Impor VM",
+  "Apply FRR": "Terapkan FRR",
+  "Reweight": "Ubah Bobot",
+  "Destroy": "Hapus",
 };
 
 export function applyDomI18n(root = document) {

@@ -503,12 +503,12 @@ export function renderDatacenterView(t, host, toolbar) {
                 ${frr ? `<span class="status-tag status-${frr.active ? "running" : "stopped"}">${frr.installed ? (frr.active ? "FRR Active" : "FRR Inactive") : "FRR Not Installed"}</span>` : ""}
                 <button type="button" class="btn-secondary btn-sm" id="frr-refresh-btn">Refresh</button>
                 <button type="button" class="btn-secondary btn-sm" id="frr-copy-btn">Copy Config</button>
-                <button type="button" class="btn-primary btn-sm" id="apply-sdn-btn">Apply SDN</button>
+                <button type="button" class="btn-primary btn-sm" id="frr-apply-btn">Apply FRR</button>
               </div>
             </div>
             <div class="table-wrap" style="margin-bottom:10px;"><table><thead><tr><th>VNet</th><th>Zone Type</th><th>VNI / Tag</th><th>BGP ASN</th><th>EVPN Peers</th></tr></thead>
             <tbody>${bgpVnets.map((v) => `<tr><td><strong>${esc(v.name)}</strong></td><td><code>${esc(v.zone_kind || v.zone)}</code></td><td><code>${esc(v.vni)}</code></td><td><code>${esc(v.bgp_asn || "-")}</code></td><td><code>${esc(v.evpn_peers || "-")}</code></td></tr>`).join("") || `<tr><td colspan="5">No VNets with BGP ASN or EVPN peers configured. Add them under VNets &amp; Subnets.</td></tr>`}</tbody></table></div>
-            <div class="shell-box" data-scroll-key="sdn-frr" style="height:260px;">${esc(frr ? (`Path: ${frr.path || "/etc/cero-ve/frr.conf"}\n\n` + (frr.config || "(No VNets with BGP ASN > 0 configured.)")) : "Click 'Refresh' to render FRR configuration.")}</div>
+            <div class="shell-box" data-scroll-key="sdn-frr" style="height:220px;">${esc(frr ? (`Path: ${frr.path || "/etc/cero-ve/frr.conf"} | bgpd: ${frr.bgpd_enabled ? "yes" : "no"}\n\n` + (frr.config || "(No VNets with BGP ASN > 0 configured.)") + (frr.bgp_summary ? `\n\n=== show bgp l2vpn evpn summary ===\n${frr.bgp_summary}` : "")) : "Click 'Refresh' to render FRR configuration.")}</div>
           </section>`;
         })() : ""}`;
     } else if (state.tab === "permissions") {
