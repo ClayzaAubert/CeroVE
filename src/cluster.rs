@@ -2253,7 +2253,56 @@ async fn cleanup_remote_vm_migration(host: &str, vmid: u32, remote_disks: &[Stri
         .await;
 }
 
+struct SyncLockGuard(std::path::PathBuf);
+
+impl SyncLockGuard {
+    fn acquire(path: &Path) -> Result<Self, String> {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(meta) = fs::metadata(path) {
+            let stale = meta.modified()
+                .ok()
+                .and_then(|m| m.elapsed().ok())
+                .map(|d| d.as_secs() > 120)
+                .unwrap_or(false);
+            if stale {
+                let _ = fs::remove_file(path);
+            }
+        }
+        fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(path)
+            .map(|_| Self(path.to_path_buf()))
+            .map_err(|_| "Cluster sync already in progress".to_string())
+    }
+}
+
+impl Drop for SyncLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn atomic_write_file(path: &Path, contents: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension(format!("cero-tmp.{}", std::process::id()));
+    fs::write(&tmp, contents).map_err(|e| format!("write temp {}: {e}", tmp.display()))?;
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("rename {} -> {}: {e}", tmp.display(), path.display())
+    })
+}
+
+pub fn should_push_cluster_version(local_ver: u64, peer_ver: u64) -> bool {
+    local_ver >= peer_ver
+}
+
 pub async fn sync_cluster_configs() -> Result<usize, String> {
+    let _lock = SyncLockGuard::acquire(Path::new("/run/cero-ve/cluster-sync.lock"))?;
     let mut state = load_cluster().ok_or_else(|| "Cluster not configured".to_string())?;
     let local_host = fs::read_to_string("/etc/hostname")
         .map(|s| s.trim().to_string())
@@ -2325,19 +2374,19 @@ pub async fn sync_cluster_configs() -> Result<usize, String> {
             by_node.insert(node.name.clone(), ids);
         }
     }
-    let _ = fs::write(&by_node_path, serde_json::to_string(&by_node).unwrap_or_default());
+    let _ = atomic_write_file(&by_node_path, serde_json::to_string(&by_node).unwrap_or_default().as_bytes());
 
     let mut guest_ids: Vec<u32> = by_node.values().flatten().copied().collect();
     guest_ids.sort_unstable();
     guest_ids.dedup();
-    let _ = fs::write("/var/lib/cero-ve/cluster-guests.json", serde_json::to_string(&guest_ids).unwrap_or_default());
+    let _ = atomic_write_file(Path::new("/var/lib/cero-ve/cluster-guests.json"), serde_json::to_string(&guest_ids).unwrap_or_default().as_bytes());
 
     let prev_ver: u64 = fs::read_to_string("/etc/cero-ve/cluster.version")
         .ok()
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(0);
-    let _ = fs::create_dir_all("/etc/cero-ve");
-    let _ = fs::write("/etc/cero-ve/cluster.version", (prev_ver + 1).to_string());
+    let local_ver = prev_ver + 1;
+    let _ = atomic_write_file(Path::new("/etc/cero-ve/cluster.version"), local_ver.to_string().as_bytes());
 
     let sync_files = [
         ("/var/lib/cero-ve/cluster.json", "/var/lib/cero-ve/cluster.json"),
@@ -2358,6 +2407,9 @@ pub async fn sync_cluster_configs() -> Result<usize, String> {
         ("/etc/cero-ve/realms.json", "/etc/cero-ve/realms.json"),
         ("/etc/cero-ve/sdn.json", "/etc/cero-ve/sdn.json"),
         ("/etc/cero-ve/backup-schedules.json", "/etc/cero-ve/backup-schedules.json"),
+        ("/etc/cero-ve/pbs-jobs.json", "/etc/cero-ve/pbs-jobs.json"),
+        ("/etc/cero-ve/esxi-sources.json", "/etc/cero-ve/esxi-sources.json"),
+        ("/etc/cero-ve/webauthn.json", "/etc/cero-ve/webauthn.json"),
         ("/etc/cero-ve/mappings.json", "/etc/cero-ve/mappings.json"),
         ("/etc/cero-ve/cpu-models.json", "/etc/cero-ve/cpu-models.json"),
         ("/etc/cero-ve/resource-pools.json", "/etc/cero-ve/resource-pools.json"),
@@ -2462,21 +2514,29 @@ pub async fn sync_cluster_configs() -> Result<usize, String> {
         if is_loopback_host(&host) {
             continue;
         }
-        let _ = tokio::process::Command::new("ssh")
+        let pre = tokio::process::Command::new("ssh")
             .args([
                 "-o", "BatchMode=yes",
                 "-o", "ConnectTimeout=5",
                 "-o", "StrictHostKeyChecking=accept-new",
                 &format!("root@{host}"),
-                "mkdir -p /etc/corosync /etc/cero-ve /var/lib/cero-ve/ha-configs",
+                "mkdir -p /etc/corosync /etc/cero-ve /var/lib/cero-ve/ha-configs && (cat /etc/cero-ve/cluster.version 2>/dev/null || echo 0)",
             ])
-            .status()
+            .output()
             .await;
+        if let Ok(po) = pre {
+            let peer_ver: u64 = String::from_utf8_lossy(&po.stdout).trim().lines().last().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+            if !should_push_cluster_version(local_ver, peer_ver) {
+                continue;
+            }
+        }
+        let mut mv_cmds: Vec<String> = Vec::new();
         let mut node_ok = false;
         for (src, dst) in sync_files.iter().map(|(a, b)| (*a, *b)).chain(dynamic_sync.iter().map(|(a, b)| (a.as_str(), b.as_str()))) {
             if !Path::new(src).exists() {
                 continue;
             }
+            let tmp_dst = format!("{dst}.cero-tmp");
             let ok = tokio::process::Command::new("scp")
                 .args([
                     "-p",
@@ -2484,17 +2544,19 @@ pub async fn sync_cluster_configs() -> Result<usize, String> {
                     "-o", "ConnectTimeout=5",
                     "-o", "StrictHostKeyChecking=accept-new",
                     src,
-                    &format!("root@{host}:{dst}"),
+                    &format!("root@{host}:{tmp_dst}"),
                 ])
                 .status()
                 .await
                 .map(|s| s.success())
                 .unwrap_or(false);
             if ok {
+                mv_cmds.push(format!("mv -f '{tmp_dst}' '{dst}'"));
                 node_ok = true;
             }
         }
         if node_ok {
+            let mv_line = mv_cmds.join(" && ");
             let reload_coro = if _has_corosync_sync {
                 "systemctl enable corosync >/dev/null 2>&1 || true; systemctl reload-or-restart corosync >/dev/null 2>&1 || true;"
             } else {
@@ -2506,7 +2568,7 @@ pub async fn sync_cluster_configs() -> Result<usize, String> {
                     "-o", "ConnectTimeout=5",
                     "-o", "StrictHostKeyChecking=accept-new",
                     &format!("root@{host}"),
-                    &format!("chmod 600 /etc/cero-ve/*.json /etc/cero-ve/admin.conf /etc/cero-ve/cifs-*.cred /etc/corosync/authkey 2>/dev/null || true; {reload_coro} cero cluster apply-synced >/dev/null 2>&1 || cero storage sync-mounts >/dev/null 2>&1 || true"),
+                    &format!("{mv_line}; chmod 600 /etc/cero-ve/*.json /etc/cero-ve/admin.conf /etc/cero-ve/cifs-*.cred /etc/corosync/authkey 2>/dev/null || true; {reload_coro} cero cluster apply-synced >/dev/null 2>&1 || cero storage sync-mounts >/dev/null 2>&1 || true"),
                 ])
                 .status()
                 .await;
@@ -2519,6 +2581,20 @@ pub async fn sync_cluster_configs() -> Result<usize, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guards_cluster_version_and_sync_lock() {
+        assert!(should_push_cluster_version(5, 5));
+        assert!(should_push_cluster_version(6, 5));
+        assert!(!should_push_cluster_version(4, 5));
+        let lp = std::env::temp_dir().join(format!("cero-lock-test-{}.lock", std::process::id()));
+        let _ = fs::remove_file(&lp);
+        {
+            let _g1 = SyncLockGuard::acquire(&lp).expect("acquire 1");
+            assert!(SyncLockGuard::acquire(&lp).is_err());
+        }
+        let _g2 = SyncLockGuard::acquire(&lp).expect("acquire after drop");
+    }
 
     #[test]
     fn hardens_curl_headers_and_proxy_paths() {

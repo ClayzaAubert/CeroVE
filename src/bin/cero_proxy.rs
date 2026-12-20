@@ -182,6 +182,7 @@ where
                 return;
             }
             let _ = copy_bidirectional(&mut client, &mut upstream).await;
+            let _ = client.shutdown().await;
         }
         Err(_) => {
             let msg = r#"{"error":"cero-daemon (127.0.0.1:85) is not running"}"#;
@@ -195,15 +196,35 @@ where
 }
 
 fn inject_forwarded_headers(raw: &[u8], peer_ip: &str, proto: &str) -> Vec<u8> {
-    if let Some(pos) = raw.windows(2).position(|w| w == b"\r\n") {
-        let mut out = Vec::with_capacity(raw.len() + 64);
-        out.extend_from_slice(&raw[..pos]);
-        out.extend_from_slice(format!("\r\nX-Forwarded-For: {peer_ip}\r\nX-Forwarded-Proto: {proto}").as_bytes());
-        out.extend_from_slice(&raw[pos..]);
-        out
+    let Some(pos) = raw.windows(2).position(|w| w == b"\r\n") else {
+        return raw.to_vec();
+    };
+    let hdr_end = raw.windows(4).position(|w| w == b"\r\n\r\n");
+    let hdr_slice = &raw[pos..hdr_end.unwrap_or(raw.len())];
+    let body_slice = hdr_end.map(|e| &raw[e..]).unwrap_or(&[]);
+    let lower = String::from_utf8_lossy(hdr_slice).to_ascii_lowercase();
+    let is_upgrade = lower.contains("\r\nupgrade:") || lower.contains("connection: upgrade");
+    let has_conn_close = lower.contains("\r\nconnection: close");
+    let mut extra = format!("\r\nX-Forwarded-For: {peer_ip}\r\nX-Forwarded-Proto: {proto}");
+    // Force single-request HTTP/1.1 close on non-upgrade requests so every request gets
+    // X-Forwarded-For and closes TLS cleanly without stale keep-alive ERR_TOO_MANY_RETRIES.
+    let kept_hdrs: Vec<u8> = if hdr_end.is_some() && !is_upgrade && !has_conn_close {
+        extra.push_str("\r\nConnection: close");
+        let s = String::from_utf8_lossy(hdr_slice);
+        let filtered: Vec<&str> = s
+            .split("\r\n")
+            .filter(|l| !l.to_ascii_lowercase().starts_with("connection:"))
+            .collect();
+        filtered.join("\r\n").into_bytes()
     } else {
-        raw.to_vec()
-    }
+        hdr_slice.to_vec()
+    };
+    let mut out = Vec::with_capacity(pos + extra.len() + kept_hdrs.len() + body_slice.len());
+    out.extend_from_slice(&raw[..pos]);
+    out.extend_from_slice(extra.as_bytes());
+    out.extend_from_slice(&kept_hdrs);
+    out.extend_from_slice(body_slice);
+    out
 }
 
 fn match_static_asset(first_line: &str) -> Option<(&'static str, &'static [u8])> {
@@ -248,4 +269,25 @@ async fn lookup_spice_ticket_port(daemon_addr: &str, ticket: &str) -> Option<u16
     let body = text.split("\r\n\r\n").nth(1)?;
     let v: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
     v.get("port")?.as_u64().and_then(|p| u16::try_from(p).ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::inject_forwarded_headers;
+
+    #[test]
+    fn injects_forwarded_and_close_except_websocket() {
+        let req = b"GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n";
+        let out = String::from_utf8(inject_forwarded_headers(req, "10.0.0.1", "https")).unwrap();
+        assert!(out.contains("X-Forwarded-For: 10.0.0.1\r\n"));
+        assert!(out.contains("Connection: close\r\n"));
+        assert!(!out.to_ascii_lowercase().contains("keep-alive"));
+        let ws = b"GET /ws/shell HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+        let ws_out = String::from_utf8(inject_forwarded_headers(ws, "10.0.0.1", "https")).unwrap();
+        assert!(ws_out.contains("Connection: Upgrade\r\n"));
+        assert!(!ws_out.contains("Connection: close\r\n"));
+        let bin = b"POST /upload HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\n\r\n\xff\xfe\x00\x80";
+        let bin_out = inject_forwarded_headers(bin, "10.0.0.1", "https");
+        assert!(bin_out.ends_with(b"\r\n\r\n\xff\xfe\x00\x80"));
+    }
 }

@@ -2463,6 +2463,10 @@ pub struct RemoteBackupConfig {
     pub auto_encrypt: bool,
     #[serde(default)]
     pub auto_sync: bool,
+    #[serde(default)]
+    pub tls_verify: bool,
+    #[serde(default)]
+    pub ca_cert_path: String,
 }
 
 pub fn get_remote_backup_config() -> RemoteBackupConfig {
@@ -2472,7 +2476,8 @@ pub fn get_remote_backup_config() -> RemoteBackupConfig {
         .unwrap_or_default()
 }
 
-pub fn save_remote_backup_config(cfg: RemoteBackupConfig) -> Result<RemoteBackupConfig, String> {
+pub fn save_remote_backup_config(mut cfg: RemoteBackupConfig) -> Result<RemoteBackupConfig, String> {
+    cfg.ca_cert_path = crate::auth::validate_ca_cert_path(&cfg.ca_cert_path)?;
     let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
     crate::auth::write_secret_file(Path::new(REMOTE_BACKUP_FILE), &json)?;
     Ok(cfg)
@@ -2929,9 +2934,19 @@ async fn execute_pbs_job(job: &PbsJob) -> Result<String, String> {
                 }
             }
             let payload = body_json.to_string();
-            // shortcut: uses curl -k because homelab PBS uses self-signed TLS; add CA pinning field when cert store UI lands
-            let out = tokio::process::Command::new("curl")
-                .args(["-fsS", "-k", "--max-time", "30", "-X", "POST", "-H", "Content-Type: application/json", "-H", "@-", "-d", &payload, &ep])
+            let mut ccmd = tokio::process::Command::new("curl");
+            ccmd.args(["-fsS", "--max-time", "30", "-X", "POST", "-H", "Content-Type: application/json", "-H", "@-"]);
+            let ca = cfg.ca_cert_path.trim();
+            if !ca.is_empty() {
+                if !Path::new(ca).is_file() {
+                    return Err(format!("PBS CA certificate file not found: {ca}"));
+                }
+                ccmd.args(["--cacert", ca]);
+            } else if !cfg.tls_verify {
+                ccmd.arg("-k");
+            }
+            let out = ccmd
+                .args(["-d", &payload, &ep])
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())

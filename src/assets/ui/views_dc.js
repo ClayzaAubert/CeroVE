@@ -396,6 +396,8 @@ export function renderDatacenterView(t, host, toolbar) {
             <div class="field-group" style="margin:0;"><label>Access Key</label><input name="access_key" value="${esc(state.remoteBackup?.access_key || "")}" placeholder="Optional" /></div>
             <div class="field-group" style="margin:0;"><label>Secret Key</label><input name="secret_key" type="password" value="${esc(state.remoteBackup?.secret_key || "")}" placeholder="Optional" /></div>
             <div class="field-group" style="margin:0;"><label>AES-256 Encryption Passphrase</label><input name="encryption_key" type="password" value="${esc(state.remoteBackup?.encryption_key || "")}" placeholder="Required to encrypt/decrypt .enc" /></div>
+            <div class="field-group" style="margin:0;"><label>CA Cert Path (opt., PBS TLS)</label><input name="ca_cert_path" value="${esc(state.remoteBackup?.ca_cert_path || "")}" placeholder="/etc/ssl/certs/pbs-ca.pem" /></div>
+            <label class="check-row" style="margin-bottom:8px;"><input type="checkbox" name="tls_verify" value="1" ${state.remoteBackup?.tls_verify ? "checked" : ""} /> Verify TLS</label>
             <label class="check-row" style="margin-bottom:8px;"><input type="checkbox" name="auto_encrypt" value="1" ${state.remoteBackup?.auto_encrypt ? "checked" : ""} /> Auto-encrypt backups</label>
             <label class="check-row" style="margin-bottom:8px;"><input type="checkbox" name="auto_sync" value="1" ${state.remoteBackup?.auto_sync ? "checked" : ""} /> Auto-sync remote</label>
             <button type="submit" class="btn-primary">Save Remote &amp; Encryption</button>
@@ -583,6 +585,8 @@ export function renderDatacenterView(t, host, toolbar) {
             <div class="field-group" style="margin:0;"><label>Server / Issuer URL</label><input name="endpoint" required placeholder="ldaps://ad.corp.local or https://sso..." /></div>
             <div class="field-group" style="margin:0;"><label>Base DN / Client ID</label><input name="base_dn_or_client" required placeholder="dc=corp,dc=local" /></div>
             <div class="field-group" style="margin:0;"><label>OIDC Secret (opt.)</label><input name="client_secret" type="password" placeholder="Optional" /></div>
+            <div class="field-group" style="margin:0;"><label>CA Cert Path (opt., LDAP TLS)</label><input name="ca_cert_path" placeholder="/etc/ssl/certs/corp-ca.pem" /></div>
+            <label class="check-row" style="margin-bottom:8px;"><input type="checkbox" name="tls_verify" value="1" /> Verify TLS</label>
             <button type="submit" class="btn-primary">Add Realm</button>
           </form>
           <div class="table-wrap"><table><thead><tr><th>Realm</th><th>Type</th><th>Endpoint</th><th>Base DN / Client</th><th>Action</th></tr></thead>
@@ -781,6 +785,7 @@ export function renderDatacenterView(t, host, toolbar) {
             <div class="field-group" style="margin:0;"><label>Username</label><input name="username" placeholder="root" /></div>
             <div class="field-group" style="margin:0;"><label>Password</label><input name="password" type="password" placeholder="Optional for local path" /></div>
             <div class="field-group" style="margin:0;flex:1;"><label>Local Datastore Path (opt., NFS/SMB mount)</label><input name="datastore_path" placeholder="/mnt/esxi-ds" /></div>
+            <div class="field-group" style="margin:0;"><label>CA Cert Path (opt., pins TLS)</label><input name="ca_cert_path" placeholder="/etc/ssl/certs/esxi-ca.pem" /></div>
             <label class="check-row" style="margin-bottom:8px;"><input type="checkbox" name="insecure_tls" value="1" checked /> Skip TLS Verify</label>
             <button type="submit" class="btn-primary">Save Source</button>
           </form></template>

@@ -287,6 +287,26 @@ fn base64url_decode(s: &str) -> Result<Vec<u8>, ()> {
 }
 
 /// Optional live LDAP/OIDC external realm check when configured under Realms; returns (role, realm_name).
+pub fn validate_ca_cert_path(raw: &str) -> Result<String, String> {
+    let p = raw.trim();
+    if p.is_empty() {
+        return Ok(String::new());
+    }
+    if p.len() > 256 || !p.starts_with('/') || p.starts_with('-') || p.contains("..") || p.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("Invalid ca_cert_path (use absolute path without '..')".into());
+    }
+    Ok(p.to_string())
+}
+
+fn apply_ldap_tls_env(cmd: &mut std::process::Command, realm: &crate::enterprise::AuthRealm) {
+    let ca = realm.ca_cert_path.trim();
+    if !ca.is_empty() {
+        cmd.env("LDAPTLS_CACERT", ca).env("LDAPTLS_REQCERT", "demand");
+    } else if realm.tls_verify {
+        cmd.env("LDAPTLS_REQCERT", "demand");
+    }
+}
+
 pub fn verify_external_realm(username: &str, password: &str, realm_filter: Option<&str>) -> Option<(String, String)> {
     if password.is_empty() || password.contains('\0') {
         return None;
@@ -312,7 +332,9 @@ pub fn verify_external_realm(username: &str, password: &str, realm_filter: Optio
             if write_secret_new_file(&pw_path, password.as_bytes()).is_err() {
                 continue;
             }
-            let out = std::process::Command::new("ldapwhoami")
+            let mut lcmd = std::process::Command::new("ldapwhoami");
+            apply_ldap_tls_env(&mut lcmd, &realm);
+            let out = lcmd
                 .args(["-x", "-H", &realm.endpoint, "-D", &bind_dn, "-y", &pw_path])
                 .output();
             let _ = fs::remove_file(&pw_path);
@@ -426,6 +448,7 @@ pub fn sync_realm(
         return Err("Invalid LDAP base DN".into());
     }
     let mut cmd = std::process::Command::new("ldapsearch");
+    apply_ldap_tls_env(&mut cmd, &realm);
     cmd.args(["-LLL", "-x", "-H", ep, "-b", base_dn]);
     let mut pw_path: Option<String> = None;
     if let Some(bdn) = bind_dn.map(str::trim).filter(|s| !s.is_empty()) {
@@ -2195,6 +2218,15 @@ mod tests {
             assert!(store.peek_tfa_ticket(&tk).await.is_none());
             assert!(store.consume_tfa_ticket(&tk).await.is_none());
         });
+    }
+
+    #[test]
+    fn validates_ca_cert_paths() {
+        assert_eq!(validate_ca_cert_path("").unwrap(), "");
+        assert_eq!(validate_ca_cert_path(" /etc/ssl/certs/corp-ca.pem ").unwrap(), "/etc/ssl/certs/corp-ca.pem");
+        assert!(validate_ca_cert_path("relative/ca.pem").is_err());
+        assert!(validate_ca_cert_path("/etc/ssl/../etc/shadow").is_err());
+        assert!(validate_ca_cert_path("-k").is_err());
     }
 
     #[test]

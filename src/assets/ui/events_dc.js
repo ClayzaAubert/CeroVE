@@ -1021,6 +1021,8 @@ export async function handleDcSubmit(e, formId, ctx) {
           endpoint: String(fd.get("endpoint")),
           base_dn_or_client: String(fd.get("base_dn_or_client")),
           client_secret: String(fd.get("client_secret") || "") || null,
+          ca_cert_path: String(fd.get("ca_cert_path") || "").trim() || null,
+          tls_verify: fd.get("tls_verify") === "1",
         });
         e.target.reset(); flash("External auth realm added."); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
@@ -1050,6 +1052,8 @@ export async function handleDcSubmit(e, formId, ctx) {
           encryption_key: String(fd.get("encryption_key") || ""),
           auto_encrypt: fd.get("auto_encrypt") === "1",
           auto_sync: fd.get("auto_sync") === "1",
+          tls_verify: fd.get("tls_verify") === "1",
+          ca_cert_path: String(fd.get("ca_cert_path") || "").trim(),
         });
         flash("Remote backup & encryption settings saved."); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
@@ -1340,6 +1344,7 @@ export async function handleDcSubmit(e, formId, ctx) {
           username: String(fd.get("username") || "").trim(),
           password: String(fd.get("password") || ""),
           datastore_path: String(fd.get("datastore_path") || "").trim(),
+          ca_cert_path: String(fd.get("ca_cert_path") || "").trim() || null,
           insecure_tls: fd.get("insecure_tls") === "1",
         });
         e.target.closest("dialog")?.close();

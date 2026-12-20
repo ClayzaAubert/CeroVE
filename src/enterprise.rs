@@ -18,6 +18,10 @@ pub struct AuthRealm {
     #[serde(default)]
     pub client_secret: String,
     pub default_role: String,
+    #[serde(default)]
+    pub tls_verify: bool,
+    #[serde(default)]
+    pub ca_cert_path: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -28,6 +32,8 @@ pub struct AddRealmRequest {
     pub base_dn_or_client: String,
     pub client_secret: Option<String>,
     pub default_role: Option<String>,
+    pub tls_verify: Option<bool>,
+    pub ca_cert_path: Option<String>,
 }
 
 fn default_acme_challenge() -> String {
@@ -677,6 +683,7 @@ pub fn add_realm(req: AddRealmRequest) -> Result<AuthRealm, String> {
     if list.iter().any(|r| r.name == name) {
         return Err(format!("Realm '{name}' already exists"));
     }
+    let ca_cert_path = crate::auth::validate_ca_cert_path(req.ca_cert_path.as_deref().unwrap_or(""))?;
     let item = AuthRealm {
         name,
         kind,
@@ -684,6 +691,8 @@ pub fn add_realm(req: AddRealmRequest) -> Result<AuthRealm, String> {
         base_dn_or_client: req.base_dn_or_client.trim().to_string(),
         client_secret: req.client_secret.unwrap_or_default().trim().to_string(),
         default_role: req.default_role.unwrap_or_else(|| "PVEAuditor".into()),
+        tls_verify: req.tls_verify.unwrap_or(!ca_cert_path.is_empty()),
+        ca_cert_path,
     };
     list.push(item.clone());
     save_realms(&list)?;

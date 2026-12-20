@@ -25,6 +25,8 @@ pub struct EsxiSource {
     #[serde(default = "default_true")]
     pub insecure_tls: bool,
     #[serde(default)]
+    pub ca_cert_path: String,
+    #[serde(default)]
     pub datastore_path: String,
 }
 
@@ -39,6 +41,7 @@ pub struct EsxiSourceView {
     pub username: String,
     pub has_password: bool,
     pub insecure_tls: bool,
+    pub ca_cert_path: String,
     pub datastore_path: String,
 }
 
@@ -50,6 +53,7 @@ pub struct UpsertEsxiSourceRequest {
     pub username: Option<String>,
     pub password: Option<String>,
     pub insecure_tls: Option<bool>,
+    pub ca_cert_path: Option<String>,
     pub datastore_path: Option<String>,
 }
 
@@ -113,6 +117,7 @@ pub fn list_esxi_sources() -> Vec<EsxiSourceView> {
             username: s.username,
             has_password: !s.password.is_empty(),
             insecure_tls: s.insecure_tls,
+            ca_cert_path: s.ca_cert_path,
             datastore_path: s.datastore_path,
         })
         .collect()
@@ -136,13 +141,15 @@ pub fn upsert_esxi_source(req: UpsertEsxiSourceRequest) -> Result<EsxiSourceView
         Some(p) if !p.is_empty() => p,
         _ => prev_pass,
     };
+    let ca_cert_path = crate::auth::validate_ca_cert_path(req.ca_cert_path.as_deref().unwrap_or(""))?;
     let entry = EsxiSource {
         name: name.clone(),
         host,
         port: req.port.unwrap_or(443).max(1),
         username: req.username.unwrap_or_default().trim().to_string(),
         password,
-        insecure_tls: req.insecure_tls.unwrap_or(true),
+        insecure_tls: if !ca_cert_path.is_empty() { false } else { req.insecure_tls.unwrap_or(true) },
+        ca_cert_path,
         datastore_path: ds,
     };
     items.retain(|s| s.name != name);
@@ -155,6 +162,7 @@ pub fn upsert_esxi_source(req: UpsertEsxiSourceRequest) -> Result<EsxiSourceView
         username: entry.username,
         has_password: !entry.password.is_empty(),
         insecure_tls: entry.insecure_tls,
+        ca_cert_path: entry.ca_cert_path,
         datastore_path: entry.datastore_path,
     })
 }
@@ -308,7 +316,15 @@ async fn esxi_soap_post(src: &EsxiSource, cookie_jar: &Path, body: &str, use_coo
     let url = format!("https://{}:{}/sdk", src.host, src.port);
     let mut cmd = Command::new("curl");
     cmd.args(["-fsS", "--max-time", "20", "-X", "POST", "-H", "Content-Type: text/xml; charset=utf-8", "-H", "SOAPAction: \"urn:vim25/6.5\""]);
-    if src.insecure_tls { cmd.arg("-k"); }
+    let ca = src.ca_cert_path.trim();
+    if !ca.is_empty() {
+        if !Path::new(ca).is_file() {
+            return Err(format!("ESXi CA certificate file not found: {ca}"));
+        }
+        cmd.args(["--cacert", ca]);
+    } else if src.insecure_tls {
+        cmd.arg("-k");
+    }
     if use_cookie {
         cmd.args(["-b", &cookie_jar.to_string_lossy()]);
     } else {
