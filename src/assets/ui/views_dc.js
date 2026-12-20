@@ -388,7 +388,7 @@ export function renderDatacenterView(t, host, toolbar) {
           <div id="prune-run-result" class="helper-text" style="margin:0;">${esc(state.lastPruneResult || "")}</div>
         </section>
         <section class="panel">
-          <div class="panel-head"><h2>Remote Backup Target (S3 / rclone / SSH / PBS) &amp; AES-256 Encryption</h2><button type="button" class="btn-secondary btn-xs" id="pbs-list-btn">Browse PBS Snapshots</button></div>
+          <div class="panel-head"><h2>Remote Backup Target (S3 / rclone / SSH / PBS) &amp; AES-256 Encryption</h2></div>
           <form id="remote-bak-form" class="field-row" style="align-items:end;">
             <div class="field-group" style="margin:0;"><label>Remote Kind</label><select name="kind"><option value="none" ${(state.remoteBackup?.kind || "none") === "none" ? "selected" : ""}>Disabled</option><option value="s3" ${state.remoteBackup?.kind === "s3" ? "selected" : ""}>S3 / MinIO / R2</option><option value="rclone" ${state.remoteBackup?.kind === "rclone" ? "selected" : ""}>rclone Remote</option><option value="ssh" ${state.remoteBackup?.kind === "ssh" ? "selected" : ""}>SSH / SFTP</option><option value="pbs" ${state.remoteBackup?.kind === "pbs" ? "selected" : ""}>PBS (Proxmox Backup Server)</option></select></div>
             <div class="field-group" style="margin:0;"><label>Endpoint URL (S3 opt.)</label><input name="endpoint" value="${esc(state.remoteBackup?.endpoint || "")}" placeholder="https://s3.example.com" /></div>
@@ -410,7 +410,7 @@ export function renderDatacenterView(t, host, toolbar) {
           </div>
           ${(() => {
             const pd = state.pbsSnapshots;
-            if (!pd) return `<p class="helper-text" style="margin:0;">Save a PBS target above, then click 'Load Snapshots' to query datastore snapshots via <code>proxmox-backup-client</code>. Sync and GC job scheduling are not yet exposed by <code>cero-daemon</code>.</p>`;
+            if (!pd) return `<p class="helper-text" style="margin:0;">Save a PBS target above, then click 'Load Snapshots' to query datastore snapshots via <code>proxmox-backup-client</code>.</p>`;
             const nsQ = String(state.pbsFilterNs || "").trim().toLowerCase();
             const raw = Array.isArray(pd.snapshots) ? pd.snapshots : [];
             const snaps = nsQ ? raw.filter((s) => String(s.ns || s.namespace || "").toLowerCase().includes(nsQ)) : raw;
@@ -422,6 +422,24 @@ export function renderDatacenterView(t, host, toolbar) {
                 return `<tr><td><code>${esc(s.ns || s.namespace || "/")}</code></td><td><code>${esc(sid)}</code></td><td>${esc(s.owner || "-")}</td><td>${s.size ? formatBytes(s.size) : "-"}</td><td>${ts}</td><td>${esc(s.comment || "-")}</td></tr>`;
               }).join("") || `<tr><td colspan="6">No PBS snapshots matching filter.</td></tr>`}</tbody></table></div>`;
           })()}
+        </section>
+        <section class="panel">
+          <div class="panel-head"><h2>PBS Jobs (Verify / Prune / GC / Sync)</h2><button type="button" class="btn-primary btn-sm" data-quick-modal="dc-pbs-job" data-modal-title="Add PBS Job">Add PBS Job</button></div>
+          <template data-modal-tpl="dc-pbs-job"><form id="pbs-job-form" class="field-row" style="align-items:end;">
+            <div class="field-group" style="margin:0;"><label>Job Kind</label><select name="kind"><option value="verify">verify</option><option value="prune">prune</option><option value="gc">gc</option><option value="sync">sync</option></select></div>
+            <div class="field-group" style="margin:0;flex:1;"><label>Repository (opt., uses Remote Target)</label><input name="repository" value="${esc(state.remoteBackup?.kind === "pbs" ? (state.remoteBackup?.bucket_or_path || "") : "")}" placeholder="user@pbs!tok@host:datastore" /></div>
+            <div class="field-group" style="margin:0;"><label>Namespace (opt.)</label><input name="namespace" placeholder="prod" /></div>
+            <div class="field-group" style="margin:0;"><label>Source Remote (for sync)</label><input name="source_repo" placeholder="remote-id" /></div>
+            <div class="field-group" style="margin:0;"><label>Interval (h)</label><input name="interval_hours" type="number" min="1" value="24" style="width:76px;" /></div>
+            <div class="field-group" style="margin:0;"><label>Keep Last</label><input name="keep_last" type="number" min="0" value="5" style="width:68px;" /></div>
+            <div class="field-group" style="margin:0;"><label>Daily</label><input name="keep_daily" type="number" min="0" value="0" style="width:64px;" /></div>
+            <div class="field-group" style="margin:0;"><label>Weekly</label><input name="keep_weekly" type="number" min="0" value="0" style="width:64px;" /></div>
+            <div class="field-group" style="margin:0;"><label>Monthly</label><input name="keep_monthly" type="number" min="0" value="0" style="width:64px;" /></div>
+            <label class="check-row" style="margin-bottom:8px;"><input type="checkbox" name="enabled" value="1" checked /> Enabled</label>
+            <button type="submit" class="btn-primary">Add PBS Job</button>
+          </form></template>
+          <div class="table-wrap"><table><thead><tr><th>ID</th><th>Kind</th><th>Repository</th><th>Namespace</th><th>Schedule</th><th>Last Status</th><th>Actions</th></tr></thead>
+          <tbody>${(state.pbsJobs || []).map((j) => `<tr><td>${j.id}</td><td><code>${esc(j.kind)}</code></td><td><code>${esc(j.repository)}</code></td><td><code>${esc(j.namespace || "/")}</code></td><td>Every ${j.interval_hours}h${j.enabled ? "" : " (paused)"}</td><td>${j.last_status ? `<span class="status-tag status-${j.last_status === "ok" ? "running" : "stopped"}" title="${esc(j.last_message || "")}">${esc(j.last_status)}</span>` : "Pending"}</td><td><div class="action-row"><button type="button" class="btn-secondary btn-xs" data-pbs-job-run="${j.id}">Run Now</button><button type="button" class="btn-danger btn-xs" data-pbs-job-del="${j.id}">Delete</button></div></td></tr>`).join("") || `<tr><td colspan="7">No PBS jobs configured.</td></tr>`}</tbody></table></div>
         </section>`;
     } else if (state.tab === "replication") {
       html = `
@@ -754,7 +772,23 @@ export function renderDatacenterView(t, host, toolbar) {
             <button type="submit" class="btn-secondary">Discover &amp; Login</button>
           </form>
           <div class="table-wrap"><table><thead><tr><th>Transport</th><th>Portal</th><th>Target IQN</th><th>Action</th></tr></thead>
-          <tbody>${(state.iscsi || []).map((s) => `<tr><td><code>${esc(s.transport)}</code></td><td><code>${esc(s.portal)}</code></td><td><code>${esc(s.iqn)}</code></td><td><button type="button" class="btn-danger btn-xs" data-iscsi-logout="${esc(s.portal)}|${esc(s.iqn)}">Logout</button></td></tr>`).join("") || `<tr><td colspan="4">No active iSCSI sessions.</td></tr>`}</tbody></table></div></section>`;
+          <tbody>${(state.iscsi || []).map((s) => `<tr><td><code>${esc(s.transport)}</code></td><td><code>${esc(s.portal)}</code></td><td><code>${esc(s.iqn)}</code></td><td><button type="button" class="btn-danger btn-xs" data-iscsi-logout="${esc(s.portal)}|${esc(s.iqn)}">Logout</button></td></tr>`).join("") || `<tr><td colspan="4">No active iSCSI sessions.</td></tr>`}</tbody></table></div></section>
+        <section class="panel"><div class="panel-head"><h2>ESXi Import Sources (VMware .vmx / .vmdk &amp; vSphere SOAP)</h2><button type="button" class="btn-primary btn-sm" data-quick-modal="dc-esxi-src" data-modal-title="Add ESXi Source">Add ESXi Source</button></div>
+          <template data-modal-tpl="dc-esxi-src"><form id="esxi-src-form" class="field-row" style="align-items:end;">
+            <div class="field-group" style="margin:0;"><label>Name</label><input name="name" required placeholder="esxi-lab01" /></div>
+            <div class="field-group" style="margin:0;"><label>Host / IP</label><input name="host" placeholder="192.168.1.40 (or leave blank for local)" /></div>
+            <div class="field-group" style="margin:0;"><label>Port</label><input name="port" type="number" min="1" max="65535" value="443" style="width:82px;" /></div>
+            <div class="field-group" style="margin:0;"><label>Username</label><input name="username" placeholder="root" /></div>
+            <div class="field-group" style="margin:0;"><label>Password</label><input name="password" type="password" placeholder="Optional for local path" /></div>
+            <div class="field-group" style="margin:0;flex:1;"><label>Local Datastore Path (opt., NFS/SMB mount)</label><input name="datastore_path" placeholder="/mnt/esxi-ds" /></div>
+            <label class="check-row" style="margin-bottom:8px;"><input type="checkbox" name="insecure_tls" value="1" checked /> Skip TLS Verify</label>
+            <button type="submit" class="btn-primary">Save Source</button>
+          </form></template>
+          <div class="table-wrap"><table><thead><tr><th>Name</th><th>Host</th><th>Username</th><th>Local Datastore</th><th>Actions</th></tr></thead>
+          <tbody>${(state.esxiSources || []).map((s) => `<tr><td><strong>${esc(s.name)}</strong></td><td><code>${esc(s.host)}:${s.port || 443}</code></td><td>${esc(s.username || "-")}</td><td><code>${esc(s.datastore_path || "-")}</code></td><td><div class="action-row"><button type="button" class="btn-secondary btn-xs" data-esxi-browse="${esc(s.name)}">Browse VMs</button><button type="button" class="btn-danger btn-xs" data-esxi-del="${esc(s.name)}">Delete</button></div></td></tr>`).join("") || `<tr><td colspan="5">No ESXi sources configured.</td></tr>`}</tbody></table></div></section>
+          ${state.esxiVms ? `<section class="panel"><div class="panel-head"><h2>Discovered VMs on ${esc(state.esxiSelectedSource)} (${state.esxiVms.length})</h2></div>
+            <div class="table-wrap"><table><thead><tr><th>Name</th><th>vCPU</th><th>RAM</th><th>Guest OS</th><th>VMX / Disk</th><th>Action</th></tr></thead>
+            <tbody>${state.esxiVms.map((v, i) => `<tr><td><strong>${esc(v.name)}</strong></td><td>${v.vcpus}</td><td>${v.memory_mb} MiB</td><td>${esc(v.guest_os || "-")}</td><td><code>${esc(v.vmx_path)}</code>${v.disks?.length ? `<br/><span class="muted-text">${esc(v.disks[0])}</span>` : ""}</td><td><button type="button" class="btn-primary btn-xs" data-esxi-import-idx="${i}">Import VM</button></td></tr>`).join("") || `<tr><td colspan="6">No VMs discovered on this ESXi source.</td></tr>`}</tbody></table></div></section>` : ""}`;
     }
 
   return { html, heading };

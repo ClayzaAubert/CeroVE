@@ -2720,6 +2720,264 @@ pub async fn list_pbs_snapshots() -> serde_json::Value {
     }
 }
 
+const PBS_JOBS_FILE: &str = "/etc/cero-ve/pbs-jobs.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PbsJob {
+    pub id: u64,
+    pub kind: String, // "verify" | "prune" | "gc" | "sync"
+    #[serde(default)]
+    pub repository: String,
+    #[serde(default)]
+    pub namespace: String,
+    #[serde(default)]
+    pub source_repo: String,
+    #[serde(default)]
+    pub keep_last: usize,
+    #[serde(default)]
+    pub keep_daily: usize,
+    #[serde(default)]
+    pub keep_weekly: usize,
+    #[serde(default)]
+    pub keep_monthly: usize,
+    #[serde(default = "default_pbs_interval")]
+    pub interval_hours: u64,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub last_run: u64,
+    #[serde(default)]
+    pub last_status: String,
+    #[serde(default)]
+    pub last_message: String,
+}
+
+fn default_pbs_interval() -> u64 { 24 }
+fn default_true() -> bool { true }
+
+#[derive(Debug, Deserialize)]
+pub struct AddPbsJobRequest {
+    pub kind: String,
+    pub repository: Option<String>,
+    pub namespace: Option<String>,
+    pub source_repo: Option<String>,
+    pub keep_last: Option<usize>,
+    pub keep_daily: Option<usize>,
+    pub keep_weekly: Option<usize>,
+    pub keep_monthly: Option<usize>,
+    pub interval_hours: Option<u64>,
+    pub enabled: Option<bool>,
+}
+
+pub fn parse_pbs_repo(repo: &str) -> Option<(String, String, String)> {
+    let r = repo.trim();
+    if r.is_empty() || r.starts_with('-') || r.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    if let Some(rest) = r.strip_prefix("https://").or_else(|| r.strip_prefix("http://")) {
+        let (host, store) = rest.split_once('/')?;
+        let store = store.trim_matches('/');
+        if host.is_empty() || store.is_empty() || store.contains("..") {
+            return None;
+        }
+        return Some((String::new(), host.to_string(), store.to_string()));
+    }
+    let (left, store) = r.rsplit_once(':')?;
+    let store = store.trim();
+    if store.is_empty() || store.contains('/') || store.contains("..") {
+        return None;
+    }
+    let (user, host) = match left.rsplit_once('@') {
+        Some((u, h)) => (u.to_string(), h.to_string()),
+        None => (String::new(), left.to_string()),
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some((user, host, store.to_string()))
+}
+
+fn validate_pbs_job_req(req: &AddPbsJobRequest) -> Result<PbsJob, String> {
+    let kind = req.kind.trim().to_ascii_lowercase();
+    if !matches!(kind.as_str(), "verify" | "prune" | "gc" | "sync") {
+        return Err("PBS job kind must be verify, prune, gc, or sync".into());
+    }
+    let cfg = get_remote_backup_config();
+    let repo = req.repository.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(cfg.bucket_or_path.trim()).to_string();
+    if repo.is_empty() {
+        return Err("PBS repository is required (e.g. user@pbs@host:datastore)".into());
+    }
+    if parse_pbs_repo(&repo).is_none() {
+        return Err("Invalid PBS repository format".into());
+    }
+    let ns = req.namespace.as_deref().unwrap_or("").trim().to_string();
+    if ns.starts_with('-') || ns.contains("..") || ns.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("Invalid PBS namespace".into());
+    }
+    let src = req.source_repo.as_deref().unwrap_or("").trim().to_string();
+    if src.starts_with('-') || src.contains("..") || src.chars().any(|c| c.is_control()) {
+        return Err("Invalid PBS source_repo".into());
+    }
+    let interval_hours = req.interval_hours.unwrap_or(24).max(1);
+    Ok(PbsJob {
+        id: 0,
+        kind,
+        repository: repo,
+        namespace: ns,
+        source_repo: src,
+        keep_last: req.keep_last.unwrap_or(5),
+        keep_daily: req.keep_daily.unwrap_or(0),
+        keep_weekly: req.keep_weekly.unwrap_or(0),
+        keep_monthly: req.keep_monthly.unwrap_or(0),
+        interval_hours,
+        enabled: req.enabled.unwrap_or(true),
+        last_run: 0,
+        last_status: String::new(),
+        last_message: String::new(),
+    })
+}
+
+pub fn list_pbs_jobs() -> Vec<PbsJob> {
+    fs::read_to_string(PBS_JOBS_FILE)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_pbs_jobs(jobs: &[PbsJob]) -> Result<(), String> {
+    let dir = Path::new(PBS_JOBS_FILE).parent().unwrap_or_else(|| Path::new("/etc/cero-ve"));
+    let _ = fs::create_dir_all(dir);
+    let data = serde_json::to_string_pretty(jobs).map_err(|e| e.to_string())?;
+    fs::write(PBS_JOBS_FILE, data).map_err(|e| e.to_string())
+}
+
+pub fn add_pbs_job(req: AddPbsJobRequest) -> Result<PbsJob, String> {
+    let mut job = validate_pbs_job_req(&req)?;
+    let mut jobs = list_pbs_jobs();
+    job.id = jobs.iter().map(|j| j.id).max().unwrap_or(0) + 1;
+    jobs.push(job.clone());
+    save_pbs_jobs(&jobs)?;
+    Ok(job)
+}
+
+pub fn delete_pbs_job(id: u64) -> Result<(), String> {
+    let mut jobs = list_pbs_jobs();
+    let before = jobs.len();
+    jobs.retain(|j| j.id != id);
+    if jobs.len() == before {
+        return Err(format!("PBS job {id} not found"));
+    }
+    save_pbs_jobs(&jobs)
+}
+
+async fn execute_pbs_job(job: &PbsJob) -> Result<String, String> {
+    let cfg = get_remote_backup_config();
+    let (user, host, store) = parse_pbs_repo(&job.repository).ok_or_else(|| "Invalid PBS repository format".to_string())?;
+    match job.kind.as_str() {
+        "prune" => {
+            let mut cmd = tokio::process::Command::new("proxmox-backup-client");
+            cmd.env("PBS_REPOSITORY", &job.repository);
+            if !cfg.secret_key.trim().is_empty() {
+                cmd.env("PBS_PASSWORD", cfg.secret_key.trim());
+            }
+            let mut args = vec!["prune".to_string()];
+            if !job.namespace.is_empty() {
+                args.push("--ns".into());
+                args.push(job.namespace.clone());
+            }
+            if job.keep_last > 0 { args.extend(["--keep-last".into(), job.keep_last.to_string()]); }
+            if job.keep_daily > 0 { args.extend(["--keep-daily".into(), job.keep_daily.to_string()]); }
+            if job.keep_weekly > 0 { args.extend(["--keep-weekly".into(), job.keep_weekly.to_string()]); }
+            if job.keep_monthly > 0 { args.extend(["--keep-monthly".into(), job.keep_monthly.to_string()]); }
+            let out = cmd.args(&args).output().await.map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    "proxmox-backup-client not installed on host".to_string()
+                } else {
+                    format!("proxmox-backup-client prune failed: {e}")
+                }
+            })?;
+            if !out.status.success() {
+                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+            }
+            Ok(format!("PBS prune completed on {}", job.repository))
+        }
+        "verify" | "gc" | "sync" => {
+            let base = if host.contains(':') { format!("https://{host}") } else { format!("https://{host}:8007") };
+            let ep = match job.kind.as_str() {
+                "gc" => format!("{base}/api2/json/admin/datastore/{store}/gc"),
+                "verify" => format!("{base}/api2/json/admin/datastore/{store}/verify"),
+                _ => format!("{base}/api2/json/admin/datastore/{store}/sync"),
+            };
+            let token_id = if !cfg.access_key.trim().is_empty() { cfg.access_key.trim() } else { user.as_str() };
+            let secret = cfg.secret_key.trim();
+            if token_id.is_empty() || secret.is_empty() || !token_id.contains('!') {
+                return Err("Set PBS API token ID (user@pbs!token) in Access Key and secret in Secret Key under Remote Backup Target".into());
+            }
+            let auth_hdr = format!("Authorization: PBSAPIToken={token_id}:{secret}");
+            let mut body_json = serde_json::json!({});
+            if job.kind == "verify" && !job.namespace.is_empty() {
+                body_json["ns"] = serde_json::json!(job.namespace);
+            }
+            if job.kind == "sync" {
+                if job.source_repo.is_empty() {
+                    return Err("PBS sync job requires source_repo (remote id or local storage)".into());
+                }
+                body_json["remote"] = serde_json::json!(job.source_repo);
+                body_json["remote-store"] = serde_json::json!(store);
+                if !job.namespace.is_empty() {
+                    body_json["ns"] = serde_json::json!(job.namespace);
+                }
+            }
+            let payload = body_json.to_string();
+            // shortcut: uses curl -k because homelab PBS uses self-signed TLS; add CA pinning field when cert store UI lands
+            let out = tokio::process::Command::new("curl")
+                .args(["-fsS", "-k", "--max-time", "30", "-X", "POST", "-H", "Content-Type: application/json", "-H", "@-", "-d", &payload, &ep])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn();
+            let mut child = out.map_err(|e| format!("curl failed to spawn: {e}"))?;
+            if let Some(mut stdin) = child.stdin.take() {
+                use tokio::io::AsyncWriteExt;
+                let _ = stdin.write_all(format!("{auth_hdr}\n").as_bytes()).await;
+            }
+            let res = child.wait_with_output().await.map_err(|e| format!("PBS API call failed: {e}"))?;
+            if !res.status.success() {
+                return Err(String::from_utf8_lossy(&res.stderr).trim().to_string());
+            }
+            Ok(format!("PBS {} triggered on {host}:{store}", job.kind))
+        }
+        _ => Err("Unsupported PBS job kind".into()),
+    }
+}
+
+pub async fn run_pbs_job_now(id: u64) -> Result<String, String> {
+    let job = list_pbs_jobs().into_iter().find(|j| j.id == id).ok_or_else(|| format!("PBS job {id} not found"))?;
+    let res = execute_pbs_job(&job).await;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let mut jobs = list_pbs_jobs();
+    if let Some(j) = jobs.iter_mut().find(|j| j.id == id) {
+        j.last_run = now;
+        match &res {
+            Ok(msg) => { j.last_status = "ok".into(); j.last_message = msg.clone(); }
+            Err(err) => { j.last_status = "error".into(); j.last_message = err.clone(); }
+        }
+        let _ = save_pbs_jobs(&jobs);
+    }
+    res
+}
+
+pub async fn run_due_pbs_jobs() {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    for job in list_pbs_jobs() {
+        if !job.enabled { continue; }
+        let due = job.last_run == 0 || now.saturating_sub(job.last_run) >= job.interval_hours.max(1) * 3600;
+        if due {
+            let _ = run_pbs_job_now(job.id).await;
+        }
+    }
+}
+
 /// File-Level Restore: list files inside a .tar.zst / .tar.gz backup archive (up to 500 entries).
 pub async fn list_backup_files(storage: Option<&str>, name: &str) -> Result<Vec<String>, String> {
     let clean = sanitize_filename(name)?;
@@ -2909,6 +3167,36 @@ mod tests {
         assert!(!schedule_is_due(day0 + 86400 + 7200, day0 + 7205, 168, "02:00"));
         assert!(schedule_is_due(day0 + 7 * 86400 + 7200, day0 + 7205, 168, "02:00"));
         assert!(schedule_is_due(day0 + 6 * 3600, day0, 6, "02:00"));
+    }
+
+    #[test]
+    fn parses_pbs_repo_and_validates_jobs() {
+        assert_eq!(
+            parse_pbs_repo("backup@pbs!cero@10.0.0.5:datastore1"),
+            Some(("backup@pbs!cero".into(), "10.0.0.5".into(), "datastore1".into()))
+        );
+        assert_eq!(
+            parse_pbs_repo("https://pbs.lan:8007/main"),
+            Some(("".into(), "pbs.lan:8007".into(), "main".into()))
+        );
+        assert!(parse_pbs_repo("--evil@host:ds").is_none());
+        assert!(parse_pbs_repo("host:../escape").is_none());
+        let bad_kind = AddPbsJobRequest {
+            kind: "shell".into(), repository: Some("a@b:c".into()), namespace: None, source_repo: None,
+            keep_last: None, keep_daily: None, keep_weekly: None, keep_monthly: None, interval_hours: None, enabled: None,
+        };
+        assert!(validate_pbs_job_req(&bad_kind).is_err());
+        let bad_ns = AddPbsJobRequest {
+            kind: "verify".into(), repository: Some("a@b:c".into()), namespace: Some("--flag".into()), source_repo: None,
+            keep_last: None, keep_daily: None, keep_weekly: None, keep_monthly: None, interval_hours: Some(12), enabled: Some(true),
+        };
+        assert!(validate_pbs_job_req(&bad_ns).is_err());
+        let ok = AddPbsJobRequest {
+            kind: "gc".into(), repository: Some("user@pbs@10.0.0.2:ds".into()), namespace: Some("prod".into()), source_repo: None,
+            keep_last: Some(5), keep_daily: Some(7), keep_weekly: None, keep_monthly: None, interval_hours: Some(0), enabled: Some(true),
+        };
+        let j = validate_pbs_job_req(&ok).unwrap();
+        assert_eq!(j.interval_hours, 1);
     }
 
     #[test]

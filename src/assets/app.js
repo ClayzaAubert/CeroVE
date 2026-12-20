@@ -202,6 +202,7 @@ async function refreshAll(silent = false) {
     if (sc === "datacenter" && tb === "backup") {
       lazy.push(api("/schedules").then((r) => { state.schedules = r.data || []; }).catch(() => {}));
       lazy.push(api("/backups/remote-config").then((r) => { state.remoteBackup = r.data || {}; }).catch(() => {}));
+      lazy.push(api("/backups/pbs-jobs").then((r) => { state.pbsJobs = r.data || []; }).catch(() => {}));
       lazy.push(api("/resource-pools").then((r) => { state.rpools = r.data || []; }).catch(() => {}));
     }
     if ((sc === "datacenter" || sc === "node" || sc === "vm" || sc === "ct") && tb === "replication") lazy.push(api("/replication").then((r) => { state.replications = r.data || []; }).catch(() => {}));
@@ -229,6 +230,7 @@ async function refreshAll(silent = false) {
       lazy.push(api("/storage/zfs").then((r) => { state.zfsPools = r.data || []; state.zfsSnaps = r.snapshots || []; }).catch(() => {}));
       lazy.push(api("/storage/lvmthin").then((r) => { state.lvmThin = r.data || []; }).catch(() => {}));
       lazy.push(api("/storage/iscsi").then((r) => { state.iscsi = r.data || []; }).catch(() => {}));
+      lazy.push(api("/esxi/sources").then((r) => { state.esxiSources = r.data || []; }).catch(() => {}));
     }
     if (sc === "datacenter" && tb === "acme") {
       lazy.push(api("/acme").then((r) => { state.acme = r.data || state.acme; }).catch(() => {}));

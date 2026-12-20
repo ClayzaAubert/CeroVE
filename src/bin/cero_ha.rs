@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use cero_core::backup::run_due_schedules;
+use cero_core::backup::{run_due_pbs_jobs, run_due_schedules};
 use cero_core::cluster::{load_cluster, run_ha_watchdog, sync_cluster_configs};
 use cero_core::sdn::run_due_replications;
 
@@ -15,6 +15,7 @@ async fn main() {
         loop {
             interval.tick().await;
             run_due_schedules().await;
+            run_due_pbs_jobs().await;
             run_due_replications().await;
             if let Some(cl) = load_cluster() {
                 if cl.nodes.len() > 1 {

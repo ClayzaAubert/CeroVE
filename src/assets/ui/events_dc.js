@@ -416,6 +416,71 @@ export async function handleDcClick(e, ctx) {
       } catch (err) { state.error = err.message; renderMain(); }
       return true;
     }
+    const pbsRun = e.target.closest("[data-pbs-job-run]");
+    if (pbsRun) {
+      const id = pbsRun.dataset.pbsJobRun;
+      try {
+        const r = await api(`/backups/pbs-jobs/${encodeURIComponent(id)}/run`, "POST", {});
+        flash(r.message || `PBS job ${id} triggered.`);
+        await refreshAll();
+      } catch (err) { state.error = err.message; await refreshAll(); }
+      return true;
+    }
+    const pbsDel = e.target.closest("[data-pbs-job-del]");
+    if (pbsDel) {
+      const id = pbsDel.dataset.pbsJobDel;
+      if (!(await uiConfirm("Delete PBS Job", `Delete PBS job #${id}?`))) return true;
+      try {
+        await api(`/backups/pbs-jobs/${encodeURIComponent(id)}`, "DELETE");
+        flash(`PBS job #${id} deleted.`);
+        await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return true;
+    }
+    const esxiBrowse = e.target.closest("[data-esxi-browse]");
+    if (esxiBrowse) {
+      const name = esxiBrowse.dataset.esxiBrowse;
+      try {
+        const r = await api(`/esxi/sources/${encodeURIComponent(name)}/vms`);
+        state.esxiSelectedSource = name;
+        state.esxiVms = r.data || [];
+        renderMain();
+      } catch (err) { state.error = err.message; state.esxiVms = null; renderMain(); }
+      return true;
+    }
+    const esxiDel = e.target.closest("[data-esxi-del]");
+    if (esxiDel) {
+      const name = esxiDel.dataset.esxiDel;
+      if (!(await uiConfirm("Delete ESXi Source", `Delete ESXi source '${name}'?`))) return true;
+      try {
+        await api(`/esxi/sources/${encodeURIComponent(name)}`, "DELETE");
+        if (state.esxiSelectedSource === name) { state.esxiSelectedSource = ""; state.esxiVms = null; }
+        flash(`ESXi source '${name}' deleted.`);
+        await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return true;
+    }
+    const esxiImp = e.target.closest("[data-esxi-import-idx]");
+    if (esxiImp) {
+      const vm = (state.esxiVms || [])[Number(esxiImp.dataset.esxiImportIdx)];
+      if (!vm || !state.esxiSelectedSource) return true;
+      const storage = await uiPrompt("Import ESXi VM", `Target storage pool for '${vm.name}':`, "local");
+      if (storage === null) return true;
+      try {
+        flash(`Importing ESXi VM '${vm.name}' (qemu-img convert)...`);
+        const r = await api(`/esxi/sources/${encodeURIComponent(state.esxiSelectedSource)}/import`, "POST", {
+          vmx_path: vm.vmx_path,
+          disk_path: vm.disks?.[0] || null,
+          name: vm.name,
+          storage: storage.trim() || "local",
+          cores: vm.vcpus,
+          memory_mb: vm.memory_mb,
+        });
+        flash(`Imported ESXi VM '${vm.name}' as VM ${r.vmid}.`);
+        await refreshAll();
+      } catch (err) { await uiAlert("ESXi Import Failed", err.message); }
+      return true;
+    }
     if (e.target.id === "corosync-conf-btn") {
       try {
         const r = await api("/cluster/corosync-conf");
@@ -1231,6 +1296,47 @@ export async function handleDcSubmit(e, formId, ctx) {
       if (errs.length) state.error = `Bulk ${act}: ${ok} ok, ${errs.length} failed (${errs.join("; ")})`;
       flash(`Bulk ${act} finished: ${ok} ok${errs.length ? `, ${errs.length} failed` : ""}.`);
       await refreshAll();
+      return true;
+    }
+    if (formId === "pbs-job-form") {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      try {
+        await api("/backups/pbs-jobs", "POST", {
+          kind: String(fd.get("kind") || "verify"),
+          repository: String(fd.get("repository") || "").trim() || null,
+          namespace: String(fd.get("namespace") || "").trim() || null,
+          source_repo: String(fd.get("source_repo") || "").trim() || null,
+          interval_hours: Number(fd.get("interval_hours") || 24),
+          keep_last: Number(fd.get("keep_last") || 5),
+          keep_daily: Number(fd.get("keep_daily") || 0),
+          keep_weekly: Number(fd.get("keep_weekly") || 0),
+          keep_monthly: Number(fd.get("keep_monthly") || 0),
+          enabled: fd.get("enabled") === "1",
+        });
+        e.target.closest("dialog")?.close();
+        flash("PBS job created.");
+        await refreshAll();
+      } catch (err) { await uiAlert("Add PBS Job Failed", err.message); }
+      return true;
+    }
+    if (formId === "esxi-src-form") {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      try {
+        await api("/esxi/sources", "POST", {
+          name: String(fd.get("name") || "").trim(),
+          host: String(fd.get("host") || "").trim(),
+          port: Number(fd.get("port") || 443),
+          username: String(fd.get("username") || "").trim(),
+          password: String(fd.get("password") || ""),
+          datastore_path: String(fd.get("datastore_path") || "").trim(),
+          insecure_tls: fd.get("insecure_tls") === "1",
+        });
+        e.target.closest("dialog")?.close();
+        flash("ESXi source saved.");
+        await refreshAll();
+      } catch (err) { await uiAlert("Save ESXi Source Failed", err.message); }
       return true;
     }
     if (formId === "edit-pool-form") {

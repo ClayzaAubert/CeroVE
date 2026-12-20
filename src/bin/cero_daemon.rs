@@ -37,10 +37,12 @@ use cero_core::auth::{
     UpsertResourcePoolRequest,
 };
 use cero_core::backup::{
-    add_schedule, backups_dir_for, create_ct_backup_opts, create_vm_backup_opts, delete_backup_in,
-    delete_schedule, encrypt_backup_in, extract_backup_file, get_remote_backup_config,
-    inspect_backup_config, list_backup_files, list_backups_in, list_pbs_snapshots, list_schedules, prune_backups_in,
-    restore_backup_opts_ext, run_schedule_now, save_remote_backup_config,
+    add_pbs_job, add_schedule, backups_dir_for, create_ct_backup_opts, create_vm_backup_opts,
+    delete_backup_in, delete_pbs_job, delete_schedule, encrypt_backup_in, extract_backup_file,
+    get_remote_backup_config, inspect_backup_config, list_backup_files, list_backups_in,
+    list_pbs_jobs, list_pbs_snapshots, list_schedules, prune_backups_in,
+    restore_backup_opts_ext, run_pbs_job_now, run_schedule_now, save_remote_backup_config,
+    AddPbsJobRequest,
     set_backup_protection_in, sync_backup_to_remote, verify_backup_in, AddScheduleRequest, RemoteBackupConfig,
     RestoreOptions,
 };
@@ -53,6 +55,10 @@ use cero_core::cluster::{
     sync_cluster_configs, upsert_ha_affinity, upsert_ha_group, upsert_ha_resource,
     ClusterPeerOverview, CreateClusterRequest, HaWatchdogConfig, JoinNodeRequest,
     UpsertHaAffinityRequest, UpsertHaGroupRequest, UpsertHaRequest,
+};
+use cero_core::esxi::{
+    delete_esxi_source, import_esxi_vm, list_esxi_sources, list_esxi_vms, upsert_esxi_source,
+    ImportEsxiVmRequest, UpsertEsxiSourceRequest,
 };
 use cero_core::enterprise::{
     add_realm, bootstrap_ceph_mon, ceph_crush_and_logs, ceph_status, create_ceph_osd, create_ceph_pool, create_cephfs,
@@ -733,6 +739,13 @@ async fn main() {
         .route("/api/v1/backups/verify", post(api_verify_backup))
         .route("/api/v1/backups/prune", post(api_prune_backups))
         .route("/api/v1/backups/pbs-snapshots", get(api_pbs_snapshots))
+        .route("/api/v1/backups/pbs-jobs", get(api_list_pbs_jobs).post(api_add_pbs_job))
+        .route("/api/v1/backups/pbs-jobs/{id}", delete(api_delete_pbs_job))
+        .route("/api/v1/backups/pbs-jobs/{id}/run", post(api_run_pbs_job))
+        .route("/api/v1/esxi/sources", get(api_list_esxi_sources).post(api_upsert_esxi_source))
+        .route("/api/v1/esxi/sources/{name}", delete(api_delete_esxi_source))
+        .route("/api/v1/esxi/sources/{name}/vms", get(api_list_esxi_vms))
+        .route("/api/v1/esxi/sources/{name}/import", post(api_import_esxi_vm))
         .route("/api/v1/backups/upload", post(api_upload_backup).layer(DefaultBodyLimit::disable()))
         .route("/api/v1/backups/{name}", delete(api_delete_backup))
         .route("/api/v1/backups/{name}/restore", post(api_restore_backup))
@@ -4985,6 +4998,101 @@ async fn api_sdn_frr(State(state): State<AppState>, headers: HeaderMap) -> impl 
 async fn api_pbs_snapshots(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
     Json(json!({ "data": list_pbs_snapshots().await })).into_response()
+}
+
+async fn api_list_pbs_jobs(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": list_pbs_jobs() })).into_response()
+}
+
+async fn api_add_pbs_job(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<AddPbsJobRequest>) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    match add_pbs_job(req) {
+        Ok(j) => {
+            record_audit(&info.username, "pbs-job-add", &format!("pbs-job-{}", j.id), true, &format!("kind={} repo={}", j.kind, j.repository));
+            (StatusCode::CREATED, Json(json!({ "ok": true, "data": j }))).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_delete_pbs_job(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<u64>) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    match delete_pbs_job(id) {
+        Ok(()) => {
+            record_audit(&info.username, "pbs-job-del", &format!("pbs-job-{id}"), true, "");
+            Json(json!({ "ok": true })).into_response()
+        }
+        Err(e) => (StatusCode::NOT_FOUND, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_run_pbs_job(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<u64>) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = run_pbs_job_now(id).await;
+    state.tasks.record_instant("pbs-job-run", &format!("pbs-job-{id}"), &res.as_ref().map(|_| ()).map_err(|e| e.clone())).await;
+    match res {
+        Ok(msg) => {
+            record_audit(&info.username, "pbs-job-run", &format!("pbs-job-{id}"), true, &msg);
+            Json(json!({ "ok": true, "message": msg })).into_response()
+        }
+        Err(e) => {
+            record_audit(&info.username, "pbs-job-run", &format!("pbs-job-{id}"), false, &e);
+            (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response()
+        }
+    }
+}
+
+async fn api_list_esxi_sources(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": list_esxi_sources() })).into_response()
+}
+
+async fn api_upsert_esxi_source(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<UpsertEsxiSourceRequest>) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    match upsert_esxi_source(req) {
+        Ok(s) => {
+            record_audit(&info.username, "esxi-source-save", &s.name, true, &format!("host={}", s.host));
+            Json(json!({ "ok": true, "data": s })).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_delete_esxi_source(State(state): State<AppState>, headers: HeaderMap, Path(name): Path<String>) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    match delete_esxi_source(&name) {
+        Ok(()) => {
+            record_audit(&info.username, "esxi-source-del", &name, true, "");
+            Json(json!({ "ok": true })).into_response()
+        }
+        Err(e) => (StatusCode::NOT_FOUND, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_list_esxi_vms(State(state): State<AppState>, headers: HeaderMap, Path(name): Path<String>) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match list_esxi_vms(&name).await {
+        Ok(vms) => Json(json!({ "data": vms })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_import_esxi_vm(State(state): State<AppState>, headers: HeaderMap, Path(name): Path<String>, Json(req): Json<ImportEsxiVmRequest>) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let target_label = format!("esxi:{name}");
+    let res = import_esxi_vm(&name, req).await;
+    state.tasks.record_instant("esxi-import", &target_label, &res.as_ref().map(|_| ()).map_err(|e| e.clone())).await;
+    match res {
+        Ok(vmid) => {
+            record_audit(&info.username, "esxi-import", &format!("vm-{vmid}"), true, &format!("source={name}"));
+            (StatusCode::CREATED, Json(json!({ "ok": true, "vmid": vmid }))).into_response()
+        }
+        Err(e) => {
+            record_audit(&info.username, "esxi-import", &target_label, false, &e);
+            (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response()
+        }
+    }
 }
 
 async fn api_corosync_conf(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {

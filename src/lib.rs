@@ -2,6 +2,7 @@ pub mod auth;
 pub mod backup;
 pub mod cluster;
 pub mod enterprise;
+pub mod esxi;
 pub mod firewall;
 pub mod kvm;
 pub mod lxc;

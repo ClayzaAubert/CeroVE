@@ -158,6 +158,10 @@ export const state = {
   cephSubTab: "status",
   pbsSnapshots: null,
   pbsFilterNs: "",
+  pbsJobs: [],
+  esxiSources: [],
+  esxiSelectedSource: "",
+  esxiVms: null,
   frrConfig: null,
   cephDiag: null,
   hiddenCols: {},
@@ -754,6 +758,10 @@ const I18N_ID = {
   "User name": "Nama pengguna",
   "Save User name": "Simpan nama pengguna",
   "Cero VE Login": "Login Cero VE",
+  "Add PBS Job": "Tambah Job PBS",
+  "Add ESXi Source": "Tambah Sumber ESXi",
+  "Browse VMs": "Lihat VM",
+  "Import VM": "Impor VM",
 };
 
 export function applyDomI18n(root = document) {
