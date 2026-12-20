@@ -138,6 +138,8 @@ export const state = {
   localnetSubTab: "content",
   uiLang: "en",
   loginOpenId: false,
+  tfaPending: null,
+  tfaActiveTab: "totp",
   prefConsole: "novnc",
   notesPreview: true,
   lastCreatedToken: "",
@@ -228,11 +230,17 @@ export function applyUiLang(lang) {
         "login-title": "Login Cero VE",
         "login-user-label": "Pengguna:",
         "login-pass-label": "Kata sandi:",
-        "login-totp-label": "Kode 2FA:",
         "login-realm-label": "Realm:",
         "login-lang-label": "Bahasa:",
         "login-save-label": "Simpan nama pengguna",
-        "webauthn-login-btn": "Kunci Keamanan",
+        "tfa-title": "Faktor login kedua diperlukan",
+        "tfa-tab-totp": "Aplikasi TOTP",
+        "tfa-tab-recovery": "Kunci Pemulihan",
+        "tfa-wa-hint": "Masukkan perangkat autentikasi Anda dan tekan tombolnya",
+        "tfa-wa-waiting": "Menunggu faktor kedua...",
+        "tfa-totp-label": "Masukkan kode verifikasi TOTP Anda",
+        "tfa-recovery-label": "Masukkan salah satu kunci pemulihan sekali pakai Anda",
+        "tfa-cancel-btn": "Batal",
       }
     : {
         "open-vm-modal-btn": "Create VM",
@@ -247,11 +255,17 @@ export function applyUiLang(lang) {
         "login-title": "Cero VE Login",
         "login-user-label": "User name:",
         "login-pass-label": "Password:",
-        "login-totp-label": "2FA Code:",
         "login-realm-label": "Realm:",
         "login-lang-label": "Language:",
         "login-save-label": "Save User name",
-        "webauthn-login-btn": "Security Key",
+        "tfa-title": "Second login factor required",
+        "tfa-tab-totp": "TOTP App",
+        "tfa-tab-recovery": "Recovery Key",
+        "tfa-wa-hint": "Please insert your authentication device and press its button",
+        "tfa-wa-waiting": "Waiting for second factor...",
+        "tfa-totp-label": "Please enter your TOTP verification code",
+        "tfa-recovery-label": "Please enter one of your single-use recovery keys",
+        "tfa-cancel-btn": "Cancel",
       };
   for (const [id, txt] of Object.entries(map)) {
     const el = document.getElementById(id);
@@ -267,8 +281,8 @@ export function applyUiLang(lang) {
   }
   const pamOpt = document.querySelector('#login-realm option[value="pam"]');
   if (pamOpt) pamOpt.textContent = isId ? "Autentikasi standar Linux PAM" : "Linux PAM standard authentication";
-  const totpInput = document.getElementById("login-totp");
-  if (totpInput) totpInput.placeholder = isId ? "6 digit TOTP atau kode pemulihan" : "6-digit TOTP or recovery code";
+  const totpInput = document.getElementById("tfa-totp-input");
+  if (totpInput) totpInput.placeholder = isId ? "Kode 6 digit" : "6-digit code";
   const srch = document.getElementById("tree-search");
   if (srch) srch.placeholder = isId ? "Cari VM, CT, ID, tag, atau node..." : "Search VM, CT, ID, tag, or node...";
   const tvOpts = isId
@@ -1206,7 +1220,7 @@ export async function api(path, method = "GET", body = null) {
   }
   const json = await res.json().catch(() => ({}));
   if (res.status === 401) {
-    if (path !== "/auth/login") {
+    if (path !== "/auth/login" && path !== "/auth/tfa" && path !== "/auth/tfa/webauthn-start") {
       if (reqEpoch === authEpoch) {
         state.authChecked = true;
         state.authed = false;
@@ -1216,9 +1230,7 @@ export async function api(path, method = "GET", body = null) {
       }
       throw new Error("AUTH_REQUIRED");
     }
-    const err = new Error(json.error || "Invalid credentials");
-    if (json.totp_required) err.totpRequired = true;
-    throw err;
+    throw new Error(json.error || "Invalid credentials");
   }
   if (!res.ok) throw new Error(json.error || `HTTP ${res.status}`);
   return json;

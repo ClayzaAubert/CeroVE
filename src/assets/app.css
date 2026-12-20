@@ -118,7 +118,18 @@ input[aria-invalid="true"], select[aria-invalid="true"], .login-row input[aria-i
 }
 .login-footer-right { display: flex; align-items: center; gap: 12px; margin-left: auto; }
 .login-save-row { margin: 0; gap: 6px; font-size: 0.82rem; color: var(--text); }
-#webauthn-login-btn { margin-right: auto; }
+.tfa-screen { position: fixed; inset: 0; z-index: 220; display: grid; place-items: center; padding: 20px; overflow-y: auto; overscroll-behavior: contain; background: rgba(9, 13, 22, 0.42); }
+.tfa-card { width: 100%; max-width: 512px; margin: auto; background: var(--surface); border: 1px solid var(--border-control); border-radius: 4px; overflow: hidden; box-shadow: 0 14px 40px rgba(0, 0, 0, 0.38); }
+.tfa-tabs { display: flex; border-bottom: 1px solid var(--border); background: var(--surface-alt); padding: 0 8px; gap: 2px; }
+.tfa-tab { background: none; border: none; border-bottom: 2px solid transparent; padding: 8px 12px; font-size: 0.82rem; font-weight: 500; color: var(--text-muted); }
+.tfa-tab[aria-selected="true"] { color: var(--text); border-bottom-color: var(--accent); font-weight: 600; }
+.tfa-tab:disabled { opacity: 0.4; cursor: not-allowed; }
+.tfa-body { display: flex; flex-direction: column; gap: 10px; padding: 14px 16px 0; }
+.tfa-hint { margin: 0; font-size: 0.84rem; color: var(--text); }
+.tfa-field-label { display: block; font-size: 0.82rem; font-weight: 500; color: var(--text); margin-bottom: 6px; }
+.tfa-body input { width: 100%; min-height: 32px; padding: 4px 8px; border: 1px solid var(--border-control); border-radius: 3px; background: var(--bg); }
+.tfa-body .error-inline { margin: 0; }
+.tfa-footer { display: flex; align-items: center; justify-content: flex-end; gap: 8px; margin: 4px -16px 0; padding: 8px 14px; background: var(--surface-alt); border-top: 1px solid var(--border); }
 
 /* 1:1 Proxmox 3-Pane Shell with Drag-Resizable Splitters */
 .pve-shell {
@@ -565,7 +576,7 @@ tr[data-task-view]:hover td { background: var(--surface-alt); }
 @media (max-width: 480px) {
   .login-row { grid-template-columns: 1fr; gap: 4px; }
   .login-row label { text-align: left; }
-  .login-row input, .login-row select, .login-save-row, #login-submit-btn, #webauthn-login-btn { min-height: 44px; }
+  .login-row input, .login-row select, .login-save-row, #login-submit-btn, .tfa-tab, .tfa-body input, #tfa-cancel-btn, #tfa-submit-btn { min-height: 44px; }
   .login-footer { flex-wrap: wrap; }
   .auto-tbl-filter, #pbs-ns-filter { width: 100%; min-width: 0; min-height: 40px; flex: 1 1 140px; }
   .pve-topbar .action-row { flex-wrap: wrap; gap: 4px; }

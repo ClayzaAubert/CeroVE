@@ -396,7 +396,6 @@ function syncLoginRealmUi() {
   if (saveWrap) saveWrap.hidden = isOidc;
   if (userIn) userIn.disabled = isOidc;
   if (passIn) passIn.disabled = isOidc;
-  if (isOidc && $("#login-totp-group")) $("#login-totp-group").hidden = true;
   const submit = $("#login-submit-btn");
   if (submit && submit.getAttribute("aria-busy") !== "true") {
     submit.textContent = isOidc
@@ -407,7 +406,6 @@ function syncLoginRealmUi() {
 
 function setLoginBusy(busy) {
   const submit = $("#login-submit-btn");
-  const waBtn = $("#webauthn-login-btn");
   if (submit) {
     submit.disabled = busy;
     submit.setAttribute("aria-busy", busy ? "true" : "false");
@@ -417,11 +415,10 @@ function setLoginBusy(busy) {
           ? (state.uiLang === "id" ? "Login (pengalihan OpenID)" : "Login (OpenID redirect)")
           : "Login");
   }
-  if (waBtn) waBtn.disabled = busy;
 }
 
 function clearLoginInvalid() {
-  ["#login-user", "#login-pass", "#login-totp"].forEach((s) => $(s)?.removeAttribute("aria-invalid"));
+  ["#login-user", "#login-pass"].forEach((s) => $(s)?.removeAttribute("aria-invalid"));
 }
 
 function showLoginError(msg, markInvalid = false) {
@@ -437,10 +434,144 @@ function showLoginError(msg, markInvalid = false) {
       const el = $(s);
       if (el && !el.disabled) el.setAttribute("aria-invalid", "true");
     });
-    if ($("#login-totp-group") && !$("#login-totp-group").hidden) {
-      $("#login-totp")?.setAttribute("aria-invalid", "true");
+  }
+}
+
+function syncTfaSubmitLabel() {
+  const btn = $("#tfa-submit-btn");
+  if (!btn || btn.getAttribute("aria-busy") === "true") return;
+  const isId = state.uiLang === "id";
+  btn.textContent = state.tfaActiveTab === "webauthn"
+    ? (isId ? "Mulai tantangan WebAuthn" : "Start WebAuthn challenge")
+    : (isId ? "Konfirmasi Faktor Kedua" : "Confirm Second Factor");
+}
+
+function selectTfaTab(tab, autoRun = false) {
+  state.tfaActiveTab = tab;
+  try { localStorage.setItem("cero-tfa-last-tab", tab); } catch {}
+  ["webauthn", "totp", "recovery"].forEach((k) => {
+    const btn = $(`#tfa-tab-${k}`);
+    const panel = $(`#tfa-panel-${k}`);
+    if (btn) btn.setAttribute("aria-selected", k === tab ? "true" : "false");
+    if (panel) panel.hidden = k !== tab;
+  });
+  const errEl = $("#tfa-error");
+  if (errEl) errEl.hidden = true;
+  ["#tfa-totp-input", "#tfa-recovery-input"].forEach((s) => $(s)?.removeAttribute("aria-invalid"));
+  syncTfaSubmitLabel();
+  if (tab === "totp") $("#tfa-totp-input")?.focus();
+  else if (tab === "recovery") $("#tfa-recovery-input")?.focus();
+  else if (tab === "webauthn" && autoRun) runTfaWebauthn();
+}
+
+function closeTfaModal(refocusLogin = true) {
+  state.tfaPending = null;
+  const scr = $("#tfa-screen");
+  if (scr) scr.hidden = true;
+  const waWait = $("#tfa-wa-waiting");
+  if (waWait) waWait.hidden = true;
+  const errEl = $("#tfa-error");
+  if (errEl) errEl.hidden = true;
+  if ($("#tfa-totp-input")) $("#tfa-totp-input").value = "";
+  if ($("#tfa-recovery-input")) $("#tfa-recovery-input").value = "";
+  if (refocusLogin) $("#login-pass")?.focus();
+}
+
+async function finishTfaLogin(res) {
+  const uname = res.username || state.tfaPending?.username || "root";
+  if ($("#login-save-user")?.checked) localStorage.setItem("cero-saved-user", uname);
+  else localStorage.removeItem("cero-saved-user");
+  closeTfaModal(false);
+  if ($("#login-pass")) $("#login-pass").value = "";
+  bumpAuthEpoch();
+  state.refreshing = false;
+  state.authChecked = true;
+  if (res.username) state.currentUser = res.username;
+  if (res.role) state.currentRole = res.role;
+  state.authed = true;
+  renderAuth();
+  await refreshAll();
+  maybeEnterPopoutMode();
+}
+
+async function runTfaWebauthn() {
+  const pending = state.tfaPending;
+  const errEl = $("#tfa-error");
+  const waWait = $("#tfa-wa-waiting");
+  const submit = $("#tfa-submit-btn");
+  if (!pending) return;
+  if (!window.PublicKeyCredential || !navigator.credentials?.get) {
+    if (errEl) {
+      errEl.textContent = state.uiLang === "id"
+        ? "WebAuthn memerlukan HTTPS (atau localhost) pada browser yang didukung."
+        : "WebAuthn requires HTTPS (or localhost) in a supported browser.";
+      errEl.hidden = false;
+    }
+    return;
+  }
+  try {
+    if (errEl) errEl.hidden = true;
+    if (waWait) waWait.hidden = false;
+    if (submit) { submit.disabled = true; submit.setAttribute("aria-busy", "true"); }
+    let opt = pending.webauthn;
+    if (!opt || opt.used) {
+      const start = await api("/auth/tfa/webauthn-start", "POST", { tfa_ticket: pending.tfa_ticket });
+      opt = start.data;
+    }
+    pending.webauthn = { ...opt, used: true };
+    const assertion = await navigator.credentials.get({
+      publicKey: {
+        challenge: b64uToBytes(opt.challenge),
+        rpId: opt.rpId,
+        allowCredentials: (opt.allowCredentials || []).map((c) => ({ type: "public-key", id: b64uToBytes(c.id) })),
+        timeout: opt.timeout || 60000,
+      },
+    });
+    const res = await api("/auth/tfa", "POST", {
+      tfa_ticket: pending.tfa_ticket,
+      method: "webauthn",
+      challenge: opt.challenge,
+      id: bytesToB64u(assertion.rawId),
+      clientDataJSON: bytesToB64u(assertion.response.clientDataJSON),
+      authenticatorData: bytesToB64u(assertion.response.authenticatorData),
+      signature: bytesToB64u(assertion.response.signature),
+    });
+    await finishTfaLogin(res);
+  } catch (err) {
+    if (errEl) { errEl.textContent = err.message || "WebAuthn verification failed."; errEl.hidden = false; }
+  } finally {
+    if (waWait) waWait.hidden = true;
+    if (submit) { submit.disabled = false; submit.setAttribute("aria-busy", "false"); syncTfaSubmitLabel(); }
+  }
+}
+
+function openTfaModal(res) {
+  const ch = res.challenge || {};
+  const hasWa = Boolean(ch.webauthn);
+  const hasTotp = Boolean(ch.totp);
+  const recCount = typeof ch.recovery === "number" ? ch.recovery : null;
+  const hasRec = recCount !== null && recCount > 0;
+  state.tfaPending = { tfa_ticket: res.tfa_ticket, username: res.username, webauthn: ch.webauthn || null, hasWa, hasTotp, hasRec };
+  if ($("#tfa-tab-webauthn")) $("#tfa-tab-webauthn").disabled = !hasWa;
+  if ($("#tfa-tab-totp")) $("#tfa-tab-totp").disabled = !hasTotp;
+  if ($("#tfa-tab-recovery")) $("#tfa-tab-recovery").disabled = !hasRec;
+  const recInfo = $("#tfa-recovery-info");
+  if (recInfo) {
+    if (recCount !== null && recCount <= 3) {
+      recInfo.textContent = state.uiLang === "id"
+        ? `Tersisa ${recCount} kunci pemulihan. Buat ulang setelah login.`
+        : `${recCount} recovery key(s) remaining. Generate a new set after login.`;
+      recInfo.hidden = false;
+    } else {
+      recInfo.hidden = true;
     }
   }
+  const scr = $("#tfa-screen");
+  if (scr) scr.hidden = false;
+  const savedTab = (() => { try { return localStorage.getItem("cero-tfa-last-tab") || ""; } catch { return ""; } })();
+  const avail = { webauthn: hasWa, totp: hasTotp, recovery: hasRec };
+  const initial = avail[savedTab] ? savedTab : (hasWa ? "webauthn" : (hasTotp ? "totp" : "recovery"));
+  selectTfaTab(initial, true);
 }
 
 function renderAuth() {
@@ -623,8 +754,67 @@ async function openTaskViewer(taskId, taskNode = "") {
 function bindEvents() {
   $("#login-realm")?.addEventListener("change", syncLoginRealmUi);
   $("#login-lang")?.addEventListener("change", (e) => applyUiLang(e.target.value));
-  ["#login-user", "#login-pass", "#login-totp"].forEach((s) => {
+  ["#login-user", "#login-pass"].forEach((s) => {
     $(s)?.addEventListener("input", clearLoginInvalid);
+  });
+  ["#tfa-totp-input", "#tfa-recovery-input"].forEach((s) => {
+    $(s)?.addEventListener("input", () => $(s)?.removeAttribute("aria-invalid"));
+  });
+  ["webauthn", "totp", "recovery"].forEach((k) => {
+    $(`#tfa-tab-${k}`)?.addEventListener("click", () => {
+      if (!$(`#tfa-tab-${k}`)?.disabled) selectTfaTab(k, false);
+    });
+  });
+  $("#tfa-cancel-btn")?.addEventListener("click", () => closeTfaModal(true));
+  $("#tfa-screen")?.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") { e.preventDefault(); closeTfaModal(true); return; }
+    if (e.key !== "Tab") return;
+    const modal = $("#tfa-modal");
+    if (!modal) return;
+    const items = [...modal.querySelectorAll('button, input, select')]
+      .filter((el) => !el.disabled && !el.closest("[hidden]") && el.offsetParent !== null);
+    if (!items.length) return;
+    const first = items[0];
+    const last = items[items.length - 1];
+    if (e.shiftKey && (document.activeElement === first || !modal.contains(document.activeElement))) {
+      e.preventDefault(); last.focus();
+    } else if (!e.shiftKey && (document.activeElement === last || !modal.contains(document.activeElement))) {
+      e.preventDefault(); first.focus();
+    }
+  });
+  $("#tfa-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!state.tfaPending) return;
+    if (state.tfaActiveTab === "webauthn") {
+      await runTfaWebauthn();
+      return;
+    }
+    const inputEl = state.tfaActiveTab === "totp" ? $("#tfa-totp-input") : $("#tfa-recovery-input");
+    const code = (inputEl?.value || "").trim();
+    const errEl = $("#tfa-error");
+    if (!code) {
+      if (errEl) { errEl.textContent = state.uiLang === "id" ? "Kode verifikasi wajib diisi." : "Verification code is required."; errEl.hidden = false; }
+      inputEl?.setAttribute("aria-invalid", "true");
+      inputEl?.focus();
+      return;
+    }
+    const submit = $("#tfa-submit-btn");
+    if (errEl) errEl.hidden = true;
+    if (submit) { submit.disabled = true; submit.setAttribute("aria-busy", "true"); submit.textContent = state.uiLang === "id" ? "Mohon tunggu..." : "Please wait..."; }
+    try {
+      const res = await api("/auth/tfa", "POST", {
+        tfa_ticket: state.tfaPending.tfa_ticket,
+        method: state.tfaActiveTab,
+        code,
+      });
+      await finishTfaLogin(res);
+    } catch (err) {
+      if (errEl) { errEl.textContent = err.message || "Invalid verification code."; errEl.hidden = false; }
+      inputEl?.setAttribute("aria-invalid", "true");
+      inputEl?.focus();
+    } finally {
+      if (submit) { submit.disabled = false; submit.setAttribute("aria-busy", "false"); syncTfaSubmitLabel(); }
+    }
   });
   $("#login-user")?.addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !$("#login-pass")?.value) {
@@ -650,52 +840,6 @@ function bindEvents() {
     }
   });
 
-  $("#webauthn-login-btn")?.addEventListener("click", async () => {
-    const errEl = $("#login-error");
-    const uname = ($("#login-user")?.value || "root").trim();
-    if (!window.PublicKeyCredential || !navigator.credentials?.get) {
-      showLoginError(state.uiLang === "id"
-        ? "WebAuthn memerlukan HTTPS (atau localhost) pada browser yang didukung."
-        : "WebAuthn requires HTTPS (or localhost) in a supported browser.");
-      return;
-    }
-    try {
-      if (errEl) errEl.hidden = true;
-      clearLoginInvalid();
-      setLoginBusy(true);
-      const start = await api("/auth/webauthn/login/start", "POST", { username: uname });
-      const opt = start.data;
-      const assertion = await navigator.credentials.get({
-        publicKey: {
-          challenge: b64uToBytes(opt.challenge),
-          rpId: opt.rpId,
-          allowCredentials: (opt.allowCredentials || []).map((c) => ({ type: "public-key", id: b64uToBytes(c.id) })),
-          timeout: opt.timeout || 60000,
-        },
-      });
-      const finishRes = await api("/auth/webauthn/login/finish", "POST", {
-        challenge: opt.challenge,
-        id: bytesToB64u(assertion.rawId),
-        clientDataJSON: bytesToB64u(assertion.response.clientDataJSON),
-        authenticatorData: bytesToB64u(assertion.response.authenticatorData),
-        signature: bytesToB64u(assertion.response.signature),
-      });
-      bumpAuthEpoch();
-      state.refreshing = false;
-      state.authChecked = true;
-      if (finishRes.username) state.currentUser = finishRes.username;
-      if (finishRes.role) state.currentRole = finishRes.role;
-      state.authed = true;
-      renderAuth();
-      await refreshAll();
-      maybeEnterPopoutMode();
-    } catch (err) {
-      showLoginError(err.message || (state.uiLang === "id" ? "Login kunci keamanan gagal." : "Security key sign-in failed."));
-    } finally {
-      setLoginBusy(false);
-    }
-  });
-
   $("#login-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
@@ -714,14 +858,15 @@ function bindEvents() {
       const loginRes = await api("/auth/login", "POST", {
         username: uname,
         password: String(fd.get("password")),
-        totp_code: String(fd.get("totp_code") || ""),
         realm: realmVal,
       });
+      if (loginRes.tfa_required && loginRes.tfa_ticket) {
+        openTfaModal(loginRes);
+        return;
+      }
       if ($("#login-save-user")?.checked) localStorage.setItem("cero-saved-user", uname);
       else localStorage.removeItem("cero-saved-user");
-      $("#login-totp-group").hidden = true;
       $("#login-pass").value = "";
-      if ($("#login-totp")) $("#login-totp").value = "";
       bumpAuthEpoch();
       state.refreshing = false;
       state.authChecked = true;
@@ -732,10 +877,6 @@ function bindEvents() {
       await refreshAll();
       maybeEnterPopoutMode();
     } catch (err) {
-      if (err.totpRequired) {
-        $("#login-totp-group").hidden = false;
-        $("#login-totp")?.focus();
-      }
       showLoginError(err.message, true);
     } finally {
       setLoginBusy(false);
@@ -1659,8 +1800,6 @@ async function boot() {
       sel.innerHTML = `<option value="pam">${pamTxt}</option>` + realms.map((r) => `<option value="${r.kind === "oidc" ? `oidc:${esc(r.name)}` : esc(r.name)}">${esc(r.name)} (${esc((r.kind || "").toUpperCase())})</option>`).join("");
       syncLoginRealmUi();
     }
-    const waBtn = $("#webauthn-login-btn");
-    if (waBtn) waBtn.hidden = !j.webauthn_enabled;
   }).catch(() => {});
   await refreshAll();
   if (maybeEnterPopoutMode()) return;

@@ -1017,11 +1017,24 @@ struct OidcPending {
     nonce: String,
 }
 
+#[derive(Clone, Debug)]
+pub struct TfaPending {
+    pub username: String,
+    pub role: String,
+    pub realm: String,
+    pub is_external: bool,
+    pub has_totp: bool,
+    pub recovery_count: usize,
+    pub has_webauthn: bool,
+    pub created_at: u64,
+}
+
 #[derive(Clone)]
 pub struct AuthStore {
     sessions: Arc<RwLock<HashMap<String, SessionInfo>>>,
     oidc_states: Arc<RwLock<HashMap<String, OidcPending>>>,
     webauthn_challenges: Arc<RwLock<HashMap<String, (String, u64)>>>,
+    tfa_tickets: Arc<RwLock<HashMap<String, TfaPending>>>,
 }
 
 impl AuthStore {
@@ -1030,7 +1043,56 @@ impl AuthStore {
             sessions: Arc::new(RwLock::new(load_persisted_sessions())),
             oidc_states: Arc::new(RwLock::new(HashMap::new())),
             webauthn_challenges: Arc::new(RwLock::new(HashMap::new())),
+            tfa_tickets: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    pub async fn create_tfa_ticket(
+        &self,
+        username: &str,
+        role: &str,
+        realm: &str,
+        is_external: bool,
+        has_totp: bool,
+        recovery_count: usize,
+        has_webauthn: bool,
+    ) -> String {
+        let ticket = base64url_nopad(&random_bytes(32));
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let mut guard = self.tfa_tickets.write().await;
+        guard.retain(|_, v| now.saturating_sub(v.created_at) <= 300);
+        if guard.len() >= 512 {
+            if let Some(oldest) = guard.iter().min_by_key(|(_, v)| v.created_at).map(|(k, _)| k.clone()) {
+                guard.remove(&oldest);
+            }
+        }
+        guard.insert(
+            ticket.clone(),
+            TfaPending {
+                username: username.to_string(),
+                role: role.to_string(),
+                realm: realm.to_string(),
+                is_external,
+                has_totp,
+                recovery_count,
+                has_webauthn,
+                created_at: now,
+            },
+        );
+        ticket
+    }
+
+    pub async fn peek_tfa_ticket(&self, ticket: &str) -> Option<TfaPending> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let guard = self.tfa_tickets.read().await;
+        let p = guard.get(ticket)?;
+        (now.saturating_sub(p.created_at) <= 300).then(|| p.clone())
+    }
+
+    pub async fn consume_tfa_ticket(&self, ticket: &str) -> Option<TfaPending> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let p = self.tfa_tickets.write().await.remove(ticket)?;
+        (now.saturating_sub(p.created_at) <= 300).then_some(p)
     }
 
     pub async fn create_webauthn_challenge(&self, username: &str) -> String {
@@ -1132,11 +1194,10 @@ impl AuthStore {
             .map(|(role, _)| role)
     }
 
-    pub fn verify_credentials_with_realm(
+    pub fn verify_first_factor(
         &self,
         user: &str,
         pass: &str,
-        totp_code: Option<&str>,
         realm: Option<&str>,
     ) -> Result<(String, Option<String>), &'static str> {
         let r = realm.map(str::trim).filter(|s| !s.is_empty());
@@ -1159,36 +1220,12 @@ impl AuthStore {
                         );
                     }
                 }
-                if let Some(root_rec) = load_users().into_iter().find(|u| u.username == "root") {
-                    if let Some(ref secret) = root_rec.totp_secret {
-                        let Some(code) = totp_code.map(str::trim).filter(|c| !c.is_empty()) else {
-                            return Err("totp_required");
-                        };
-                        if !verify_totp_or_recovery("root", secret, code) {
-                            return Err("invalid");
-                        }
-                    } else if get_security_policy().enforce_2fa {
-                        return Err("invalid");
-                    }
-                } else if get_security_policy().enforce_2fa {
-                    return Err("invalid");
-                }
                 return Ok(("Administrator".into(), None));
             }
         }
         if r.is_none() || r == Some("pve") || r == Some("pam") {
             for u in load_users() {
                 if u.enabled && u.username != "root" && u.username == user && verify_password(pass, &u.password) {
-                    if let Some(ref secret) = u.totp_secret {
-                        let Some(code) = totp_code.map(str::trim).filter(|c| !c.is_empty()) else {
-                            return Err("totp_required");
-                        };
-                        if !verify_totp_or_recovery(&u.username, secret, code) {
-                            return Err("invalid");
-                        }
-                    } else if get_security_policy().enforce_2fa {
-                        return Err("invalid");
-                    }
                     return Ok((u.role, None));
                 }
             }
@@ -1198,20 +1235,7 @@ impl AuthStore {
                 if !u.enabled {
                     return Err("invalid");
                 }
-                if let Some(ref secret) = u.totp_secret {
-                    let Some(code) = totp_code.map(str::trim).filter(|c| !c.is_empty()) else {
-                        return Err("totp_required");
-                    };
-                    if !verify_totp_or_recovery(&u.username, secret, code) {
-                        return Err("invalid");
-                    }
-                } else if get_security_policy().enforce_2fa {
-                    return Err("invalid");
-                }
                 return Ok((u.role, None));
-            }
-            if get_security_policy().enforce_2fa {
-                return Err("invalid");
             }
             return Ok(("PVEAuditor".into(), None));
         }
@@ -1224,6 +1248,37 @@ impl AuthStore {
             }
         }
         Err("invalid")
+    }
+
+    pub fn verify_credentials_with_realm(
+        &self,
+        user: &str,
+        pass: &str,
+        totp_code: Option<&str>,
+        realm: Option<&str>,
+    ) -> Result<(String, Option<String>), &'static str> {
+        let (role, ext_realm) = self.verify_first_factor(user, pass, realm)?;
+        if ext_realm.is_some() {
+            return Ok((role, ext_realm));
+        }
+        let (has_totp, recovery_count, has_webauthn) = tfa_factors_for(user);
+        if !has_totp && !has_webauthn {
+            if get_security_policy().enforce_2fa {
+                return Err("invalid");
+            }
+            return Ok((role, None));
+        }
+        let Some(code) = totp_code.map(str::trim).filter(|c| !c.is_empty()) else {
+            return Err(if has_totp { "totp_required" } else { "tfa_required" });
+        };
+        let secret = user_totp_secret(user);
+        if secret.is_none() && recovery_count == 0 {
+            return Err("invalid");
+        }
+        if !verify_totp_or_recovery(user, secret.as_deref().unwrap_or(""), code) {
+            return Err("invalid");
+        }
+        Ok((role, None))
     }
 
     pub fn verify_credentials_in_realm(
@@ -2077,6 +2132,18 @@ pub fn list_recovery_codes(username: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+pub fn user_totp_secret(username: &str) -> Option<String> {
+    load_users().into_iter().find(|u| u.username == username).and_then(|u| u.totp_secret)
+}
+
+pub fn tfa_factors_for(username: &str) -> (bool, usize, bool) {
+    let rec = load_users().into_iter().find(|u| u.username == username);
+    let has_totp = rec.as_ref().and_then(|u| u.totp_secret.as_ref()).is_some();
+    let recovery_count = rec.as_ref().map(|u| u.recovery_codes.len()).unwrap_or(0);
+    let has_webauthn = !list_webauthn_creds(Some(username)).is_empty();
+    (has_totp, recovery_count, has_webauthn)
+}
+
 pub fn verify_totp_or_recovery(username: &str, secret_b32: &str, code: &str) -> bool {
     let trimmed = code.trim();
     let now = SystemTime::now()
@@ -2112,6 +2179,23 @@ pub fn verify_totp_or_recovery(username: &str, secret_b32: &str, code: &str) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tfa_ticket_peek_and_single_use_consume() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let store = AuthStore::new();
+            let tk = store.create_tfa_ticket("alice", "PVEAdmin", "", false, true, 2, true).await;
+            let p1 = store.peek_tfa_ticket(&tk).await.expect("peek");
+            assert_eq!(p1.username, "alice");
+            assert!(p1.has_totp && p1.has_webauthn);
+            assert_eq!(p1.recovery_count, 2);
+            let c1 = store.consume_tfa_ticket(&tk).await.expect("consume");
+            assert_eq!(c1.role, "PVEAdmin");
+            assert!(store.peek_tfa_ticket(&tk).await.is_none());
+            assert!(store.consume_tfa_ticket(&tk).await.is_none());
+        });
+    }
 
     #[test]
     fn hashes_and_verifies_argon2_password() {

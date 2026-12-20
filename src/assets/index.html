@@ -23,10 +23,6 @@
             <label for="login-pass" id="login-pass-label">Password:</label>
             <input id="login-pass" name="password" type="password" autocomplete="current-password" required />
           </div>
-          <div class="login-row" id="login-totp-group" hidden>
-            <label for="login-totp" id="login-totp-label">2FA Code:</label>
-            <input id="login-totp" name="totp_code" type="text" maxlength="16" autocomplete="one-time-code" inputmode="numeric" placeholder="6-digit TOTP or recovery code" />
-          </div>
           <div class="login-row">
             <label for="login-realm" id="login-realm-label">Realm:</label>
             <select id="login-realm" name="realm">
@@ -43,7 +39,6 @@
           <p class="error-inline" id="login-error" role="alert" aria-live="assertive" hidden></p>
         </div>
         <div class="login-footer">
-          <button type="button" class="btn-secondary btn-sm" id="webauthn-login-btn" hidden>Security Key</button>
           <div class="login-footer-right">
             <label class="check-row login-save-row" id="login-save-wrap" for="login-save-user">
               <span id="login-save-label">Save User name</span>
@@ -53,6 +48,40 @@
           </div>
         </div>
       </form>
+    </div>
+
+    <!-- 1:1 Proxmox VE TfaLoginWindow (2nd factor modal: WebAuthn / TOTP App / Recovery Key) -->
+    <div id="tfa-screen" class="tfa-screen" hidden>
+      <div id="tfa-modal" class="tfa-card" role="dialog" aria-modal="true" aria-labelledby="tfa-title">
+        <div class="login-header">
+          <h2 class="login-title" id="tfa-title">Second login factor required</h2>
+        </div>
+        <div class="tfa-tabs" role="tablist" aria-label="Second factor method">
+          <button type="button" role="tab" class="tfa-tab" id="tfa-tab-webauthn" data-tfa-tab="webauthn" aria-selected="false" aria-controls="tfa-panel-webauthn">WebAuthn</button>
+          <button type="button" role="tab" class="tfa-tab" id="tfa-tab-totp" data-tfa-tab="totp" aria-selected="false" aria-controls="tfa-panel-totp">TOTP App</button>
+          <button type="button" role="tab" class="tfa-tab" id="tfa-tab-recovery" data-tfa-tab="recovery" aria-selected="false" aria-controls="tfa-panel-recovery">Recovery Key</button>
+        </div>
+        <form id="tfa-form" class="tfa-body">
+          <div id="tfa-panel-webauthn" role="tabpanel" aria-labelledby="tfa-tab-webauthn" hidden>
+            <p class="tfa-hint" id="tfa-wa-hint">Please insert your authentication device and press its button</p>
+            <p class="helper-text" id="tfa-wa-waiting" hidden>Waiting for second factor...</p>
+          </div>
+          <div id="tfa-panel-totp" role="tabpanel" aria-labelledby="tfa-tab-totp" hidden>
+            <label for="tfa-totp-input" id="tfa-totp-label" class="tfa-field-label">Please enter your TOTP verification code</label>
+            <input id="tfa-totp-input" name="totp" type="text" maxlength="16" autocomplete="one-time-code" inputmode="numeric" placeholder="6-digit code" />
+          </div>
+          <div id="tfa-panel-recovery" role="tabpanel" aria-labelledby="tfa-tab-recovery" hidden>
+            <p class="helper-text" id="tfa-recovery-info" hidden></p>
+            <label for="tfa-recovery-input" id="tfa-recovery-label" class="tfa-field-label">Please enter one of your single-use recovery keys</label>
+            <input id="tfa-recovery-input" name="recovery" type="text" maxlength="40" autocomplete="off" placeholder="xxxx-xxxx-xxxx-xxxx" />
+          </div>
+          <p class="error-inline" id="tfa-error" role="alert" aria-live="assertive" hidden></p>
+          <div class="tfa-footer">
+            <button type="button" class="btn-secondary btn-sm" id="tfa-cancel-btn">Cancel</button>
+            <button type="submit" class="btn-primary btn-sm" id="tfa-submit-btn">Confirm Second Factor</button>
+          </div>
+        </form>
+      </div>
     </div>
 
     <!-- 1:1 Proxmox VE 3-Pane Shell (Top Bar + Left Server Tree + Context Menu + Main Pane + Bottom Tasks Dock) -->

@@ -29,7 +29,8 @@ use cero_core::auth::{
     delete_webauthn_cred, extract_cookie_token, get_security_policy, get_webauthn_cred,
     has_privilege, list_acls, list_audit_log, list_groups, list_resource_pools, list_roles,
     list_tokens, list_users, list_webauthn_creds, record_audit, save_security_policy,
-    sync_realm, update_user, update_webauthn_sign_count, upsert_group, upsert_resource_pool,
+    sync_realm, tfa_factors_for, update_user, update_webauthn_sign_count, upsert_group,
+    upsert_resource_pool, user_totp_secret, verify_totp_or_recovery,
     verify_webauthn_assertion, verify_webauthn_registration, AddAclRequest, AuthStore,
     CreateTokenRequest, WebAuthnCredential,
     CreateUserRequest, SecurityPolicy, SessionInfo, UpdateUserRequest, UpsertGroupRequest,
@@ -554,8 +555,8 @@ async fn main() {
         .route("/api/v1/auth/webauthn/credentials/{id}", delete(api_delete_webauthn))
         .route("/api/v1/auth/webauthn/register/start", post(api_webauthn_reg_start))
         .route("/api/v1/auth/webauthn/register/finish", post(api_webauthn_reg_finish))
-        .route("/api/v1/auth/webauthn/login/start", post(api_webauthn_login_start))
-        .route("/api/v1/auth/webauthn/login/finish", post(api_webauthn_login_finish))
+        .route("/api/v1/auth/tfa", post(api_tfa_finish))
+        .route("/api/v1/auth/tfa/webauthn-start", post(api_tfa_webauthn_start))
         .route("/internal/spice-ticket/{token}", get(api_internal_consume_spice_ticket))
         .route("/api/v1/security/policy", get(api_get_sec_policy).put(api_save_sec_policy))
         .route("/api/v1/audit", get(api_list_audit))
@@ -955,30 +956,78 @@ async fn api_login(State(state): State<AppState>, in_headers: HeaderMap, Json(re
             }
         }
     }
+    let inline_totp = req.totp_code.as_deref().map(str::trim).filter(|c| !c.is_empty());
     let auth_clone = state.auth.clone();
     let u_c = req.username.clone();
     let p_c = req.password.clone();
     let t_c = req.totp_code.clone();
     let r_c = req.realm.clone();
-    let auth_res = tokio::task::spawn_blocking(move || {
-        auth_clone.verify_credentials_with_realm(&u_c, &p_c, t_c.as_deref(), r_c.as_deref())
-    })
-    .await
-    .unwrap_or(Err("invalid"));
-    let (role, ext_realm) = match auth_res {
-        Ok(res) => res,
-        Err("totp_required") => {
-            return (
-                StatusCode::UNAUTHORIZED,
-                HeaderMap::new(),
-                Json(json!({ "error": "Enter your 6-digit 2FA TOTP code", "totp_required": true })),
-            );
+    let (role, ext_realm) = if inline_totp.is_some() {
+        let auth_res = tokio::task::spawn_blocking(move || {
+            auth_clone.verify_credentials_with_realm(&u_c, &p_c, t_c.as_deref(), r_c.as_deref())
+        })
+        .await
+        .unwrap_or(Err("invalid"));
+        match auth_res {
+            Ok(res) => res,
+            Err(_) => {
+                state.login_failures.lock().await.entry(rl_key).or_default().push(now);
+                record_audit(&req.username, "login-failed", "auth", false, "invalid credentials or 2FA");
+                return (StatusCode::UNAUTHORIZED, HeaderMap::new(), Json(json!({ "error": "Invalid username or password (or 2FA required by policy)" })));
+            }
         }
-        Err(_) => {
+    } else {
+        let first_res = tokio::task::spawn_blocking(move || {
+            auth_clone.verify_first_factor(&u_c, &p_c, r_c.as_deref())
+        })
+        .await
+        .unwrap_or(Err("invalid"));
+        let Ok((role, ext_realm)) = first_res else {
             state.login_failures.lock().await.entry(rl_key).or_default().push(now);
-            record_audit(&req.username, "login-failed", "auth", false, "invalid credentials or 2FA");
+            record_audit(&req.username, "login-failed", "auth", false, "invalid credentials");
             return (StatusCode::UNAUTHORIZED, HeaderMap::new(), Json(json!({ "error": "Invalid username or password (or 2FA required by policy)" })));
+        };
+        if ext_realm.is_none() {
+            let (has_totp, recovery_count, has_webauthn) = tfa_factors_for(&req.username);
+            if has_totp || has_webauthn {
+                let is_ext = false;
+                let tfa_ticket = state
+                    .auth
+                    .create_tfa_ticket(&req.username, &role, "", is_ext, has_totp, recovery_count, has_webauthn)
+                    .await;
+                let webauthn_ch = if has_webauthn {
+                    let creds = list_webauthn_creds(Some(&req.username));
+                    let host_hdr = in_headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("localhost");
+                    let rp_id = host_hdr.split(':').next().unwrap_or("localhost");
+                    let challenge = state.auth.create_webauthn_challenge(&req.username).await;
+                    let allow: Vec<_> = creds.iter().map(|c| json!({ "type": "public-key", "id": c.id })).collect();
+                    Some(json!({ "challenge": challenge, "rpId": rp_id, "allowCredentials": allow, "timeout": 60000 }))
+                } else {
+                    None
+                };
+                return (
+                    StatusCode::OK,
+                    HeaderMap::new(),
+                    Json(json!({
+                        "ok": false,
+                        "tfa_required": true,
+                        "tfa_ticket": tfa_ticket,
+                        "username": req.username,
+                        "challenge": {
+                            "webauthn": webauthn_ch,
+                            "totp": has_totp,
+                            "recovery": if has_totp || recovery_count > 0 { json!(recovery_count) } else { json!(null) }
+                        }
+                    })),
+                );
+            }
+            if get_security_policy().enforce_2fa {
+                state.login_failures.lock().await.entry(rl_key).or_default().push(now);
+                record_audit(&req.username, "login-failed", "auth", false, "2FA required by policy");
+                return (StatusCode::UNAUTHORIZED, HeaderMap::new(), Json(json!({ "error": "Invalid username or password (or 2FA required by policy)" })));
+            }
         }
+        (role, ext_realm)
     };
     state.login_failures.lock().await.remove(&rl_key);
     let is_external = ext_realm.is_some();
@@ -1102,73 +1151,135 @@ async fn api_webauthn_reg_finish(
 }
 
 #[derive(Deserialize)]
-struct WebAuthnLoginStartReq {
-    username: String,
+struct TfaWebAuthnStartReq {
+    tfa_ticket: String,
 }
 
-async fn api_webauthn_login_start(
+async fn api_tfa_webauthn_start(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(req): Json<WebAuthnLoginStartReq>,
+    Json(req): Json<TfaWebAuthnStartReq>,
 ) -> impl IntoResponse {
-    let uname = req.username.trim();
-    let creds = list_webauthn_creds(Some(uname));
+    let Some(pending) = state.auth.peek_tfa_ticket(&req.tfa_ticket).await else {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "Invalid or expired TFA session; log in again" }))).into_response();
+    };
+    if !pending.has_webauthn {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "No security keys registered for this user" }))).into_response();
+    }
+    let creds = list_webauthn_creds(Some(&pending.username));
     if creds.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "No security keys registered for this user" }))).into_response();
     }
     let host_hdr = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("localhost");
     let rp_id = host_hdr.split(':').next().unwrap_or("localhost");
-    let challenge = state.auth.create_webauthn_challenge(uname).await;
+    let challenge = state.auth.create_webauthn_challenge(&pending.username).await;
     let allow: Vec<_> = creds.iter().map(|c| json!({ "type": "public-key", "id": c.id })).collect();
     Json(json!({ "data": { "challenge": challenge, "rpId": rp_id, "allowCredentials": allow, "timeout": 60000 } })).into_response()
 }
 
 #[derive(Deserialize)]
-struct WebAuthnLoginFinishReq {
-    challenge: String,
-    id: String,
+struct TfaFinishReq {
+    tfa_ticket: String,
+    method: String,
+    code: Option<String>,
+    challenge: Option<String>,
+    id: Option<String>,
     #[serde(rename = "clientDataJSON")]
-    client_data_json: String,
+    client_data_json: Option<String>,
     #[serde(rename = "authenticatorData")]
-    authenticator_data: String,
-    signature: String,
+    authenticator_data: Option<String>,
+    signature: Option<String>,
 }
 
-async fn api_webauthn_login_finish(
+async fn api_tfa_finish(
     State(state): State<AppState>,
     in_headers: HeaderMap,
-    Json(req): Json<WebAuthnLoginFinishReq>,
+    Json(req): Json<TfaFinishReq>,
 ) -> impl IntoResponse {
-    let Some(expected_user) = state.auth.consume_webauthn_challenge_user(&req.challenge).await else {
-        return (StatusCode::UNAUTHORIZED, HeaderMap::new(), Json(json!({ "error": "Invalid or expired WebAuthn challenge" })));
+    let Some(pending) = state.auth.peek_tfa_ticket(&req.tfa_ticket).await else {
+        return (StatusCode::UNAUTHORIZED, HeaderMap::new(), Json(json!({ "error": "Invalid or expired TFA session; log in again" })));
     };
-    let Some(cred) = get_webauthn_cred(&req.id) else {
-        return (StatusCode::UNAUTHORIZED, HeaderMap::new(), Json(json!({ "error": "Unknown security key" })));
-    };
-    if cred.username != expected_user {
-        return (StatusCode::UNAUTHORIZED, HeaderMap::new(), Json(json!({ "error": "Security key user mismatch" })));
-    }
-    match verify_webauthn_assertion(&cred, &req.challenge, &req.client_data_json, &req.authenticator_data, &req.signature) {
-        Ok(new_cnt) => {
-            let _ = update_webauthn_sign_count(&cred.id, new_cnt);
-            let role = list_users()
-                .into_iter()
-                .find(|u| u.username == cred.username)
-                .map(|u| u.role)
-                .unwrap_or_else(|| "PVEAuditor".into());
-            let token = state.auth.create_session_with_realm(&cred.username, &role, "", false).await;
-            record_audit(&cred.username, "webauthn-login", "auth", true, &format!("key={}", cred.label));
-            let mut headers = HeaderMap::new();
-            let sec = if is_https_request(&in_headers) { "; Secure" } else { "" };
-            let cookie = format!("CeroSession={token}; Path=/; HttpOnly; SameSite=Lax{sec}");
-            if let Ok(hv) = HeaderValue::from_str(&cookie) { headers.insert(header::SET_COOKIE, hv); }
-            (StatusCode::OK, headers, Json(json!({ "ok": true, "username": cred.username, "role": role })))
-        }
-        Err(e) => {
-            record_audit(&expected_user, "webauthn-login-failed", "auth", false, &e);
-            (StatusCode::UNAUTHORIZED, HeaderMap::new(), Json(json!({ "error": e })))
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let client_ip = in_headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("local")
+        .to_string();
+    let rl_key = format!("{client_ip}:{}", pending.username);
+    {
+        let mut guard = state.login_failures.lock().await;
+        if let Some(entry) = guard.get_mut(&rl_key) {
+            entry.retain(|ts| now.saturating_sub(*ts) < 60);
+            if entry.len() >= 10 {
+                return (StatusCode::TOO_MANY_REQUESTS, HeaderMap::new(), Json(json!({ "error": "Too many failed verification attempts; retry in 60s" })));
+            }
         }
     }
+    let verified = match req.method.as_str() {
+        "totp" | "recovery" => {
+            let code = req.code.as_deref().map(str::trim).unwrap_or("");
+            if code.is_empty() || (!pending.has_totp && pending.recovery_count == 0) {
+                Err("Invalid verification code".to_string())
+            } else {
+                let secret = user_totp_secret(&pending.username);
+                if verify_totp_or_recovery(&pending.username, secret.as_deref().unwrap_or(""), code) {
+                    Ok(())
+                } else {
+                    Err("Invalid verification code".to_string())
+                }
+            }
+        }
+        "webauthn" => {
+            if !pending.has_webauthn {
+                Err("WebAuthn is not enabled for this user".to_string())
+            } else {
+                let (Some(ch), Some(id), Some(cdj), Some(ad), Some(sig)) = (
+                    req.challenge.as_deref(),
+                    req.id.as_deref(),
+                    req.client_data_json.as_deref(),
+                    req.authenticator_data.as_deref(),
+                    req.signature.as_deref(),
+                ) else {
+                    return (StatusCode::BAD_REQUEST, HeaderMap::new(), Json(json!({ "error": "Incomplete WebAuthn assertion" })));
+                };
+                match state.auth.consume_webauthn_challenge_user(ch).await {
+                    Some(exp_user) if exp_user == pending.username => match get_webauthn_cred(id) {
+                        Some(cred) if cred.username == pending.username => {
+                            match verify_webauthn_assertion(&cred, ch, cdj, ad, sig) {
+                                Ok(new_cnt) => {
+                                    let _ = update_webauthn_sign_count(&cred.id, new_cnt);
+                                    Ok(())
+                                }
+                                Err(e) => Err(e),
+                            }
+                        }
+                        _ => Err("Unknown security key".to_string()),
+                    },
+                    _ => Err("Invalid or expired WebAuthn challenge".to_string()),
+                }
+            }
+        }
+        _ => Err("Unsupported second factor method".to_string()),
+    };
+    if let Err(e) = verified {
+        state.login_failures.lock().await.entry(rl_key).or_default().push(now);
+        record_audit(&pending.username, "tfa-failed", "auth", false, &format!("method={} err={e}", req.method));
+        return (StatusCode::UNAUTHORIZED, HeaderMap::new(), Json(json!({ "error": e })));
+    }
+    let Some(consumed) = state.auth.consume_tfa_ticket(&req.tfa_ticket).await else {
+        return (StatusCode::UNAUTHORIZED, HeaderMap::new(), Json(json!({ "error": "Invalid or expired TFA session; log in again" })));
+    };
+    state.login_failures.lock().await.remove(&rl_key);
+    let token = state.auth.create_session_with_realm(&consumed.username, &consumed.role, &consumed.realm, consumed.is_external).await;
+    record_audit(&consumed.username, "login", "auth", true, &format!("role={} tfa={}", consumed.role, req.method));
+    let mut headers = HeaderMap::new();
+    let sec = if is_https_request(&in_headers) { "; Secure" } else { "" };
+    let cookie = format!("CeroSession={token}; Path=/; HttpOnly; SameSite=Lax{sec}");
+    if let Ok(hv) = HeaderValue::from_str(&cookie) { headers.insert(header::SET_COOKIE, hv); }
+    (StatusCode::OK, headers, Json(json!({ "ok": true, "username": consumed.username, "role": consumed.role })))
 }
 
 async fn api_vm_spice_ticket(
@@ -4616,8 +4727,7 @@ async fn api_realms_public() -> impl IntoResponse {
         .into_iter()
         .map(|r| json!({ "name": r.name, "kind": r.kind }))
         .collect();
-    let webauthn_enabled = !list_webauthn_creds(None).is_empty();
-    Json(json!({ "data": realms, "version": env!("CARGO_PKG_VERSION"), "webauthn_enabled": webauthn_enabled }))
+    Json(json!({ "data": realms, "version": env!("CARGO_PKG_VERSION") }))
 }
 
 async fn api_task_detail(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> impl IntoResponse {
