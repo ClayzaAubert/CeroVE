@@ -161,6 +161,7 @@ export const state = {
   colWidths: {},
   tableFilters: {},
   fwVnet: "",
+  webauthnCreds: [],
   searchTag: "",
   vmBakStorage: "local",
   ctBakStorage: "local",
@@ -703,6 +704,8 @@ const I18N_ID = {
   "VNet Firewall": "Firewall VNet",
   "Sync": "Sinkron",
   "Sync Realm": "Sinkron Realm",
+  "Register Security Key": "Daftarkan Kunci Keamanan",
+  "Sign in with Security Key": "Masuk dengan Kunci Keamanan",
 };
 
 export function applyDomI18n(root = document) {
@@ -1435,6 +1438,19 @@ export function sortArrow(sortState, col) {
 
 export function saveUiPref(key, val) {
   try { localStorage.setItem(key, JSON.stringify(val)); } catch {}
+}
+
+export function b64uToBytes(b64u) {
+  const pad = "=".repeat((4 - (b64u.length % 4)) % 4);
+  const bin = atob(String(b64u).replace(/-/g, "+").replace(/_/g, "/") + pad);
+  return Uint8Array.from(bin, (c) => c.charCodeAt(0));
+}
+
+export function bytesToB64u(buf) {
+  const bytes = new Uint8Array(buf);
+  let s = "";
+  for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+  return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
 export function loadUiPrefs() {

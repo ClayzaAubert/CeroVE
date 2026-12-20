@@ -494,6 +494,7 @@ pub fn init_corosync() -> Result<String, String> {
     }
     fs::write("/etc/corosync/corosync.conf", &conf)
         .map_err(|e| format!("Failed writing /etc/corosync/corosync.conf: {e}"))?;
+    let _ = Command::new("systemctl").args(["enable", "corosync"]).status();
     let _ = Command::new("systemctl").args(["restart", "corosync"]).status();
     Ok(conf)
 }

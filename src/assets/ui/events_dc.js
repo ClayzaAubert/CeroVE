@@ -1,4 +1,4 @@
-import { $, api, esc, flash, getNotesKey, state, uiAlert, uiConfirm, uiConfirmId } from "./core.js";
+import { $, api, b64uToBytes, bytesToB64u, esc, flash, getNotesKey, state, uiAlert, uiConfirm, uiConfirmId, uiPrompt } from "./core.js";
 import { renderContextNav } from "./tree.js";
 
 export async function handleDcClick(e, ctx) {
@@ -224,6 +224,50 @@ export async function handleDcClick(e, ctx) {
       flash("Requesting Let's Encrypt certificate via certbot...");
       try { const r = await api("/acme/renew", "POST"); flash(r.message || "ACME certificate renewed."); await refreshAll(); }
       catch (err) { state.error = err.message; renderMain(); }
+      return true;
+    }
+    if (e.target.id === "webauthn-reg-btn") {
+      if (!window.PublicKeyCredential || !navigator.credentials?.create) {
+        await uiAlert("WebAuthn Unavailable", "Browser does not support WebAuthn on this origin (requires HTTPS or localhost).");
+        return true;
+      }
+      const label = (await uiPrompt("Register Security Key", "Key label (e.g. YubiKey 5C)", "Security Key")) || "";
+      if (!label.trim()) return true;
+      try {
+        const start = await api("/auth/webauthn/register/start", "POST");
+        const opt = start.data;
+        const cred = await navigator.credentials.create({
+          publicKey: {
+            challenge: b64uToBytes(opt.challenge),
+            rp: opt.rp,
+            user: { ...opt.user, id: b64uToBytes(opt.user.id) },
+            pubKeyCredParams: opt.pubKeyCredParams,
+            timeout: opt.timeout || 60000,
+            attestation: "none",
+          },
+        });
+        await api("/auth/webauthn/register/finish", "POST", {
+          label: label.trim(),
+          challenge: opt.challenge,
+          clientDataJSON: bytesToB64u(cred.response.clientDataJSON),
+          attestationObject: bytesToB64u(cred.response.attestationObject),
+        });
+        flash(`Security key '${label.trim()}' registered.`);
+        await refreshAll();
+      } catch (err) {
+        state.error = err.message || String(err);
+        renderMain();
+      }
+      return true;
+    }
+    const waDel = e.target.closest("[data-webauthn-del]");
+    if (waDel) {
+      if (!(await uiConfirm("Remove Security Key", "Remove this WebAuthn security key?"))) return true;
+      try {
+        await api(`/auth/webauthn/credentials/${encodeURIComponent(waDel.dataset.webauthnDel)}`, "DELETE");
+        flash("Security key removed.");
+        await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
       return true;
     }
     const gotoFwVnet = e.target.closest("[data-goto-fw-vnet]");

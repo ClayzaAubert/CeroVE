@@ -130,6 +130,30 @@ where
         }
     }
 
+    // Ticketed SPICE HTTP CONNECT tunnel: CONNECT <hex-ticket>.spice:<port> HTTP/1.1
+    if let Some(spice_ticket) = match_spice_connect(first_line) {
+        match lookup_spice_ticket_port(target, &spice_ticket).await {
+            Some(port) if (6100..=6600).contains(&port) => {
+                match TcpStream::connect(("127.0.0.1", port)).await {
+                    Ok(mut spice_up) => {
+                        let ok = b"HTTP/1.1 200 Connection Established\r\n\r\n";
+                        if client.write_all(ok).await.is_err() {
+                            return;
+                        }
+                        let _ = copy_bidirectional(&mut client, &mut spice_up).await;
+                    }
+                    Err(_) => {
+                        let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                    }
+                }
+            }
+            _ => {
+                let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+            }
+        }
+        return;
+    }
+
     // Serve embedded static UI directly from non-root cero-proxy (no-cache for HTML/CSS/JS; cache immutable media/fonts)
     if let Some((ct, body)) = match_static_asset(first_line) {
         let cc = if matches!(ct, "font/woff2" | "image/png") {
@@ -191,4 +215,37 @@ fn match_static_asset(first_line: &str) -> Option<(&'static str, &'static [u8])>
     }
     let path = uri.split('?').next().unwrap_or(uri);
     cero_core::web_assets::lookup(path).map(|(ct, body, _)| (ct, body))
+}
+
+fn match_spice_connect(first_line: &str) -> Option<String> {
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next()?;
+    let authority = parts.next()?;
+    if method != "CONNECT" {
+        return None;
+    }
+    let host = authority.split(':').next()?;
+    let ticket = host.strip_suffix(".spice")?;
+    if ticket.len() >= 32 && ticket.len() <= 64 && ticket.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(ticket.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+async fn lookup_spice_ticket_port(daemon_addr: &str, ticket: &str) -> Option<u16> {
+    let mut stream = TcpStream::connect(daemon_addr).await.ok()?;
+    let req = format!(
+        "GET /internal/spice-ticket/{ticket} HTTP/1.1\r\nHost: {daemon_addr}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).await.ok()?;
+    let mut buf = Vec::with_capacity(512);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), stream.read_to_end(&mut buf)).await.ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    if !text.starts_with("HTTP/1.1 200") && !text.starts_with("HTTP/1.0 200") {
+        return None;
+    }
+    let body = text.split("\r\n\r\n").nth(1)?;
+    let v: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
+    v.get("port")?.as_u64().and_then(|p| u16::try_from(p).ok())
 }

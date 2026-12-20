@@ -20,6 +20,7 @@ const ACL_FILE: &str = "/etc/cero-ve/acl.json";
 const GROUPS_FILE: &str = "/etc/cero-ve/groups.json";
 const RPOOLS_FILE: &str = "/etc/cero-ve/resource-pools.json";
 const SECURITY_FILE: &str = "/etc/cero-ve/security.json";
+const WEBAUTHN_FILE: &str = "/etc/cero-ve/webauthn.json";
 const AUDIT_LOG_FILE: &str = "/var/log/cero-ve/audit.jsonl";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1020,6 +1021,7 @@ struct OidcPending {
 pub struct AuthStore {
     sessions: Arc<RwLock<HashMap<String, SessionInfo>>>,
     oidc_states: Arc<RwLock<HashMap<String, OidcPending>>>,
+    webauthn_challenges: Arc<RwLock<HashMap<String, (String, u64)>>>,
 }
 
 impl AuthStore {
@@ -1027,7 +1029,42 @@ impl AuthStore {
         Self {
             sessions: Arc::new(RwLock::new(load_persisted_sessions())),
             oidc_states: Arc::new(RwLock::new(HashMap::new())),
+            webauthn_challenges: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    pub async fn create_webauthn_challenge(&self, username: &str) -> String {
+        let ch = base64url_nopad(&random_bytes(32));
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let mut guard = self.webauthn_challenges.write().await;
+        guard.retain(|_, (_, ts)| now.saturating_sub(*ts) <= 300);
+        if guard.len() >= 512 {
+            if let Some(oldest) = guard.iter().min_by_key(|(_, (_, ts))| *ts).map(|(k, _)| k.clone()) {
+                guard.remove(&oldest);
+            }
+        }
+        guard.insert(ch.clone(), (username.to_string(), now));
+        ch
+    }
+
+    pub async fn consume_webauthn_challenge(&self, ch: &str, expected_user: Option<&str>) -> bool {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let Some((user, ts)) = self.webauthn_challenges.write().await.remove(ch) else {
+            return false;
+        };
+        if now.saturating_sub(ts) > 300 {
+            return false;
+        }
+        match expected_user {
+            Some(eu) => user == eu,
+            None => true,
+        }
+    }
+
+    pub async fn consume_webauthn_challenge_user(&self, ch: &str) -> Option<String> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let (user, ts) = self.webauthn_challenges.write().await.remove(ch)?;
+        (now.saturating_sub(ts) <= 300).then_some(user)
     }
 
     pub async fn create_oidc_state(&self, realm_name: &str) -> String {
@@ -2256,4 +2293,360 @@ uid: root\n";
         assert_eq!(groups.get("devops").unwrap(), &vec!["alice".to_string()]);
         assert_eq!(groups.get("ops").unwrap(), &vec!["bob".to_string()]);
     }
+
+    #[test]
+    fn webauthn_registration_and_es256_assertion_verify() {
+        use ring::rand::SystemRandom;
+        use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
+
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+        let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+        let pub_bytes = kp.public_key().as_ref();
+        assert_eq!(pub_bytes.len(), 65);
+        let x = &pub_bytes[1..33];
+        let y = &pub_bytes[33..65];
+
+        // Minimal CBOR COSE EC2 ES256 map: {1: 2, 3: -7, -1: 1, -2: bstr(x), -3: bstr(y)}
+        let mut cose = vec![0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20];
+        cose.extend_from_slice(x);
+        cose.extend_from_slice(&[0x22, 0x58, 0x20]);
+        cose.extend_from_slice(y);
+
+        // authData = rpIdHash(32) || flags(0x41=UP+AT) || signCount(4) || aaguid(16) || credIdLen(2) || credId || cose
+        let mut auth_data = vec![0u8; 32];
+        auth_data.push(0x41);
+        auth_data.extend_from_slice(&1u32.to_be_bytes());
+        auth_data.extend_from_slice(&[0u8; 16]);
+        let cred_id = b"test-cred-id";
+        auth_data.extend_from_slice(&(cred_id.len() as u16).to_be_bytes());
+        auth_data.extend_from_slice(cred_id);
+        auth_data.extend_from_slice(&cose);
+
+        // attestationObject = { "fmt": "none", "authData": bstr(auth_data) }
+        let mut att = vec![0xa2, 0x63];
+        att.extend_from_slice(b"fmt");
+        att.extend_from_slice(&[0x64]);
+        att.extend_from_slice(b"none");
+        att.extend_from_slice(&[0x68]);
+        att.extend_from_slice(b"authData");
+        att.push(0x58);
+        att.push(auth_data.len() as u8);
+        att.extend_from_slice(&auth_data);
+
+        let ch = base64url_nopad(b"unit-test-challenge-32bytes-0001");
+        let reg_cd = format!(r#"{{"type":"webauthn.create","challenge":"{ch}","origin":"https://cerove:8006"}}"#);
+        let parsed = verify_webauthn_registration(&ch, &base64url_nopad(reg_cd.as_bytes()), &base64url_nopad(&att))
+            .expect("valid registration");
+        assert_eq!(parsed.0, base64url_nopad(cred_id));
+        assert_eq!(parsed.1, x);
+        assert_eq!(parsed.2, y);
+
+        let cred = WebAuthnCredential {
+            id: parsed.0,
+            label: "yubi".into(),
+            username: "root".into(),
+            public_key_x: parsed.1,
+            public_key_y: parsed.2,
+            sign_count: 1,
+            created_at: 0,
+        };
+        let get_cd = format!(r#"{{"type":"webauthn.get","challenge":"{ch}","origin":"https://cerove:8006"}}"#);
+        let mut get_ad = vec![0u8; 32];
+        get_ad.push(0x01); // UP
+        get_ad.extend_from_slice(&2u32.to_be_bytes());
+        let cd_hash = ring::digest::digest(&ring::digest::SHA256, get_cd.as_bytes());
+        let mut signed = get_ad.clone();
+        signed.extend_from_slice(cd_hash.as_ref());
+        let sig = kp.sign(&rng, &signed).unwrap();
+
+        let new_cnt = verify_webauthn_assertion(
+            &cred,
+            &ch,
+            &base64url_nopad(get_cd.as_bytes()),
+            &base64url_nopad(&get_ad),
+            &base64url_nopad(sig.as_ref()),
+        )
+        .expect("valid assertion");
+        assert_eq!(new_cnt, 2);
+
+        // Wrong challenge rejected
+        assert!(verify_webauthn_assertion(
+            &cred,
+            "wrong",
+            &base64url_nopad(get_cd.as_bytes()),
+            &base64url_nopad(&get_ad),
+            &base64url_nopad(sig.as_ref()),
+        )
+        .is_err());
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebAuthnCredential {
+    pub id: String,
+    pub label: String,
+    pub username: String,
+    pub public_key_x: Vec<u8>,
+    pub public_key_y: Vec<u8>,
+    pub sign_count: u32,
+    pub created_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WebAuthnCredView {
+    pub id: String,
+    pub label: String,
+    pub username: String,
+    pub sign_count: u32,
+    pub created_at: u64,
+}
+
+#[derive(Debug, Clone)]
+enum CborVal {
+    Uint(u64),
+    Neg(i64),
+    Bytes(Vec<u8>),
+    Text(String),
+    Array(Vec<CborVal>),
+    Map(Vec<(CborVal, CborVal)>),
+    Other,
+}
+
+fn cbor_len(buf: &[u8], pos: &mut usize, add: u8) -> Result<u64, String> {
+    match add {
+        0..=23 => Ok(add as u64),
+        24 => {
+            let b = *buf.get(*pos).ok_or("CBOR EOF")?;
+            *pos += 1;
+            Ok(b as u64)
+        }
+        25 => {
+            if *pos + 2 > buf.len() { return Err("CBOR EOF".into()); }
+            let v = u16::from_be_bytes([buf[*pos], buf[*pos + 1]]) as u64;
+            *pos += 2;
+            Ok(v)
+        }
+        26 => {
+            if *pos + 4 > buf.len() { return Err("CBOR EOF".into()); }
+            let v = u32::from_be_bytes([buf[*pos], buf[*pos + 1], buf[*pos + 2], buf[*pos + 3]]) as u64;
+            *pos += 4;
+            Ok(v)
+        }
+        27 => {
+            if *pos + 8 > buf.len() { return Err("CBOR EOF".into()); }
+            let v = u64::from_be_bytes(buf[*pos..*pos + 8].try_into().map_err(|_| "CBOR len")?);
+            *pos += 8;
+            Ok(v)
+        }
+        _ => Err("Unsupported CBOR length".into()),
+    }
+}
+
+fn cbor_decode(buf: &[u8], pos: &mut usize, depth: u8) -> Result<CborVal, String> {
+    if depth > 8 { return Err("CBOR nesting limit".into()); }
+    let hdr = *buf.get(*pos).ok_or("CBOR EOF")?;
+    *pos += 1;
+    let major = hdr >> 5;
+    let add = hdr & 0x1f;
+    match major {
+        0 => Ok(CborVal::Uint(cbor_len(buf, pos, add)?)),
+        1 => Ok(CborVal::Neg(-1 - (cbor_len(buf, pos, add)? as i64))),
+        2 => {
+            let n = cbor_len(buf, pos, add)? as usize;
+            if *pos + n > buf.len() { return Err("CBOR bstr EOF".into()); }
+            let v = buf[*pos..*pos + n].to_vec();
+            *pos += n;
+            Ok(CborVal::Bytes(v))
+        }
+        3 => {
+            let n = cbor_len(buf, pos, add)? as usize;
+            if *pos + n > buf.len() { return Err("CBOR tstr EOF".into()); }
+            let s = String::from_utf8(buf[*pos..*pos + n].to_vec()).map_err(|_| "CBOR utf8")?;
+            *pos += n;
+            Ok(CborVal::Text(s))
+        }
+        4 => {
+            let n = cbor_len(buf, pos, add)? as usize;
+            if n > 256 { return Err("CBOR array limit".into()); }
+            let mut items = Vec::with_capacity(n);
+            for _ in 0..n { items.push(cbor_decode(buf, pos, depth + 1)?); }
+            Ok(CborVal::Array(items))
+        }
+        5 => {
+            let n = cbor_len(buf, pos, add)? as usize;
+            if n > 256 { return Err("CBOR map limit".into()); }
+            let mut items = Vec::with_capacity(n);
+            for _ in 0..n {
+                let k = cbor_decode(buf, pos, depth + 1)?;
+                let v = cbor_decode(buf, pos, depth + 1)?;
+                items.push((k, v));
+            }
+            Ok(CborVal::Map(items))
+        }
+        _ => Ok(CborVal::Other),
+    }
+}
+
+fn cbor_map_int<'a>(entries: &'a [(CborVal, CborVal)], target: i64) -> Option<&'a CborVal> {
+    entries.iter().find_map(|(k, v)| match k {
+        CborVal::Uint(u) if (*u as i64) == target => Some(v),
+        CborVal::Neg(n) if *n == target => Some(v),
+        _ => None,
+    })
+}
+
+/// Returns `(credential_id_b64u, x_32bytes, y_32bytes, sign_count)`.
+pub fn verify_webauthn_registration(
+    expected_challenge: &str,
+    client_data_b64u: &str,
+    attestation_b64u: &str,
+) -> Result<(String, Vec<u8>, Vec<u8>, u32), String> {
+    let cd_bytes = base64url_decode(client_data_b64u).map_err(|_| "Invalid clientDataJSON base64url")?;
+    let cd: serde_json::Value = serde_json::from_slice(&cd_bytes).map_err(|_| "Invalid clientDataJSON")?;
+    if cd.get("type").and_then(|v| v.as_str()) != Some("webauthn.create") {
+        return Err("Unexpected WebAuthn clientData type".into());
+    }
+    let ch = cd.get("challenge").and_then(|v| v.as_str()).unwrap_or("");
+    if !constant_time_eq(ch, expected_challenge) {
+        return Err("WebAuthn challenge mismatch".into());
+    }
+    let att_bytes = base64url_decode(attestation_b64u).map_err(|_| "Invalid attestationObject base64url")?;
+    let mut pos = 0;
+    let CborVal::Map(att_map) = cbor_decode(&att_bytes, &mut pos, 0)? else {
+        return Err("attestationObject must be CBOR map".into());
+    };
+    let auth_data = att_map
+        .iter()
+        .find_map(|(k, v)| matches!(k, CborVal::Text(s) if s == "authData").then_some(v))
+        .and_then(|v| match v { CborVal::Bytes(b) => Some(b), _ => None })
+        .ok_or("Missing authData in attestationObject")?;
+    if auth_data.len() < 55 || (auth_data[32] & 0x40) == 0 {
+        return Err("Missing attested credential data (AT flag)".into());
+    }
+    let sign_count = u32::from_be_bytes(auth_data[33..37].try_into().map_err(|_| "authData")?);
+    let cid_len = u16::from_be_bytes([auth_data[53], auth_data[54]]) as usize;
+    let cid_end = 55 + cid_len;
+    if cid_len == 0 || cid_end >= auth_data.len() {
+        return Err("Invalid credential ID length".into());
+    }
+    let cred_id_b64u = base64url_nopad(&auth_data[55..cid_end]);
+    let mut cpos = cid_end;
+    let CborVal::Map(cose) = cbor_decode(auth_data, &mut cpos, 0)? else {
+        return Err("COSE public key must be CBOR map".into());
+    };
+    let kty = match cbor_map_int(&cose, 1) { Some(CborVal::Uint(u)) => *u, _ => return Err("Missing COSE kty".into()) };
+    let alg = match cbor_map_int(&cose, 3) { Some(CborVal::Neg(n)) => *n, _ => return Err("Missing COSE alg".into()) };
+    if kty != 2 || alg != -7 {
+        return Err("Only ES256 (EC2 / P-256) security keys are supported".into());
+    }
+    let x = match cbor_map_int(&cose, -2) { Some(CborVal::Bytes(b)) if b.len() == 32 => b.clone(), _ => return Err("Invalid COSE X coord".into()) };
+    let y = match cbor_map_int(&cose, -3) { Some(CborVal::Bytes(b)) if b.len() == 32 => b.clone(), _ => return Err("Invalid COSE Y coord".into()) };
+    Ok((cred_id_b64u, x, y, sign_count))
+}
+
+pub fn verify_webauthn_assertion(
+    cred: &WebAuthnCredential,
+    expected_challenge: &str,
+    client_data_b64u: &str,
+    auth_data_b64u: &str,
+    sig_b64u: &str,
+) -> Result<u32, String> {
+    let cd_bytes = base64url_decode(client_data_b64u).map_err(|_| "Invalid clientDataJSON base64url")?;
+    let cd: serde_json::Value = serde_json::from_slice(&cd_bytes).map_err(|_| "Invalid clientDataJSON")?;
+    if cd.get("type").and_then(|v| v.as_str()) != Some("webauthn.get") {
+        return Err("Unexpected WebAuthn assertion type".into());
+    }
+    let ch = cd.get("challenge").and_then(|v| v.as_str()).unwrap_or("");
+    if !constant_time_eq(ch, expected_challenge) {
+        return Err("WebAuthn challenge mismatch".into());
+    }
+    let auth_data = base64url_decode(auth_data_b64u).map_err(|_| "Invalid authenticatorData base64url")?;
+    if auth_data.len() < 37 || (auth_data[32] & 0x01) == 0 {
+        return Err("User presence flag missing in authenticatorData".into());
+    }
+    let new_count = u32::from_be_bytes(auth_data[33..37].try_into().map_err(|_| "authData")?);
+    if cred.sign_count > 0 && new_count > 0 && new_count <= cred.sign_count {
+        return Err("Security key sign count did not advance (possible cloned key)".into());
+    }
+    let sig = base64url_decode(sig_b64u).map_err(|_| "Invalid signature base64url")?;
+    let cd_hash = ring::digest::digest(&ring::digest::SHA256, &cd_bytes);
+    let mut signed = Vec::with_capacity(auth_data.len() + 32);
+    signed.extend_from_slice(&auth_data);
+    signed.extend_from_slice(cd_hash.as_ref());
+    let mut pk = Vec::with_capacity(65);
+    pk.push(0x04);
+    pk.extend_from_slice(&cred.public_key_x);
+    pk.extend_from_slice(&cred.public_key_y);
+    let key = ring::signature::UnparsedPublicKey::new(&ring::signature::ECDSA_P256_SHA256_ASN1, &pk);
+    key.verify(&signed, &sig).map_err(|_| "Invalid WebAuthn ES256 signature".to_string())?;
+    Ok(new_count)
+}
+
+fn load_webauthn_creds() -> Vec<WebAuthnCredential> {
+    fs::read_to_string(WEBAUTHN_FILE)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_webauthn_creds(list: &[WebAuthnCredential]) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(list).map_err(|e| e.to_string())?;
+    write_secret_file(std::path::Path::new(WEBAUTHN_FILE), &json)
+}
+
+pub fn list_webauthn_creds(username_filter: Option<&str>) -> Vec<WebAuthnCredView> {
+    load_webauthn_creds()
+        .into_iter()
+        .filter(|c| username_filter.map(|u| c.username == u).unwrap_or(true))
+        .map(|c| WebAuthnCredView {
+            id: c.id,
+            label: c.label,
+            username: c.username,
+            sign_count: c.sign_count,
+            created_at: c.created_at,
+        })
+        .collect()
+}
+
+pub fn get_webauthn_cred(id: &str) -> Option<WebAuthnCredential> {
+    load_webauthn_creds().into_iter().find(|c| c.id == id)
+}
+
+pub fn add_webauthn_cred(cred: WebAuthnCredential) -> Result<WebAuthnCredView, String> {
+    let mut list = load_webauthn_creds();
+    if list.iter().any(|c| c.id == cred.id) {
+        return Err("Security key already registered".into());
+    }
+    let view = WebAuthnCredView {
+        id: cred.id.clone(),
+        label: cred.label.clone(),
+        username: cred.username.clone(),
+        sign_count: cred.sign_count,
+        created_at: cred.created_at,
+    };
+    list.push(cred);
+    save_webauthn_creds(&list)?;
+    Ok(view)
+}
+
+pub fn update_webauthn_sign_count(id: &str, new_count: u32) -> Result<(), String> {
+    let mut list = load_webauthn_creds();
+    if let Some(c) = list.iter_mut().find(|c| c.id == id) {
+        if new_count > c.sign_count {
+            c.sign_count = new_count;
+            save_webauthn_creds(&list)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn delete_webauthn_cred(id: &str, owner_filter: Option<&str>) -> Result<(), String> {
+    let mut list = load_webauthn_creds();
+    let before = list.len();
+    list.retain(|c| !(c.id == id && owner_filter.map(|u| c.username == u).unwrap_or(true)));
+    if list.len() == before {
+        return Err("Security key not found".into());
+    }
+    save_webauthn_creds(&list)
 }

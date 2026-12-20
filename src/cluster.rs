@@ -2496,7 +2496,7 @@ pub async fn sync_cluster_configs() -> Result<usize, String> {
         }
         if node_ok {
             let reload_coro = if _has_corosync_sync {
-                "systemctl reload-or-restart corosync >/dev/null 2>&1 || true;"
+                "systemctl enable corosync >/dev/null 2>&1 || true; systemctl reload-or-restart corosync >/dev/null 2>&1 || true;"
             } else {
                 ""
             };

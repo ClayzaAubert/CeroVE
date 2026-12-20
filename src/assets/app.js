@@ -1,4 +1,4 @@
-import { $, api, applyDomI18n, applyUiLang, bumpAuthEpoch, enhanceDataTables, esc, flash, formatBytes, getAuthEpoch, getNotesKey, hydrateGuestRrd, loadUiPrefs, openQuickFormModal, pct, renderHelpContent, saveUiPref, setAuthErrCallback, setRenderMainCallback, state, storageQS, syncCtNetModeFields, syncVmNetModeFields, uiAlert, uiConfirm, uiConfirmId, uiPrompt } from "./ui/core.js";
+import { $, api, applyDomI18n, applyUiLang, b64uToBytes, bumpAuthEpoch, bytesToB64u, enhanceDataTables, esc, flash, formatBytes, getAuthEpoch, getNotesKey, hydrateGuestRrd, loadUiPrefs, openQuickFormModal, pct, renderHelpContent, saveUiPref, setAuthErrCallback, setRenderMainCallback, state, storageQS, syncCtNetModeFields, syncVmNetModeFields, uiAlert, uiConfirm, uiConfirmId, uiPrompt } from "./ui/core.js";
 import { appendShell, clearActiveRfb, closeActiveConsoles, connectInlineVnc, connectShell, getActiveRfb, getInlineRfb, getShellWs, hasActiveConsole, openVncConsole, renderShellPane, sendRfbCombo, setConsoleRenderMain } from "./ui/console.js";
 import { initSplitters, renderContextNav, renderSearchPopover, renderTasksDock, renderTree } from "./ui/tree.js";
 import { renderDatacenterView } from "./ui/views_dc.js";
@@ -222,6 +222,7 @@ async function refreshAll(silent = false) {
       lazy.push(api("/resource-pools").then((r) => { state.rpools = r.data || []; }).catch(() => {}));
       lazy.push(api("/security/policy").then((r) => { state.secPolicy = r.data || { enforce_2fa: false }; }).catch(() => {}));
       lazy.push(api("/audit").then((r) => { state.auditLog = r.data || []; }).catch(() => {}));
+      lazy.push(api("/auth/webauthn/credentials").then((r) => { state.webauthnCreds = r.data || []; }).catch(() => {}));
     }
     if (state.treeView === "pool") lazy.push(api("/resource-pools").then((r) => { state.rpools = r.data || []; }).catch(() => {}));
     if (sc === "datacenter" && tb === "storage") {
@@ -545,6 +546,41 @@ async function openTaskViewer(taskId, taskNode = "") {
 }
 
 function bindEvents() {
+  $("#webauthn-login-btn")?.addEventListener("click", async () => {
+    const errEl = $("#login-error");
+    const uname = ($("#login-user")?.value || "root").trim();
+    if (!window.PublicKeyCredential || !navigator.credentials?.get) {
+      if (errEl) { errEl.textContent = "WebAuthn requires HTTPS (or localhost) in a supported browser."; errEl.hidden = false; }
+      return;
+    }
+    try {
+      if (errEl) errEl.hidden = true;
+      const start = await api("/auth/webauthn/login/start", "POST", { username: uname });
+      const opt = start.data;
+      const assertion = await navigator.credentials.get({
+        publicKey: {
+          challenge: b64uToBytes(opt.challenge),
+          rpId: opt.rpId,
+          allowCredentials: (opt.allowCredentials || []).map((c) => ({ type: "public-key", id: b64uToBytes(c.id) })),
+          timeout: opt.timeout || 60000,
+        },
+      });
+      await api("/auth/webauthn/login/finish", "POST", {
+        challenge: opt.challenge,
+        id: bytesToB64u(assertion.rawId),
+        clientDataJSON: bytesToB64u(assertion.response.clientDataJSON),
+        authenticatorData: bytesToB64u(assertion.response.authenticatorData),
+        signature: bytesToB64u(assertion.response.signature),
+      });
+      bumpAuthEpoch();
+      state.authed = true;
+      state.authChecked = true;
+      await refreshAll();
+    } catch (err) {
+      if (errEl) { errEl.textContent = err.message || "Security key sign-in failed."; errEl.hidden = false; }
+    }
+  });
+
   $("#login-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);

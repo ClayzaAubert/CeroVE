@@ -53,9 +53,15 @@ if command -v systemctl >/dev/null 2>&1; then
   systemctl disable lxc-net.service 2>/dev/null || true
   systemctl enable lxcfs.service 2>/dev/null || true
   systemctl enable cero-daemon.service cero-proxy.service cero-statd.service cero-ha.service cero-guests.service cero-banner.service || true
+  if [ ! -s /etc/cero-ve/cluster.json ]; then
+    systemctl disable corosync.service 2>/dev/null || true
+  fi
   if [ -d /run/systemd/system ]; then
     systemctl stop lxc-net.service 2>/dev/null || true
     ip link delete lxcbr0 2>/dev/null || true
+    if [ ! -s /etc/cero-ve/cluster.json ]; then
+      systemctl stop corosync.service 2>/dev/null || true
+    fi
     systemctl start lxcfs.service 2>/dev/null || true
     systemctl disable --now cero-ve.service 2>/dev/null || true
     rm -f /lib/systemd/system/cero-ve.service /usr/bin/cero-ve

@@ -24,11 +24,14 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use cero_core::auth::{
-    add_acl, can_access_object, constant_time_eq, create_token, create_user, delete_acl, delete_group,
-    delete_resource_pool, delete_token, delete_user, extract_cookie_token, get_security_policy,
-    has_privilege, list_acls, list_audit_log, list_groups,
-    list_resource_pools, list_roles, list_tokens, list_users, record_audit, save_security_policy,
-    sync_realm, update_user, upsert_group, upsert_resource_pool, AddAclRequest, AuthStore, CreateTokenRequest,
+    add_acl, add_webauthn_cred, can_access_object, constant_time_eq, create_token, create_user,
+    delete_acl, delete_group, delete_resource_pool, delete_token, delete_user,
+    delete_webauthn_cred, extract_cookie_token, get_security_policy, get_webauthn_cred,
+    has_privilege, list_acls, list_audit_log, list_groups, list_resource_pools, list_roles,
+    list_tokens, list_users, list_webauthn_creds, record_audit, save_security_policy,
+    sync_realm, update_user, update_webauthn_sign_count, upsert_group, upsert_resource_pool,
+    verify_webauthn_assertion, verify_webauthn_registration, AddAclRequest, AuthStore,
+    CreateTokenRequest, WebAuthnCredential,
     CreateUserRequest, SecurityPolicy, SessionInfo, UpdateUserRequest, UpsertGroupRequest,
     UpsertResourcePoolRequest,
 };
@@ -135,6 +138,7 @@ struct AppState {
     tasks: TaskStore,
     login_failures: Arc<Mutex<HashMap<String, Vec<u64>>>>,
     peers_cache: Arc<RwLock<Vec<ClusterPeerOverview>>>,
+    spice_tickets: Arc<Mutex<HashMap<String, (u32, u16, u64)>>>,
 }
 
 #[derive(Deserialize)]
@@ -526,6 +530,7 @@ async fn main() {
         tasks: TaskStore::new(),
         login_failures: Arc::new(Mutex::new(HashMap::new())),
         peers_cache,
+        spice_tickets: Arc::new(Mutex::new(HashMap::new())),
     };
     if !list_vnets().is_empty() {
         let _ = apply_sdn();
@@ -545,6 +550,13 @@ async fn main() {
         .route("/api/v1/auth/realms-public", get(api_realms_public))
         .route("/api/v1/auth/oidc/start", get(api_oidc_start))
         .route("/api/v1/auth/oidc/callback", get(api_oidc_callback))
+        .route("/api/v1/auth/webauthn/credentials", get(api_list_webauthn))
+        .route("/api/v1/auth/webauthn/credentials/{id}", delete(api_delete_webauthn))
+        .route("/api/v1/auth/webauthn/register/start", post(api_webauthn_reg_start))
+        .route("/api/v1/auth/webauthn/register/finish", post(api_webauthn_reg_finish))
+        .route("/api/v1/auth/webauthn/login/start", post(api_webauthn_login_start))
+        .route("/api/v1/auth/webauthn/login/finish", post(api_webauthn_login_finish))
+        .route("/internal/spice-ticket/{token}", get(api_internal_consume_spice_ticket))
         .route("/api/v1/security/policy", get(api_get_sec_policy).put(api_save_sec_policy))
         .route("/api/v1/audit", get(api_list_audit))
         .route("/api/v1/node/telemetry", get(api_telemetry))
@@ -695,6 +707,7 @@ async fn main() {
         .route("/api/v1/vms/{id}/pending/revert", post(api_revert_vm_pending))
         .route("/api/v1/vms/{id}/agent/{action}", post(api_vm_agent_action))
         .route("/api/v1/vms/{id}/vnc", get(ws_vnc_proxy))
+        .route("/api/v1/vms/{id}/spice-ticket", post(api_vm_spice_ticket))
         .route("/api/v1/vms/{id}/rrd", get(api_vm_rrd))
         .route("/api/v1/vms/{id}/backup", post(api_backup_vm))
         .route("/api/v1/vms/{id}/{action}", post(api_vm_action))
@@ -985,6 +998,234 @@ async fn api_auth_me(State(state): State<AppState>, headers: HeaderMap) -> impl 
     match require_auth(&state, &headers).await {
         Ok(info) => Json(json!({ "username": info.username, "role": info.role })).into_response(),
         Err(e) => e.into_response(),
+    }
+}
+
+async fn api_list_webauthn(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    let info = match require_auth(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let filter = if info.is_admin() { None } else { Some(info.username.as_str()) };
+    Json(json!({ "data": list_webauthn_creds(filter) })).into_response()
+}
+
+async fn api_delete_webauthn(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let info = match require_auth(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let owner = if info.is_admin() { None } else { Some(info.username.as_str()) };
+    match delete_webauthn_cred(&id, owner) {
+        Ok(()) => {
+            record_audit(&info.username, "webauthn-del", &id, true, "");
+            Json(json!({ "ok": true })).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_webauthn_reg_start(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    let info = match require_auth(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let host_hdr = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("localhost");
+    let rp_id = host_hdr.split(':').next().unwrap_or("localhost");
+    let challenge = state.auth.create_webauthn_challenge(&info.username).await;
+    let uid_b64 = base64url_nopad_str(info.username.as_bytes());
+    Json(json!({
+        "data": {
+            "challenge": challenge,
+            "rp": { "name": "Cero VE", "id": rp_id },
+            "user": { "id": uid_b64, "name": info.username, "displayName": info.username },
+            "pubKeyCredParams": [{ "type": "public-key", "alg": -7 }],
+            "timeout": 60000,
+            "attestation": "none"
+        }
+    })).into_response()
+}
+
+fn base64url_nopad_str(data: &[u8]) -> String {
+    const TBL: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TBL[((n >> 18) & 63) as usize] as char);
+        out.push(TBL[((n >> 12) & 63) as usize] as char);
+        if chunk.len() > 1 { out.push(TBL[((n >> 6) & 63) as usize] as char); }
+        if chunk.len() > 2 { out.push(TBL[(n & 63) as usize] as char); }
+    }
+    out
+}
+
+#[derive(Deserialize)]
+struct WebAuthnRegFinishReq {
+    label: Option<String>,
+    challenge: String,
+    #[serde(rename = "clientDataJSON")]
+    client_data_json: String,
+    #[serde(rename = "attestationObject")]
+    attestation_object: String,
+}
+
+async fn api_webauthn_reg_finish(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<WebAuthnRegFinishReq>,
+) -> impl IntoResponse {
+    let info = match require_auth(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    if !state.auth.consume_webauthn_challenge(&req.challenge, Some(&info.username)).await {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Invalid or expired WebAuthn challenge" }))).into_response();
+    }
+    match verify_webauthn_registration(&req.challenge, &req.client_data_json, &req.attestation_object) {
+        Ok((id, x, y, sign_count)) => {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            let label = req.label.unwrap_or_else(|| "Security Key".into()).trim().chars().take(48).collect::<String>();
+            let cred = WebAuthnCredential {
+                id,
+                label: if label.is_empty() { "Security Key".into() } else { label },
+                username: info.username.clone(),
+                public_key_x: x,
+                public_key_y: y,
+                sign_count,
+                created_at: now,
+            };
+            match add_webauthn_cred(cred) {
+                Ok(view) => {
+                    record_audit(&info.username, "webauthn-add", &view.label, true, "");
+                    (StatusCode::CREATED, Json(json!({ "data": view }))).into_response()
+                }
+                Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+            }
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct WebAuthnLoginStartReq {
+    username: String,
+}
+
+async fn api_webauthn_login_start(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<WebAuthnLoginStartReq>,
+) -> impl IntoResponse {
+    let uname = req.username.trim();
+    let creds = list_webauthn_creds(Some(uname));
+    if creds.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "No security keys registered for this user" }))).into_response();
+    }
+    let host_hdr = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("localhost");
+    let rp_id = host_hdr.split(':').next().unwrap_or("localhost");
+    let challenge = state.auth.create_webauthn_challenge(uname).await;
+    let allow: Vec<_> = creds.iter().map(|c| json!({ "type": "public-key", "id": c.id })).collect();
+    Json(json!({ "data": { "challenge": challenge, "rpId": rp_id, "allowCredentials": allow, "timeout": 60000 } })).into_response()
+}
+
+#[derive(Deserialize)]
+struct WebAuthnLoginFinishReq {
+    challenge: String,
+    id: String,
+    #[serde(rename = "clientDataJSON")]
+    client_data_json: String,
+    #[serde(rename = "authenticatorData")]
+    authenticator_data: String,
+    signature: String,
+}
+
+async fn api_webauthn_login_finish(
+    State(state): State<AppState>,
+    in_headers: HeaderMap,
+    Json(req): Json<WebAuthnLoginFinishReq>,
+) -> impl IntoResponse {
+    let Some(expected_user) = state.auth.consume_webauthn_challenge_user(&req.challenge).await else {
+        return (StatusCode::UNAUTHORIZED, HeaderMap::new(), Json(json!({ "error": "Invalid or expired WebAuthn challenge" })));
+    };
+    let Some(cred) = get_webauthn_cred(&req.id) else {
+        return (StatusCode::UNAUTHORIZED, HeaderMap::new(), Json(json!({ "error": "Unknown security key" })));
+    };
+    if cred.username != expected_user {
+        return (StatusCode::UNAUTHORIZED, HeaderMap::new(), Json(json!({ "error": "Security key user mismatch" })));
+    }
+    match verify_webauthn_assertion(&cred, &req.challenge, &req.client_data_json, &req.authenticator_data, &req.signature) {
+        Ok(new_cnt) => {
+            let _ = update_webauthn_sign_count(&cred.id, new_cnt);
+            let role = list_users()
+                .into_iter()
+                .find(|u| u.username == cred.username)
+                .map(|u| u.role)
+                .unwrap_or_else(|| "PVEAuditor".into());
+            let token = state.auth.create_session_with_realm(&cred.username, &role, "", false).await;
+            record_audit(&cred.username, "webauthn-login", "auth", true, &format!("key={}", cred.label));
+            let mut headers = HeaderMap::new();
+            let sec = if is_https_request(&in_headers) { "; Secure" } else { "" };
+            let cookie = format!("CeroSession={token}; Path=/; HttpOnly; SameSite=Lax{sec}");
+            if let Ok(hv) = HeaderValue::from_str(&cookie) { headers.insert(header::SET_COOKIE, hv); }
+            (StatusCode::OK, headers, Json(json!({ "ok": true, "username": cred.username, "role": role })))
+        }
+        Err(e) => {
+            record_audit(&expected_user, "webauthn-login-failed", "auth", false, &e);
+            (StatusCode::UNAUTHORIZED, HeaderMap::new(), Json(json!({ "error": e })))
+        }
+    }
+}
+
+async fn api_vm_spice_ticket(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<u32>,
+) -> impl IntoResponse {
+    if let Err(e) = require_priv(&state, &headers, &format!("/vms/{id}"), "VM.Console").await {
+        return e.into_response();
+    }
+    let vm = match cero_core::kvm::get_vm_config(id) {
+        Ok(v) => v,
+        Err(e) => return (StatusCode::NOT_FOUND, Json(json!({ "error": e }))).into_response(),
+    };
+    let port = 6100u16 + ((id % 500) as u16);
+    let ticket = cero_core::auth::random_hex(16);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    {
+        let mut guard = state.spice_tickets.lock().await;
+        guard.retain(|_, (_, _, exp)| *exp > now);
+        guard.insert(ticket.clone(), (id, port, now + 60));
+    }
+    let host_hdr = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .filter(|h| !h.is_empty() && !h.chars().any(|c| c.is_ascii_control() || c.is_whitespace()))
+        .unwrap_or("127.0.0.1:8006");
+    let scheme = if is_https_request(&headers) { "https" } else { "http" };
+    let ca_line = if scheme == "https" {
+        fs::read_to_string("/etc/cero-ve/tls/cert.pem")
+            .map(|p| format!("ca={}\n", p.trim().replace('\r', "").replace('\n', "\\n")))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let safe_name = vm.name.replace(['\r', '\n'], "");
+    let vv = format!(
+        "[virt-viewer]\ntype=spice\nhost={ticket}.spice\nport={port}\nproxy={scheme}://{host_hdr}\n{ca_line}title=Cero VE VM {id} ({safe_name})\ndelete-this-file=1\nfullscreen=0\n"
+    );
+    Json(json!({ "data": { "ticket": ticket, "port": port, "expires_in": 60, "vv": vv } })).into_response()
+}
+
+async fn api_internal_consume_spice_ticket(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(token): Path<String>,
+) -> impl IntoResponse {
+    // Reject any proxied external request; only direct loopback cero-proxy may consume tickets.
+    if headers.contains_key("x-forwarded-for") {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let mut guard = state.spice_tickets.lock().await;
+    guard.retain(|_, (_, _, exp)| *exp > now);
+    match guard.remove(&token.to_ascii_lowercase()) {
+        Some((_vm_id, port, exp)) if exp > now => Json(json!({ "port": port })).into_response(),
+        _ => StatusCode::NOT_FOUND.into_response(),
     }
 }
 
