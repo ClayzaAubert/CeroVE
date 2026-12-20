@@ -551,6 +551,8 @@ async fn main() {
         .route("/xterm/{*path}", get(serve_xterm_asset))
         .route("/metrics", get(api_prometheus_metrics))
         .route("/api/v1/health", get(api_health))
+        .route("/api/v1/version", get(api_version))
+        .route("/api/v1/nodes", get(api_list_nodes))
         .route("/api/v1/auth/login", post(api_login))
         .route("/api/v1/auth/logout", post(api_logout))
         .route("/api/v1/auth/me", get(api_auth_me))
@@ -626,6 +628,8 @@ async fn main() {
         .route("/api/v1/tasks/{id}", get(api_task_detail))
         .route("/api/v1/tasks/{id}/cancel", post(api_task_cancel))
         .route("/api/v1/cluster", get(api_get_cluster))
+        .route("/api/v1/cluster/status", get(api_cluster_status))
+        .route("/api/v1/cluster/resources", get(api_cluster_resources))
         .route("/api/v1/cluster/peers", get(api_cluster_peers))
         .route("/api/v1/cluster/bulk", post(api_cluster_bulk))
         .route("/api/v1/cluster/tasks", get(api_cluster_tasks))
@@ -687,6 +691,8 @@ async fn main() {
         .route("/api/v1/vms/{id}/template", post(api_template_vm))
         .route("/api/v1/vms/{id}/disks", post(api_add_vm_disk))
         .route("/api/v1/vms/{id}/disks/{idx}", delete(api_remove_vm_disk))
+        .route("/api/v1/vms/{id}/config", get(api_get_vm_config))
+        .route("/api/v1/vms/{id}/status", get(api_get_vm_status))
         .route("/api/v1/vms/{id}/cdrom", post(api_change_vm_cdrom))
         .route("/api/v1/vms/{id}/resize", post(api_resize_vm_disk))
         .route("/api/v1/vms/{id}/move-disk", post(api_move_vm_disk))
@@ -725,6 +731,8 @@ async fn main() {
         .route("/api/v1/vms/{id}/snapshots/{name}/rollback", post(api_rollback_snap))
         .route("/api/v1/containers", get(api_list_cts).post(api_create_ct))
         .route("/api/v1/containers/{name}", put(api_update_ct))
+        .route("/api/v1/containers/{name}/config", get(api_get_ct_config))
+        .route("/api/v1/containers/{name}/status", get(api_get_ct_status))
         .route("/api/v1/containers/{name}/resize", post(api_resize_ct))
         .route("/api/v1/containers/{name}/move-volume", post(api_move_ct_volume))
         .route("/api/v1/containers/{name}/clone", post(api_clone_ct))
@@ -1368,19 +1376,441 @@ async fn api_logout(State(state): State<AppState>, in_headers: HeaderMap) -> imp
     (StatusCode::OK, out_headers, Json(json!({ "ok": true })))
 }
 
-async fn api_telemetry(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
-    let info = match require_auth(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
-    // Prefer cached telemetry written by cero-statd, fallback to live collection
-    let telemetry: NodeTelemetry = fs::read_to_string(TELEMETRY_CACHE_PATH)
+#[derive(Deserialize, Default)]
+struct TasksQuery {
+    limit: Option<usize>,
+    status: Option<String>,
+    query: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct AuditQuery {
+    limit: Option<usize>,
+    action: Option<String>,
+    user: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct ClusterResourcesQuery {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+}
+
+fn local_hostname() -> String {
+    fs::read_to_string("/etc/hostname")
+        .map(|s| s.trim().to_string())
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "cerove".into())
+}
+
+fn read_local_telemetry() -> NodeTelemetry {
+    fs::read_to_string(TELEMETRY_CACHE_PATH)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_else(collect_telemetry);
+        .unwrap_or_else(collect_telemetry)
+}
+
+fn node_resource_json(host: &str, t: &NodeTelemetry) -> serde_json::Value {
+    json!({
+        "type": "node",
+        "id": format!("node/{host}"),
+        "node": host,
+        "name": host,
+        "status": "online",
+        "cpu": t.cpu_usage_pct / 100.0,
+        "cpu_usage_pct": t.cpu_usage_pct,
+        "maxcpu": t.cpu_cores,
+        "mem": t.mem_used_bytes,
+        "maxmem": t.mem_total_bytes,
+        "disk": t.disk_used_bytes,
+        "maxdisk": t.disk_total_bytes,
+        "uptime": t.uptime_secs,
+        "kernel": t.kernel,
+        "kvm_available": t.kvm_available,
+        "load_avg": t.load_avg,
+    })
+}
+
+fn peer_node_resource_json(p: &ClusterPeerOverview) -> serde_json::Value {
+    let t = p.telemetry.as_ref();
+    let cpu_pct = t.and_then(|v| v.get("cpu_usage_pct")).and_then(|v| v.as_f64()).unwrap_or(0.0);
+    json!({
+        "type": "node",
+        "id": format!("node/{}", p.name),
+        "node": p.name,
+        "name": p.name,
+        "endpoint": p.endpoint,
+        "role": p.role,
+        "status": if p.online { "online" } else { "offline" },
+        "cpu": cpu_pct / 100.0,
+        "cpu_usage_pct": cpu_pct,
+        "maxcpu": t.and_then(|v| v.get("cpu_cores")).and_then(|v| v.as_u64()).unwrap_or(0),
+        "mem": t.and_then(|v| v.get("mem_used_bytes")).and_then(|v| v.as_u64()).unwrap_or(0),
+        "maxmem": t.and_then(|v| v.get("mem_total_bytes")).and_then(|v| v.as_u64()).unwrap_or(0),
+        "disk": t.and_then(|v| v.get("disk_used_bytes")).and_then(|v| v.as_u64()).unwrap_or(0),
+        "maxdisk": t.and_then(|v| v.get("disk_total_bytes")).and_then(|v| v.as_u64()).unwrap_or(0),
+        "uptime": t.and_then(|v| v.get("uptime_secs")).and_then(|v| v.as_u64()).unwrap_or(0),
+    })
+}
+
+fn filter_tasks(tasks: Vec<cero_core::tasks::TaskEntry>, q: &TasksQuery) -> Vec<cero_core::tasks::TaskEntry> {
+    let status_f = q.status.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_ascii_lowercase);
+    let text_f = q.query.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_ascii_lowercase);
+    let mut out: Vec<_> = tasks
+        .into_iter()
+        .filter(|t| {
+            if let Some(ref s) = status_f {
+                if t.status.to_ascii_lowercase() != *s {
+                    return false;
+                }
+            }
+            if let Some(ref needle) = text_f {
+                let hit = t.id.to_ascii_lowercase().contains(needle)
+                    || t.action.to_ascii_lowercase().contains(needle)
+                    || t.target.to_ascii_lowercase().contains(needle)
+                    || t.node.to_ascii_lowercase().contains(needle)
+                    || t.user.to_ascii_lowercase().contains(needle)
+                    || t.output.to_ascii_lowercase().contains(needle);
+                if !hit {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+    if let Some(limit) = q.limit {
+        out.truncate(limit.clamp(1, 1000));
+    }
+    out
+}
+
+fn filter_audit(events: Vec<cero_core::auth::AuditEvent>, q: &AuditQuery) -> Vec<cero_core::auth::AuditEvent> {
+    let action_f = q.action.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_ascii_lowercase);
+    let user_f = q.user.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_ascii_lowercase);
+    let mut out: Vec<_> = events
+        .into_iter()
+        .filter(|e| {
+            if let Some(ref a) = action_f {
+                if !e.action.to_ascii_lowercase().contains(a) {
+                    return false;
+                }
+            }
+            if let Some(ref u) = user_f {
+                if e.user.to_ascii_lowercase() != *u {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+    let limit = q.limit.unwrap_or(200).clamp(1, 1000);
+    out.truncate(limit);
+    out
+}
+
+async fn api_version(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({
+        "data": {
+            "version": env!("CARGO_PKG_VERSION"),
+            "release": "1",
+            "repoid": "cerove",
+        }
+    })).into_response()
+}
+
+async fn api_list_nodes(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    let host = local_hostname();
+    let telemetry = tokio::task::spawn_blocking(read_local_telemetry).await.unwrap_or_else(|_| collect_telemetry());
+    let mut nodes = vec![node_resource_json(&host, &telemetry)];
+    for peer in state.peers_cache.read().await.iter() {
+        if peer.name != host {
+            nodes.push(peer_node_resource_json(peer));
+        }
+    }
+    Json(json!({ "data": nodes })).into_response()
+}
+
+async fn api_cluster_status(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    let host = local_hostname();
+    let cluster = load_cluster();
+    let mode = if cluster.is_some() { "cluster" } else { "standalone" };
+    let quorum = tokio::task::spawn_blocking(quorum_status).await.ok();
+    Json(json!({
+        "data": {
+            "node": host,
+            "mode": mode,
+            "cluster": cluster,
+            "quorum": quorum,
+        }
+    })).into_response()
+}
+
+async fn api_cluster_resources(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<ClusterResourcesQuery>,
+) -> impl IntoResponse {
+    let info = match require_auth(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let filter_type = match q.kind.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None => None,
+        Some(s) => {
+            let low = s.to_ascii_lowercase();
+            if matches!(low.as_str(), "node" | "vm" | "ct" | "storage" | "pool" | "sdn") {
+                Some(low)
+            } else {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Invalid type filter (use node|vm|ct|storage|pool|sdn)" }))).into_response();
+            }
+        }
+    };
+    let want = |k: &str| filter_type.as_deref().map(|f| f == k).unwrap_or(true);
+    let priv_reader = info.is_pve_admin() || info.role == "PVEAuditor";
+    let host = local_hostname();
+    let peers = state.peers_cache.read().await.clone();
+    let mut items = Vec::new();
+
+    if priv_reader && want("node") {
+        let telemetry = tokio::task::spawn_blocking(read_local_telemetry).await.unwrap_or_else(|_| collect_telemetry());
+        items.push(node_resource_json(&host, &telemetry));
+        for peer in &peers {
+            if peer.name != host {
+                items.push(peer_node_resource_json(peer));
+            }
+        }
+    }
+    if want("vm") {
+        if let Ok(Ok(vms)) = tokio::task::spawn_blocking(list_vms).await {
+            for v in vms {
+                if !priv_reader && !can_access_object(&info, &format!("/vms/{}", v.config.id), false) {
+                    continue;
+                }
+                items.push(json!({
+                    "type": "vm",
+                    "id": format!("vm/{}", v.config.id),
+                    "vmid": v.config.id,
+                    "name": v.config.name,
+                    "node": host,
+                    "status": v.status,
+                    "template": v.config.is_template,
+                    "maxcpu": v.config.sockets.saturating_mul(v.config.cores).max(1),
+                    "mem": v.mem_used_bytes,
+                    "maxmem": v.config.memory_mb.saturating_mul(1024 * 1024),
+                    "disk": v.disk_used_bytes,
+                    "maxdisk": v.config.disk_gb.saturating_mul(1024 * 1024 * 1024),
+                    "uptime": v.uptime_secs,
+                    "tags": v.config.tags,
+                }));
+            }
+        }
+        for peer in peers.iter().filter(|p| p.name != host) {
+            for v in &peer.vms {
+                let vid = v.get("id").and_then(|x| x.as_u64()).unwrap_or(0);
+                if vid == 0 || (!priv_reader && !can_access_object(&info, &format!("/vms/{vid}"), false)) {
+                    continue;
+                }
+                items.push(json!({
+                    "type": "vm",
+                    "id": format!("vm/{vid}"),
+                    "vmid": vid,
+                    "name": v.get("name").and_then(|x| x.as_str()).unwrap_or(""),
+                    "node": peer.name,
+                    "status": v.get("status").and_then(|x| x.as_str()).unwrap_or("unknown"),
+                    "template": v.get("is_template").and_then(|x| x.as_bool()).unwrap_or(false),
+                    "maxcpu": v.get("cores").and_then(|x| x.as_u64()).unwrap_or(0),
+                    "mem": v.get("mem_used_bytes").and_then(|x| x.as_u64()).unwrap_or(0),
+                    "maxmem": v.get("memory_mb").and_then(|x| x.as_u64()).unwrap_or(0).saturating_mul(1024 * 1024),
+                    "uptime": v.get("uptime_secs").and_then(|x| x.as_u64()).unwrap_or(0),
+                }));
+            }
+        }
+    }
+    if want("ct") {
+        if let Ok(Ok(cts)) = tokio::task::spawn_blocking(list_containers).await {
+            for c in cts {
+                if !priv_reader && !can_access_object(&info, &format!("/cts/{}", c.name), false) {
+                    continue;
+                }
+                items.push(json!({
+                    "type": "ct",
+                    "id": format!("ct/{}", c.name),
+                    "ctid": c.ctid,
+                    "name": c.name,
+                    "node": host,
+                    "status": c.state,
+                    "template": c.is_template,
+                    "maxcpu": c.cores,
+                    "mem": c.memory_used_bytes,
+                    "maxmem": c.memory_max_mb.saturating_mul(1024 * 1024),
+                    "disk": c.disk_used_bytes,
+                    "maxdisk": c.disk_total_bytes,
+                    "uptime": c.uptime_secs,
+                    "tags": c.tags,
+                }));
+            }
+        }
+        for peer in peers.iter().filter(|p| p.name != host) {
+            for c in &peer.containers {
+                let name = c.get("name").and_then(|x| x.as_str()).unwrap_or("");
+                if name.is_empty() || (!priv_reader && !can_access_object(&info, &format!("/cts/{name}"), false)) {
+                    continue;
+                }
+                items.push(json!({
+                    "type": "ct",
+                    "id": format!("ct/{name}"),
+                    "ctid": c.get("ctid").and_then(|x| x.as_u64()).unwrap_or(0),
+                    "name": name,
+                    "node": peer.name,
+                    "status": c.get("state").and_then(|x| x.as_str()).unwrap_or("unknown"),
+                    "template": c.get("is_template").and_then(|x| x.as_bool()).unwrap_or(false),
+                    "maxcpu": c.get("cores").and_then(|x| x.as_u64()).unwrap_or(0),
+                    "mem": c.get("memory_used_bytes").and_then(|x| x.as_u64()).unwrap_or(0),
+                    "maxmem": c.get("memory_max_mb").and_then(|x| x.as_u64()).unwrap_or(0).saturating_mul(1024 * 1024),
+                    "uptime": c.get("uptime_secs").and_then(|x| x.as_u64()).unwrap_or(0),
+                }));
+            }
+        }
+    }
+    if priv_reader && want("storage") {
+        for p in list_pools() {
+            items.push(json!({
+                "type": "storage",
+                "id": format!("storage/{host}/{}", p.id),
+                "storage": p.id,
+                "node": host,
+                "status": if p.enabled { "available" } else { "disabled" },
+                "plugintype": p.kind,
+                "content": p.content,
+                "disk": p.used_bytes,
+                "maxdisk": p.total_bytes,
+            }));
+        }
+    }
+    if priv_reader && want("pool") {
+        for rp in list_resource_pools() {
+            items.push(json!({
+                "type": "pool",
+                "id": format!("pool/{}", rp.id),
+                "pool": rp.id,
+                "comment": rp.comment,
+                "vms": rp.vms,
+                "cts": rp.cts,
+            }));
+        }
+    }
+    if priv_reader && want("sdn") {
+        for v in list_vnets() {
+            items.push(json!({
+                "type": "sdn",
+                "id": format!("sdn/{host}/{}", v.name),
+                "sdn": v.name,
+                "zone": v.zone,
+                "zone_kind": v.zone_kind,
+                "vni": v.vni,
+                "cidr": v.cidr,
+                "node": host,
+                "status": "available",
+            }));
+        }
+    }
+
+    Json(json!({ "data": items })).into_response()
+}
+
+async fn api_get_vm_config(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<u32>) -> impl IntoResponse {
+    let info = match require_auth(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    if !(info.is_pve_admin() || info.role == "PVEAuditor" || can_access_object(&info, &format!("/vms/{id}"), false)) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "Forbidden" }))).into_response();
+    }
+    match tokio::task::spawn_blocking(move || get_vm_config(id)).await {
+        Ok(Ok(cfg)) => Json(json!({ "data": cfg })).into_response(),
+        Ok(Err(e)) => (StatusCode::NOT_FOUND, Json(json!({ "error": e }))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": format!("get_vm_config task failed: {e}") }))).into_response(),
+    }
+}
+
+async fn api_get_vm_status(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<u32>) -> impl IntoResponse {
+    let info = match require_auth(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    if !(info.is_pve_admin() || info.role == "PVEAuditor" || can_access_object(&info, &format!("/vms/{id}"), false)) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "Forbidden" }))).into_response();
+    }
+    match tokio::task::spawn_blocking(list_vms).await {
+        Ok(Ok(vms)) => match vms.into_iter().find(|v| v.config.id == id) {
+            Some(vm) => Json(json!({ "data": vm })).into_response(),
+            None => (StatusCode::NOT_FOUND, Json(json!({ "error": format!("VM {id} not found") }))).into_response(),
+        },
+        Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": format!("list_vms task failed: {e}") }))).into_response(),
+    }
+}
+
+async fn api_get_ct_config(State(state): State<AppState>, headers: HeaderMap, Path(name): Path<String>) -> impl IntoResponse {
+    let info = match require_auth(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    if !(info.is_pve_admin() || info.role == "PVEAuditor" || can_access_object(&info, &format!("/cts/{name}"), false)) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "Forbidden" }))).into_response();
+    }
+    let target = name.clone();
+    match tokio::task::spawn_blocking(list_containers).await {
+        Ok(Ok(cts)) => match cts.into_iter().find(|c| c.name == target) {
+            Some(ct) => Json(json!({ "data": ct })).into_response(),
+            None => (StatusCode::NOT_FOUND, Json(json!({ "error": format!("Container '{name}' not found") }))).into_response(),
+        },
+        Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": format!("list_containers task failed: {e}") }))).into_response(),
+    }
+}
+
+async fn api_get_ct_status(State(state): State<AppState>, headers: HeaderMap, Path(name): Path<String>) -> impl IntoResponse {
+    let info = match require_auth(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    if !(info.is_pve_admin() || info.role == "PVEAuditor" || can_access_object(&info, &format!("/cts/{name}"), false)) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "Forbidden" }))).into_response();
+    }
+    let target = name.clone();
+    match tokio::task::spawn_blocking(list_containers).await {
+        Ok(Ok(cts)) => match cts.into_iter().find(|c| c.name == target) {
+            Some(c) => Json(json!({
+                "data": {
+                    "ctid": c.ctid,
+                    "name": c.name,
+                    "status": c.state,
+                    "state": c.state,
+                    "cores": c.cores,
+                    "memory_used_bytes": c.memory_used_bytes,
+                    "memory_max_mb": c.memory_max_mb,
+                    "swap_used_bytes": c.swap_used_bytes,
+                    "swap_max_mb": c.swap_max_mb,
+                    "cpu_usage_usec": c.cpu_usage_usec,
+                    "disk_used_bytes": c.disk_used_bytes,
+                    "disk_total_bytes": c.disk_total_bytes,
+                    "disk_io_bytes": c.disk_io_bytes,
+                    "net_bytes": c.net_bytes,
+                    "uptime_secs": c.uptime_secs,
+                    "ipv4": c.ipv4,
+                    "ipv6": c.ipv6,
+                }
+            })).into_response(),
+            None => (StatusCode::NOT_FOUND, Json(json!({ "error": format!("Container '{name}' not found") }))).into_response(),
+        },
+        Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": format!("list_containers task failed: {e}") }))).into_response(),
+    }
+}
+
+async fn api_telemetry(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    let info = match require_auth(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let telemetry = read_local_telemetry();
     Json(json!({ "version": env!("CARGO_PKG_VERSION"), "user": info.username, "role": info.role, "telemetry": telemetry, "disks": list_block_disks() })).into_response()
 }
 
-async fn api_list_tasks(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+async fn api_list_tasks(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TasksQuery>,
+) -> impl IntoResponse {
     if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
-    Json(json!({ "data": state.tasks.list().await })).into_response()
+    Json(json!({ "data": filter_tasks(state.tasks.list().await, &q) })).into_response()
 }
 
 async fn serve_static_dir_asset(base_dir: &str, path: &str, missing_msg: &str) -> axum::response::Response {
@@ -4839,9 +5269,16 @@ async fn api_save_sec_policy(State(state): State<AppState>, headers: HeaderMap, 
     }
 }
 
-async fn api_list_audit(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+async fn api_list_audit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<AuditQuery>,
+) -> impl IntoResponse {
     if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
-    Json(json!({ "data": list_audit_log(200) })).into_response()
+    let has_filter = q.action.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false)
+        || q.user.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false);
+    let fetch = if has_filter { 1000 } else { q.limit.unwrap_or(200).clamp(1, 1000) };
+    Json(json!({ "data": filter_audit(list_audit_log(fetch), &q) })).into_response()
 }
 
 async fn api_vm_hotplug(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<u32>, Json(req): Json<HotplugRequest>) -> impl IntoResponse {
@@ -5547,5 +5984,71 @@ async fn api_dump_vm_cloudinit(
     match dump_cloudinit_config(id) {
         Ok(val) => Json(json!({ "data": val })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_task(id: &str, action: &str, target: &str, status: &str, user: &str, output: &str) -> cero_core::tasks::TaskEntry {
+        cero_core::tasks::TaskEntry {
+            id: id.into(),
+            action: action.into(),
+            target: target.into(),
+            status: status.into(),
+            started_at: 1,
+            finished_at: Some(2),
+            output: output.into(),
+            node: "n1".into(),
+            user: user.into(),
+            pid: None,
+        }
+    }
+
+    fn mk_audit(user: &str, action: &str, target: &str) -> cero_core::auth::AuditEvent {
+        cero_core::auth::AuditEvent {
+            ts: 1,
+            user: user.into(),
+            action: action.into(),
+            target: target.into(),
+            ok: true,
+            detail: String::new(),
+        }
+    }
+
+    #[test]
+    fn test_filter_tasks_status_query_limit() {
+        let rows = vec![
+            mk_task("UPID:1", "vm-create", "vm-100", "ok", "root", "done"),
+            mk_task("UPID:2", "vm-start", "vm-100", "error", "ops", "oom"),
+            mk_task("UPID:3", "ct-start", "ct-10", "error", "root", "failed"),
+        ];
+        let all = filter_tasks(rows.clone(), &TasksQuery::default());
+        assert_eq!(all.len(), 3);
+        let errs = filter_tasks(rows.clone(), &TasksQuery { status: Some("ERROR".into()), ..Default::default() });
+        assert_eq!(errs.len(), 2);
+        let q = filter_tasks(rows.clone(), &TasksQuery { query: Some("oom".into()), ..Default::default() });
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].id, "UPID:2");
+        let lim = filter_tasks(rows, &TasksQuery { status: Some("error".into()), limit: Some(1), ..Default::default() });
+        assert_eq!(lim.len(), 1);
+        assert_eq!(lim[0].id, "UPID:2");
+    }
+
+    #[test]
+    fn test_filter_audit_action_user_limit() {
+        let rows = vec![
+            mk_audit("root", "login", "auth"),
+            mk_audit("ops", "vm-start", "vm-100"),
+            mk_audit("root", "vm-delete", "vm-100"),
+        ];
+        let by_user = filter_audit(rows.clone(), &AuditQuery { user: Some("ROOT".into()), ..Default::default() });
+        assert_eq!(by_user.len(), 2);
+        let by_act = filter_audit(rows.clone(), &AuditQuery { action: Some("vm-".into()), user: Some("root".into()), ..Default::default() });
+        assert_eq!(by_act.len(), 1);
+        assert_eq!(by_act[0].action, "vm-delete");
+        let lim = filter_audit(rows, &AuditQuery { limit: Some(2), ..Default::default() });
+        assert_eq!(lim.len(), 2);
     }
 }
