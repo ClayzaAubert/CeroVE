@@ -158,6 +158,7 @@ export const state = {
   frrConfig: null,
   cephDiag: null,
   hiddenCols: {},
+  colWidths: {},
   tableFilters: {},
   searchTag: "",
   vmBakStorage: "local",
@@ -557,11 +558,151 @@ const I18N_ID = {
   "Tag Colors (tag:#hex, comma-separated)": "Warna Tag (tag:#hex, dipisah koma)",
   "Load Snapshots": "Muat Snapshot",
   "Refresh Logs": "Muat Ulang Log",
+  "Memory (MiB)": "Memori (MiB)",
+  "Swap (MiB)": "Swap (MiB)",
+  "Filename": "Nama Berkas",
+  "Volume": "Volume",
+  "Mountpoint": "Titik Mount",
+  "Network Mode": "Mode Jaringan",
+  "Rate Limit (MB/s)": "Batas Kecepatan (MB/s)",
+  "Rate (MB/s)": "Kecepatan (MB/s)",
+  "Start Order": "Urutan Mulai",
+  "Source ZFS Dataset": "Dataset ZFS Sumber",
+  "Target Dataset": "Dataset Tujuan",
+  "Target Host": "Host Tujuan",
+  "Interval (min)": "Interval (menit)",
+  "Tags (comma)": "Tag (pisah koma)",
+  "Keep Last": "Simpan Terakhir",
+  "Daily": "Harian",
+  "Weekly": "Mingguan",
+  "Monthly": "Bulanan",
+  "Yearly": "Tahunan",
+  "Mode": "Mode",
+  "Templates": "Templat",
+  "CT Templates": "Templat CT",
+  "ISO Images": "Image ISO",
+  "Resource": "Sumber Daya",
+  "CPU Type": "Tipe CPU",
+  "CPU Units": "Unit CPU",
+  "CPU Limit (0 = unlimited)": "Batas CPU (0 = tak terbatas)",
+  "CPU Limit (0=unlim)": "Batas CPU (0=tanpa batas)",
+  "IO Limit (MB/s, 0=unlim)": "Batas IO (MB/s, 0=tanpa batas)",
+  "Disk size (GiB)": "Ukuran Disk (GiB)",
+  "Bus / Device": "Bus / Perangkat",
+  "Bridge Name": "Nama Bridge",
+  "Bridge Ports": "Port Bridge",
+  "Ports / Slaves": "Port / Slave",
+  "Create Bridge": "Buat Bridge",
+  "Create Bond": "Buat Bond",
+  "Create VLAN": "Buat VLAN",
+  "Compression": "Kompresi",
+  "Direction": "Arah",
+  "Protocol": "Protokol",
+  "Proto": "Protokol",
+  "Proto / Port": "Protokol / Port",
+  "Source / Port": "Sumber / Port",
+  "Dest / Alias / IPSet": "Tujuan / Alias / IPSet",
+  "Dest IP / Alias / +IPSet": "IP Tujuan / Alias / +IPSet",
+  "Macro / Group / Proto": "Makro / Grup / Proto",
+  "Hostname": "Nama Host",
+  "DNS (/etc/resolv.conf)": "DNS (/etc/resolv.conf)",
+  "Hosts (/etc/hosts)": "Hosts (/etc/hosts)",
+  "Timezone (e.g. Asia/Jakarta, UTC)": "Zona Waktu (mis. Asia/Jakarta, UTC)",
+  "Save Host Settings": "Simpan Setelan Host",
+  "Edit DNS / Hosts / Timezone": "Ubah DNS / Hosts / Zona Waktu",
+  "Save Rule": "Simpan Aturan",
+  "Service": "Layanan",
+  "Share Name": "Nama Share",
+  "Start at Boot": "Mulai saat Boot",
+  "Target Storage Pool": "Pool Penyimpanan Tujuan",
+  "Resource Pool": "Pool Sumber Daya",
+  "Access": "Akses",
+  "Permission": "Izin",
+  "Value": "Nilai",
+  "Retry": "Coba Lagi",
+  "Back": "Kembali",
+  "Finish": "Selesai",
+  "General": "Umum",
+  "Group Name": "Nama Grup",
+  "Mapping ID": "ID Pemetaan",
+  "Reported Model": "Model Terlapor",
+  "Desired State": "Status Diinginkan",
+  "Engine": "Mesin",
+  "Move Volume": "Pindah Volume",
+  "Node Summary": "Ringkasan Node",
+  "Performance Graphs": "Grafik Performa",
+  "Pop-out": "Pisahkan",
+  "Pop-out Console": "Konsol Terpisah",
+  "Private Key (PEM)": "Kunci Privat (PEM)",
+  "Upload Custom Certificate": "Unggah Sertifikat Kustom",
+  "Download from URL": "Unduh dari URL",
+  "Pull OCI Image": "Tarik Image OCI",
+  "RAID Level": "Level RAID",
+  "User or @Group": "Pengguna atau @Grup",
+  "Order": "Urutan",
+  "On": "Aktif",
+  "2FA Status": "Status 2FA",
+  "2FA Code:": "Kode 2FA:",
+  "Add Replication Job": "Tambah Tugas Replikasi",
+  "No SDN VNets configured.": "Belum ada VNet SDN yang dikonfigurasi.",
+  "No ZFS replication jobs configured.": "Belum ada tugas replikasi ZFS.",
+  "No resource mappings defined.": "Belum ada pemetaan sumber daya.",
+  "Loading roles...": "Memuat peran...",
+  "No API tokens created.": "Belum ada token API.",
+  "No APT history entries found.": "Tidak ada riwayat APT.",
+  "No APT repositories found.": "Tidak ada repositori APT.",
+  "No Ceph OSDs reported.": "Tidak ada OSD Ceph yang terlapor.",
+  "No Ceph pools yet.": "Belum ada pool Ceph.",
+  "No HA affinity rules defined.": "Belum ada aturan afinitas HA.",
+  "No HA groups defined.": "Belum ada grup HA.",
+  "No HA resources configured.": "Belum ada sumber daya HA.",
+  "No IPAM allocations recorded.": "Belum ada alokasi IPAM tercatat.",
+  "No IPSets defined.": "Belum ada IPSet.",
+  "No ISOs.": "Belum ada image ISO.",
+  "No LVM-Thin pools detected.": "Tidak ada pool LVM-Thin terdeteksi.",
+  "No PBS snapshots matching filter.": "Tidak ada snapshot PBS yang cocok.",
+  "No PCI devices reported (lspci).": "Tidak ada perangkat PCI (lspci).",
+  "No SR-IOV or mdev-capable PCIe devices detected on host.": "Tidak ada perangkat PCIe SR-IOV/mdev di host.",
+  "No VM disk files found in pool directory.": "Tidak ada berkas disk VM di direktori pool.",
+  "No ZFS pools detected on host.": "Tidak ada pool ZFS terdeteksi di host.",
+  "No access log entries recorded yet.": "Belum ada log akses tercatat.",
+  "No active iSCSI sessions.": "Tidak ada sesi iSCSI aktif.",
+  "No active mediated devices (vGPU/mdev).": "Tidak ada perangkat vGPU/mdev aktif.",
+  "No aliases.": "Belum ada alias.",
+  "No audit events recorded yet.": "Belum ada kejadian audit tercatat.",
+  "No backup schedules configured.": "Belum ada jadwal cadangan.",
+  "No container snapshots.": "Belum ada snapshot container.",
+  "No custom CPU models defined.": "Belum ada model CPU kustom.",
+  "No files listed.": "Tidak ada berkas.",
+  "No interfaces detected.": "Tidak ada antarmuka terdeteksi.",
+  "No local bridges/VLANs detected.": "Tidak ada bridge/VLAN lokal terdeteksi.",
+  "No matchers configured (all enabled targets receive alerts).": "Belum ada matcher (semua target aktif menerima peringatan).",
+  "No matching resources.": "Tidak ada sumber daya yang cocok.",
+  "No matching tasks found.": "Tidak ada tugas yang cocok.",
+  "No matching templates.": "Tidak ada templat yang cocok.",
+  "No object-level ACLs configured (global user roles apply).": "Belum ada ACL objek (peran global berlaku).",
+  "No private SMB users created.": "Belum ada pengguna SMB privat.",
+  "No raw CT volume files found in pool directory.": "Tidak ada volume CT raw di direktori pool.",
+  "No resource pools defined.": "Belum ada pool sumber daya.",
+  "No security groups.": "Belum ada grup keamanan.",
+  "No services reported.": "Tidak ada layanan terlapor.",
+  "No user groups created.": "Belum ada grup pengguna.",
+  "System is up to date.": "Sistem sudah mutakhir.",
+  "Not in PVE 9 / Cero VE": "Tidak ada di PVE 9 / Cero VE",
+  "Create OSD on Block Device": "Buat OSD pada Block Device",
+  "Create RBD Pool": "Buat Pool RBD",
+  "Create CephFS (MDS + Shared Storage)": "Buat CephFS (MDS + Penyimpanan Bersama)",
+  "Install Ceph in the Status tab to create OSDs.": "Pasang Ceph di tab Status untuk membuat OSD.",
+  "Install Ceph in the Status tab to manage RBD pools.": "Pasang Ceph di tab Status untuk mengelola pool RBD.",
+  "Install Ceph in the Status tab to create CephFS.": "Pasang Ceph di tab Status untuk membuat CephFS.",
+  "Click 'Refresh Logs' to load CRUSH tree and cluster log.": "Klik 'Muat Ulang Log' untuk memuat pohon CRUSH dan log klaster.",
+  "Click 'Refresh' to render FRR configuration.": "Klik 'Muat Ulang' untuk menampilkan konfigurasi FRR.",
+  "No VNets with BGP ASN or EVPN peers configured. Add them under VNets & Subnets.": "Belum ada VNet dengan BGP ASN atau EVPN peer. Tambahkan di VNets & Subnets.",
 };
 
 export function applyDomI18n(root = document) {
   if (state.uiLang !== "id") return;
-  const targets = root.querySelectorAll("h2, h3, th, button, label, summary, .ctx-item, .ctx-item span, .gauge-title, .sub-tab, .dock-tab, [data-i18n]");
+  const targets = root.querySelectorAll("h2, h3, th, button, label, summary, .ctx-item, .ctx-item span, .gauge-title, .sub-tab, .dock-tab, .status-tag, [data-i18n]");
   targets.forEach((el) => {
     if (el.closest("code, pre, .shell-box, td")) return;
     if (el.children.length > 0) {
@@ -574,6 +715,11 @@ export function applyDomI18n(root = document) {
       });
       return;
     }
+    const txt = (el.textContent || "").trim();
+    if (txt && I18N_ID[txt]) el.textContent = I18N_ID[txt];
+  });
+  root.querySelectorAll("td[colspan], p.helper-text").forEach((el) => {
+    if (el.children.length > 0) return;
     const txt = (el.textContent || "").trim();
     if (txt && I18N_ID[txt]) el.textContent = I18N_ID[txt];
   });
@@ -632,6 +778,11 @@ export function enhanceDataTables(root) {
         if (!th.hasAttribute("tabindex")) th.setAttribute("tabindex", "0");
         if (!th.hasAttribute("aria-sort")) th.setAttribute("aria-sort", "none");
       }
+      const savedW = state.colWidths?.[tblKey]?.[idx];
+      if (savedW && savedW >= 56) {
+        th.style.width = `${savedW}px`;
+        th.style.minWidth = `${savedW}px`;
+      }
       if (!th.querySelector(".col-resizer")) {
         const handle = document.createElement("span");
         handle.className = "col-resizer";
@@ -641,14 +792,17 @@ export function enhanceDataTables(root) {
           ev.stopPropagation();
           const startX = ev.clientX;
           const startW = th.getBoundingClientRect().width;
+          let lastW = Math.round(startW);
           const onMove = (mv) => {
-            const nextW = Math.max(56, Math.round(startW + (mv.clientX - startX)));
-            th.style.width = `${nextW}px`;
-            th.style.minWidth = `${nextW}px`;
+            lastW = Math.max(56, Math.round(startW + (mv.clientX - startX)));
+            th.style.width = `${lastW}px`;
+            th.style.minWidth = `${lastW}px`;
           };
           const onUp = () => {
             window.removeEventListener("pointermove", onMove);
             window.removeEventListener("pointerup", onUp);
+            state.colWidths[tblKey] = { ...(state.colWidths[tblKey] || {}), [idx]: lastW };
+            saveUiPref("cero-col-widths", state.colWidths);
           };
           window.addEventListener("pointermove", onMove);
           window.addEventListener("pointerup", onUp);
@@ -1195,7 +1349,11 @@ export function ico(name, cls = "") {
 
 export function renderMarkdown(raw = "") {
   const txt = String(raw || "").trim();
-  if (!txt) return `<span class="helper-text" style="margin:0;">No notes yet. Click <strong>Edit</strong> to add Markdown notes.</span>`;
+  if (!txt) {
+    return state.uiLang === "id"
+      ? `<span class="helper-text" style="margin:0;">Belum ada catatan. Klik <strong>Ubah</strong> untuk menambah catatan Markdown.</span>`
+      : `<span class="helper-text" style="margin:0;">No notes yet. Click <strong>Edit</strong> to add Markdown notes.</span>`;
+  }
   let h = esc(txt);
   h = h.replace(/```([\s\S]*?)```/g, (_, code) => `<pre><code>${code.trim()}</code></pre>`);
   h = h.replace(/^### (.+)$/gm, "<h3>$1</h3>");
@@ -1296,6 +1454,8 @@ export function loadUiPrefs() {
     if (pcon === "novnc" || pcon === "xtermjs") state.prefConsole = pcon;
     const hc = JSON.parse(localStorage.getItem("cero-hidden-cols") || "null");
     if (hc && typeof hc === "object" && !Array.isArray(hc)) state.hiddenCols = hc;
+    const cw = JSON.parse(localStorage.getItem("cero-col-widths") || "null");
+    if (cw && typeof cw === "object" && !Array.isArray(cw)) state.colWidths = cw;
   } catch {}
 }
 

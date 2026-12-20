@@ -326,14 +326,14 @@ export function renderVmView(t, host, toolbar) {
           </tbody></table></div></section>`;
       } else if (state.tab === "replication") {
         const guestReps = (state.replications || []).filter((r) => String(r.dataset || "").includes(String(vm.id)));
-        html = `<section class="panel"><div class="panel-head"><h2>VM ${vm.id} ZFS Replication Jobs</h2></div>
-          <form id="rep-form" class="field-row" style="margin-bottom:12px;align-items:end;">
+        html = `<section class="panel"><div class="panel-head"><h2>VM ${vm.id} ZFS Replication Jobs</h2><button type="button" class="btn-primary btn-sm" data-quick-modal="vm-rep-add" data-modal-title="Add Replication Job">Add Job</button></div>
+          <template data-modal-tpl="vm-rep-add"><form id="rep-form" class="field-row" style="align-items:end;">
             <div class="field-group" style="margin:0;"><label>Source ZFS Dataset</label><input name="dataset" required value="rpool/data/vm-${vm.id}-disk-0" /></div>
             <div class="field-group" style="margin:0;"><label>Target Host</label><input name="target_host" required placeholder="root@192.168.1.51" /></div>
             <div class="field-group" style="margin:0;"><label>Target Dataset</label><input name="target_dataset" required value="rpool/replica/vm-${vm.id}-disk-0" /></div>
             <div class="field-group" style="margin:0;"><label>Interval (min)</label><input name="interval_mins" type="number" min="5" value="15" /></div>
             <button type="submit" class="btn-primary">Add Job</button>
-          </form>
+          </form></template>
           <div class="table-wrap"><table><thead><tr><th>ID</th><th>Source</th><th>Target</th><th>Interval</th><th>Status</th><th>Action</th></tr></thead>
           <tbody>${guestReps.map((r) => `<tr><td>${r.id}</td><td><code>${esc(r.dataset)}</code></td><td><code>${esc(r.target_host)}:${esc(r.target_dataset)}</code></td><td>${r.interval_mins}m</td><td>${esc(r.last_status || "pending")}</td><td><button type="button" class="btn-danger btn-xs" data-rep-del="${r.id}">Delete</button></td></tr>`).join("") || `<tr><td colspan="6">No ZFS replication jobs for VM ${vm.id}.</td></tr>`}</tbody></table></div></section>`;
       } else if (state.tab === "permissions") {

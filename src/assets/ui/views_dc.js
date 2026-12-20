@@ -407,14 +407,14 @@ export function renderDatacenterView(t, host, toolbar) {
     } else if (state.tab === "replication") {
       html = `
         <section class="panel">
-          <div class="panel-head"><h2>ZFS Storage Replication</h2></div>
-          <form id="rep-form" class="field-row" style="margin-bottom:12px;align-items:end;">
+          <div class="panel-head"><h2>ZFS Storage Replication</h2><button type="button" class="btn-primary btn-sm" data-quick-modal="dc-rep-add" data-modal-title="Add Replication Job">Add Job</button></div>
+          <template data-modal-tpl="dc-rep-add"><form id="rep-form" class="field-row" style="align-items:end;">
             <div class="field-group" style="margin:0;"><label>Source ZFS Dataset</label><input name="dataset" required placeholder="rpool/data" /></div>
             <div class="field-group" style="margin:0;"><label>Target Host</label><input name="target_host" required placeholder="root@192.168.1.51" /></div>
             <div class="field-group" style="margin:0;"><label>Target Dataset</label><input name="target_dataset" required placeholder="rpool/replica" /></div>
             <div class="field-group" style="margin:0;"><label>Interval (min)</label><input name="interval_mins" type="number" min="5" value="15" /></div>
             <button type="submit" class="btn-primary">Add Job</button>
-          </form>
+          </form></template>
           <div class="table-wrap"><table><thead><tr><th>ID</th><th>Source</th><th>Target</th><th>Interval</th><th>Status</th><th>Action</th></tr></thead>
           <tbody>${state.replications.map((r) => `<tr><td>${r.id}</td><td><code>${esc(r.dataset)}</code></td><td><code>${esc(r.target_host)}:${esc(r.target_dataset)}</code></td><td>${r.interval_mins}m</td><td>${esc(r.last_status || "pending")}</td><td><button type="button" class="btn-danger btn-xs" data-rep-del="${r.id}">Delete</button></td></tr>`).join("") || `<tr><td colspan="6">No ZFS replication jobs configured.</td></tr>`}</tbody></table></div>
         </section>`;
@@ -435,8 +435,8 @@ export function renderDatacenterView(t, host, toolbar) {
             <tr><td><code>qinq</code></td><td>802.1ad S-VLAN + 802.1Q C-VLAN</td><td>Double-Tagged Service</td><td>${state.sdn.filter((v) => (v.zone_kind || v.zone) === "qinq").length}</td></tr>
           </tbody></table></div></section>` : ""}
         ${ssub === "vnets" ? `<section class="panel">
-          <div class="panel-head"><h2>SDN VNets &amp; Subnets</h2><button type="button" class="btn-primary btn-sm" id="apply-sdn-btn">Apply SDN</button></div>
-          <form id="sdn-form" class="field-row" style="margin-bottom:12px;align-items:end;">
+          <div class="panel-head"><h2>SDN VNets &amp; Subnets</h2><div class="action-row"><button type="button" class="btn-secondary btn-sm" data-quick-modal="sdn-vnet-add" data-modal-title="Add VNet">Add VNet</button><button type="button" class="btn-primary btn-sm" id="apply-sdn-btn">Apply SDN</button></div></div>
+          <template data-modal-tpl="sdn-vnet-add"><form id="sdn-form" class="field-row" style="align-items:end;">
             <div class="field-group" style="margin:0;"><label>VNet Name</label><input name="name" required placeholder="vnet100" /></div>
             <div class="field-group" style="margin:0;"><label>Zone Type</label><select name="zone_kind"><option value="vxlan">VXLAN Overlay</option><option value="simple">Simple (Isolated NAT + DHCP)</option><option value="vlan">802.1Q VLAN</option><option value="qinq">QinQ (802.1ad + 802.1Q)</option></select></div>
             <div class="field-group" style="margin:0;"><label>VNI / C-VLAN</label><input name="vni" type="number" min="1" max="16777215" value="100" /></div>
@@ -444,11 +444,11 @@ export function renderDatacenterView(t, host, toolbar) {
             <div class="field-group" style="margin:0;"><label>Peers / Parent Bridge</label><input name="peers" placeholder="192.168.1.51 or vmbr0" /></div>
             <div class="field-group" style="margin:0;"><label>Subnet Gateway CIDR</label><input name="cidr" placeholder="10.99.0.1/24" /></div>
             <div class="field-group" style="margin:0;"><label>DHCP Range (Simple)</label><input name="dhcp_range" placeholder="10.99.0.50,10.99.0.200" /></div>
-            <div class="field-group" style="margin:0;"><label>BGP ASN (meta)</label><input name="bgp_asn" type="number" min="0" max="4294967295" placeholder="65000" style="width:92px;" /></div>
-            <div class="field-group" style="margin:0;"><label>EVPN Peers (meta)</label><input name="evpn_peers" placeholder="10.0.0.2,10.0.0.3" style="width:136px;" /></div>
+            <div class="field-group" style="margin:0;"><label>BGP ASN (meta)</label><input name="bgp_asn" type="number" min="0" max="4294967295" placeholder="65000" /></div>
+            <div class="field-group" style="margin:0;"><label>EVPN Peers (meta)</label><input name="evpn_peers" placeholder="10.0.0.2,10.0.0.3" /></div>
             <label class="check-row" style="margin-bottom:8px;"><input type="checkbox" name="snat" value="1" checked /> SNAT</label>
             <button type="submit" class="btn-primary">Add VNet</button>
-          </form>
+          </form></template>
           <div class="table-wrap"><table><thead><tr><th>VNet</th><th>Zone Type</th><th>VNI / Tag</th><th>Peers / Dev</th><th>CIDR / DHCP</th><th>Action</th></tr></thead>
           <tbody>${state.sdn.map((v) => `<tr><td><strong>${esc(v.name)}</strong></td><td><code>${esc(v.zone_kind || v.zone)}</code></td><td><code>${v.zone_kind === "qinq" ? `S:${v.s_vlan}/C:${v.vni}` : v.vni}</code></td><td><code>${esc(v.peers || "-")}${v.bgp_asn ? ` · ASN:${v.bgp_asn}` : ""}${v.evpn_peers ? ` · EVPN:${esc(v.evpn_peers)}` : ""}</code></td><td><code>${esc(v.cidr || "-")}${v.dhcp_range ? ` (DHCP ${esc(v.dhcp_range)})` : ""}${v.snat ? " [SNAT]" : ""}</code></td><td><button type="button" class="btn-danger btn-xs" data-sdn-del="${esc(v.name)}">Delete</button></td></tr>`).join("") || `<tr><td colspan="6">No SDN VNets configured.</td></tr>`}</tbody></table></div>
         </section>` : ""}

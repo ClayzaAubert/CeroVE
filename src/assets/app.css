@@ -144,7 +144,7 @@ body.auth-locked .pve-shell { filter: blur(3px); pointer-events: none; user-sele
 .brand-name { font-size: 1.1rem; letter-spacing: -0.02em; }
 .brand-name strong { font-weight: 700; }
 .brand-name span { font-weight: 500; color: var(--accent); margin-left: 2px; }
-.version-tag { font-size: 0.74rem; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--text-muted); padding: 1px 6px; border: 1px solid var(--border); border-radius: 4px; }
+.version-tag { font-size: 0.74rem; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--text-muted); padding: 1px 6px; border: 1px solid var(--border); border-radius: 4px; white-space: nowrap; flex-shrink: 0; }
 .user-pill { font-size: 0.8rem; font-weight: 500; color: var(--text-muted); padding: 0 6px; }
 
 .pve-search input {
@@ -515,7 +515,11 @@ tr[data-task-view]:hover td { background: var(--surface-alt); }
 
 @media (max-width: 900px) {
   body { overflow: auto; }
-  .pve-topbar { flex-wrap: wrap; height: auto; padding: 6px 10px; }
+  .pve-topbar { flex-wrap: wrap; height: auto; padding: 6px 10px; gap: 6px; max-width: 100vw; }
+  .pve-topbar-left, .pve-topbar-right { flex-wrap: wrap; width: 100%; min-width: 0; gap: 6px; }
+  .brand-name { white-space: nowrap; }
+  .pve-topbar-right .btn-sm, .pve-topbar-right button { white-space: nowrap; flex-shrink: 0; }
+  .user-pill { font-size: 0.75rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; padding: 0 2px; }
   .pve-shell { height: auto; min-height: 100vh; grid-template-rows: auto 1fr auto; }
   .pve-shell.dock-collapsed { grid-template-rows: auto 1fr 30px; }
   .pve-shell.dock-collapsed .dock-body { display: none; }
@@ -532,6 +536,11 @@ tr[data-task-view]:hover td { background: var(--surface-alt); }
   }
   .pve-tree-pane.open { transform: translateX(0); }
   .tree-backdrop { position: fixed; inset: 0; background: rgba(9, 13, 22, 0.55); z-index: 20; }
+  .sub-tabs { flex-wrap: nowrap; overflow-x: auto; max-width: 100%; -webkit-overflow-scrolling: touch; scrollbar-width: thin; }
+  .sub-tab { white-space: nowrap; flex-shrink: 0; }
+  .panel-head { flex-wrap: wrap; gap: 8px; }
+  .panel-head .action-row { flex-wrap: wrap; gap: 6px; width: 100%; }
+  .col-picker-list { right: 0; left: auto; max-width: calc(100vw - 24px); }
   .pve-context-pane { border-right: none; border-bottom: 1px solid var(--border); }
   .context-nav { flex-direction: row; flex-wrap: wrap; }
   .ctx-item { width: auto; }
@@ -542,10 +551,13 @@ tr[data-task-view]:hover td { background: var(--surface-alt); }
   .tree-caret { min-width: 36px; min-height: 44px; }
   .tree-item.tree-indent-1 { padding-left: 58px; }
   .tree-item.tree-indent-2 { padding-left: 74px; }
-  .btn, .btn-primary, .btn-secondary, .btn-danger, .btn-sm, .btn-xs, .ctx-menu-item { min-height: 44px; padding: 0 12px; }
+  .btn, .btn-primary, .btn-secondary, .btn-danger, .btn-sm, .btn-xs, .ctx-menu-item, summary.btn-xs { min-height: 44px; padding: 0 12px; }
 }
 @media (max-width: 480px) {
   .login-row { grid-template-columns: 1fr; gap: 4px; }
+  .auto-tbl-filter, #pbs-ns-filter { width: 100%; min-width: 0; min-height: 40px; flex: 1 1 140px; }
+  .pve-topbar .action-row { flex-wrap: wrap; gap: 4px; }
+  .pve-topbar-right .btn-sm { padding: 0 10px; font-size: 0.78rem; }
 }
 
 .progress-bar { width: 100%; height: 8px; border-radius: 999px; background: var(--surface-alt); border: 1px solid var(--border); overflow: hidden; margin-bottom: 4px; }
@@ -658,7 +670,7 @@ th .col-resizer { position: absolute; top: 0; right: 0; width: 6px; height: 100%
 th .col-resizer:hover { background: var(--accent); opacity: 0.45; }
 .col-picker-menu summary { list-style: none; cursor: pointer; display: inline-flex; align-items: center; }
 .col-picker-menu summary::-webkit-details-marker { display: none; }
-.col-picker-list { min-width: 150px; padding: 6px 8px; display: flex; flex-direction: column; gap: 4px; max-height: 260px; overflow: auto; }
+.col-picker-list { min-width: 150px; right: 0; left: auto; max-width: calc(100vw - 24px); padding: 6px 8px; display: flex; flex-direction: column; gap: 4px; max-height: 260px; overflow: auto; }
 .col-picker-list .check-row { margin: 0; font-size: 0.78rem; white-space: nowrap; }
 tr.kb-row-focus { outline: 2px solid var(--accent); outline-offset: -2px; background: var(--surface-alt); }
 @media (prefers-reduced-motion: reduce) {

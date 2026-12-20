@@ -1062,12 +1062,13 @@ function bindEvents() {
       return;
     }
     if (e.target.id === "usm-reset-layout-btn") {
-      ["cero-w-tree", "cero-w-ctx", "cero-h-dock", "cero-dock-collapsed", "cero-tree-collapsed", "cero-ctx-expanded", "cero-hidden-cols"].forEach((k) => {
+      ["cero-w-tree", "cero-w-ctx", "cero-h-dock", "cero-dock-collapsed", "cero-tree-collapsed", "cero-ctx-expanded", "cero-hidden-cols", "cero-col-widths"].forEach((k) => {
         try { localStorage.removeItem(k); } catch {}
       });
       state.collapsedNodes = {};
       state.expandedCtxGroups = {};
       state.hiddenCols = {};
+      state.colWidths = {};
       state.tableFilters = {};
       state.dockCollapsed = false;
       $("#app-shell")?.classList.remove("dock-collapsed");

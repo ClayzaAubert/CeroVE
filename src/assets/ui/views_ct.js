@@ -209,14 +209,14 @@ export function renderCtView(t, host, toolbar) {
         <tbody>${state.ctSnapshots.map((s) => { const sid = s.split(/\s+/)[0]; return `<tr><td><code>${esc(s)}</code></td><td><div class="action-row"><button type="button" class="btn-secondary btn-xs" data-ct-snap-rb="${esc(sid)}">Rollback</button><button type="button" class="btn-danger btn-xs" data-ct-snap-del="${esc(sid)}">Remove</button></div></td></tr>`; }).join("") || `<tr><td colspan="2">No container snapshots.</td></tr>`}</tbody></table></div></section>`;
     } else if (state.tab === "replication") {
       const ctReps = (state.replications || []).filter((r) => String(r.dataset || "").includes(state.scopeId));
-      html = `<section class="panel"><div class="panel-head"><h2>CT '${esc(state.scopeId)}' ZFS Replication Jobs</h2></div>
-        <form id="rep-form" class="field-row" style="margin-bottom:12px;align-items:end;">
+      html = `<section class="panel"><div class="panel-head"><h2>CT '${esc(state.scopeId)}' ZFS Replication Jobs</h2><button type="button" class="btn-primary btn-sm" data-quick-modal="ct-rep-add" data-modal-title="Add Replication Job">Add Job</button></div>
+        <template data-modal-tpl="ct-rep-add"><form id="rep-form" class="field-row" style="align-items:end;">
           <div class="field-group" style="margin:0;"><label>Source ZFS Dataset</label><input name="dataset" required value="rpool/data/subvol-${ct?.ctid || 100}-disk-0" /></div>
           <div class="field-group" style="margin:0;"><label>Target Host</label><input name="target_host" required placeholder="root@192.168.1.51" /></div>
           <div class="field-group" style="margin:0;"><label>Target Dataset</label><input name="target_dataset" required value="rpool/replica/subvol-${ct?.ctid || 100}-disk-0" /></div>
           <div class="field-group" style="margin:0;"><label>Interval (min)</label><input name="interval_mins" type="number" min="5" value="15" /></div>
           <button type="submit" class="btn-primary">Add Job</button>
-        </form>
+        </form></template>
         <div class="table-wrap"><table><thead><tr><th>ID</th><th>Source</th><th>Target</th><th>Interval</th><th>Status</th><th>Action</th></tr></thead>
         <tbody>${ctReps.map((r) => `<tr><td>${r.id}</td><td><code>${esc(r.dataset)}</code></td><td><code>${esc(r.target_host)}:${esc(r.target_dataset)}</code></td><td>${r.interval_mins}m</td><td>${esc(r.last_status || "pending")}</td><td><button type="button" class="btn-danger btn-xs" data-rep-del="${r.id}">Delete</button></td></tr>`).join("") || `<tr><td colspan="6">No ZFS replication jobs for CT '${esc(state.scopeId)}'.</td></tr>`}</tbody></table></div></section>`;
     } else if (state.tab === "permissions") {
