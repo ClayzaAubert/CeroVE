@@ -28,7 +28,7 @@ use cero_core::auth::{
     delete_resource_pool, delete_token, delete_user, extract_cookie_token, get_security_policy,
     has_privilege, list_acls, list_audit_log, list_groups,
     list_resource_pools, list_roles, list_tokens, list_users, record_audit, save_security_policy,
-    update_user, upsert_group, upsert_resource_pool, AddAclRequest, AuthStore, CreateTokenRequest,
+    sync_realm, update_user, upsert_group, upsert_resource_pool, AddAclRequest, AuthStore, CreateTokenRequest,
     CreateUserRequest, SecurityPolicy, SessionInfo, UpdateUserRequest, UpsertGroupRequest,
     UpsertResourcePoolRequest,
 };
@@ -592,6 +592,7 @@ async fn main() {
         .route("/api/v1/cluster/corosync-conf", get(api_corosync_conf))
         .route("/api/v1/realms", get(api_list_realms).post(api_add_realm))
         .route("/api/v1/realms/{name}", delete(api_delete_realm))
+        .route("/api/v1/realms/{name}/sync", post(api_sync_realm))
         .route("/api/v1/acme", get(api_get_acme).put(api_save_acme))
         .route("/api/v1/acme/renew", post(api_renew_acme))
         .route("/api/v1/network", get(api_list_network))
@@ -3348,6 +3349,41 @@ async fn api_delete_realm(
     match delete_realm(&name) {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct RealmSyncRequest {
+    #[serde(default)]
+    dry_run: bool,
+    bind_dn: Option<String>,
+    bind_password: Option<String>,
+}
+
+async fn api_sync_realm(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    body: Option<Json<RealmSyncRequest>>,
+) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+    let res = sync_realm(
+        &name,
+        req.dry_run,
+        req.bind_dn.as_deref(),
+        req.bind_password.as_deref(),
+    );
+    state.tasks.record_instant("realm-sync", &name, &res.as_ref().map(|_| ()).map_err(|e| e.clone())).await;
+    match res {
+        Ok(data) => {
+            record_audit(&info.username, "realm-sync", &name, true, &format!("found={} added={} dry_run={}", data.users_found, data.users_added, data.dry_run));
+            Json(json!({ "data": data })).into_response()
+        }
+        Err(e) => {
+            record_audit(&info.username, "realm-sync", &name, false, &e);
+            (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response()
+        }
     }
 }
 

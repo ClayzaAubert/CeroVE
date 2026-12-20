@@ -226,6 +226,16 @@ export async function handleDcClick(e, ctx) {
       catch (err) { state.error = err.message; renderMain(); }
       return true;
     }
+    const gotoFwVnet = e.target.closest("[data-goto-fw-vnet]");
+    if (gotoFwVnet) {
+      state.scopeType = "datacenter";
+      state.tab = "firewall";
+      state.fwSubTab = "vnet";
+      state.fwVnet = gotoFwVnet.dataset.gotoFwVnet || "";
+      renderContextNav();
+      renderMain();
+      return true;
+    }
     const realmDel = e.target.closest("[data-realm-del]");
     if (realmDel) {
       try { await api(`/realms/${encodeURIComponent(realmDel.dataset.realmDel)}`, "DELETE"); await refreshAll(); }
@@ -864,6 +874,22 @@ export async function handleDcSubmit(e, formId, ctx) {
       try {
         await api("/notifications", "PUT", { ...n, matchers });
         e.target.reset(); flash("Notification matcher added."); await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return true;
+    }
+    if (formId === "realm-sync-form") {
+      e.preventDefault();
+      const rname = e.target.dataset.realmName || "";
+      const fd = new FormData(e.target);
+      try {
+        const res = await api(`/realms/${encodeURIComponent(rname)}/sync`, "POST", {
+          dry_run: fd.get("dry_run") === "1",
+          bind_dn: String(fd.get("bind_dn") || "") || null,
+          bind_password: String(fd.get("bind_password") || "") || null,
+        });
+        const d = res.data || {};
+        flash(`Realm '${rname}': found ${d.users_found || 0} user(s), added ${d.users_added || 0}, groups updated ${d.groups_updated || 0}${d.dry_run ? " (dry-run)" : ""}.`);
+        await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
       return true;
     }

@@ -263,6 +263,7 @@ export function renderDatacenterView(t, host, toolbar) {
       html = `
         <div class="sub-tabs">
           <button type="button" class="sub-tab ${fsub === "rules" ? "active" : ""}" data-fw-sub="rules">Rules</button>
+          <button type="button" class="sub-tab ${fsub === "vnet" ? "active" : ""}" data-fw-sub="vnet">VNet Rules</button>
           <button type="button" class="sub-tab ${fsub === "ipsets" ? "active" : ""}" data-fw-sub="ipsets">IPSet (${(state.fwIpsets || []).length})</button>
           <button type="button" class="sub-tab ${fsub === "groups" ? "active" : ""}" data-fw-sub="groups">Security Groups (${state.fwGroups.length})</button>
           <button type="button" class="sub-tab ${fsub === "aliases" ? "active" : ""}" data-fw-sub="aliases">Aliases (${state.fwAliases.length})</button>
@@ -276,6 +277,24 @@ export function renderDatacenterView(t, host, toolbar) {
           <div class="table-wrap"><table><thead><tr><th>On</th><th>Order</th><th class="sortable-th" data-sort-tbody="tbl-dc-fw" data-sort-col-idx="2">#</th><th class="sortable-th" data-sort-tbody="tbl-dc-fw" data-sort-col-idx="3">Dir</th><th class="sortable-th" data-sort-tbody="tbl-dc-fw" data-sort-col-idx="4">Action</th><th class="sortable-th" data-sort-tbody="tbl-dc-fw" data-sort-col-idx="5">Source / Port</th><th class="sortable-th" data-sort-tbody="tbl-dc-fw" data-sort-col-idx="6">Dest / Alias / IPSet</th><th>Macro / Group / Proto</th><th>Dest Port</th><th>Log</th><th>Comment</th><th>Actions</th></tr></thead>
           <tbody id="tbl-dc-fw">${renderFwRuleRows(state.firewall.filter((r) => !r.scope || r.scope === "datacenter"), "No firewall rules configured.")}</tbody></table></div>
         </section>` : ""}
+        ${fsub === "vnet" ? (() => {
+          const vnets = state.sdn || [];
+          const activeVnet = state.fwVnet && vnets.some((v) => v.name === state.fwVnet) ? state.fwVnet : (vnets[0]?.name || "");
+          const vScope = activeVnet ? `vnet:${activeVnet}` : "";
+          const vRules = vScope ? state.firewall.filter((r) => r.scope === vScope) : [];
+          return `<section class="panel">
+            <div class="panel-head"><h2>VNet Firewall</h2>
+              <div class="action-row">
+                ${vnets.length ? `<select id="fw-vnet-select" aria-label="VNet" style="min-height:28px;padding:0 8px;width:auto;">${vnets.map((v) => `<option value="${esc(v.name)}" ${v.name === activeVnet ? "selected" : ""}>${esc(v.name)}</option>`).join("")}</select>
+                <button type="button" class="btn-secondary btn-sm" data-quick-modal="vnet-fw-add" data-modal-title="Add VNet Firewall Rule (${esc(activeVnet)})">Add Rule</button>` : ""}
+                <button type="button" class="btn-primary btn-sm" id="apply-fw-btn">Apply to nftables</button>
+              </div>
+            </div>
+            ${activeVnet ? `<template data-modal-tpl="vnet-fw-add">${renderFwRuleForm(vScope, "any, 10.99.0.0/24, or +mgmt", "btn-primary")}</template>
+            <div class="table-wrap"><table><thead><tr><th>On</th><th>Order</th><th>#</th><th>Dir</th><th>Action</th><th>Source / Port</th><th>Dest / Alias / IPSet</th><th>Macro / Group / Proto</th><th>Dest Port</th><th>Log</th><th>Comment</th><th>Actions</th></tr></thead>
+            <tbody>${renderFwRuleRows(vRules, `No firewall rules for VNet '${esc(activeVnet)}'.`)}</tbody></table></div>` : `<p class="helper-text">No SDN VNets configured. Create a VNet under Datacenter -&gt; SDN -&gt; VNets &amp; Subnets first.</p>`}
+          </section>`;
+        })() : ""}
         ${fsub === "ipsets" ? `<section class="panel"><div class="panel-head"><h2>Firewall IPSets (Reference in rules as <code>+name</code>)</h2></div>
           <form id="fw-ipset-form" class="field-row" style="margin-bottom:10px;align-items:end;">
             <div class="field-group" style="margin:0;"><label>IPSet Name</label><input name="name" required placeholder="mgmt" /></div>
@@ -450,7 +469,7 @@ export function renderDatacenterView(t, host, toolbar) {
             <button type="submit" class="btn-primary">Add VNet</button>
           </form></template>
           <div class="table-wrap"><table><thead><tr><th>VNet</th><th>Zone Type</th><th>VNI / Tag</th><th>Peers / Dev</th><th>CIDR / DHCP</th><th>Action</th></tr></thead>
-          <tbody>${state.sdn.map((v) => `<tr><td><strong>${esc(v.name)}</strong></td><td><code>${esc(v.zone_kind || v.zone)}</code></td><td><code>${v.zone_kind === "qinq" ? `S:${v.s_vlan}/C:${v.vni}` : v.vni}</code></td><td><code>${esc(v.peers || "-")}${v.bgp_asn ? ` · ASN:${v.bgp_asn}` : ""}${v.evpn_peers ? ` · EVPN:${esc(v.evpn_peers)}` : ""}</code></td><td><code>${esc(v.cidr || "-")}${v.dhcp_range ? ` (DHCP ${esc(v.dhcp_range)})` : ""}${v.snat ? " [SNAT]" : ""}</code></td><td><button type="button" class="btn-danger btn-xs" data-sdn-del="${esc(v.name)}">Delete</button></td></tr>`).join("") || `<tr><td colspan="6">No SDN VNets configured.</td></tr>`}</tbody></table></div>
+          <tbody>${state.sdn.map((v) => `<tr><td><strong>${esc(v.name)}</strong></td><td><code>${esc(v.zone_kind || v.zone)}</code></td><td><code>${v.zone_kind === "qinq" ? `S:${v.s_vlan}/C:${v.vni}` : v.vni}</code></td><td><code>${esc(v.peers || "-")}${v.bgp_asn ? ` · ASN:${v.bgp_asn}` : ""}${v.evpn_peers ? ` · EVPN:${esc(v.evpn_peers)}` : ""}</code></td><td><code>${esc(v.cidr || "-")}${v.dhcp_range ? ` (DHCP ${esc(v.dhcp_range)})` : ""}${v.snat ? " [SNAT]" : ""}</code></td><td><div class="action-row"><button type="button" class="btn-secondary btn-xs" data-goto-fw-vnet="${esc(v.name)}">VNet Firewall</button><button type="button" class="btn-danger btn-xs" data-sdn-del="${esc(v.name)}">Delete</button></div></td></tr>`).join("") || `<tr><td colspan="6">No SDN VNets configured.</td></tr>`}</tbody></table></div>
         </section>` : ""}
         ${ssub === "ipam" ? `<section class="panel">
           <div class="panel-head"><h2>SDN IPAM (Live DHCP Leases &amp; Guest IP Allocations)</h2><div class="action-row">${state.sdn.filter((v) => v.cidr).map((v) => `<button type="button" class="btn-secondary btn-xs" data-sdn-alloc="${esc(v.name)}">Alloc Next IP (${esc(v.name)})</button>`).join("")}<button type="button" class="btn-primary btn-sm" id="apply-sdn-btn">Apply SDN</button></div></div>
@@ -546,8 +565,8 @@ export function renderDatacenterView(t, host, toolbar) {
             <button type="submit" class="btn-primary">Add Realm</button>
           </form>
           <div class="table-wrap"><table><thead><tr><th>Realm</th><th>Type</th><th>Endpoint</th><th>Base DN / Client</th><th>Action</th></tr></thead>
-          <tbody><tr><td><strong>pam</strong></td><td><code>local</code></td><td><code>/etc/cero-ve/users.json</code></td><td><code>Argon2id + Linux PAM</code></td><td>Built-in</td></tr>${state.realms.map((r) => `<tr><td><strong>${esc(r.name)}</strong></td><td><code>${esc(r.kind)}</code></td><td><code>${esc(r.endpoint)}</code></td><td><code>${esc(r.base_dn_or_client)}</code></td><td><button type="button" class="btn-danger btn-xs" data-realm-del="${esc(r.name)}">Remove</button></td></tr>`).join("")}</tbody></table></div>
-          <p class="helper-text" style="margin-top:10px;">Scheduled LDAP / AD Realm Sync Jobs are not yet implemented in <code>cero-daemon</code>; realm definitions authenticate users directly on login.</p>
+          <tbody><tr><td><strong>pam</strong></td><td><code>local</code></td><td><code>/etc/cero-ve/users.json</code></td><td><code>Argon2id + Linux PAM</code></td><td>Built-in</td></tr>${state.realms.map((r) => `<tr><td><strong>${esc(r.name)}</strong></td><td><code>${esc(r.kind)}</code></td><td><code>${esc(r.endpoint)}</code></td><td><code>${esc(r.base_dn_or_client)}</code></td><td><div class="action-row">${(r.kind === "ldap" || r.kind === "ad") ? `<button type="button" class="btn-secondary btn-xs" data-quick-modal="realm-sync-${esc(r.name)}" data-modal-title="Sync Realm '${esc(r.name)}'">Sync</button><template data-modal-tpl="realm-sync-${esc(r.name)}"><form id="realm-sync-form" data-realm-name="${esc(r.name)}"><div class="field-row"><div class="field-group"><label>Bind DN (opt.)</label><input name="bind_dn" placeholder="cn=readonly,dc=corp,dc=local" /></div><div class="field-group"><label>Bind Password (opt.)</label><input name="bind_password" type="password" placeholder="Optional" /></div></div><label class="check-row" style="margin-bottom:10px;"><input type="checkbox" name="dry_run" value="1" checked /> Dry-Run (no delete)</label><div class="modal-footer"><button type="button" class="btn-secondary" data-close-modal="quick-form-modal">Cancel</button><div class="spacer"></div><button type="submit" class="btn-primary">Sync Realm</button></div></form></template>` : ""}<button type="button" class="btn-danger btn-xs" data-realm-del="${esc(r.name)}">Remove</button></div></td></tr>`).join("")}</tbody></table></div>
+          <p class="helper-text" style="margin-top:10px;">User &amp; group sync uses <code>ldapsearch</code> (install <code>ldap-utils</code> on host) and runs on demand from the Sync button above.</p>
         </section>` : ""}
         ${psub === "acls" ? `<section class="panel">
           <div class="panel-head"><h2>Object-Level ACLs (Path Permissions)</h2></div>

@@ -330,6 +330,195 @@ pub fn verify_external_realm(username: &str, password: &str, realm_filter: Optio
     None
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct RealmSyncResult {
+    pub realm: String,
+    pub dry_run: bool,
+    pub users_found: usize,
+    pub users_added: usize,
+    pub groups_updated: usize,
+    pub users: Vec<String>,
+    pub groups: Vec<String>,
+}
+
+/// Parse LDIF output from `ldapsearch -LLL`, unfolding continuation lines and extracting
+/// usernames (`uid` / `sAMAccountName`) plus group memberships (`memberOf` CN values).
+pub fn parse_ldif_entries(ldif: &str) -> (Vec<String>, std::collections::BTreeMap<String, Vec<String>>) {
+    let mut unfolded = String::with_capacity(ldif.len());
+    for line in ldif.lines() {
+        let line = line.trim_end_matches('\r');
+        if let Some(cont) = line.strip_prefix(' ') {
+            unfolded.push_str(cont);
+        } else {
+            if !unfolded.is_empty() {
+                unfolded.push('\n');
+            }
+            unfolded.push_str(line);
+        }
+    }
+    let mut users_set = std::collections::BTreeSet::new();
+    let mut groups: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
+        std::collections::BTreeMap::new();
+    for block in unfolded.split("\n\n") {
+        let mut user: Option<String> = None;
+        let mut member_of: Vec<String> = Vec::new();
+        for line in block.lines() {
+            let Some((k, v)) = line.split_once(':') else { continue };
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim_start_matches(':').trim();
+            if key == "uid" || key == "samaccountname" {
+                if user.is_none() {
+                    if let Ok(clean) = sanitize_tag(val) {
+                        if clean != "root" {
+                            user = Some(clean);
+                        }
+                    }
+                }
+            } else if key == "memberof" {
+                if let Some(cn_part) = val
+                    .split(',')
+                    .find_map(|seg| seg.trim().strip_prefix("CN=").or_else(|| seg.trim().strip_prefix("cn=")))
+                {
+                    if let Ok(gname) = sanitize_tag(cn_part) {
+                        member_of.push(gname);
+                    }
+                }
+            }
+        }
+        if let Some(u) = user {
+            users_set.insert(u.clone());
+            for g in member_of {
+                groups.entry(g).or_default().insert(u.clone());
+            }
+        }
+    }
+    let group_map = groups
+        .into_iter()
+        .map(|(k, vs)| (k, vs.into_iter().collect()))
+        .collect();
+    (users_set.into_iter().collect(), group_map)
+}
+
+/// Synchronize users and `memberOf` groups from a configured LDAP/AD realm via `ldapsearch`.
+pub fn sync_realm(
+    name: &str,
+    dry_run: bool,
+    bind_dn: Option<&str>,
+    bind_password: Option<&str>,
+) -> Result<RealmSyncResult, String> {
+    let clean_name = sanitize_tag(name)?;
+    let realm = crate::enterprise::list_realms()
+        .into_iter()
+        .find(|r| r.name == clean_name)
+        .ok_or_else(|| format!("Realm '{clean_name}' not found"))?;
+    if realm.kind != "ldap" && realm.kind != "ad" {
+        return Err("Only ldap and ad realms support user sync".into());
+    }
+    let ep = realm.endpoint.trim();
+    if !(ep.starts_with("ldap://") || ep.starts_with("ldaps://"))
+        || ep.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err("Realm endpoint must be a valid ldap:// or ldaps:// URL".into());
+    }
+    let base_dn = realm.base_dn_or_client.trim();
+    if base_dn.is_empty() || base_dn.starts_with('-') || base_dn.contains('\0') || base_dn.contains('\n') {
+        return Err("Invalid LDAP base DN".into());
+    }
+    let mut cmd = std::process::Command::new("ldapsearch");
+    cmd.args(["-LLL", "-x", "-H", ep, "-b", base_dn]);
+    let mut pw_path: Option<String> = None;
+    if let Some(bdn) = bind_dn.map(str::trim).filter(|s| !s.is_empty()) {
+        if bdn.starts_with('-') || bdn.contains('\0') || bdn.contains('\n') {
+            return Err("Invalid bind DN".into());
+        }
+        cmd.args(["-D", bdn]);
+        if let Some(bpw) = bind_password.filter(|s| !s.is_empty()) {
+            if bpw.contains('\0') {
+                return Err("Invalid bind password".into());
+            }
+            let tmp = format!("/run/cero-ve/ldap-sync-{}-{}.tmp", std::process::id(), random_hex(6));
+            let _ = fs::create_dir_all("/run/cero-ve");
+            write_secret_new_file(&tmp, bpw.as_bytes())?;
+            cmd.args(["-y", &tmp]);
+            pw_path = Some(tmp);
+        }
+    }
+    let filter = if realm.kind == "ad" {
+        "(objectClass=user)"
+    } else {
+        "(|(objectClass=inetOrgPerson)(objectClass=posixAccount))"
+    };
+    cmd.args([filter, "uid", "sAMAccountName", "memberOf"]);
+    let output = cmd.output();
+    if let Some(p) = pw_path {
+        let _ = fs::remove_file(&p);
+    }
+    let output = output.map_err(|e| format!("ldapsearch not available (install ldap-utils): {e}"))?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("ldapsearch failed: {}", err.trim()));
+    }
+    let ldif = String::from_utf8_lossy(&output.stdout);
+    let (users_found, group_map) = parse_ldif_entries(&ldif);
+    let role = if realm.default_role.is_empty() {
+        "PVEAuditor".to_string()
+    } else {
+        normalize_role(&realm.default_role).unwrap_or_else(|_| "PVEAuditor".to_string())
+    };
+    let mut users_added = 0usize;
+    let mut groups_updated = 0usize;
+    if !dry_run {
+        let mut existing = load_users();
+        for u in &users_found {
+            if !existing.iter().any(|x| x.username == *u) {
+                let locked_hash = hash_password(&random_hex(24))?;
+                existing.push(UserRecord {
+                    username: u.clone(),
+                    password: locked_hash,
+                    role: role.clone(),
+                    enabled: true,
+                    comment: format!("Synced from realm '{}'", realm.name),
+                    totp_secret: None,
+                    recovery_codes: Vec::new(),
+                });
+                users_added += 1;
+            }
+        }
+        if users_added > 0 {
+            save_users(&existing)?;
+        }
+        let existing_groups = list_groups();
+        for (gname, members) in &group_map {
+            let mut merged: std::collections::BTreeSet<String> = existing_groups
+                .iter()
+                .find(|g| g.name == *gname)
+                .map(|g| g.members.iter().cloned().collect())
+                .unwrap_or_default();
+            let before = merged.len();
+            for m in members {
+                merged.insert(m.clone());
+            }
+            if merged.len() != before || !existing_groups.iter().any(|g| g.name == *gname) {
+                let _ = upsert_group(UpsertGroupRequest {
+                    name: gname.clone(),
+                    members: merged.into_iter().collect(),
+                    comment: Some(format!("Synced from realm '{}'", realm.name)),
+                })?;
+                groups_updated += 1;
+            }
+        }
+    }
+    Ok(RealmSyncResult {
+        realm: realm.name,
+        dry_run,
+        users_found: users_found.len(),
+        users_added,
+        groups_updated,
+        users: users_found,
+        groups: group_map.into_keys().collect(),
+    })
+}
+
 fn verify_linux_pam_password(username: &str, password: &str) -> bool {
     use std::io::Write;
     let Ok(clean) = sanitize_tag(username) else {
@@ -2050,5 +2239,21 @@ mod tests {
             assert_eq!(store.consume_oidc_state(&st).await.as_deref(), Some("corp-sso"));
             assert_eq!(store.consume_oidc_state(&st).await, None);
         });
+    }
+
+    #[test]
+    fn parse_ldif_handles_folding_and_memberof() {
+        let sample = "dn: uid=alice,ou=people,dc=corp,dc=local\n\
+uid: alice\n\
+memberOf: CN=devops,\n ou=groups,dc=corp,dc=local\n\n\
+dn: cn=bob,ou=people,dc=corp,dc=local\n\
+sAMAccountName: bob\n\
+memberOf: cn=ops,ou=groups,dc=corp,dc=local\n\n\
+dn: uid=root,ou=people,dc=corp,dc=local\n\
+uid: root\n";
+        let (users, groups) = parse_ldif_entries(sample);
+        assert_eq!(users, vec!["alice".to_string(), "bob".to_string()]);
+        assert_eq!(groups.get("devops").unwrap(), &vec!["alice".to_string()]);
+        assert_eq!(groups.get("ops").unwrap(), &vec!["bob".to_string()]);
     }
 }

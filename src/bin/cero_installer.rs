@@ -1177,7 +1177,7 @@ fn execute_install<F: FnMut(u16, &str)>(p: &InstallParams, mut on_progress: F) -
             on_progress(94, &format!("Synchronizing UEFI ESP across {} disks...", p.disks.len()));
             let sync_mnt = "/run/cero-esp-sync";
             let _ = fs::create_dir_all(sync_mnt);
-            for (idx, sec_disk) in p.disks.iter().enumerate().skip(1) {
+            for (idx, sec_disk) in p.disks.iter().enumerate().skip(1).rev() {
                 let sec_efi = partition_suffix(sec_disk, 2);
                 let _ = run_cmd("umount", &["-lf", sync_mnt]);
                 if run_cmd("mount", &[&sec_efi, sync_mnt]).is_ok() {
@@ -1190,6 +1190,10 @@ fn execute_install<F: FnMut(u16, &str)>(p: &InstallParams, mut on_progress: F) -
                     );
                 }
             }
+            let _ = run_cmd(
+                "efibootmgr",
+                &["--create", "--disk", &p.disks[0], "--part", "2", "--label", "Cero VE (1)", "--loader", r"\EFI\BOOT\BOOTX64.EFI"],
+            );
         }
     } else {
         for disk in &p.disks {

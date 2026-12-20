@@ -160,6 +160,7 @@ export const state = {
   hiddenCols: {},
   colWidths: {},
   tableFilters: {},
+  fwVnet: "",
   searchTag: "",
   vmBakStorage: "local",
   ctBakStorage: "local",
@@ -698,6 +699,10 @@ const I18N_ID = {
   "Click 'Refresh Logs' to load CRUSH tree and cluster log.": "Klik 'Muat Ulang Log' untuk memuat pohon CRUSH dan log klaster.",
   "Click 'Refresh' to render FRR configuration.": "Klik 'Muat Ulang' untuk menampilkan konfigurasi FRR.",
   "No VNets with BGP ASN or EVPN peers configured. Add them under VNets & Subnets.": "Belum ada VNet dengan BGP ASN atau EVPN peer. Tambahkan di VNets & Subnets.",
+  "VNet Rules": "Aturan VNet",
+  "VNet Firewall": "Firewall VNet",
+  "Sync": "Sinkron",
+  "Sync Realm": "Sinkron Realm",
 };
 
 export function applyDomI18n(root = document) {

@@ -205,7 +205,7 @@ async function refreshAll(silent = false) {
       lazy.push(api("/resource-pools").then((r) => { state.rpools = r.data || []; }).catch(() => {}));
     }
     if ((sc === "datacenter" || sc === "node" || sc === "vm" || sc === "ct") && tb === "replication") lazy.push(api("/replication").then((r) => { state.replications = r.data || []; }).catch(() => {}));
-    if (sc === "datacenter" && (tb === "summary" || tb === "sdn")) {
+    if (sc === "datacenter" && (tb === "summary" || tb === "sdn" || tb === "firewall")) {
       lazy.push(api("/sdn").then((r) => { state.sdn = r.data || []; }).catch(() => {}));
       if (tb === "sdn") {
         lazy.push(api("/sdn/ipam").then((r) => { state.sdnIpam = r.data || []; }).catch(() => {}));
@@ -1429,6 +1429,10 @@ function bindEvents() {
     }
     if (e.target.id === "dc-search-kind") {
       state.dcSearchKind = e.target.value;
+      renderMain();
+    }
+    if (e.target.id === "fw-vnet-select") {
+      state.fwVnet = e.target.value;
       renderMain();
     }
   });

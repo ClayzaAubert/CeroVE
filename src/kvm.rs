@@ -501,6 +501,8 @@ pub struct CreateVmRequest {
     pub vlan: Option<u16>,
     pub net0_rate_mbps: Option<u32>,
     pub bios: Option<String>,
+    #[serde(default)]
+    pub display: Option<String>,
     pub machine: Option<String>,
     pub onboot: Option<bool>,
     pub tpm2: Option<bool>,
@@ -2154,7 +2156,12 @@ pub fn create_vm(req: CreateVmRequest) -> Result<VmView, String> {
         tpm2: req.tpm2.unwrap_or(false),
         agent: req.agent.unwrap_or(true),
         boot_order: default_boot_order(),
-        display: default_display(),
+        display: req
+            .display
+            .as_deref()
+            .filter(|d| matches!(*d, "std" | "virtio" | "virtio-gl" | "qxl" | "spice" | "serial0"))
+            .map(String::from)
+            .unwrap_or_else(default_display),
         usb_devices: Vec::new(),
         virtiofs_shares: Vec::new(),
         discard: true,

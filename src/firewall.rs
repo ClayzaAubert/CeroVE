@@ -483,6 +483,10 @@ pub fn render_nftables_ruleset_v3(
                     }
                 }
             }
+        } else if let Some(vnet_name) = scope.strip_prefix("vnet:") {
+            if crate::kvm::sanitize_tag(vnet_name).is_ok() {
+                return Some(vnet_name.to_string());
+            }
         }
         None
     };
@@ -1405,5 +1409,30 @@ mod tests {
         assert!(!is_strict_ip_or_cidr("10.0.0.999"));
         let dual_line = format_nft_rule(&r, "iifname \"eth0\" ", false, false, false);
         assert!(dual_line.contains("ip saddr 192.168.56.0/24"));
+    }
+
+    #[test]
+    fn vnet_scope_renders_nftables_chain() {
+        let rules = vec![FirewallRule {
+            id: 1,
+            scope: "vnet:vnet100".into(),
+            target_ip: "10.99.0.0/24".into(),
+            iface: "".into(),
+            security_group: "".into(),
+            macro_name: "".into(),
+            src_ip: "".into(),
+            src_port: "".into(),
+            log_level: "".into(),
+            port: "443".into(),
+            protocol: "tcp".into(),
+            direction: "IN".into(),
+            action: "ACCEPT".into(),
+            comment: "vnet web".into(),
+            enabled: true,
+        }];
+        let txt = render_nftables_ruleset_v2(&rules, &[], &[], &[], &FwOptions::default());
+        assert!(txt.contains("oifname \"vnet100\" jump guest_vnet100_in"));
+        assert!(txt.contains("chain guest_vnet100_in"));
+        assert!(txt.contains("ip saddr 10.99.0.0/24 tcp dport { 443 } accept"));
     }
 }
